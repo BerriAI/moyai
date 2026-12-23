@@ -96,7 +96,7 @@ One 26px filter icon sits at the right of the search row, shown only when Recent
 Each session row:
 
 1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
-2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). Omit the line when there is no source and the session is simply ready.
+2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). A sleeping session with a timer set is not finished: it says `Checks back in 10 minutes`, or the clock time or day when that is further off, in accent like working. Omit the line when there is no source and the session is simply ready.
 
 The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
 

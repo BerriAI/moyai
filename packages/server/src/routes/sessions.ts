@@ -28,6 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -111,6 +112,16 @@ export function registerSessionRoutes(
     return sessions.map(session => {
       const goal = bySession.get(session.id)
       return goal ? { ...session, goal: goalSummary(goal) } : session
+    })
+  }
+  // A quiet session with a timer says when it will pick its work back up.
+  // A list without check-ins is still worth sending.
+  async function attachCheckIns(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
+    const wakes = await Promise.resolve().then(() => store.sessionWakes({ userId: user.id })).catch(() => [])
+    if (!wakes.length) return sessions
+    return sessions.map(session => {
+      const checkInAt = session.userId === user.id && nextCheckIn(wakes.filter(wake => wake.sessionId === session.id))
+      return checkInAt ? { ...session, checkInAt } : session
     })
   }
   // Name the owner, and leave out how they organize their own sidebar.
@@ -245,7 +256,7 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachGoals([...owned, ...shared.sessions])
+    const sessions = await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -313,8 +324,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          // A snapshot without goals is still worth sending.
-          sendSse({ sessions: await attachGoals(next).catch(() => next) })
+          // A snapshot without goals or check-ins is still worth sending.
+          sendSse({ sessions: await attachCheckIns(user, await attachGoals(next).catch(() => next)) })
         }
       } finally {
         flushing = false

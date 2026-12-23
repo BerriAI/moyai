@@ -294,3 +294,19 @@ test("the filter narrows Recent by the session that started each family, and lea
   const foldered = history({ rows: withFolders, folders, matches: onlyMine, selected: "filed" })
   assert.match(foldered, /Their pinned thread.*folder-history.*Filed parent.*<summary>Recent<small>2</s)
 })
+
+test("a sleeping session with a timer says when it checks back instead of Finished", () => {
+  const now = Date.parse("2026-11-25T13:00:00Z")
+  const state = (patch: object) => rowState({ ...first, latestEventSeq: 4, lastActiveAt: "2026-11-25T12:55:00Z", ...patch }, new Date(original), now)
+  assert.deepEqual(state({ checkInAt: "2026-11-25T13:10:00Z" }), { tone: "waiting", label: "Checks back in 10 minutes" })
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "paused" }).label, "Checks back in 10 minutes")
+  assert.equal(state({ checkInAt: "2026-11-25T12:59:50Z" }).label, "Checking back")
+  // Later timers name the clock time today, or the day.
+  assert.match(state({ checkInAt: "2026-11-25T15:30:00Z" }).label, /^Checks back \d/)
+  assert.match(state({ checkInAt: "2026-11-28T13:00:00Z" }).label, /^Checks back \D+ 2\d$/)
+  assert.equal(state({}).label, "Finished")
+  // A turn in progress, an approval or a failure still says so.
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "running" }).label, "Working")
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "waiting_approval" }).label, "Needs approval")
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "failed" }).label, "Failed")
+})

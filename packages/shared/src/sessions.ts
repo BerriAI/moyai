@@ -80,6 +80,9 @@ export const SessionSchema = z.object({
   botPersonalTools: z.boolean().optional(),
   // Computed on authenticated session detail and list responses. Never accepted as input.
   goal: SessionGoalSchema.nullable().optional(),
+  // When the session's next timer wakes it. Computed on authenticated session list responses, for the owner only.
+  // Never accepted as input.
+  checkInAt: z.string().optional(),
   // The owner's name, for a viewer who reached this session through its Slack channel.
   // Computed on authenticated responses. Never accepted as input.
   sharedBy: z.string().optional(),

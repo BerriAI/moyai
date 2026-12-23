@@ -62,6 +62,11 @@ function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWak
   return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
 }
 
+/** When a quiet session will next resume by itself. Goal ticks already show as the goal's own state. */
+export function nextCheckIn(wakes: SessionWake[]): string | undefined {
+  return wakes.flatMap(wake => wake.dueAt && !wake.goalId ? [wake.dueAt] : []).sort()[0]
+}
+
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
 
 // Both ticking and webhook delivery use session locks, just like messages.
