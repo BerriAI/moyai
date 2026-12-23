@@ -407,7 +407,7 @@ function NewTaskDialog({
     setNewFolderName("")
     setPendingFolder(null)
     setDraftChoice(undefined)
-    setDraftEffort(null)
+    setDraftEffort(defaultEffort)
     setError("")
     setBusy(false)
     createdFolderIdRef.current = null
@@ -427,7 +427,9 @@ function NewTaskDialog({
     setDraftChoice(current => ({ ...current, modelId: next }))
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
-  React.useEffect(() => setDraftEffort(null), [selectedModel])
+  // A task on the Settings default's model starts at the effort saved with that default.
+  const defaultEffort = selectedModel === defaults?.modelId ? defaults.reasoningEffort ?? null : null
+  React.useEffect(() => setDraftEffort(defaultEffort), [selectedModel, defaultEffort])
 
   const folderOptions = React.useMemo(() => {
     if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders

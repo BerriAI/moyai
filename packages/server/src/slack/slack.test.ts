@@ -896,11 +896,12 @@ test("Slack model picks affect only that session and new sessions use the availa
     return (await store.getSession(starts.at(-1)!.sessionId))?.modelId
   }
   assert.equal(await opened(), config.defaultModel)
-  await writeSessionPreference(store, user.subject, { kind: "model", id: modelId })
+  await writeSessionPreference(store, user.subject, { kind: "model", id: modelId, reasoningEffort: "high" })
   const root = "1700.110"
   await send(slackEvent("start", "channel", "U2", { ts: root }))
   const sessionId = starts.at(-1)!.sessionId
   assert.equal((await store.getSession(sessionId))?.modelId, modelId)
+  assert.equal((await store.getSession(sessionId))?.reasoningEffort, "high")
   assert.match((await send(slackEvent(`!model ${other}`, "channel", "U2", { threadTs: root, ts: "1700.111" })))!, /Switching to/)
   assert.equal((await store.getSession(sessionId))?.modelId, other)
   assert.equal(await opened(), modelId)
@@ -909,6 +910,8 @@ test("Slack model picks affect only that session and new sessions use the availa
   assert.equal(await opened(), modelId)
   offered = [config.defaultModel, other]
   assert.equal(await opened(), config.defaultModel)
+  // The effort belongs to the Settings default: a session that falls back to the workspace default starts without it.
+  assert.equal((await store.getSession(starts.at(-1)!.sessionId))?.reasoningEffort, null)
 })
 
 test("new Slack threads use the linked person's profile unless it is unavailable or the message chooses settings", async () => {

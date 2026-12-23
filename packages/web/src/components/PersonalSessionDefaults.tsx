@@ -3,6 +3,7 @@ import { resolveSessionPreference, type HarnessEntry, type SessionPreference, ty
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { selectDraftDefaults } from "../modelSelection"
+import { EffortSelect } from "./EffortSelect"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
@@ -42,8 +43,10 @@ export function PersonalSessionDefaults({ account, onAccountChange, harnesses, d
   const staleDraft = draft != null && !entries.some(entry => preferenceValue(entry.choice) === preferenceValue(draft))
   if (staleDraft) setDraft(undefined)
   const selected = draft === undefined || staleDraft ? current : draft
-  const personal = defaults && resolveSessionPreference(current, defaults,
+  const resolve = (choice: SessionPreference | null) => defaults && resolveSessionPreference(choice, defaults,
     id => harnesses.some(harness => harness.id === id), models, profiles)
+  const personal = resolve(current)
+  const selectedModel = resolve(selected)?.modelId
   const resolved = personal ?? defaults
   const effective = resolved && selectDraftDefaults(models, resolved)
   const harnessName = harnesses.find(harness => harness.id === effective?.harnessId)?.name ?? effective?.harnessId
@@ -63,7 +66,7 @@ export function PersonalSessionDefaults({ account, onAccountChange, harnesses, d
     <form className="settings-card" onSubmit={save}>
       <div className="settings-card-body">
         <h2>New session default</h2>
-        <p className="management-muted">Choose a harness, model, or saved preset for new web and Slack sessions. Picks in the composer are one-off and don’t change this default.</p>
+        <p className="management-muted">Choose a harness, model, or saved preset for new web and Slack sessions, and the reasoning effort they start at. Picks in the composer are one-off and don’t change this default.</p>
         <p role="status">
           {defaultError ? "Couldn’t verify the effective default because harnesses couldn’t be loaded."
             : modelLoadFailed ? "Couldn’t verify the effective default because models couldn’t be loaded."
@@ -85,10 +88,12 @@ export function PersonalSessionDefaults({ account, onAccountChange, harnesses, d
               setSaved(false)
             }} />
         </Field>
+        {selected && selectedModel && <EffortSelect modelId={selectedModel} value={selected.reasoningEffort ?? null} disabled={busy}
+          onChange={effort => { setDraft({ ...selected, reasoningEffort: effort ?? undefined }); setSaved(false) }} />}
       </div>
       <footer className="settings-card-footer">
         <span role="status" className="management-muted">{saved ? "Default saved." : ""}</span>
-        <Button type="submit" disabled={busy || preferenceValue(selected) === preferenceValue(current)}>
+        <Button type="submit" disabled={busy || (preferenceValue(selected) === preferenceValue(current) && selected?.reasoningEffort === current?.reasoningEffort)}>
           {busy ? "Saving…" : "Save default"}
         </Button>
       </footer>
