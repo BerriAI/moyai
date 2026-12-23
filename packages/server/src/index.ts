@@ -19,7 +19,7 @@ import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
-import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
@@ -257,7 +257,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
-  const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
+  const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
   const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
@@ -266,7 +266,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
     if (deferWorkerStart) {
       void (async () => {
-        if (!await waitForReadyReserve(sandboxes, workerStartup.signal, 200)) return
+        if (!await waitForSandboxController(sandboxes, workerStartup.signal, 200)) return
         const stop = await start()
         if (workerStartup.signal.aborted) await stop?.()
         else stopWorker = stop

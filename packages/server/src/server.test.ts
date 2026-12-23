@@ -33,7 +33,8 @@ import {
   formatInlineHandoffTranscript,
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
-import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, OpenSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { LocalWarmSlots } from "./runtime/warm-slots.js"
 import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, CHECKPOINT_RECOVERY_MARGIN_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -42,7 +43,7 @@ import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
 
-it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
+it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev",
@@ -51,7 +52,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
   })
   const store = new PostgresStore("postgresql://localhost/postgres")
   t.mock.method(store, "init", async () => {})
-  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the reserve"))
+  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the controller"))
   const sandboxes: SandboxProvider = {
     connect: async () => assert.fail("unexpected sandbox connection"),
     allocate: async () => assert.fail("unexpected allocation"),
@@ -59,7 +60,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
     release: async () => assert.fail("unexpected release"),
     status: () => assert.fail("unexpected pool status"),
     close: async () => {},
-    ready: async () => false,
+    controllerReady: async () => false,
   }
   const server = await createServer({ config, store, sandboxes })
   try {
@@ -72,7 +73,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
   assert.equal(connect.mock.callCount(), 0)
 })
 
-it("does not report readiness until the Temporal worker starts after the reserve is ready", { timeout: 5000 }, async t => {
+it("does not report readiness until the Temporal worker starts after the pool controller is ready", { timeout: 5000 }, async t => {
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev",
@@ -103,7 +104,7 @@ it("does not report readiness until the Temporal worker starts after the reserve
     release: async () => assert.fail("unexpected release"),
     status: () => assert.fail("unexpected pool status"),
     close: async () => {},
-    ready: async () => ready,
+    controllerReady: async () => ready,
   }
   const server = await createServer({ config, store, sandboxes })
   try {
@@ -127,6 +128,56 @@ it("does not report readiness until the Temporal worker starts after the reserve
     workerCreated()
     await server.close()
   }
+})
+
+it("starts polling and serves readiness before the replacement reserve has any warm runners", { timeout: 5000 }, async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "20",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  t.mock.method(store, "pendingCommands", async () => [])
+  t.mock.method(store, "turnRecoveryCandidates", async () => [])
+  t.mock.method(store, "leaseDeliveredTurns", async () => [])
+  t.mock.method(store, "pendingSchedules", async () => [])
+  t.mock.method(NativeConnection, "connect", async () => ({ close: async () => {} }) as NativeConnection)
+  const run = t.mock.fn(async () => {})
+  t.mock.method(Worker, "create", async () => ({ run, getState: () => "STOPPED" }) as unknown as Worker)
+
+  const slots = new LocalWarmSlots()
+  let finishReconciliation!: (slots: []) => void
+  const reconciliation = new Promise<[]>(resolve => { finishReconciliation = resolve })
+  let failRefill = false
+  t.mock.method(slots, "trim", async () => {
+    if (failRefill) throw new Error("slot store unavailable")
+    return reconciliation
+  })
+  const reserve = t.mock.method(slots, "reserve", async (_size: number) => undefined)
+  const sandboxes = new OpenSandboxProvider(config, undefined, slots)
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    assert.equal(run.mock.callCount(), 0)
+    finishReconciliation([])
+    const deadline = Date.now() + 2000
+    while (!run.mock.callCount() && Date.now() < deadline) await delay(10)
+    assert.equal((await sandboxes.status()).warmAvailable, 0)
+    assert.equal(reserve.mock.calls[0]?.arguments[0], 20)
+    assert.equal((await server.app.inject("/readyz")).statusCode, 200)
+    assert.equal(run.mock.callCount(), 1)
+    failRefill = true
+    const failureDeadline = Date.now() + 2000
+    while (!(await sandboxes.status()).warmRefillError && Date.now() < failureDeadline) await delay(10)
+    assert.equal((await sandboxes.status()).warmRefillError, "prepare_failed")
+    assert.equal((await server.app.inject("/readyz")).statusCode, 200)
+  } finally {
+    finishReconciliation([])
+    await server.close()
+  }
+  assert.equal(await sandboxes.controllerReady(), false)
 })
 
 for (const phase of ["reserve readiness", "Temporal connection", "Temporal worker creation", "worker readiness"] as const) {
@@ -182,7 +233,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
       release: async () => assert.fail("unexpected release"),
       status: () => assert.fail("unexpected pool status"),
       close: async () => { cleanup.push("sandboxes") },
-      ready: async () => {
+      controllerReady: async () => {
         readinessChecks++
         if (phase === "reserve readiness" || (phase === "worker readiness" && readinessChecks === 2)) {
           entered()
