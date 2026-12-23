@@ -125,9 +125,11 @@ test("completes a command's other name and runs the highlighted one", t => {
   assert.deepEqual(completions("/s").map(item => item.name), ["/status", "/sessions"])
 
   const stdin = Object.assign(new PassThrough(), { setRawMode: () => stdin }) as unknown as NodeJS.ReadStream
-  const stdout = { columns: 80, write: () => true, on() {}, off() {} } as unknown as NodeJS.WriteStream
+  let drawn = ""
+  const stdout = { columns: 80, write: (text: string) => { drawn += text; return true }, on() {}, off() {} } as unknown as NodeJS.WriteStream
   const submitted: string[] = []
-  const screen = new Screen(stdin, stdout, plain, { submit: text => void submitted.push(text), interrupt() {}, exit() {}, commands: completions })
+  const marked = { ...plain, accent: (text: string) => `<${text}>` }
+  const screen = new Screen(stdin, stdout, marked, { submit: text => void submitted.push(text), interrupt() {}, exit() {}, commands: completions })
   screen.start()
   t.after(() => screen.close())
   const press = (name: string, sequence = "") => stdin.emit("keypress", sequence, { name })
@@ -135,6 +137,17 @@ test("completes a command's other name and runs the highlighted one", t => {
   for (const letter of "/se") press(letter, letter)
   press("tab")
   assert.equal(screen.input, "/sessions ")
+  // A command typed in full is marked in the input and keeps its row in the menu, with or without an argument.
+  const rows = () => { drawn = ""; screen.render(); return drawn.replace(/\x1b\[[\d;?]*[A-Za-z]/g, "").split("\r\n") }
+  assert.ok(rows().includes("<>> </sessions> "))
+  assert.ok(rows().some(row => /\/sessions +Pick up one of your sessions/.test(row)))
+  for (const letter of "sess-1") press(letter, letter)
+  assert.ok(rows().includes("<>> </sessions> sess-1"))
+  assert.ok(rows().some(row => row.includes("Pick up one of your sessions")))
+  press("return")
+  assert.deepEqual(submitted.splice(0), ["/sessions sess-1"])
+  for (const letter of "/nope") press(letter, letter)
+  assert.ok(rows().includes("<>> /nope"))
 
   press("escape")
   press("/", "/")
