@@ -59,7 +59,7 @@ export function RecentFilterMenu({ filter, options, teamName, onChange }: {
         </>}
         {options.shared && options.sources && <DropdownMenu.Separator className="filter-menu-separator" />}
         {options.sources && <>
-          <DropdownMenu.Label className="filter-menu-label">Started in</DropdownMenu.Label>
+          <DropdownMenu.Label className="filter-menu-label">Where</DropdownMenu.Label>
           <DropdownMenu.RadioGroup value={filter.source} onValueChange={source => onChange({ ...filter, source: source as RecentFilter["source"] })}>
             <Choice value="anywhere">Anywhere</Choice>
             <Choice value="slack"><Slack size={15} aria-hidden />Slack</Choice>
@@ -74,7 +74,11 @@ export function RecentFilterMenu({ filter, options, teamName, onChange }: {
 /** The Recent filter for a session list. Undefined when the list gives it nothing to separate. */
 export function useRecentFilter(rows: FilterRow[], team: { id: string | null; name?: string | null }): RecentFilterControl | undefined {
   const [chosen, setChosen] = React.useState(noRecentFilter)
-  const options = React.useMemo(() => recentFilterOptions(rows, team.id), [rows, team.id])
+  // Only the session that started a family is filtered, so only those decide what the menu offers.
+  const options = React.useMemo(() => {
+    const listed = new Set(rows.map(row => row.session.id))
+    return recentFilterOptions(rows.filter(({ session }) => !session.parentSessionId || !listed.has(session.parentSessionId)), team.id)
+  }, [rows, team.id])
   if (!options.shared && !options.sources) return undefined
   const filter = availableRecentFilter(chosen, options)
   return {

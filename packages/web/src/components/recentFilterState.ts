@@ -1,6 +1,6 @@
 import type { Session } from "@moyai/shared"
 
-/** Who started a session and where. `user:<id>` is one teammate. */
+/** Who started a session, and whether it has a Slack conversation (the Slack mark on its row). `user:<id>` is one teammate. */
 export type RecentFilter = { by: "anyone" | "me" | "team" | `user:${string}`; source: "anywhere" | "slack" | "web" }
 export const noRecentFilter: RecentFilter = { by: "anyone", source: "anywhere" }
 

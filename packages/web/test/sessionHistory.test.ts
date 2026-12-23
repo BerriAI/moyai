@@ -138,6 +138,14 @@ test("pinned sessions inside folders surface above folders instead of being hidd
   assert.match(markup, /<summary>Pinned/)
   assert.ok(markup.indexOf("Urgent pin") < markup.indexOf("folder-link"))
   assert.doesNotMatch(markup, /Backlog item/)
+  // It keeps its place in the folder too, and a pinned session that is running stays out of Working.
+  const open = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...pinnedInFolder, status: "running" as const }, unpinnedInFolder], new Set()),
+    folders: [{ id: "work", name: "Work" }],
+    selected: "other-work", onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(open.split("folder-link")[1], /<small>2<\/small>.*folder-history.*Urgent pin/s)
+  assert.doesNotMatch(open, /<summary>Working/)
 })
 
 test("an empty project in session history tells users to move sessions to a project", () => {
@@ -258,7 +266,7 @@ test("a teammate's session names who started it and offers no owner actions", ()
   assert.doesNotMatch(markup, /Actions for/)
 })
 
-test("work in progress gets its own group between Pinned and Recent, and leaves its folder while it runs", () => {
+test("work in progress gets its own group between Pinned and Recent, and stays in its folder too", () => {
   const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {} }
   const pinned = { ...first, id: "pinned", title: "Pinned and running", pinned: true, status: "running" as const }
   const running = { ...first, id: "running", title: "Deploy the fix", status: "running" as const }
@@ -278,10 +286,17 @@ test("work in progress gets its own group between Pinned and Recent, and leaves 
   const search = renderToStaticMarkup(createElement(SessionHistory, { ...props, flat: true, rows: historyRows([running, idle], new Set()) }))
   assert.doesNotMatch(search, /<summary>Working/)
 
-  const filed = renderToStaticMarkup(createElement(SessionHistory, { ...props, folders: [{ id: "work", name: "Work" }],
-    rows: historyRows([{ ...parent, folderId: "work" }, { ...child, folderId: "work" }, { ...idle, folderId: "work" }], new Set()) }))
-  assert.match(filed.split("folder-link")[0], /<summary>Working<small>1<.*Plan the launch.*Draft the notes/s)
-  assert.match(filed, /folder-link.*<small>1<\/small>/s)
+  // A working session in a folder shows in Working and keeps its place in the folder.
+  const filed = renderToStaticMarkup(createElement(SessionHistory, { ...props, selected: "idle", folders: [{ id: "work", name: "Work" }],
+    rows: historyRows([{ ...parent, folderId: "work" }, { ...child, folderId: "work" }, { ...idle, folderId: "work" },
+      { ...running, id: "loose", title: "Unfiled and running" }], new Set()) }))
+  const [lead, folder] = filed.split("folder-link")
+  assert.match(lead, /<summary>Working<small>2<.*Plan the launch.*Draft the notes/s)
+  assert.match(folder, /<small>3<\/small>.*folder-history.*Plan the launch.*Draft the notes/s)
+  assert.match(folder, /folder-history.*Old question/s)
+  // One outside any folder is not repeated under Recent.
+  assert.equal(filed.match(/class="session-title">Unfiled and running</g)?.length, 1)
+  assert.doesNotMatch(filed, /<summary>Recent/)
 })
 
 test("the Recent filter narrows only Recent and stays on its header when nothing matches", () => {
@@ -299,6 +314,10 @@ test("the Recent filter narrows only Recent and stays on its header when nothing
   assert.doesNotMatch(markup, /Their request/)
   const none = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: control(() => false) }))
   assert.match(none, /<summary>Recent<small>0<.*No sessions match this filter\..*Clear filter/s)
+  // When Recent is empty for another reason, the header stays so the filter can be changed, without blaming it.
+  const moved = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows: historyRows([theirsRunning], new Set()), recent: control(() => false) }))
+  assert.match(moved, /<summary>Recent<small>0</)
+  assert.doesNotMatch(moved, /No sessions match/)
   // With nothing filtered there is no label, and search ignores the filter.
   const off = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: { ...control(() => true), label: "" } }))
   assert.doesNotMatch(off, /session-filter-label|No sessions match/)

@@ -231,7 +231,7 @@ export function SessionHistory({ rows, folders = [], flat, recent: recentFilter,
     }
     return false
   }
-  // A family with work in progress leaves its folder for the Working group until it settles.
+  // A family with work in progress also shows in the Working group.
   const root = (row: Row): string => {
     const seen = new Set<string>()
     let current = row
@@ -243,18 +243,17 @@ export function SessionHistory({ rows, folders = [], flat, recent: recentFilter,
     }
   }
   const workingRoots = new Set(rows.filter(row => !isPinnedBranch(row) && isWorking(row)).map(root))
-  // Pinned sessions and work in progress lead the list, above the folders.
+  // A folder is a session's home and always lists it. Pinned and Working are shortcuts above the folders:
+  // they add a way to reach a filed session and never take it out of its folder.
   const leading: Row[] = []
   const groups = new Map(folders.map(folder => [folder.id, [] as Row[]]))
   const recent: Row[] = []
   for (const row of rows) {
-    if (isPinnedBranch(row) || workingRoots.has(root(row))) {
-      leading.push(row)
-      continue
-    }
+    const leads = isPinnedBranch(row) || workingRoots.has(root(row))
+    if (leads) leading.push(row)
     const group = row.session.folderId && groups.get(row.session.folderId)
     if (group) group.push(row)
-    else recent.push(row)
+    else if (!leads) recent.push(row)
   }
   return <>
     {leading.length > 0 && <DayGroups rows={leading} {...actions} />}
@@ -323,6 +322,7 @@ function DayGroups({ rows, flat, unlabeled, recent: recentFilter, ...rowProps }:
   for (const row of recent) {
     (!flat && [row, ...descendants(row.session.id, new Set())].some(isWorking) ? working : settled).push(row)
   }
+  // A family is judged by the session that started it, so a child follows its parent in or out.
   const shown = recentFilter ? settled.filter(recentFilter.matches) : settled
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
@@ -345,7 +345,7 @@ function DayGroups({ rows, flat, unlabeled, recent: recentFilter, ...rowProps }:
         {filter?.label && <span className="session-filter-label">{filter.label}</span>}</summary>
       {filter?.menu}
       {list(items)}
-      {filter && !items.length && <p role="status">No sessions match this filter.{" "}
+      {filter && shown.length < settled.length && !items.length && <p role="status">No sessions match this filter.{" "}
         <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
     </details>
   })}</>
