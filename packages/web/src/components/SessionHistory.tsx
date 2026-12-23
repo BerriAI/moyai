@@ -121,7 +121,8 @@ const SETTLED = ACTIVE_ORDER.length
 function activeRank({ session, sent }: Row, unopened: ReadonlySet<string>, now = Date.now()) {
   const { tone } = rowState(session, sent, now)
   if (tone === "attention" || tone === "working") return ACTIVE_ORDER.indexOf(tone)
-  if (tone === "waiting" && !session.checkIn?.recurring) return ACTIVE_ORDER.indexOf(tone)
+  // A repeating schedule is not a task in progress, whether or not its last run has been opened.
+  if (tone === "waiting") return session.checkIn?.recurring ? SETTLED : ACTIVE_ORDER.indexOf(tone)
   // The unopened set already holds only sessions that stopped, including one whose sandbox has since paused.
   const stopped = unopened.has(session.id) && !session.sharedBy && now - Date.parse(session.lastActiveAt) < FINISHED_WINDOW_MS
   return stopped ? ACTIVE_ORDER.indexOf(tone === "failed" ? "failed" : "finished") : SETTLED
