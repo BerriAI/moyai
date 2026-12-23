@@ -16,6 +16,11 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Every session row has a pin toggle; the state persists server-side (`PATCH /api/sessions/:id`) and survives reloads.
 - Pinned sessions render in a "Pinned" group above folders and day groups, outside child nesting; a pinned session's children still nest under it.
 - Unpinning returns the session to its day group.
+
+## Participated sessions
+
+- Settled sessions a teammate started and this person joined render in a "Participated" group above "Recent"; "Recent" holds only their own.
+- A teammate's session that is working or needs attention still shows in "Active", and search results stay one flat list.
 - The pin button is hover-revealed like the row actions menu, but stays visible and accent-colored while pinned (`aria-pressed="true"`).
 - The toggle applies optimistically and rolls back with an error toast if the request fails.
 

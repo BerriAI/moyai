@@ -251,7 +251,7 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
   </>
 }
 
-/** One group of rows as the sidebar draws it: pinned rows, then top-level rows split into Active and Recent. */
+/** One group of rows as the sidebar draws it: pinned rows, then top-level rows split into Active, Participated and Recent. */
 function layout(rows: Row[], unopened: ReadonlySet<string>, flat?: boolean) {
   // Group child sessions under their parent; a child whose parent is not listed stays top-level.
   // Search results stay flat so the displayed order matches the ranked order Enter opens.
@@ -330,7 +330,7 @@ function byFolder(rows: Row[], folders: SessionFolder[], unopened: ReadonlySet<s
 }
 
 /**
- * The sessions the sidebar filter narrows: every family under Active and Recent, named by the session that
+ * The sessions the sidebar filter narrows: every family under Active, Participated and Recent, named by the session that
  * started it. Pinned sessions and what is filed in a folder are left alone, since their owner put them there.
  */
 export function filterableRows(rows: Row[], folders: SessionFolder[], unopened: ReadonlySet<string>): Row[] {
@@ -340,7 +340,7 @@ export function filterableRows(rows: Row[], folders: SessionFolder[], unopened: 
 
 export function SessionHistory({ rows, folders = [], flat, matches, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
-  /** Narrows the Active and Recent groups to the families it accepts. Search results ignore it. */
+  /** Narrows the Active, Participated and Recent groups to the families it accepts. Search results ignore it. */
   matches?(row: Row): boolean
 }) {
   const unopened = React.useContext(UnopenedSessions)
@@ -385,7 +385,11 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   const { pinned, top, active, settled, descendants } = layout(rows, React.useContext(UnopenedSessions), flat)
   // A family is judged by the session that started it, so a child follows its parent in or out.
   const kept = (items: Row[]) => matches ? items.filter(matches) : items
-  const groups = ([["Pinned", pinned], ["Active", kept(active)], ["Recent", kept(settled)]] as [string, Row[]][])
+  // A teammate's session this person joined sits apart from their own. Search keeps one ranked list.
+  const joined = (row: Row) => !flat && Boolean(row.session.sharedBy)
+  const recent = kept(settled)
+  const groups = ([["Pinned", pinned], ["Active", kept(active)], ["Participated", recent.filter(joined)],
+    ["Recent", recent.filter(row => !joined(row))]] as [string, Row[]][])
     .filter(([, items]) => items.length)
   const list = (items: Row[]) => items.map(row => {
     const nested = descendants(row.session.id)

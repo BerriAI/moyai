@@ -259,7 +259,7 @@ test("a teammate's session names who started it and offers no owner actions", ()
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
-  assert.match(markup, /<summary>Recent/)
+  assert.match(markup, /<summary>Participated/)
   assert.match(markup, /Started by Olivia Owner</)
   assert.match(markup, /From Slack/)
   // They can pin it for themselves, but not rename, move or delete it.
@@ -314,12 +314,17 @@ test("work that stopped stays in Active until its owner opens it", () => {
   const rows = historyRows([done, failed, theirs, stale], new Set())
   // Unopened: mine stay, failure ahead of the finish. A teammate's result and anything older than the Finished window do not.
   const waiting = history({ rows }, ["done", "failed", "theirs", "stale"])
-  assert.deepEqual(groupsOf(waiting), ["Active 2", "Recent 2"])
-  const [, activeGroup, recentGroup] = waiting.split("<summary>")
+  // The teammate's settles in Participated, above this person's own Recent.
+  assert.deepEqual(groupsOf(waiting), ["Active 2", "Participated 1", "Recent 1"])
+  const [, activeGroup, participatedGroup, recentGroup] = waiting.split("<summary>")
   assert.ok(activeGroup.indexOf("Build broke") < activeGroup.indexOf("Report is ready"))
-  assert.match(recentGroup, /Their report.*Last week|Last week.*Their report/s)
+  assert.match(participatedGroup, /Their report/)
+  assert.match(recentGroup, /Last week/)
+  assert.doesNotMatch(recentGroup, /Their report/)
   // Once opened they are ordinary recent sessions.
-  assert.deepEqual(groupsOf(history({ rows })), ["Recent 4"])
+  assert.deepEqual(groupsOf(history({ rows })), ["Participated 1", "Recent 3"])
+  // Search keeps one ranked list.
+  assert.deepEqual(groupsOf(history({ rows, flat: true })), ["Recent 4"])
   // A result whose sandbox has since paused is still an unopened result.
   const paused = historyRows([{ ...done, id: "paused", title: "Paused after finishing", status: "paused" as const }], new Set())
   assert.deepEqual(groupsOf(history({ rows: paused }, ["paused"])), ["Active 1"])
@@ -354,7 +359,7 @@ test("a quiet session that will resume by itself says when, and is not called fi
   assert.match(markup.split("<summary>")[2], /Morning digest.*data-tone="waiting"[^>]*>Checks back in \d+ minutes/s)
 })
 
-test("the filter narrows Active and Recent by the session that started each family, and leaves the rest alone", () => {
+test("the filter narrows Active, Participated and Recent by the session that started each family, and leaves the rest alone", () => {
   const mine = { ...first, id: "mine", title: "My own work" }
   const nested = { ...first, id: "nested", title: "Nested child", parentSessionId: "mine" }
   const theirs = { ...first, id: "theirs", title: "Their request", sharedBy: "Olivia Owner" }
