@@ -645,6 +645,7 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "agy": return { executable: "agy", args: ["acp"] }
     case "opencode": return { executable: "opencode", args: ["acp"] }
     case "pi-acp": return { executable: "pi-acp", args: [] }
+    case "copilot": return { executable: "copilot", args: ["--acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
@@ -692,6 +693,10 @@ function spawnEnvironment(
     // Asking for approval still applies to a caller's config.
     ...(harness.command === "opencode" && (ask || !suppliedOpenCodeConfig)
       ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask, suppliedOpenCodeConfig) } : {}),
+    // Copilot CLI's bring-your-own-provider mode replaces GitHub's model routing with the
+    // gateway, so it needs no Copilot subscription or GitHub sign-in to run a model.
+    ...(harness.command === "copilot"
+      ? { COPILOT_PROVIDER_BASE_URL: gateway, COPILOT_PROVIDER_BEARER_TOKEN: gatewayKey, COPILOT_MODEL: model } : {}),
   }
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
