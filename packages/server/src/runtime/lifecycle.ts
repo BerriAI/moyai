@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:cryp
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ChatSurfaceId } from "../agentchat/types.js"
-import { context, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
+import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
@@ -163,6 +163,7 @@ type RunFinalization = [
     blankFinal?: boolean
     /** Why a failed run failed. Classified from the failure text when the caller does not know better. */
     failureReason?: TerminalFailureReason
+    inAttempt?: boolean
   },
 ]
 
@@ -1521,7 +1522,7 @@ export class SessionOrchestrator {
   }
 
   private async reportRecoveredTask(
-    store: PostgresStore, task: Session, runs: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId">[],
+    store: PostgresStore, task: Session, runs: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">[],
   ) {
     for (const run of runs) this.recordRunOutcome(store, run, "failed", "server_restart")
     if (!task.taskKey) {
@@ -2444,8 +2445,8 @@ export class SessionOrchestrator {
   }
 
   private recordRunOutcome(
-    store: Store, run: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId">, status: RunFinalization[1],
-    failureReason?: TerminalFailureReason,
+    store: Store, run: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">, status: RunFinalization[1],
+    failureReason?: TerminalFailureReason, inAttempt = false,
   ) {
     const record = () => {
       const harness = run.harnessId
@@ -2454,11 +2455,7 @@ export class SessionOrchestrator {
       const moyaiMetrics = getMoyaiMetrics()
       moyaiMetrics.runOutcomes.add(1, { harness, outcome })
       if (status === "failed") moyaiMetrics.runFailures.add(1, { harness, reason })
-      // Always-on terminal-outcome log: metrics carry no run ID and the turn's trace
-      // can be lost (e.g. a deploy interrupts the activity before its span exports),
-      // so every terminal run must stay attributable from logs alone.
-      console.log(JSON.stringify({
-        message: "Run reached terminal state",
+      const attributes = {
         "moyai.run_id": run.id,
         "moyai.session_id": run.sessionId,
         "moyai.harness_id": harness,
@@ -2466,14 +2463,26 @@ export class SessionOrchestrator {
         "moyai.run.outcome": outcome,
         ...(reason ? { "moyai.run.failure_reason": reason } : {}),
         "moyai.release": getServiceVersion(),
-      }))
+      }
+      // Always-on terminal-outcome log: metrics carry no run ID and the turn's trace
+      // can be lost (e.g. a deploy interrupts the activity before its span exports),
+      // so every terminal run must stay attributable from logs alone.
+      console.log(JSON.stringify({ message: "Run reached terminal state", ...attributes }))
+      if (reason && !inAttempt) {
+        const span = getTracer().startSpan("moyai.run.terminal_failure", { attributes: {
+          ...attributes, "moyai.run.trace_id": run.traceId ?? undefined,
+        } }, ROOT_CONTEXT)
+        span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+        span.addEvent("run_failed")
+        span.end()
+      }
     }
     if (store instanceof PostgresStore) store.afterCommit(record)
     else record()
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
-    preserveSessionStatus, usage, submitted, segments, blankFinal, failureReason,
+    preserveSessionStatus, usage, submitted, segments, blankFinal, failureReason, inAttempt,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
@@ -2530,7 +2539,7 @@ export class SessionOrchestrator {
     // A recognized failure message is more specific than the caller's generic tag,
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
-    this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined)
+    this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
     return queued
   }
 
@@ -2580,6 +2589,7 @@ export class SessionOrchestrator {
     await withSpan("moyai.session.run", {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
+      "moyai.release": getServiceVersion(),
       "moyai.user_id": actor.userId,
       "moyai.run.stream_mode": "fresh",
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
@@ -2652,7 +2662,7 @@ export class SessionOrchestrator {
             }
           }
           followup = await this.finishRun(store, current, status, text, {
-            ...completion, submitted, preserveSessionStatus: retireScopeMismatch && !released,
+            ...completion, submitted, preserveSessionStatus: retireScopeMismatch && !released, inAttempt: true,
           })
           return true
         }

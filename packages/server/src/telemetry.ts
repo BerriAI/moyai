@@ -37,8 +37,9 @@ const serviceInstanceId = randomUUID()
 
 let serviceVersion: string | undefined
 
-/** The deployed server version from package.json, or "unknown" outside a packaged build. */
 export function getServiceVersion(): string {
+  const release = process.env.MOYAI_RELEASE?.trim()
+  if (release) return release
   if (!serviceVersion) {
     try {
       serviceVersion = String(JSON.parse(
@@ -61,7 +62,7 @@ export function initTelemetry(config: AppConfig): void {
     resource: new Resource({
       [ATTR_SERVICE_INSTANCE_ID]: serviceInstanceId,
       [ATTR_SERVICE_NAME]: config.otelServiceName,
-      [ATTR_SERVICE_VERSION]: "2.0.0",
+      [ATTR_SERVICE_VERSION]: getServiceVersion(),
     }),
     textMapPropagator: w3cPropagator,
     traceExporter: new OTLPTraceExporter({ url: `${base}/v1/traces` }),
@@ -134,13 +135,7 @@ export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
 ): () => void {
-  const poolMeter = metrics.getMeter("moyai-server", "2.0.0")
-  const connections = poolMeter.createObservableGauge("moyai.postgres.pool.connections", {
-    description: "PostgreSQL connections currently in the pool",
-  })
-  const waiting = poolMeter.createObservableGauge("moyai.postgres.pool.waiting", {
-    description: "Requests currently queued for a PostgreSQL connection",
-  })
+  const { meter: poolMeter, connections, waiting } = getMoyaiMetrics().postgresPool
   const collect: Parameters<typeof poolMeter.addBatchObservableCallback>[0] = result => {
     result.observe(connections, pool.totalCount - pool.idleCount, { pool: name, state: "in_use" })
     result.observe(connections, pool.idleCount, { pool: name, state: "idle" })
@@ -156,6 +151,15 @@ function createMoyaiMetrics(meter: Meter) {
     explicitBucketBoundaries: [100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10_000, 12_000, 15_000, 20_000, 30_000, 60_000, 120_000, 300_000],
   } }
   return {
+    postgresPool: {
+      meter,
+      connections: meter.createObservableGauge("moyai.postgres.pool.connections", {
+        description: "PostgreSQL connections currently in the pool",
+      }),
+      waiting: meter.createObservableGauge("moyai.postgres.pool.waiting", {
+        description: "Requests currently queued for a PostgreSQL connection",
+      }),
+    },
     warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
       description: "Number of sandbox allocations served from warm pool",
     }),
