@@ -1214,7 +1214,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               }
               controller.signal.throwIfAborted()
               files ??= attachments.begin(slack, controller.signal)
-              if (files) additionalServers.slack_files = files
+              if (files) {
+                attachments.setOrigin(parsed.slackOrigin)
+                additionalServers.slack_files = files
+              }
             }
           }
           controller.signal.throwIfAborted()

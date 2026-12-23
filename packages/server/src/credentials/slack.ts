@@ -14,7 +14,7 @@ export interface TurnActor {
 
 export type WorkspaceTools = (
   session: Session, run: Run, actor: TurnActor, source: unknown,
-) => Promise<{ slackToken?: string; slackScope?: "wake"; instructions: string } | undefined>
+) => Promise<{ slackToken?: string; slackScope?: "wake"; slackOrigin?: boolean; instructions: string } | undefined>
 
 export class SlackCredentials {
   constructor(private readonly tools?: WorkspaceTools) {}
