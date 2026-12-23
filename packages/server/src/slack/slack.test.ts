@@ -274,8 +274,11 @@ test("Slack never posts a reply whose only content is invisible characters", asy
   // deliver as an empty message holding only the session link.
   await deliverSlackReply("bot-oauth-token", target, "​", link)
   await deliverSlackReply("bot-oauth-token", target, " ​‍⁠﻿­ \n", link)
+  // A blank written as an HTML entity would deliver as the literal text.
+  await deliverSlackReply("bot-oauth-token", target, "&nbsp;", link)
   assert.equal(calls.mock.callCount(), 0)
   assert.equal(formatSlackReply("​", link), link)
+  assert.equal(formatSlackReply("&nbsp;", link), link)
 })
 
 test("Slack delivery logs the formatted body shape without logging the reply or credentials", async t => {
