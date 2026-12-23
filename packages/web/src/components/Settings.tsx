@@ -5,7 +5,7 @@ import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, Harn
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
@@ -58,24 +58,24 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   const admin = account?.role === "admin"
   const directory = account?.mode !== "dev"
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
-  const organization: SettingsNavItem[] = [
-    ["usage", "Usage", BarChart3],
-    ["gateway", "AI Gateway", Server],
-    ["harnesses", "Harnesses", Blocks],
-    ["session-execution", "Session execution", Cpu],
-    ["connections", "Connections", Plug],
-    ["security-privacy", "Security & privacy", Shield],
+  const workspace: SettingsNavItem[] = [
+    ["usage", "Usage", BarChart3], ["connections", "Connections", Plug],
+  ]
+  if (directory) workspace.unshift(["people-and-access", "People & access", UsersRound])
+  const administration: SettingsNavItem[] = [
+    ["session-execution", "Session execution", Cpu], ["harnesses", "Harnesses", Blocks],
+    ["gateway", "AI Gateway", Server], ["security-privacy", "Security & privacy", Shield],
   ]
   const groups: Array<{ label: string; items: SettingsNavItem[] }> = [
-    { label: "Account", items: [
+    { label: "Personal", items: [
       ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
-      ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as SettingsNavItem[] : []),
     ] },
-    ...(directory ? [{ label: "Team", items: [["people-and-access", "People & access", UsersRound]] as SettingsNavItem[] }] : []),
-    ...(admin ? [{ label: "Organization", items: organization }] : []),
+    { label: "Workspace", items: workspace },
+    ...(admin ? [{ label: "Administration", items: administration }] : []),
   ]
-  const visible = groups.flatMap(group => group.items.map(([id]) => id))
-  const active = resolveSettingsSection(section, visible)
+  const items = groups.flatMap(group => group.items)
+  const active = resolveSettingsSection(section, items.map(([id]) => id))
+  const activeLabel = items.find(([id]) => id === active)?.[1]
   const peopleTabs: Array<{ id: PeopleAccessTab; label: string }> = []
   if (admin) peopleTabs.push({ id: "users", label: "Users" })
   peopleTabs.push({ id: "team-members", label: "Team members" })
@@ -90,7 +90,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} header={<h2>Settings</h2>}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
-        {groups.length > 1 && <h3>{group.label}</h3>}
+        <h3>{group.label}</h3>
         {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
           if (id !== "people-and-access" || active !== id) onSelectSection(id)
         }}>
@@ -98,8 +98,24 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         </button>)}
       </div>)}
     </SidebarPane>
+    <header className="settings-mobile-header">
+      <label>
+        <span>Settings</span>
+        <Select aria-label="Settings section" value={active} onChange={event => {
+          const selected = items.find(([id]) => id === event.currentTarget.value)
+          if (selected && selected[0] !== active) onSelectSection(selected[0])
+        }}>
+          {groups.map(group => <optgroup key={group.label} label={group.label}>
+            {group.items.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </optgroup>)}
+        </Select>
+      </label>
+    </header>
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+        <header className="settings-location">
+          Settings <span aria-hidden="true">/</span> <span aria-current="page">{activeLabel}</span>
+        </header>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>

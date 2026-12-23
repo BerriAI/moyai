@@ -59,7 +59,7 @@ function AppearanceButton() {
   </RailButton>
 }
 
-function AccountMenu({ account }: { account: GatewayAccount }) {
+function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onOpenSettings: () => void }) {
   const [failed, setFailed] = React.useState(false)
 
   async function signOut() {
@@ -79,6 +79,7 @@ function AccountMenu({ account }: { account: GatewayAccount }) {
           <DropdownMenu.Label className="account-name">
             {account.name}{account.teamId && <small>{account.teamAlias ?? account.teamId}</small>}
           </DropdownMenu.Label>
+          <DropdownMenu.Item onSelect={onOpenSettings}><SettingsIcon size={16} />Settings</DropdownMenu.Item>
           {account.canSignOut && <DropdownMenu.Item onSelect={() => void signOut()}><LogOut size={16} />Sign out</DropdownMenu.Item>}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -255,7 +256,7 @@ export function Sidebar({
           {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
             <SettingsIcon size={18} />
           </RailButton>}
-          {account && <AccountMenu account={account} />}
+          {account && <AccountMenu account={account} onOpenSettings={() => onSelectTab("settings")} />}
         </footer>
       </div>
     </Tooltip.Provider>
