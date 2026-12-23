@@ -220,9 +220,10 @@ export class Screen {
       if (!input.trim()) return
       this.history.push(input)
       this.historyAt = this.history.length
+      const text = matches[this.menu]?.name ?? input
       this.input = ""
       this.cursor = this.menu = 0
-      return this.handlers.submit(matches[this.menu]?.name ?? input)
+      return this.handlers.submit(text)
     }
     if (name === "escape") return this.activity ? this.handlers.interrupt() : this.edit("", 0)
     if (key.ctrl && name === "d") return input ? undefined : this.handlers.exit()

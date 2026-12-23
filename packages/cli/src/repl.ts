@@ -3,16 +3,24 @@ import { Screen } from "./screen"
 import { truncate, width, type Theme } from "./theme"
 import { BULLET, endsRun, Transcript, type Line } from "./transcript"
 
-const COMMANDS = [
+const COMMANDS: { name: string; description: string; aliases?: string[] }[] = [
   { name: "/help", description: "Show commands and shortcuts" },
-  { name: "/new", description: "Start a new session" },
-  { name: "/resume", description: "Pick up one of your sessions" },
+  { name: "/new", description: "Start a new session", aliases: ["/clear"] },
+  { name: "/resume", description: "Pick up one of your sessions", aliases: ["/sessions"] },
   { name: "/rename", description: "Give this session a title" },
   { name: "/model", description: "Choose the model for your next messages" },
   { name: "/open", description: "Open this session in the browser" },
   { name: "/status", description: "Show the server, account and session" },
-  { name: "/exit", description: "Quit" },
+  { name: "/exit", description: "Quit", aliases: ["/quit"] },
 ]
+
+/** The commands a typed prefix could mean. An alias is offered once the prefix no longer fits its command's own name. */
+export function completions(prefix: string): { name: string; description: string; command: string }[] {
+  return COMMANDS.flatMap(({ name: command, description, aliases = [] }) => {
+    const name = [command, ...aliases].find(candidate => candidate.startsWith(prefix))
+    return name ? [{ name, description, command }] : []
+  })
+}
 const REPLAY_LINES = 200
 
 export interface ReplOptions {
@@ -85,16 +93,23 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   let modelId = options.modelId
   let stream: AbortController | undefined
   let asking: string | undefined
+  let closed = false
+  /** Messages on their way to the server. Quitting waits for them, so it never cuts one off. */
+  const sending = new Set<Promise<unknown>>()
 
   const show = (lines: Line[]) => screen.print(lines.map(line => line.text))
   const say = (...messages: string[]) => screen.print([...messages.map(message => theme.muted(message)), ""])
-  const fail = (error: unknown) => screen.print([`${theme.danger(BULLET)} ${theme.danger(error instanceof Error ? error.message : String(error))}`, ""])
+  const fail = (error: unknown) => {
+    const message = theme.danger(error instanceof Error ? error.message : String(error))
+    if (closed) process.stderr.write(`${message}\n`)
+    else screen.print([`${theme.danger(BULLET)} ${message}`, ""])
+  }
 
   const screen = new Screen(process.stdin, process.stdout, theme, {
     submit: text => void submit(text).catch(fail),
     interrupt: () => { if (session) void client.interrupt(session.id).catch(fail) },
     exit: () => finish(),
-    commands: prefix => COMMANDS.filter(command => command.name.startsWith(prefix)),
+    commands: completions,
   })
 
   function refresh() {
@@ -167,17 +182,17 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   async function command(line: string) {
     const [name, ...rest] = line.trim().split(/\s+/)
     const argument = rest.join(" ")
-    const matches = COMMANDS.filter(item => item.name.startsWith(name))
-    const resolved = matches.find(item => item.name === name)?.name ?? (matches.length === 1 ? matches[0].name : name)
+    const matches = completions(name)
+    const resolved = (matches.find(item => item.name === name) ?? (matches.length === 1 ? matches[0] : undefined))?.command ?? name
     if (resolved === "/help") {
       return screen.print([
         ...COMMANDS.map(item => `  ${theme.accent(item.name.padEnd(10))} ${theme.muted(item.description)}`), "",
         ...["enter to send · \\ then enter, or ctrl-j, for a new line", "esc to interrupt a turn · ↑↓ for earlier messages", "ctrl-c twice, or ctrl-d, to quit"].map(row => `  ${theme.muted(row)}`), "",
       ])
     }
-    if (resolved === "/exit" || name === "/quit") return finish()
-    if (resolved === "/new" || name === "/clear") { reset(); return say("Started a new session.") }
-    if (resolved === "/resume" || name === "/sessions") return argument ? resume(argument) : pickSession()
+    if (resolved === "/exit") return finish()
+    if (resolved === "/new") { reset(); return say("Started a new session.") }
+    if (resolved === "/resume") return argument ? resume(argument) : pickSession()
     if (resolved === "/rename") {
       if (!session) return say("Send a message first.")
       if (!argument) return say("Give the title after the command: /rename Fix the retry test")
@@ -206,11 +221,9 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   async function submit(text: string) {
     if (text.startsWith("/")) return command(text)
     show(transcript.sent(text))
-    try { await deliver(text) } catch (error) {
-      transcript.unsent(text)
-      throw error
-    }
-    refresh()
+    const delivery = deliver(text).then(refresh, error => { transcript.unsent(text); fail(error) })
+    sending.add(delivery)
+    await delivery.finally(() => sending.delete(delivery))
   }
 
   async function deliver(text: string) {
@@ -238,7 +251,12 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   } finally {
     stream?.abort()
     screen.close()
+    closed = true
     process.off("SIGTERM", stop).off("SIGHUP", stop)
+    if (sending.size) {
+      process.stdout.write(`${theme.muted("Sending your last message…")}\n`)
+      await Promise.allSettled(sending)
+    }
     if (session) process.stdout.write(`${theme.muted(`Pick this session up again with: moyai --resume ${session.id}`)}\n`)
   }
 }

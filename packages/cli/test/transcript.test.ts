@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Session, SessionEvent } from "../src/client"
 import { PassThrough } from "node:stream"
-import { welcome } from "../src/repl"
+import { completions, welcome } from "../src/repl"
 import { Screen } from "../src/screen"
 import { createTheme, stripAnsi, truncate, width, wrap } from "../src/theme"
 import { BULLET, Transcript } from "../src/transcript"
@@ -116,4 +116,28 @@ test("shows the session title under the input, sharing the row with the model", 
 
   screen.label = "Fix the retry count in the billing worker's backoff loop"
   assert.equal(footer(), "  Fix the retry count in the… claude-code · anthropic/claud…")
+})
+
+test("completes a command's other name and runs the highlighted one", t => {
+  assert.deepEqual(completions("/se").map(item => item.name), ["/sessions"])
+  assert.deepEqual(completions("/q").map(item => item.command), ["/exit"])
+  assert.ok(!completions("/").some(item => item.name === "/sessions"))
+
+  const stdin = Object.assign(new PassThrough(), { setRawMode: () => stdin }) as unknown as NodeJS.ReadStream
+  const stdout = { columns: 80, write: () => true, on() {}, off() {} } as unknown as NodeJS.WriteStream
+  const submitted: string[] = []
+  const screen = new Screen(stdin, stdout, plain, { submit: text => void submitted.push(text), interrupt() {}, exit() {}, commands: completions })
+  screen.start()
+  t.after(() => screen.close())
+  const press = (name: string, sequence = "") => stdin.emit("keypress", sequence, { name })
+
+  for (const letter of "/se") press(letter, letter)
+  press("tab")
+  assert.equal(screen.input, "/sessions ")
+
+  press("escape")
+  press("/", "/")
+  press("up")
+  press("return")
+  assert.deepEqual(submitted, ["/exit"])
 })

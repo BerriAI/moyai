@@ -82,3 +82,18 @@ test("reports a failed turn", async t => {
   assert.equal(result.code, 1)
   assert.equal(result.stderr, "No free sandbox.\n")
 })
+
+test("/exit lets a message that is still being sent reach the server", { skip: process.platform !== "linux" && "needs util-linux script for a terminal" }, async t => {
+  const { server, directory, login } = await setup(t)
+  await login()
+  const child = spawn("script", ["-qfec", `"${process.execPath}" "${bin}"`, "/dev/null"],
+    { env: { ...process.env, MOYAI_CONFIG_DIR: directory, MOYAI_URL: "", TERM: "xterm-256color" } })
+  let output = ""
+  const exited = new Promise<number | null>(done => child.on("close", done))
+  // The input box is drawn once its footer shows. The message and /exit then arrive together.
+  await new Promise<void>(ready => child.stdout.on("data", chunk => { output += chunk; if (output.includes("New session")) ready() }))
+  child.stdin.write("fix the retry test\r/exit\r")
+  assert.equal(await exited, 0)
+  assert.deepEqual(server.calls.filter(call => call.method === "POST").map(call => call.path), ["/api/sessions"])
+  assert.match(output, /moyai --resume sess-1/)
+})

@@ -51,12 +51,12 @@ Inside the terminal:
 | Up, Down | Earlier messages |
 | `/` | List the commands. Up and Down choose one, Tab completes it, Enter runs it |
 | `/new` | Start a new session |
-| `/resume` | Pick one of your recent sessions |
+| `/resume` or `/sessions` | Pick one of your recent sessions |
 | `/rename` | Give this session a title |
 | `/model` | Choose the model for your next messages |
 | `/open` | Open the session in the browser |
 | `/status` | Show the server, account and session |
-| Ctrl+C twice, Ctrl+D or `/exit` | Quit. The session keeps running |
+| Ctrl+C twice, Ctrl+D or `/exit` | Quit. The session keeps running, and a message still being sent is delivered first |
 
 When a session asks to use a tool, the terminal asks you to allow it once, allow it always, or refuse.
 
