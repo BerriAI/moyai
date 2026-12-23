@@ -1,7 +1,8 @@
 import React from "react"
+import { Link } from "react-router"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Server, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -18,7 +19,9 @@ import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
-import type { NavTab } from "../appRoute"
+import { appRouteUrl, type NavTab } from "../appRoute"
+import { ConnectorIcon } from "./Mention"
+import { useMcpCatalog } from "./useMcpCatalog"
 import "./sidebar.css"
 
 const destinations = [
@@ -100,6 +103,47 @@ function RailButton({ label, active, onClick, children }: {
     </Tooltip.Trigger>
     <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>{label}</Tooltip.Content></Tooltip.Portal>
   </Tooltip.Root>
+}
+
+function McpMenuItems() {
+  const { data, error, refresh } = useMcpCatalog(api.listGatewayMcps, undefined)
+  const mcpUrl = (q = "") => appRouteUrl({ tab: "customizations", section: "mcp", q })
+  return <>
+    <DropdownMenu.Label className="filter-menu-label">Your MCPs</DropdownMenu.Label>
+    {error ? <>
+      <p role="alert">Couldn’t load MCPs.</p>
+      <DropdownMenu.Item onSelect={event => { event.preventDefault(); refresh() }}>Retry</DropdownMenu.Item>
+    </> : !data ? <p role="status">Loading MCPs…</p>
+      : !data.mcps.length ? <p role="status">No MCPs available to this account.</p>
+      : data.mcps.map(server => <DropdownMenu.Item key={server.id} asChild textValue={server.name}>
+        <Link to={mcpUrl(server.name)}>
+          <span aria-hidden><ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon} /></span>
+          <span className="mcp-name" title={server.name}>{server.name}</span>
+          {server.needsOAuthClient ? <small>Setup needed</small>
+            : server.authStatus === "expired" ? <small>Reconnect</small>
+            : (server.userConnection === "needed" || server.authStatus === "needs_auth") && <small>Connect</small>}
+        </Link>
+      </DropdownMenu.Item>)}
+    <DropdownMenu.Separator className="filter-menu-separator" />
+    <DropdownMenu.Item asChild><Link to={mcpUrl()}><SlidersHorizontal size={16} />Manage MCPs</Link></DropdownMenu.Item>
+  </>
+}
+
+function McpMenu() {
+  const [open, setOpen] = React.useState(false)
+  return <DropdownMenu.Root open={open} onOpenChange={setOpen}>
+    <Tooltip.Root>
+      <Tooltip.Trigger asChild>
+        <DropdownMenu.Trigger className="rail-button" aria-label="MCPs"><Server size={18} /></DropdownMenu.Trigger>
+      </Tooltip.Trigger>
+      {!open && <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>MCPs</Tooltip.Content></Tooltip.Portal>}
+    </Tooltip.Root>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content className="menu mcp-menu" side="right" align="start" sideOffset={8} collisionPadding={8}>
+        <McpMenuItems />
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>
 }
 
 const paneWidthKey = "moyai.sidebar-pane-width"
@@ -260,6 +304,7 @@ export function Sidebar({
               }}>
               <Icon size={18} />
             </RailButton>)}
+          {!mobileOpen && <McpMenu key={account?.id} />}
         </nav>
         <footer>
           <AppearanceButton />
