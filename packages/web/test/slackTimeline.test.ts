@@ -190,6 +190,19 @@ test("the first page supplies the channel label across pagination and incrementa
   assert.equal(latest?.channelName, "deploys")
 })
 
+test("a full refresh without a channel label keeps the known one until the thread changes channel", async () => {
+  let next: SlackThreadPage = { ...page, channelName: "release" }
+  let latest: SlackThreadPage | undefined
+  const refresh = slackHistory(async () => next, result => { latest = result }, new AbortController().signal)
+  await refresh()
+  next = page
+  await refresh()
+  assert.equal(latest?.channelName, "release")
+  next = { ...page, channel: "C999" }
+  await refresh()
+  assert.equal(latest?.channelName, undefined)
+})
+
 test("thread pages accumulate mention display names across reads", async () => {
   let latest: SlackThreadPage | undefined
   const refresh = slackHistory(async (cursor): Promise<SlackThreadPage> => {

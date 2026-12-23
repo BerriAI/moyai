@@ -719,7 +719,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const cookies = { [login.sessionCookie]: cookie }
     assert.equal((await app.inject({ method: "GET", url: library })).statusCode, 401)
     const listing = await app.inject({ method: "GET", url: library, cookies })
-    assert.deepEqual(listing.json().artifacts, [artifact])
+    assert.deepEqual(listing.json().artifacts, [{ ...artifact, in_explore: false, shared_with: [] }])
     const url = library + "/" + artifact.artifact_id
     const opened = await app.inject({ method: "GET", url, cookies })
     assert.equal(opened.json().source.content, "<h1>Release</h1>")

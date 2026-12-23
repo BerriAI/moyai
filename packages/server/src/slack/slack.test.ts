@@ -407,18 +407,6 @@ async function webChat(t: import("node:test").TestContext) {
   }
 }
 
-test("Slack source labels require channel membership and reuse the lookup across refreshes", async t => {
-  const { workspace, replica, session, sync, controls } = await webChat(t)
-  assert.equal((await sync("C1")).statusCode, 200)
-  const threads = await workspace.sessionThreads(user)
-  assert.deepEqual(threads.channelNames, { [session.id]: "release" })
-  controls.gone = true
-  assert.deepEqual(await workspace.sessionThreads(user), threads)
-  controls.gone = false
-  controls.member = false
-  assert.deepEqual(await replica.sessionThreads(user), { sessions: [session.id], channelNames: {} })
-})
-
 for (const channel of ["dm", "C1"]) {
   test(`sync to ${channel} and continue the same session on another replica`, async t => {
     const { workspace, replica, store, starts, session, preview, sync, posts, controls, installation } = await webChat(t)
@@ -444,7 +432,7 @@ for (const channel of ["dm", "C1"]) {
     // A second click, or another tab, gets the thread that already exists.
     assert.deepEqual((await sync(channel)).json(), result)
     assert.deepEqual(await preview(), result)
-    assert.deepEqual(await replica.sessionThreads(user), { sessions: [session.id], channelNames: dm ? {} : { [session.id]: "release" } })
+    assert.deepEqual(await replica.sessionIds(user), [session.id])
     assert.equal(posts.length, 1)
     assert.equal(posts[0].channel, dm ? "U2" : channel)
     assert.ok(String(posts[0].text).includes(`/sessions/${session.id}`))
@@ -962,6 +950,8 @@ test("new Slack threads use the linked person's profile unless it is unavailable
   await writeSessionPreference(store, ownerId, { kind: "harness", id: "codex" })
   offered = ["openai/text-embedding-3-small", modelId]
   assert.deepEqual(await opened(), ["codex", modelId])
+  await writeSessionPreference(store, ownerId, { kind: "pair", harnessId: "claude-code", modelId })
+  assert.deepEqual(await opened(), ["claude-code", modelId])
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
@@ -3789,6 +3779,7 @@ test("only a current owner, linked sender and channel member can page through a 
   // A pre-upgrade session only has an encrypted conversation grant.
   await store.updateGatewayGrant(`slack:thread:${installation}:C1:${root}`, async () => null)
   const fake = await store.createSession({ ...(await store.getSession(id))!, id: "lookalike", title: "Slack · run checks" })
+  assert.deepEqual((await workspace.sessionIds(user)).sort(), [id, dm].sort())
   assert.equal(await workspace.threadFor(fake), null)
   let member = true
   let unlink = false
@@ -3841,11 +3832,8 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
   assert.deepEqual(first.avatars, { U3: "https://avatars.slack-edge.com/sam.png" })
   assert.equal(first.webMessages, true)
-  // The room check adds conversations.info and both members pages.
-  assert.equal(calls.mock.callCount(), 9)
-  const threads = await workspace.sessionThreads(user)
-  assert.deepEqual(threads.sessions.sort(), [id, dm].sort())
-  assert.deepEqual(threads.channelNames, { [id]: "release" })
+  // The room check adds conversations.info and both members pages. The channel name adds another info.
+  assert.equal(calls.mock.callCount(), 10)
   shared = true
   assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
   assert.ok(await workspace.webMessage((await store.getSession(id))!))
@@ -3869,7 +3857,7 @@ test("only a current owner, linked sender and channel member can page through a 
   member = true
   unlink = true
   await assert.rejects(workspace.sessionThread(user, id), /not found/)
-  assert.deepEqual(await workspace.sessionThreads(user), { sessions: [], channelNames: {} })
+  assert.deepEqual(await workspace.sessionIds(user), [])
   assert.equal(await workspace.isActiveThread(installation, "C1", root), false)
 })
 
@@ -5941,54 +5929,20 @@ test("a refusal names the session the thread moved to while the catalog loaded",
     /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
 })
 
-test("direct links include a late channel name when the thread takes longer to load", async t => {
-  const { workspace, teammate, id, slack } = await sharedWeb(t)
-  let release!: () => void
-  slack.label = new Promise<void>(resolve => { release = resolve })
-  const read = workspace.readThread.bind(workspace)
-  t.mock.method(workspace, "readThread", async (...args: Parameters<typeof read>) => {
-    // The label takes longer than the optional wait budget, but finishes before the thread.
-    await new Promise(resolve => setTimeout(resolve, 800))
-    release()
-    return read(...args)
-  })
-  assert.equal((await workspace.sessionThread(teammate, id)).channelName, "release")
-})
-
-test("a slow channel label does not hide a shared session or persist a miss", async t => {
-  const { id, guest, send, reply, slack } = await sharedWeb(t)
-  await send(reply("1700.150", "from Slack"))
-  let release!: () => void
-  slack.label = new Promise<void>(resolve => { release = resolve })
-  const first = (await guest("GET", null)).json()
-  assert.equal(first.sessions[0].id, id)
-  assert.equal(first.sharedPending, undefined)
-  assert.equal(first.sessions[0].slackChannelName, undefined)
-  release()
-  assert.equal((await guest("GET", null)).json().sessions[0].slackChannelName, "release")
-})
-
-test("channel names past the lookup limit wait their turn", async t => {
-  const { workspace, installation } = await sharedWeb(t)
-  let active = 0
-  let peak = 0
-  t.mock.method(workspace as unknown as { botClient(): Promise<unknown> }, "botClient", async () => ({
-    conversations: {
-      info: async ({ channel }: { channel: string }) => {
-        peak = Math.max(peak, ++active)
-        await new Promise(resolve => setTimeout(resolve, 5))
-        active--
-        if (channel === "C100") throw new Error("Slack is unavailable")
-        return { ok: true, channel: { id: channel, is_channel: true, is_member: true, name: `room-${channel}` } }
-      },
-    },
-    paginate: async function* () { yield { ok: true, members: ["U2"] } },
-  }))
-  const channels = Array.from({ length: 8 }, (_, index) => `C10${index}`)
-  const names = await Promise.all(channels.map(channel => workspace["channelName"](installation, channel, "U2")))
-  assert.deepEqual(names, [undefined, ...channels.slice(1).map(channel => `room-${channel}`)])
-  assert.equal(peak, 6)
-  assert.equal(workspace["roomLookups"], 0)
+test("a slow or failed channel name leaves the thread readable", { timeout: 10_000 }, async t => {
+  const { workspace, id, slack } = await sharedWeb(t)
+  // The room check for syncing uses the same Slack method. Leave only the name lookup.
+  t.mock.method(workspace as unknown as { webSync(): Promise<undefined> }, "webSync", async () => undefined)
+  assert.equal((await workspace.sessionThread(user, id)).channelName, "release")
+  slack.label = new Promise(() => {})
+  const slow = await workspace.sessionThread(user, id)
+  assert.equal(slow.channelName, undefined)
+  assert.equal(slow.messages.length, 2)
+  slack.label = Promise.reject(new Error("Slack is unavailable"))
+  slack.label.catch(() => {})
+  const failed = await workspace.sessionThread(user, id)
+  assert.equal(failed.channelName, undefined)
+  assert.equal(failed.messages.length, 2)
 })
 
 test("the session list includes a teammate's session once this person has messaged it, while they can still open it", async t => {
@@ -6000,7 +5954,6 @@ test("the session list includes a teammate's session once this person has messag
   const [shared] = await list(guest)
   assert.equal(shared.id, id)
   assert.equal(shared.sharedBy, "a teammate")
-  assert.equal(shared.slackChannelName, "release")
   assert.equal(shared.pinned, false)
   assert.equal(shared.sandboxEndpoint, null)
   const [own] = await list(owner)
