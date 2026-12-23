@@ -110,6 +110,9 @@ export const RunnerTurnRequestSchema = z.object({
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   initiatorUserId: z.string().nullable().optional(),
+  nativeClaude: z.object({
+    email: z.string().email(), expiresAt: z.number().int(), signature: z.string().regex(/^[\w-]{86}$/),
+  }).optional(),
   nativeStateKey: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
@@ -176,6 +179,16 @@ export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
 export const WORKSPACE_PREPARATION_TTL_MS = 5 * 60_000
 
+// Bind the exact prompt and login desktop to this signed, single-use turn.
+// A caller with access to the runner's activity endpoint cannot opt itself in.
+export function nativeClaudePayload(
+  turn: Pick<RunnerTurnRequest, "sessionId" | "runId" | "writerEpoch" | "initiatorUserId" | "computerKey" | "prompt">,
+  scope: string, email: string, expiresAt: number,
+): Buffer {
+  return Buffer.from(JSON.stringify(["moyai-native-claude-v1", turn.sessionId, turn.runId, turn.writerEpoch,
+    turn.initiatorUserId, turn.computerKey, turn.prompt, scope, email, expiresAt]))
+}
+
 export function workspacePreparationPayload(
   turn: Pick<RunnerTurnRequest, "sessionId" | "runId" | "writerEpoch">,
   scope: string,
@@ -237,6 +250,7 @@ export const RunnerActivitySchema = z.object({
   canStartTurn: z.boolean().optional(),
   resetting: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
+  supportsNativeClaude: z.boolean().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
 })
@@ -293,7 +307,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
-  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing", "long_wait"]).optional() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing", "long_wait", "native_claude"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({
     type: z.literal("complete"),

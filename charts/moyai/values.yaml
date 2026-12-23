@@ -84,6 +84,10 @@ opensandbox:
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
+# One authenticated Moyai user ID for native Claude Code in Slack DMs.
+# Requires runnerBind, the isolated runner image and the Computer panel.
+nativeClaudeUserId: ""
+
 runnerBind:
   # Existing Secret in the release namespace containing an Ed25519 private PEM.
   existingSecret: ""

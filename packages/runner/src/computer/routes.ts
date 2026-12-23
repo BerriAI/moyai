@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify"
-import { ComputerActionSchema, ComputerStreamSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { ComputerActionSchema, ComputerStreamSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { StaleWriterError } from "../activity.js"
 import { registerTurnMcp } from "../turn-mcp.js"
 import { Computer } from "./computer.js"
@@ -64,6 +64,9 @@ export function registerComputer(app: FastifyInstance, workspaceDir = "/workspac
   app.addHook("onClose", async () => computer.close())
 
   return {
+    nativeTurn(req: RunnerTurnRequest, signal: AbortSignal, emit: (event: RunnerStreamEvent) => void) {
+      return computer.nativeTurn(req, signal, emit)
+    },
     get busy() { return computer.busy },
     get hasHumanControl() { return computer.hasHumanControl },
     helperPids() { return computer.helperPids() },
@@ -81,6 +84,7 @@ export function registerComputer(app: FastifyInstance, workspaceDir = "/workspac
       if (ownerKey && ownerKey !== req.computerKey) throw new StaleWriterError("Desktop binding changed")
       ownerKey = req.computerKey
       epoch = req.writerEpoch
+      if (req.nativeClaude) return
       const endpoint = mcp.begin(signal, (active, reply) => {
         const connection = new AbortController()
         reply.raw.once("close", () => connection.abort())

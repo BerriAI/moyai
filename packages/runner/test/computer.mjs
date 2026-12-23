@@ -1,7 +1,7 @@
 // Run inside a disposable runner image. This exercises real Linux apps and
 // MCP over HTTP without model calls or any external accounts.
 import assert from "node:assert/strict"
-import { randomUUID } from "node:crypto"
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { once } from "node:events"
@@ -12,9 +12,13 @@ import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
+import websocket from "@fastify/websocket"
 import { WebSocket } from "ws"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { DEFAULT_HARNESSES, nativeClaudePayload, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { createRunnerApp } from "../dist/index.js"
+import { signIn } from "../dist/native-claude.js"
 import { Capture } from "../dist/computer/capture.js"
 import { Display } from "../dist/computer/display.js"
 import { registerComputer } from "../dist/computer/routes.js"
@@ -28,6 +32,40 @@ async function eventually(read, condition) {
   } while (Date.now() < deadline)
   assert.fail("Desktop state did not converge")
 }
+
+it("accepts only signed owner DMs and requests login on a fresh isolated runner", async t => {
+  const keys = generateKeyPairSync("ed25519")
+  const app = createRunnerApp({ computer: true, bindPublicKey: keys.publicKey.export({ type: "spki", format: "pem" }).toString() })
+  t.after(() => app.close())
+  const { turnAdmissionScope: scope, supportsNativeClaude } = (await app.inject("/activity")).json()
+  assert.equal(supportsNativeClaude, true)
+  const turn = {
+    sessionId: "private", runId: "first", writerEpoch: 1, initiatorUserId: "owner",
+    streamMessages: true, slackOrigin: true, computerKey: randomUUID(), prompt: "say pong",
+    harness: DEFAULT_HARNESSES.find(h => h.id === "claude-code"), modelId: "claude-code-default",
+    gatewayBaseUrl: "", gatewayApiKey: "",
+    attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "private", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+  }
+  const email = "owner@example.org"
+  const expiresAt = Date.now() + 10_000
+  const signature = sign(null, nativeClaudePayload(turn, scope, email, expiresAt), keys.privateKey).toString("base64url")
+  const submit = patch => app.inject({
+    method: "POST", url: "/turns", headers: { "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE, [RUNNER_TURN_SCOPE_HEADER]: scope },
+    payload: JSON.stringify({ ...turn, nativeClaude: { email, expiresAt, signature }, ...patch }),
+  })
+  for (const patch of [{ initiatorUserId: "other" }, { prompt: "changed" }, { computerKey: "other" },
+    { sessionId: "other" }, { writerEpoch: 2 }, { runId: "other" }]) {
+    assert.equal((await submit(patch)).statusCode, 401)
+  }
+  const response = await submit({})
+  assert.equal(response.statusCode, 200)
+  const events = response.body.trim().split("\n").map(line => JSON.parse(line))
+  assert.deepEqual(events.map(e => [e.type, e.text]), [["message", signIn], ["complete", signIn]])
+  assert.equal((await app.inject("/computer")).statusCode, 403)
+  const headers = { "x-moyai-computer": turn.computerKey }
+  assert.equal((await app.inject({ url: "/computer", headers })).json().nativeClaude, true)
+  assert.equal((await app.inject({ method: "POST", url: "/computer", headers, payload: { action: "signOutClaude" } })).statusCode, 200)
+})
 
 it("reaps a detached sign-in browser before deleting the terminal home", async t => {
   // Replace only the interactive CLI so the offline test reaches Chromium.
@@ -144,6 +182,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
   t.after(() => page.close())
   const url = `http://localhost:${page.address().port}/`
   const app = Fastify()
+  await app.register(websocket)
   const computer = registerComputer(app)
   const base = await app.listen({ port: 0, host: "localhost" })
   const computerKey = randomUUID()
@@ -206,7 +245,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
       await eventually(visible, Boolean)
       const handoff = await call("request_handoff", { reason: "Check the order" })
       assert.equal(handoff.isError, true)
-      assert.match(handoff.content[0].text, /subscription session/)
+      assert.match(handoff.content[0].text, /computer\.desktop_busy/)
       assert.equal((await state()).request, null)
       assert.equal((await command({ action: "screenshot" })).statusCode, 409)
       assert.equal((await command({ action: "paste", text: "test", clientId: randomUUID() })).statusCode, 409)

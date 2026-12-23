@@ -23,6 +23,7 @@
     }
   },
   "properties": {
+    "nativeClaudeUserId": { "type": "string" },
     "a2a": {
       "type": "object",
       "properties": {
