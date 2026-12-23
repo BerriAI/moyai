@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileDown, Fi
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
+import { ArtifactComments, CommentsButton, useArtifactComments } from "./ArtifactComments"
 import { hasStaticMarkup } from "./artifactPreview"
 import { frameSandbox, policy, printMarkdown, printViewer, printableMarkup, viewerHead } from "./artifactPrint"
 import "./artifacts.css"
@@ -224,6 +225,8 @@ export function ArtifactViewer({ id, close, items, select }: {
   const printing = React.useRef<() => void>(undefined)
   const path = "/artifacts/" + encodeURIComponent(id)
   const index = items?.indexOf(id) ?? -1
+  const [commenting, setCommenting] = React.useState(false)
+  const { threads, refresh } = useArtifactComments(id, !!page, commenting)
   React.useEffect(() => {
     const ctl = new AbortController()
     setError("")
@@ -246,7 +249,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     const timer = setTimeout(() => setCopied(false), 2000)
     return () => clearTimeout(timer)
   }, [copied])
-  return <aside className="artifact-viewer" aria-label="Artifact preview">
+  return <aside className="artifact-viewer" aria-label="Artifact preview" data-comments={(commenting && !!threads) || undefined}>
     <header>
       {!items && <Button size="icon" variant="ghost" aria-label="All artifacts" onClick={close}><ArrowLeft /></Button>}
       <strong title={page?.title}>{page?.title || "Artifact"}</strong>
@@ -261,6 +264,7 @@ export function ArtifactViewer({ id, close, items, select }: {
           {copied ? <Check /> : <Link />}</Button>
         <Button variant="ghost" size="icon" title="Download PDF" aria-label="Download PDF"
           disabled={page.source.format === "html" && !frameReady} onClick={downloadPdf}><FileDown /></Button>
+        {threads && <CommentsButton threads={threads} open={commenting} toggle={() => setCommenting(!commenting)} />}
         {page.can_edit && page.updated_at && <Button variant="outline" size="sm" onClick={() => setSharing(true)}>Share</Button>}
         {items && <Button asChild variant="ghost" size="icon"><a href={path} target="_blank" rel="noreferrer" aria-label="Open artifact in new tab"><ArrowUpRight /></a></Button>}
       </>}
@@ -271,6 +275,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     {page && (page.source.format === "html"
       ? <iframe ref={frame} onLoad={() => setFrameReady(true)} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerHead(page.title) + sectionLinks + page.source.content} />
       : <article ref={article} onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
+    {page && commenting && threads && <ArtifactComments id={id} threads={threads} refresh={refresh} close={() => setCommenting(false)} />}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
   </aside>
 }

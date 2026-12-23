@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import { EventSourceParserStream } from "eventsource-parser/stream"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
@@ -23,40 +23,88 @@ const opened = summary.extend({
 })
 const list = z.object({ artifacts: summary.array(), next_offset: z.number().nullable() })
 
+const anchor = z.object({ quote: z.string() }).passthrough()
+const threads = z.object({
+  threads: z.array(z.object({
+    thread_id: z.string(), anchor: anchor.nullable(), resolved: z.boolean(),
+    messages: z.array(z.object({
+      message_id: z.string(), author: z.string().nullable(), body: z.string().nullable(),
+      created_at: z.string(), can_delete: z.boolean(),
+    })),
+  })),
+})
+// Passages are chosen in the gateway reader, whose rendered text defines the offsets.
+const comment = z.object({ body: z.string().trim().min(1).max(4000), parent_id: id.optional() }).strict()
+const resolution = z.object({ resolved: z.boolean() }).strict()
+
+type Call = { path: string; method: string; body?: unknown; failed: (status: number) => string; parse: (value: unknown) => unknown }
+
 export function registerArtifacts(app: FastifyInstance, config: AppConfig, gateway: LiteLLMGateway) {
-  for (const method of ["GET", "PATCH"] as const) {
-    const paths = method === "GET" ? ["/api/artifacts", "/api/artifacts/:id"] : ["/api/artifacts/:id"]
-    for (const url of paths) app.route({ method, url, async handler(request, reply) {
+  const route = (method: "GET" | "POST" | "PATCH" | "DELETE", url: string, call: (request: FastifyRequest) => Call) =>
+    app.route({ method, url, async handler(request, reply) {
       reply.header("cache-control", "private, no-store").header("x-content-type-options", "nosniff")
       const user = getRequestUser(request, config)
       const login = gateway.login
       if (!user || config.authMode !== "accounts" || !login?.connectorRequest) {
         return reply.code(403).send({ error: "Artifacts require a personal gateway connection." })
       }
-      const item = url.endsWith(":id") ? z.object({ id }).parse(request.params).id : undefined
-      const params = z.object({ search: z.string().max(256).default(""), offset: z.coerce.number().int().nonnegative().default(0) }).parse(request.query)
-      const path = item ? "/artifact/" + item : "/artifact/list?" + new URLSearchParams({ search: params.search, offset: String(params.offset) })
-      const body = method === "PATCH" ? JSON.stringify(sharing.parse(request.body)) : undefined
+      const { path, method, body, failed, parse } = call(request)
       try {
         const { revision } = await login.account(user.id)
         const response = await login.connectorRequest(user.id, path, {
-          method, body, headers: body ? { "content-type": "application/json" } : undefined, signal: AbortSignal.timeout(15000),
+          method, body: body === undefined ? undefined : JSON.stringify(body),
+          headers: body === undefined ? undefined : { "content-type": "application/json" }, signal: AbortSignal.timeout(15000),
         }, revision)
         if (!response.ok) {
           await response.body?.cancel()
           const status = response.status === 401 ? 403 : response.status
-          const error = status === 409 ? "Sharing changed. Reload before saving." : method === "PATCH"
-            ? "Couldn’t change sharing. Check your permissions and recipients."
-            : item ? "This artifact is unavailable or you don’t have access." : "Artifacts are unavailable for this gateway account."
-          return reply.code(status >= 400 ? status : 502).send({ error })
+          return reply.code(status >= 400 ? status : 502).send({ error: failed(status) })
         }
-        return (item ? method === "PATCH" ? summary : opened : list).parse(await response.json())
+        return parse(await response.json())
       } catch (error) {
         if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
         return reply.code(502).send({ error: "Couldn’t reach gateway artifacts. Check your connection and retry." })
       }
     } })
-  }
+  const item = (request: FastifyRequest) => z.object({ id }).passthrough().parse(request.params).id
+  const unavailable = () => "This artifact is unavailable or you don’t have access."
+
+  route("GET", "/api/artifacts", request => {
+    const params = z.object({ search: z.string().max(256).default(""), offset: z.coerce.number().int().nonnegative().default(0) }).parse(request.query)
+    return {
+      path: "/artifact/list?" + new URLSearchParams({ search: params.search, offset: String(params.offset) }), method: "GET",
+      failed: () => "Artifacts are unavailable for this gateway account.", parse: value => list.parse(value),
+    }
+  })
+  route("GET", "/api/artifacts/:id", request => ({
+    path: "/artifact/" + item(request), method: "GET", failed: unavailable, parse: value => opened.parse(value),
+  }))
+  route("PATCH", "/api/artifacts/:id", request => ({
+    path: "/artifact/" + item(request), method: "PATCH", body: sharing.parse(request.body), parse: value => summary.parse(value),
+    failed: status => status === 409 ? "Sharing changed. Reload before saving." : "Couldn’t change sharing. Check your permissions and recipients.",
+  }))
+
+  // The gateway checks current artifact access on every comment request.
+  const comments = (request: FastifyRequest) => "/artifact/" + item(request) + "/comments"
+  const one = (request: FastifyRequest) => comments(request) + "/" + z.object({ comment: id }).passthrough().parse(request.params).comment
+  const rejected = (status: number) => status === 404 ? "This comment is no longer available. Reload comments."
+    : status === 409 || status === 400 ? "This artifact can’t take more comments. Resolve or delete some first."
+    : "Couldn’t save your comment. Retry."
+  route("GET", "/api/artifacts/:id/comments", request => ({
+    path: comments(request), method: "GET", parse: value => threads.parse(value),
+    failed: status => status === 404 ? "Comments are unavailable for this artifact." : "Couldn’t load comments. Retry.",
+  }))
+  route("POST", "/api/artifacts/:id/comments", request => ({
+    path: comments(request), method: "POST", body: comment.parse(request.body), failed: rejected,
+    parse: value => z.object({ comment_id: z.string() }).parse(value),
+  }))
+  route("PATCH", "/api/artifacts/:id/comments/:comment", request => ({
+    path: one(request), method: "PATCH", body: resolution.parse(request.body), failed: rejected,
+    parse: value => resolution.parse(value),
+  }))
+  route("DELETE", "/api/artifacts/:id/comments/:comment", request => ({
+    path: one(request), method: "DELETE", failed: rejected, parse: value => z.object({ comment_id: z.string() }).parse(value),
+  }))
 }
 
 // Only a completed publish result contains a page. An upload ticket is not a page.
