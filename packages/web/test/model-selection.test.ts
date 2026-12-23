@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { resolveSessionPreference } from "@moyai/shared"
-import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { profileNamePattern, resolveSessionPreference } from "@moyai/shared"
+import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, matchingProfile, modelDisplay, modelForHarness, modelsForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, suggestProfileName } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
   const requests = new Map<string, symbol>()
@@ -277,4 +277,35 @@ test("prefers direct family models over auto routers with family tokens in their
   ])
   assert.equal(modelForHarness(models, "codex"), "openai/gpt-5.5")
   assert.equal(modelForHarness(models, "claude-code"), "anthropic/claude-sonnet")
+})
+
+test("model names shorten only well-known IDs and never collide within a provider", () => {
+  const names = {
+    "anthropic/claude-opus-latest": "Opus", "anthropic/claude-opus-5-6": "Opus 5.6", "anthropic/claude-sonnet-5": "Sonnet 5",
+    "anthropic/claude-opus-4-5-20251101": "claude-opus-4-5-20251101", "openai/gpt-astra-latest": "GPT Astra",
+    "openai/gpt-6.2-sol": "GPT 6.2 Sol", "openai/gpt-5.3-chat-latest": "gpt-5.3-chat-latest",
+    "bedrock/us.anthropic.claude-opus-5": "us.anthropic.claude-opus-5", "openrouter/x/y": "x/y", "test-model": "test-model",
+  }
+  for (const [id, name] of Object.entries(names)) assert.equal(modelDisplay(id).name, name)
+  assert.equal(modelDisplay("bedrock/claude-opus-latest").provider, "bedrock")
+  assert.equal(modelDisplay("test-model").provider, "")
+})
+
+test("a harness leads with its own model family without dropping the rest", () => {
+  const models = ["openai/gpt-6.2-sol", "anthropic/claude-opus-latest", "groq/kimi"].map(id => ({ id }))
+  assert.deepEqual(modelsForHarness(models, "claude-code").map(model => model.id),
+    ["anthropic/claude-opus-latest", "openai/gpt-6.2-sol", "groq/kimi"])
+  assert.deepEqual(modelsForHarness(models, "opencode"), models)
+})
+
+test("a matching profile needs no explicit pick, and suggested names are valid and unused", () => {
+  const opus = { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" }
+  const profiles = { zed: opus, opus }
+  assert.equal(matchingProfile(profiles, opus), "opus")
+  assert.equal(matchingProfile(profiles, opus, "zed"), "zed")
+  assert.equal(matchingProfile(profiles, { ...opus, harnessId: "codex" }, "zed"), undefined)
+  assert.equal(matchingProfile(undefined, opus), undefined)
+  assert.equal(suggestProfileName({}, opus), "claude-code-opus")
+  assert.equal(suggestProfileName({ "claude-code-opus": opus }, opus), "claude-code-opus-2")
+  assert.match(suggestProfileName({}, { harnessId: "claude-code", modelId: "bedrock/us.anthropic.claude-opus-5" }), profileNamePattern)
 })

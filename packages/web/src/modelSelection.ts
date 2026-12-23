@@ -1,4 +1,4 @@
-import { looksLikeAutoRouterModel } from "@moyai/shared"
+import { looksLikeAutoRouterModel, preferredHarness } from "@moyai/shared"
 import type { SessionPreference, SessionProfiles } from "@moyai/shared"
 import type { SessionDefaults } from "./v2-api"
 
@@ -152,4 +152,47 @@ export function selectDraftHarness(
 ): Partial<SessionDefaults> {
   const modelId = modelForHarness(models, harnessId) ?? previous?.modelId
   return modelId ? { harnessId, modelId } : { harnessId }
+}
+
+/**
+ * Short display name for a model ID. Only well-known direct IDs are shortened, so
+ * two IDs from one provider never share a name; anything else keeps its own ID.
+ */
+export function modelDisplay(id: string): { name: string; provider: string } {
+  const slash = id.indexOf("/")
+  const provider = slash < 0 ? "" : id.slice(0, slash)
+  const base = id.slice(slash + 1)
+  const title = (word: string) => word[0].toUpperCase() + word.slice(1)
+  const claude = /^claude-([a-z]+)-(latest|\d{1,2}(?:-\d{1,2})?)$/.exec(base)
+  if (claude) return { provider, name: claude[2] === "latest" ? title(claude[1]) : `${title(claude[1])} ${claude[2].replace("-", ".")}` }
+  const latest = /^gpt-([a-z]+)-latest$/.exec(base)
+  if (latest) return { provider, name: `GPT ${title(latest[1])}` }
+  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-([a-z]+))?$/.exec(base)
+  if (gpt) return { provider, name: `GPT ${gpt[1]}${gpt[2] ? ` ${title(gpt[2])}` : ""}` }
+  return { provider, name: base }
+}
+
+/** Models that suit a harness first. Every model stays, because the gateway can serve any of them. */
+export function modelsForHarness<T extends { id: string }>(models: readonly T[], harnessId: string): T[] {
+  if (!["claude-code", "codex", "antigravity"].includes(harnessId)) return [...models]
+  const suits = (model: T) => preferredHarness(model.id) === harnessId
+  return [...models.filter(suits), ...models.filter(model => !suits(model))]
+}
+
+/** The profile these choices match, preferring the one picked by name when several are identical. */
+export function matchingProfile(
+  profiles: SessionProfiles | undefined, choice: SessionDefaults, preferred?: string,
+): string | undefined {
+  const names = Object.keys(profiles ?? {}).sort((a, b) => a.localeCompare(b, "en"))
+    .filter(name => profiles![name].harnessId === choice.harnessId && profiles![name].modelId === choice.modelId)
+  return names.find(name => name === preferred) ?? names[0]
+}
+
+/** An unused, valid profile name for these choices. */
+export function suggestProfileName(profiles: SessionProfiles, choice: SessionDefaults): string {
+  const base = `${choice.harnessId}-${modelDisplay(choice.modelId).name}`.toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 21).replace(/-+$/, "") || "profile"
+  let name = base
+  for (let next = 2; Object.hasOwn(profiles, name); next++) name = `${base}-${next}`
+  return name
 }

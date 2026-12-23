@@ -1,0 +1,53 @@
+.setup-effort { flex: none; color: var(--ui-muted); font-weight: 440; }
+.setup-menu {
+  display: flex; flex-direction: column; width: min(540px, calc(100vw - 20px));
+  max-height: var(--radix-popover-content-available-height); overflow-y: auto; font-size: 14px;
+}
+.setup-menu:focus { outline: none; }
+.setup-menu > :not(.setup-panes) { flex: none; }
+.setup-label { color: var(--ui-muted); font-size: 13px; font-weight: 490; }
+.setup-profiles { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px 10px; }
+.setup-profiles .setup-label { margin-right: 4px; }
+.setup-chip {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 10px;
+  border-radius: var(--ui-radius); background: var(--ui-secondary); color: var(--ui-muted); font-size: 13px; font-weight: 490;
+}
+.setup-chip:enabled:hover { color: var(--ui-foreground); }
+.setup-chip[aria-pressed=true] { color: var(--ui-foreground); box-shadow: inset 0 0 0 1px var(--ui-accent); }
+.setup-chip.setup-save { background: none; color: var(--ui-accent); }
+.setup-chip:disabled { opacity: .5; }
+.setup-name { display: inline-flex; align-items: center; }
+.setup-name input {
+  width: 190px; height: 30px; padding: 0 10px; border-radius: var(--ui-radius);
+  background: var(--ui-secondary); color: var(--ui-foreground); font-size: 13px;
+}
+.setup-menu .setup-error { flex-basis: 100%; margin: 0; color: var(--ui-danger); font-size: 13px; }
+.setup-note { margin: 0; padding: 0 10px 10px; color: var(--ui-muted); font-size: 13px; }
+/* The lists give up height first, so profiles and effort stay visible in short windows. */
+.setup-panes { display: flex; flex: 0 1 296px; min-height: 150px; margin-inline: -5px; border-block: 1px solid var(--ui-border); }
+.setup-panes:first-child { border-top: 0; margin-top: -5px; }
+.setup-panes:last-child { border-bottom: 0; margin-bottom: -5px; }
+.setup-harnesses, .setup-models { padding: 5px; min-width: 0; }
+.setup-harnesses { flex: 0 0 37%; overflow-y: auto; scrollbar-width: thin; border-right: 1px solid var(--ui-border); }
+.setup-harnesses button {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--ui-control-height);
+  padding: 7px 10px; text-align: left; border-radius: var(--ui-radius);
+}
+.setup-harnesses button:enabled:hover { background: var(--ui-hover); }
+.setup-harnesses button:disabled { color: var(--ui-muted); }
+.setup-harnesses span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.setup-harnesses .lucide { flex: none; color: var(--ui-accent); }
+.setup-models { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.setup-models p { margin: 0; padding: 10px; color: var(--ui-muted); }
+.setup-effort-levels { display: grid; gap: 7px; padding: 10px; }
+.setup-effort-levels [role=radiogroup] { display: flex; flex-wrap: wrap; padding: 2px; border-radius: var(--ui-radius); background: var(--ui-secondary); }
+.setup-effort-levels [role=radio] {
+  flex: 1 0 auto; min-height: 28px; padding: 4px 8px; text-align: center; white-space: nowrap;
+  border-radius: 6px; color: var(--ui-muted); font-size: 13px;
+}
+.setup-effort-levels [role=radio]:hover { color: var(--ui-foreground); }
+.setup-effort-levels [aria-checked=true] { color: var(--ui-foreground); background: var(--ui-selection); font-weight: 490; }
+@media (max-width: 720px), (pointer: coarse) {
+  .setup-chip, .setup-effort-levels [role=radio] { min-height: 44px; }
+  .setup-name input { height: 44px; font-size: 16px; }
+}

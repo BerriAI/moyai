@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, LoaderCircle, Route, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -14,9 +14,8 @@ import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
-import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
-import { EffortSelect } from "./EffortSelect"
+import { SetupPicker } from "./SetupPicker"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
@@ -60,6 +59,7 @@ interface SessionViewProps {
   profiles?: SessionProfiles
   appliedProfileName?: string
   onApplyProfile?: (name: string, profile: SessionProfile) => Promise<void>
+  onSaveProfile?: (name: string, profile: SessionProfile) => Promise<void>
   homeFolders?: SessionFolder[]
   homeFolderId?: string | null
   onChangeHomeFolder?: (id: string | null) => void
@@ -114,6 +114,7 @@ export function SessionView({
   profiles,
   appliedProfileName = "",
   onApplyProfile,
+  onSaveProfile,
   homeFolders = [],
   homeFolderId,
   onChangeHomeFolder,
@@ -238,7 +239,7 @@ export function SessionView({
   const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
   const isQueued = Boolean(session && queued && !activeStatus && session.status !== "checkpointing")
   const running = activeStatus || isQueued
-  const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
+  const desktopBusy = Boolean(computer.open || computer.state?.recording || computer.state?.controlled)
   const [busy, setBusy] = React.useState(false)
   const uploads = useComposerUploads(submitting)
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
@@ -380,9 +381,6 @@ export function SessionView({
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
   const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
   const hint = submissionError || shownRefusal ? null : queueRefusalHint(message, flags)
-  const appliedProfile = appliedProfileName && profiles?.[appliedProfileName]
-  const profileValue = appliedProfile && appliedProfile.harnessId === (session?.harnessId ?? selectedHarness)
-    && appliedProfile.modelId === selectedModel ? appliedProfileName : ""
   const startedInTeams = timeline.items.some(item => item.kind === "message"
     && (item.event.payload.source as { kind?: string } | undefined)?.kind === "teams")
   const sharedInTeams = useChatSharing("teams", startedInTeams && !slackDestination ? session?.id : undefined)
@@ -411,23 +409,19 @@ export function SessionView({
               { value: "", label: "No project" },
               ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
             ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
-          {profiles && onApplyProfile && Object.keys(profiles).length > 0 && <SearchSelect compact label="Profile" value={profileValue}
-            disabled={blocked || running || desktopBusy || modelsLoading || models.length === 0}
-            title={modelsLoading ? "Loading models…" : models.length === 0 ? "No models available" : undefined}
-            options={Object.entries(profiles).sort(([a], [b]) => a.localeCompare(b, "en")).map(([name, profile]) => ({
-              value: name, label: name, icon: <HarnessLogo harnessId={profile.harnessId} size={15} />,
-            }))} onChange={name => void perform(() => onApplyProfile(name, profiles[name]))} />}
-          {harnesses.length > 0 && <SearchSelect compact label="Harness" value={session?.harnessId ?? selectedHarness}
-            disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching harnesses" : undefined}
-            options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
-            onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
-          <SearchSelect compact label="Model" value={selectedModel} disabled={blocked || Boolean(session?.isBotChat && (running || desktopBusy))}
-            options={models.map(m => ({ value: m.id, label: m.id,
-              badge: m.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
-            }))}
-            onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
-          {onChangeEffort && <EffortSelect modelId={selectedModel} value={selectedEffort}
-            disabled={blocked || busy} onChange={effort => perform(async () => onChangeEffort(effort))} />}
+          <SetupPicker harnesses={harnesses} models={models} profiles={onApplyProfile && profiles} profileName={appliedProfileName}
+            harnessId={session?.harnessId ?? selectedHarness} modelId={selectedModel}
+            effort={selectedEffort} disabled={blocked} busy={busy}
+            profilesDisabled={running || desktopBusy || modelsLoading || models.length === 0}
+            harnessDisabled={running || desktopBusy}
+            modelDisabled={Boolean(session?.isBotChat && (running || desktopBusy))}
+            note={desktopBusy ? "Close Computer to switch profile or harness."
+              : running ? "You can switch profile or harness when this task finishes." : undefined}
+            onApplyProfile={name => perform(async () => { if (profiles) await onApplyProfile?.(name, profiles[name]) })}
+            onSaveProfile={onSaveProfile}
+            onChangeHarness={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)}
+            onChangeModel={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }}
+            onChangeEffort={onChangeEffort && (effort => perform(async () => onChangeEffort(effort)))} />
         </div>}
         {controls.stop.visible && !shared &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
