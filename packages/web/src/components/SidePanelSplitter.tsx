@@ -69,7 +69,9 @@ export function SidePanelSplitter({ width, onResize }: { width: number | null; o
     onLostPointerCapture={() => setDragging(false)}
     onDoubleClick={() => onResize(null)}
     onKeyDown={event => {
-      const current = width ?? widthAt(event.currentTarget, event.currentTarget.getBoundingClientRect().left) ?? 50
+      // Step from the rendered width, since the chat's minimum can hold the panel narrower than the saved width.
+      const handle = event.currentTarget.getBoundingClientRect()
+      const current = widthAt(event.currentTarget, handle.left + handle.width / 2) ?? width ?? 50
       const next = { ArrowLeft: current + 2, ArrowRight: current - 2, Home: maxWidth, End: minWidth }[event.key]
       if (next === undefined) return
       event.preventDefault()

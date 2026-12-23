@@ -3,10 +3,14 @@
 html[data-desktop="darwin"] {
   --desktop-titlebar-height: var(--ui-topbar-height);
   body::before { content: ""; position: fixed; inset: 0 0 auto; height: 12px; -webkit-app-region: drag; }
-  .sidebar-rail, .sidebar-pane { padding-top: var(--desktop-titlebar-height); }
+  .sidebar-rail { padding-top: var(--desktop-titlebar-height); }
   /* The window buttons are wider than the rail, so the pane's top strip stays empty and drags the window. */
-  .sidebar-pane { position: relative; }
-  .sidebar-pane::before { content: ""; position: absolute; inset: 0 0 auto; height: var(--desktop-titlebar-height); -webkit-app-region: drag; }
+  /* It is sticky so a scrolling pane, like the settings nav, slides under it instead of under the window buttons. The negative margin cancels the pane's gap. */
+  .sidebar-pane { padding-top: 0; }
+  .sidebar-pane::before {
+    content: ""; position: sticky; top: 0; z-index: 1; flex: none; height: var(--desktop-titlebar-height); margin-bottom: -4px;
+    background: inherit; -webkit-app-region: drag;
+  }
   /* With the pane collapsed, the window buttons overhang the rail into the topbar. */
   .sidebar:not(:has(.sidebar-pane)) ~ .main .topbar { padding-left: 32px; }
   .sidebar-rail, .sidebar-pane header, .topbar { -webkit-app-region: drag; }
