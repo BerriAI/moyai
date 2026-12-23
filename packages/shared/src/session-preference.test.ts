@@ -78,4 +78,12 @@ test("a fallback skips geo-prefixed Bedrock routes the gateway's region may not 
   // With only geo-prefixed candidates, the first is still better than no model at all.
   assert.deepEqual(resolveSessionPreference(choice, gone, enabled, catalog.slice(0, 2)),
     { harnessId: "claude-code", modelId: "bedrock/ca.anthropic.claude-haiku-5-5" })
+  // A global. profile beats a bare foundation-model id, which fails for profile-only models.
+  assert.deepEqual(resolveSessionPreference(choice, gone, enabled,
+    [{ id: "bedrock/anthropic.claude-haiku-5-5" }, { id: "bedrock/global.anthropic.claude-haiku-5-5" }]),
+    { harnessId: "claude-code", modelId: "bedrock/global.anthropic.claude-haiku-5-5" })
+  // converse/ and invoke/ routes carry the same geography constraint.
+  assert.deepEqual(resolveSessionPreference(choice, gone, enabled,
+    [{ id: "bedrock/converse/ca.anthropic.claude-haiku-5-5" }, { id: "bedrock/invoke/eu.anthropic.claude-sonnet-5" }, { id: "anthropic/claude-fable-5" }]),
+    { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" })
 })
