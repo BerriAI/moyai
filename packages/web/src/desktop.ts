@@ -1,0 +1,107 @@
+import React from "react"
+import { useNavigate } from "react-router"
+import { DESKTOP_SIGN_IN_PATH, DesktopSignInRequest, type DesktopBridge, type Session } from "@moyai/shared"
+
+declare global {
+  interface Window { moyaiDesktop?: DesktopBridge }
+}
+
+/** Present only inside the desktop app. */
+export const desktop = typeof window === "undefined" ? undefined : window.moyaiDesktop
+
+const REQUEST_KEY = "moyai:desktop-sign-in"
+// Shorter than the ten minutes the app listens, so a tab never approves a sign-in the app gave up on.
+const REQUEST_MS = 9 * 60_000
+type RequestStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
+
+function defaultStorage(): RequestStorage | null {
+  try { return window.sessionStorage } catch { return null }
+}
+
+/** A desktop sign-in stays in this tab through the identity provider redirect, until it finishes or expires. */
+export function readDesktopRequest(
+  page: Pick<Location, "pathname" | "search">, storage = defaultStorage(), now = Date.now(),
+): { request: DesktopSignInRequest; expires: number } | null {
+  try {
+    if (page.pathname === DESKTOP_SIGN_IN_PATH) {
+      const request = DesktopSignInRequest.parse(Object.fromEntries(new URLSearchParams(page.search)))
+      const pending = { request, expires: now + REQUEST_MS }
+      storage?.setItem(REQUEST_KEY, JSON.stringify(pending))
+      return pending
+    }
+    const saved = JSON.parse(storage?.getItem(REQUEST_KEY) ?? "null") as { request: unknown; expires: number } | null
+    if (saved && saved.expires > now) return { request: DesktopSignInRequest.parse(saved.request), expires: saved.expires }
+  } catch { /* An invalid link opens Moyai as usual. */ }
+  clearDesktopRequest(storage)
+  return null
+}
+
+export function clearDesktopRequest(storage = defaultStorage()): void {
+  try { storage?.removeItem(REQUEST_KEY) } catch { /* Storage is optional. */ }
+}
+
+const working = new Set<Session["status"]>(["allocating", "running"])
+type SessionState = Pick<Session, "id" | "title" | "status" | "parentSessionId">
+
+/** Sessions that stopped working, or started waiting for approval, since the last list. */
+export function sessionAlerts(previous: ReadonlyMap<string, Session["status"]>, sessions: SessionState[]) {
+  return sessions.flatMap(({ id, title, status, parentSessionId }) => {
+    const before = previous.get(id)
+    if (parentSessionId || !before || before === status) return []
+    if (status === "waiting_approval") return [{ id, title, body: "Needs your approval" }]
+    if (working.has(status) || status === "archived" || !(working.has(before) || before === "waiting_approval")) return []
+    return [{ id, title, body: status === "failed" ? "Failed" : "Finished" }]
+  })
+}
+
+export function useDesktopApp(sessions: Session[], activeSessionId: string | null, actions: {
+  newSession(): void
+  showSessions(): void
+}) {
+  const navigate = useNavigate()
+  const latest = React.useRef(actions)
+  latest.current = actions
+  const statuses = React.useRef(new Map<string, Session["status"]>())
+  const unseen = React.useRef(new Set<string>())
+
+  const markSeen = React.useCallback(() => {
+    if (!desktop) return
+    if (activeSessionId && document.hasFocus()) unseen.current.delete(activeSessionId)
+    desktop.setBadge(unseen.current.size)
+  }, [activeSessionId])
+
+  React.useEffect(() => {
+    if (!desktop) return
+    for (const { id, title, body } of sessionAlerts(statuses.current, sessions)) {
+      if (id === activeSessionId && document.hasFocus()) continue
+      unseen.current.add(id)
+      desktop.notify({ title, body, path: `/sessions/${encodeURIComponent(id)}` })
+    }
+    statuses.current = new Map(sessions.map(session => [session.id, session.status]))
+    for (const id of unseen.current) if (!statuses.current.has(id)) unseen.current.delete(id)
+    markSeen()
+  }, [sessions, activeSessionId, markSeen])
+
+  React.useEffect(() => {
+    if (!desktop) return
+    window.addEventListener("focus", markSeen)
+    return () => window.removeEventListener("focus", markSeen)
+  }, [markSeen])
+
+  // Signing out unmounts the workspace without leaving the page.
+  React.useEffect(() => () => desktop?.setBadge(0), [])
+
+  React.useEffect(() => desktop?.onCommand(command => {
+    // The sessions pane may only appear after the next render.
+    const inPane = (selector: string, use: (elements: NodeListOf<HTMLElement>) => void) => {
+      latest.current.showSessions()
+      requestAnimationFrame(() => requestAnimationFrame(() => use(document.querySelectorAll(`.recent-sessions ${selector}`))))
+    }
+    switch (command.type) {
+      case "new-session": return latest.current.newSession()
+      case "search": return inPane(".sidebar-search input", ([input]) => input?.focus())
+      case "session": return inPane(".sidebar-session-link", rows => rows[command.index]?.click())
+      case "open": return void navigate(command.path)
+    }
+  }), [navigate])
+}

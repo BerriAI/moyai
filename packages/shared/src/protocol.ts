@@ -1,7 +1,8 @@
 import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { HarnessEntrySchema, PermissionModeSchema, PrepareCommands } from "./catalog.js"
+import type { WorkloadIdentityDenial } from "./workload-identity.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -24,11 +25,6 @@ export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
   code: "credential_rejected", retryable: false,
 } as const
 export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
-// The script relay exposes only inference, never the gateway's administration API.
-export const SCRIPT_GATEWAY_PATHS = [
-  "models", "chat/completions", "responses", "messages", "embeddings",
-  "images/generations", "images/edits", "audio/transcriptions",
-]
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -138,12 +134,15 @@ export const RunnerTurnRequestSchema = z.object({
   // config file in the workspace before the harness starts.
   harnessSettings: z.record(z.unknown()).optional(),
   modelId: z.string(),
+  // Absent means the harness default, so older control planes get the same behavior.
+  permissionMode: PermissionModeSchema.optional(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
   workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
+  workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayMcpScope: z.string().optional(),
@@ -154,6 +153,7 @@ export const RunnerTurnRequestSchema = z.object({
   slackScope: z.enum(["wake"]).optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
+  progressDeadline: z.number().int().positive().optional(),
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
@@ -161,7 +161,6 @@ export const RunnerTurnRequestSchema = z.object({
   sessionLookup: McpEndpointSchema.optional(),
   onePasswordGrant: z.string().min(1).optional(),
   orchestration: McpEndpointSchema.optional(),
-  hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
@@ -195,6 +194,7 @@ export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
 // is intact and nothing ran, so the same submission may be retried once the
 // runner finishes its workspace operation. A STALE_WRITER 409 never is.
 export const RUNNER_BUSY_CODE = "RUNNER_BUSY"
+export const RUNNER_ADMISSION_SCOPE_MISMATCH = "admission_scope_mismatch"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -244,6 +244,8 @@ export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 export const RunnerApprovalDecisionSchema = z.object({
   approvalId: z.string(),
   approved: z.boolean(),
+  // Approve this request and every later one in the turn without asking.
+  always: z.boolean().optional(),
   reason: z.string().optional(),
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>

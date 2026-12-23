@@ -1,0 +1,30 @@
+{
+  "name": "@moyai/desktop",
+  "productName": "Moyai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Moyai desktop app",
+  "author": "BerriAI",
+  "type": "module",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "npm run build && electron .",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --import tsx --test test/*.test.ts",
+    "package": "npm run build && electron-builder --publish never"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.9.3",
+    "zod": "^3.24.2"
+  }
+}

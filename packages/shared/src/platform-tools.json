@@ -190,6 +190,24 @@
           "description": "Post an update, finding, blocker, win or lesson to the outcome's feed."
         }
       ]
+    },
+    "api": {
+      "label": "Moyai API",
+      "description": "Do anything the session owner can do in the Moyai web app, including bots, profiles, automations and admin settings, through the same API the UI uses.",
+      "readAllowed": ["interactive_user"],
+      "writeAllowed": ["interactive_user"],
+      "tools": [
+        {
+          "name": "moyai_api_routes",
+          "access": "read",
+          "description": "List the Moyai web API routes this session can call."
+        },
+        {
+          "name": "moyai_api",
+          "access": "write",
+          "description": "Call a Moyai web API route as the session owner, with the owner's own permissions."
+        }
+      ]
     }
   }
 }

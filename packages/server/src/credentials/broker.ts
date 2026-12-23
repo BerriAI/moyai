@@ -6,6 +6,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
 import { GatewayCredentials } from "./gateway.js"
+import type { GitProviderRegistry } from "../git-providers/registry.js"
 import { GitHubCredentials } from "./github.js"
 import { humanRunPrincipal, inheritedTaskScope } from "./grants.js"
 import { OnePasswordSecrets } from "./onepassword.js"
@@ -22,10 +23,10 @@ export class CredentialBroker {
   readonly onePassword: OnePasswordSecrets
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
-    workspaceTools?: WorkspaceTools) {
+    workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry) {
     const box = new SecretBox(config.sessionSecret)
     const gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
-    this.github = new GitHubCredentials(config, store, github, box, gitBox)
+    this.github = new GitHubCredentials(config, store, github, box, gitBox, providers)
     this.gateway = new GatewayCredentials(store, gateway)
     this.slack = new SlackCredentials(workspaceTools)
     this.personalSecrets = new PersonalSecrets(config, store, box)
@@ -36,7 +37,7 @@ export class CredentialBroker {
     gateway: Awaited<ReturnType<GatewayCredentials["forTurn"]>>, slack: Awaited<ReturnType<SlackCredentials["forTurn"]>>,
     gatewayMcpToken: typeof gateway.gatewayMcpToken) {
     const userId = humanRunPrincipal(run)
-    const { env, redactions } = this.github.workspaceEnv(session, run, repositories)
+    const { env, redactions } = await this.github.workspaceEnv(session, run, repositories)
     const personalSecrets = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
     const { sessionSecret } = this.config
     const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
+import { createRequire } from "node:module"
 import test from "node:test"
-import { createElement } from "react"
+import { act, createElement } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
 import { filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
@@ -138,6 +140,38 @@ test("pinned sessions inside folders surface above folders instead of being hidd
   assert.doesNotMatch(markup, /Backlog item/)
 })
 
+test("an empty project in session history tells users to move sessions to a project", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  try {
+    act(() => root.render(createElement(SessionHistory, {
+      rows: [], folders: [{ id: "work", name: "Work" }],
+      selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    })))
+    const project = container.querySelector<HTMLButtonElement>("button[aria-expanded=false]")
+    assert.ok(project)
+    act(() => project.click())
+    assert.match(container.textContent ?? "", /Choose “Move to project” on a session/)
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
 test("the goals list keeps only sessions still working toward a goal, latest progress first", () => {
   const goal = {
     objective: "Keep main green", criteria: [{ text: "CI green", status: "pending" as const }], state: "active" as const, note: "",
@@ -197,4 +231,17 @@ test("pull requests show as a count and history is one recent list", () => {
   assert.match(markup, /aria-label="2 pull requests"/)
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
+})
+
+test("a teammate's session names who started it and offers no owner actions", () => {
+  const shared = { ...first, id: "shared", title: "Fix billing", sharedBy: "Olivia Owner" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Recent/)
+  assert.match(markup, /Started by Olivia Owner</)
+  assert.match(markup, /From Slack/)
+  // They can pin it for themselves, but not rename, move or delete it.
+  assert.match(markup, /Pin session: Fix billing/)
+  assert.doesNotMatch(markup, /Actions for/)
 })

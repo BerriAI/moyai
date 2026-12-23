@@ -1,17 +1,19 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { Accounts } from "../auth/accounts.js"
+import { EntraFinishInput, EntraSetup } from "../auth/entra-setup.js"
 import { SsoInput, type SsoConfiguration } from "../auth/sso.js"
 import { GatewayInput, type GatewaySettings } from "../gateway/settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
+import { readOrganizationInstructions, readTeamInstructions, ResponsePreferenceText, writeOrganizationInstructions, writeTeamInstructions } from "../response-preferences.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import {
-  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_SETTINGS_KEY, HarnessRoleScope, HarnessSettingsInput,
-  readHarnessConfigs, readHarnessSettings, sameHarnessRole,
+  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_PERMISSIONS_KEY, HARNESS_SETTINGS_KEY, HarnessPermissionsInput,
+  HarnessRoleScope, HarnessSettingsInput, readHarnessConfigs, readHarnessSettings, readYoloAllowed, sameHarnessRole,
 } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
@@ -59,8 +61,17 @@ export function registerSessionDefaultsRoutes(
         return { harnessId, modelId, fallback: deploymentSessionDefaults(config) }
       })
     })
+
+    const instructionsPath = "/api/admin/settings/organization-instructions"
+    const InstructionsInput = z.object({ text: ResponsePreferenceText.nullable() }).strict()
+    routes.get(instructionsPath, async () => ({ text: await readOrganizationInstructions(store) }))
+    routes.put(instructionsPath, async request => ({
+      text: await writeOrganizationInstructions(store, InstructionsInput.parse(request.body).text),
+    }))
   })
 }
+
+const TeamInstructionsInput = z.object({ teamId: z.string().min(1).max(255), text: ResponsePreferenceText.nullable() }).strict()
 
 export function registerSettingsRoutes(
   app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
@@ -150,6 +161,15 @@ export function registerSettingsRoutes(
       return harnessesView((await readHarnessSettings(store)).global, documents)
     })
 
+    const permissionsPath = "/api/admin/settings/harness-permissions"
+    routes.get(permissionsPath, async () => ({ allowYolo: await readYoloAllowed(store) }))
+    routes.put(permissionsPath, async request => {
+      const { allowYolo } = HarnessPermissionsInput.parse(request.body)
+      // The default needs no stored row.
+      await store.putSetting(HARNESS_PERMISSIONS_KEY, allowYolo ? null : { allowYolo })
+      return { allowYolo }
+    })
+
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
 
     routes.get("/api/admin/teams", async () => {
@@ -159,7 +179,14 @@ export function registerSettingsRoutes(
       const counts = new Map<string, number>()
       for (const user of users) if (user.teamId) counts.set(user.teamId, (counts.get(user.teamId) ?? 0) + 1)
       const ids = [...new Set([...counts.keys(), ...aliases.keys(), ...roleRules.map(rule => rule.teamId)])].sort()
-      return { teams: ids.map(id => ({ id, alias: aliases.get(id) ?? null, memberCount: counts.get(id) ?? 0 })) }
+      return { teams: await Promise.all(ids.map(async id => ({
+        id, alias: aliases.get(id) ?? null, memberCount: counts.get(id) ?? 0, instructions: await readTeamInstructions(store, id),
+      }))) }
+    })
+
+    routes.put("/api/admin/teams/instructions", async request => {
+      const { teamId, text } = TeamInstructionsInput.parse(request.body)
+      return { team: { id: teamId, instructions: await writeTeamInstructions(store, teamId, text) } }
     })
 
     routes.put("/api/admin/teams/alias", async request => {
@@ -203,6 +230,15 @@ export function registerSettingsRoutes(
       routes.get("/api/admin/sso", async () => sso.view())
       routes.put("/api/admin/sso", async request => sso.save(SsoInput.parse(request.body)))
       routes.delete("/api/admin/sso", async () => sso.clear())
+      const entra = new EntraSetup(config, sso, async () => (await gateway?.current())?.method === "token-exchange")
+      const admin = (request: FastifyRequest) => getRequestUser(request, config)!.id
+      routes.post("/api/admin/sso/entra/start", async request => entra.start(admin(request)))
+      routes.post("/api/admin/sso/entra/finish", async (request, reply) => {
+        // A proxy timeout cancels too: that admin sees an error, so SSO must not turn on behind it.
+        const abort = new AbortController()
+        reply.raw.once("close", () => abort.abort())
+        return entra.finish(admin(request), EntraFinishInput.parse(request.body).attempt, abort.signal)
+      })
     }
     if (gateway && gatewayLogin) {
       const personalPath = "/api/settings/gateway-key"
