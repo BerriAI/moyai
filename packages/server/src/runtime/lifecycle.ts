@@ -2418,6 +2418,16 @@ export class SessionOrchestrator {
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
+    const adapter = failed ? acpSetupTimeoutAdapter(text) : undefined
+    if (adapter) {
+      // Count only a finalization that commits, so a rolled-back and retried run is counted once.
+      const record = () => {
+        getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
+        console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
+      }
+      if (store instanceof PostgresStore) store.afterCommit(record)
+      else record()
+    }
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -3944,7 +3954,7 @@ export class SessionOrchestrator {
   startIdleReaper(intervalMs = 30_000): void {
     if (this.reaperTimer) return
     this.reaperTimer = setInterval(() => {
-      void this.reapIdleSessions()
+      void this.reapIdleSessions().catch(() => console.warn("Idle sandbox sweep failed."))
     }, intervalMs)
     this.reaperTimer.unref()
   }
@@ -3994,25 +4004,37 @@ export class SessionOrchestrator {
     }
   }
 
+  /**
+   * Returns a session whose checkpoint outlived its runner request to idle, keeping its sandbox.
+   * Only touches the database, so a sweep can run it before any sandbox call that might stall.
+   */
+  private async recoverAbandonedCheckpoint(s: Session, now = Date.now()): Promise<void> {
+    if (s.status !== "checkpointing" || this.checkpointInProgress(s, now)) return
+    try {
+      const recovery = await this.store.withSession(s.id, async (tx, current) => {
+        if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
+        const startedAt = current.checkpointStartedAt
+        const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
+        if (!updated) return
+        const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
+        return { event, startedAt, followup: await this.enqueueTaskFollowup(tx, updated) }
+      })
+      if (recovery) {
+        const stuckMs = recovery.startedAt ? now - Date.parse(recovery.startedAt) : undefined
+        getMoyaiMetrics().checkpointsAbandoned.add(1, { harness: s.harnessId, profile: s.runtimeProfile })
+        console.warn(`Recovered abandoned checkpoint: sessionId=${s.id} sandboxId=${s.sandboxId ?? "none"} ` +
+          `harness=${s.harnessId} stuckMs=${stuckMs ?? "unknown"}`)
+        this.bus.emit(`session:${s.id}`, recovery.event)
+        this.dispatchTaskFollowup(recovery.followup)
+      }
+    } catch (error) {
+      if (!(error instanceof SessionNotFound)) console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
+    }
+  }
+
   private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
     if (s.status === "checkpointing") {
-      if (!this.checkpointInProgress(s, now)) {
-        try {
-          const recovery = await this.store.withSession(s.id, async (tx, current) => {
-            if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
-            const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
-            if (!updated) return
-            const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
-            return { event, followup: await this.enqueueTaskFollowup(tx, updated) }
-          })
-          if (recovery) {
-            this.bus.emit(`session:${s.id}`, recovery.event)
-            this.dispatchTaskFollowup(recovery.followup)
-          }
-        } catch (error) {
-          if (!(error instanceof SessionNotFound)) console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
-        }
-      }
+      await this.recoverAbandonedCheckpoint(s, now)
       return false
     }
     if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
@@ -4088,20 +4110,33 @@ export class SessionOrchestrator {
   }
 
   async reapIdleSessions(): Promise<number> {
-    await this.sandboxRegistry.refreshIfStale()
     // Only prune entries that existed before the snapshot. A session created during the sweep can
     // record a retry through reapAfterTurn without being in this list.
     const tracked = [...this.idleCheckpointRetries.keys()]
     const sessions = await this.store.listSessions()
     const now = Date.now()
+    // Recover abandoned checkpoints first: the idle pass below calls each sandbox in turn, and one
+    // slow or failing sandbox must not leave another session stuck in checkpointing.
+    for (const s of sessions) await this.recoverAbandonedCheckpoint(s, now)
+    await this.sandboxRegistry.refreshIfStale()
     let released = 0
     for (const s of sessions) {
-      if (await this.reapIdleSession(s, now)) released += 1
+      if (s.status === "checkpointing") continue
+      const reaped = await this.reapIdleSession(s, now).catch(() => {
+        console.warn(`Could not check idle sandbox for session ${s.id}.`)
+        return false
+      })
+      if (reaped) released += 1
     }
     const live = new Set(sessions.map(s => s.id))
     for (const id of tracked) if (!live.has(id)) this.idleCheckpointRetries.delete(id)
     return released
   }
+}
+
+/** Names the adapter when a run failed because the runner's ACP adapter did not finish setup in time. */
+export function acpSetupTimeoutAdapter(error: string | null | undefined): string | undefined {
+  return error ? /ACP adapter '([^']+)' timed out during setup/.exec(error)?.[1] : undefined
 }
 
 async function hasBlockingEventsSince(
