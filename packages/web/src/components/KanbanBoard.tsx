@@ -5,6 +5,8 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  Check,
+  ChevronRight,
   CircleAlert,
   CircleCheck,
   CircleDashed,
@@ -58,11 +60,7 @@ import {
 import "./kanban.css"
 
 const DRAG_MIME = "text/x-moyai-session-id"
-const stageActions = [
-  { stage: "done", label: "Mark done", Icon: CircleCheck },
-  { stage: "backlog", label: "Move to backlog", Icon: Inbox },
-  { stage: "in_review", label: "Move to review", Icon: CircleDot },
-] as const satisfies readonly { stage: ManualBoardStage; label: string; Icon: typeof CircleCheck }[]
+const manualStages: ReadonlySet<string> = new Set<ManualBoardStage>(["backlog", "in_review", "done"])
 
 function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): string {
   const entry = harnesses.find(h => h.id === harnessId)
@@ -329,6 +327,17 @@ function KanbanCard({
   const updated = new Date(session.updatedAt)
   const list = layout === "list"
   const columnLabel = columns.find(column => column.id === task.column)?.label ?? "Archived"
+  const [menuOpen, setMenuOpen] = React.useState(false)
+  const [statusOpen, setStatusOpen] = React.useState(false)
+  // Done has its own item. Each status keeps its number, so the current one is listed but not selectable.
+  const statusOptions = columns.filter(column =>
+    (column.custom || column.id === "backlog" || column.id === "in_review") && canMoveToStage(session, column.id))
+
+  function pickStatus(stage: string) {
+    setStatusOpen(false)
+    setMenuOpen(false)
+    if (stage !== task.column) onMoveStage(session, stage)
+  }
 
   return (
     <article
@@ -396,25 +405,47 @@ function KanbanCard({
         </time>
         {task.column === "backlog" && <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>}
         <div className="kanban-task-actions">
-          <DropdownMenu.Root>
+          <DropdownMenu.Root open={menuOpen} onOpenChange={open => { setMenuOpen(open); if (!open) setStatusOpen(false) }}>
             <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
               <Ellipsis size={14} />
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
-              <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+              <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}
+                onKeyDown={event => {
+                  // While the status list is open, a digit picks the status with that number.
+                  if (!statusOpen || pending || event.metaKey || event.ctrlKey || event.altKey || !/^\d$/.test(event.key)) return
+                  const option = statusOptions[Number(event.key)]
+                  if (!option) return
+                  event.preventDefault()
+                  pickStatus(option.id)
+                }}>
                 <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
                   <MessageSquare size={15} />Open session
                 </DropdownMenu.Item>
-                {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
-                  <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
-                    <Icon size={15} />{label}
+                {task.column !== "done" && canMoveToStage(session, "done") && (
+                  <DropdownMenu.Item disabled={pending} onSelect={() => onMoveStage(session, "done")}>
+                    <CircleCheck size={15} />Mark done
                   </DropdownMenu.Item>
-                ))}
-                {columns.filter(column => column.custom && column.id !== task.column && canMoveToStage(session, column.id)).map(column => (
-                  <DropdownMenu.Item key={column.id} disabled={pending} onSelect={() => onMoveStage(session, column.id)}>
-                    <CircleDashed size={15} />Move to {column.label}
-                  </DropdownMenu.Item>
-                ))}
+                )}
+                {statusOptions.length > 0 && (
+                  <DropdownMenu.Sub open={statusOpen} onOpenChange={setStatusOpen}>
+                    <DropdownMenu.SubTrigger disabled={pending}>
+                      <CircleDot size={15} />Change status<ChevronRight size={14} className="kanban-menu-end" aria-hidden />
+                    </DropdownMenu.SubTrigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.SubContent className="menu kanban-status-menu" sideOffset={6} collisionPadding={8}>
+                        {statusOptions.map((column, index) => (
+                          <DropdownMenu.Item key={column.id} disabled={pending || column.id === task.column}
+                            onSelect={() => pickStatus(column.id)}>
+                            <ColumnIcon id={column.id} /><span>{column.label}</span>
+                            {column.id === task.column && <Check size={13} aria-label="Current status" />}
+                            {index < 10 && <kbd className="kanban-menu-end">{index}</kbd>}
+                          </DropdownMenu.Item>
+                        ))}
+                      </DropdownMenu.SubContent>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Sub>
+                )}
                 <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
                   <Pencil size={15} />Rename session
                 </DropdownMenu.Item>
@@ -953,7 +984,7 @@ export function KanbanBoard({
         <div className="kanban-board-scroll">
           <div className="kanban-columns">
             {columns.map(column => {
-              const stage = column.custom || stageActions.some(action => action.stage === column.id) ? column.id : undefined
+              const stage = column.custom || manualStages.has(column.id) ? column.id : undefined
               const custom = column.custom ? boardColumns.find(item => item.id === column.id) : undefined
               const customIndex = custom ? boardColumns.indexOf(custom) : -1
               return <section className="kanban-column" key={column.id} aria-label={column.label}

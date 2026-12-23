@@ -269,6 +269,26 @@
   background: transparent;
 }
 
+.menu .kanban-menu-end {
+  margin-left: auto;
+}
+
+.kanban-status-menu {
+  min-width: 190px;
+}
+
+.kanban-status-menu kbd {
+  min-width: 18px;
+  padding: 1px 5px;
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  color: var(--ui-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
 .kanban-add-column {
   flex: none;
   align-self: flex-start;
