@@ -29,6 +29,11 @@ describe("voice prompt", () => {
     assert.match(voicePrompt(false, true), /verbatim example/)
   })
 
+  it("never widens the scope of learned entries", () => {
+    assert.match(voicePrompt(false, true), /default scope \(personal\); never set team or org scope/)
+    assert.match(voicePrompt(true, true), /default scope \(this bot\); never set team or org scope/)
+  })
+
   it("only applies saved entries on turns a person did not type", () => {
     for (const bot of [false, true]) {
       const prompt = voicePrompt(bot, false)
