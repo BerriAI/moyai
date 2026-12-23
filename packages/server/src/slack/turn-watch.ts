@@ -21,7 +21,7 @@ export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch:
 // private start must never fall back to the last thread this bot saw.
 export async function slackContinuation(store: Store, box: SecretBox, parent: Session, parentRunId?: string, scheduled?: string) {
   const managedBotId = parent.botId
-  if ((!managedBotId && !scheduled) || parent.isBotChat || parent.taskKey || !parentRunId) return
+  if (parent.isBotChat || parent.taskKey || !parentRunId) return
   const origin = (await store.turnStart(parent.id, parentRunId))?.source as Record<string, string> | undefined
   if (origin?.kind !== "slack" || !origin.linkId || !origin.channel || !origin.senderId || origin.ownerId) return
   if (origin.delivery !== "thread" || !origin.threadTs) {

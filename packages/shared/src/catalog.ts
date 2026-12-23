@@ -88,6 +88,7 @@ export const BlueprintSchema = z.object({
   }).optional(),
   cleanupMode: z.enum(["idle_timeout", "after_turn"]).optional(),
   pluginSource: z.enum(["builtin", "custom"]).optional(),
+  inheritsDefaultImage: z.boolean().optional(),
   computerUseEnabled: z.boolean().optional(),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>

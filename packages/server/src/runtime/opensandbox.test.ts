@@ -8,8 +8,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER, type SandboxPoolsConfig } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, DEFAULT_SANDBOX_PLUGINS, RUNNER_SANDBOX_ID_HEADER, sandboxPluginToBlueprint, type SandboxPoolsConfig } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import pg from "pg"
 import { loadConfig, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
@@ -186,6 +188,12 @@ describe("OpenSandbox ready timeout configuration", () => {
     settings.blueprintOverrides[plugin.id] = { imageRef: "registry.example.test/runner:plugin-override" }
     await provider.allocate("plugin-override", plugin)
     assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:plugin-override")
+
+    const builtin = sandboxPluginToBlueprint(DEFAULT_SANDBOX_PLUGINS.find(({ id }) => id === "ubuntu-dev")!)
+    const cold = await provider.allocate("builtin-default", builtin)
+    assert.equal(cold.fromWarmPool, false)
+    assert.ok(create.mock.calls.at(-1)?.arguments[0].image === config.sandboxImage,
+      "cold allocation of ubuntu-dev should create with the configured sandbox image")
   })
 
   it("covers cold readiness with the initial lease before applying a zero idle timeout", async t => {
@@ -333,8 +341,19 @@ describe("OpenSandbox rollout recovery", () => {
     assert.deepEqual(requests, ["/v1/sandboxes/failed-sandbox"])
   })
 
-  for (const failure of ["refused", "reset", "unavailable", "unavailable-without-match", "invalid"] as const) {
+  for (const failure of ["refused", "reset", "reset-without-match", "unavailable", "unavailable-without-match", "invalid"] as const) {
     it(`handles ${failure} on create without posting twice`, { timeout: 8000 }, async t => {
+      const withoutMatch = failure === "unavailable-without-match" || failure === "reset-without-match"
+      const exporter = new InMemorySpanExporter()
+      if (failure === "reset" || failure === "reset-without-match") {
+        const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+        tracer.register()
+        t.after(async () => {
+          trace.disable()
+          context.disable()
+          await tracer.shutdown()
+        })
+      }
       let sandbox: Record<string, unknown> | undefined
       let creates = 0
       let lists = 0
@@ -355,7 +374,7 @@ describe("OpenSandbox rollout recovery", () => {
             id: "sandbox-created", metadata: body.metadata, entrypoint: body.entrypoint,
             createdAt: new Date().toISOString(), expiresAt: null, status: { state: "Running" },
           }
-          if (failure === "reset") return req.socket.destroy()
+          if (failure === "reset" || failure === "reset-without-match") return req.socket.destroy()
           if (failure === "unavailable" || failure === "unavailable-without-match") {
             return json(503, { code: "UNAVAILABLE" })
           }
@@ -365,7 +384,7 @@ describe("OpenSandbox rollout recovery", () => {
           lists++
           assert.equal(new URLSearchParams(url.searchParams.get("metadata")!).get("moyai.create-id"),
             (sandbox?.metadata as Record<string, string>)["moyai.create-id"])
-          return json(200, { items: failure === "unavailable-without-match" ? [] : [sandbox] })
+          return json(200, { items: withoutMatch ? [] : [sandbox] })
         }
         if (url.pathname.startsWith("/v1/sandboxes/sandbox-created/endpoints/")) {
           if (!endpointFailures++) return json(502, { code: "BAD_GATEWAY" })
@@ -402,14 +421,14 @@ describe("OpenSandbox rollout recovery", () => {
         OPENSANDBOX_DOMAIN: host,
         OPENSANDBOX_PROTOCOL: "http",
         MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: failure === "unavailable-without-match" ? "1" : "5",
+        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: withoutMatch ? "1" : "5",
       }))
       t.after(() => provider.close())
       const started = performance.now()
       const allocation = provider.allocate("session", DEFAULT_BLUEPRINTS[0])
       if (failure === "invalid") {
         await assert.rejects(allocation, /invalid sandbox/)
-      } else if (failure === "unavailable-without-match") {
+      } else if (withoutMatch) {
         await assert.rejects(allocation, { name: "TimeoutError" })
         const elapsed = performance.now() - started
         assert.ok(elapsed < 2500, `1s deadline took ${elapsed}ms`)
@@ -419,10 +438,16 @@ describe("OpenSandbox rollout recovery", () => {
         assert.ok(endpointFailures > 1)
       }
       assert.equal(creates, 1)
-      if (failure !== "unavailable-without-match") {
+      if (!withoutMatch) {
         assert.equal(lists, Number(failure === "reset" || failure === "unavailable"))
       }
       assert.equal(refused, Number(failure === "refused"))
+      if (failure === "reset" || failure === "reset-without-match") {
+        const span = exporter.getFinishedSpans().find(span => span.name === "moyai.sandbox.control_plane_create")
+        assert.ok(span)
+        assert.equal(span.attributes["moyai.sandbox.transport_error_code"],
+          withoutMatch ? "UND_ERR_SOCKET" : undefined)
+      }
     })
   }
 })

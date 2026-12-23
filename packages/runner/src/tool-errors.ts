@@ -1,6 +1,6 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
-import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
+import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -9,7 +9,9 @@ const imageLocalReasons = [
 
 type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
 const slackFileErrorClasses = [
-  "slack.file_invalid_metadata", "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
+  "slack.file_invalid_metadata", "slack.file_invalid_destination", "slack.file_invalid_framing",
+  "slack.file_request_id_conflict", "slack.file_slack_rejected",
+  "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
   "slack.file_missing_scope", "slack.file_rate_limited", "slack.file_delivery_unconfirmed", "slack.file_transfer_timeout",
   "slack.file_transfer_failed", "slack.file_permission_check_failed",
 ] as const
@@ -23,6 +25,13 @@ const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
 export type WaitErrorClass = typeof waitErrorClasses[number]
 const waitClasses = new Set<string>(waitErrorClasses)
+
+const skillsErrorClasses = [
+  "skills.access_denied", "skills.not_found", "skills.rate_limited", "skills.hub_unavailable",
+  "skills.archive_invalid", "skills.load_failed",
+] as const
+export type SkillsErrorClass = typeof skillsErrorClasses[number]
+const skillsClasses = new Set<string>(skillsErrorClasses)
 
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
@@ -47,7 +56,7 @@ export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | BrowserErrorClass
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
@@ -66,6 +75,8 @@ const toolClasses = new Map([
   ["Computer · browser", browserClasses],
   ...["Computer", "Computer · desktop", "Computer · capture", "Computer · request_handoff"]
     .map(name => [name, computerClasses] as const),
+  ...["load_skill", "search_skills"].flatMap(name =>
+    [["mcp__skills__" + name, skillsClasses], ["skills: " + name, skillsClasses], ["skills · " + name, skillsClasses]] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
