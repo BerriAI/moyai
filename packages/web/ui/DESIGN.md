@@ -89,16 +89,14 @@ At 1180px and wider, the reading column reserves room for the details card so it
 
 `--ui-subtle` background with a hairline right border. Header row: New session (icon and 14px label), then new folder and collapse icons on the right. Below it, a borderless search row with a leading magnifier.
 
-Groups (Pinned, Active, folders, Recent) use 11px muted labels with a small chevron. A session appears once across Pinned, Active and Recent: Pinned first, then Active. A folder always lists every session filed in it, so Pinned and Active add a shortcut to a filed session without taking it out of its folder.
+Groups (Pinned, folders, Recent) use 11px muted labels with a small chevron.
 
-Active is everything still open, in the order someone has to act: needs approval, failed, finished, then working and waiting. A session you started stays there after it finishes or fails until you open it, marked with the unread dot before its title, so a result is never missed. A teammate's finished session goes straight to Recent. A quiet session that will resume by itself is not finished: its byline says `Checks back in 4 minutes`, or `Waiting on CI` or `Waiting on review` when it waits for a pull request, in accent like working. A session on a repeating schedule gets the same label but stays in Recent, since it is not in the middle of a task.
-
-One 26px filter icon sits at the right of the search row, shown only when Active and Recent have something to separate. Its menu narrows both groups by who started a session (Anyone, Me, or Team, which opens a side menu of teammates) and where it lives (Anywhere, Slack, Web app), matching the Slack mark on the row. Pinned sessions and folder contents are left alone. An active filter turns the icon accent and names itself beside it, such as `Mine · Slack`. Search looks through everything, so the filter hides while a search is typed.
+One 26px filter icon sits at the right of the search row, shown only when Recent has something to separate. Its menu narrows Recent by who started a session (Anyone, Me, or Team, which opens a side menu of teammates) and where it lives (Anywhere, Slack, Web app), matching the Slack mark on the row. Pinned sessions and folder contents are left alone. An active filter turns the icon accent and names itself beside it, such as `Mine · Slack`. Search looks through everything, so the filter hides while a search is typed.
 
 Each session row:
 
 1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
-2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). Omit the line when there is no source and the session is simply ready.
+2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). A sleeping session with a timer set is not finished: it says `Checks back in 10 minutes`, or the clock time or day when that is further off, in accent like working. Omit the line when there is no source and the session is simply ready.
 
 The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
 

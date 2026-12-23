@@ -28,7 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
-import { sessionCheckIn } from "../runtime/session-wakes.js"
+import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -114,14 +114,14 @@ export function registerSessionRoutes(
       return goal ? { ...session, goal: goalSummary(goal) } : session
     })
   }
-  // A quiet session with a timer or a pull request watch says when it will pick its work back up.
+  // A quiet session with a timer says when it will pick its work back up.
   // A list without check-ins is still worth sending.
   async function attachCheckIns(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
     const wakes = await Promise.resolve().then(() => store.sessionWakes({ userId: user.id })).catch(() => [])
     if (!wakes.length) return sessions
     return sessions.map(session => {
-      const checkIn = session.userId === user.id && sessionCheckIn(wakes.filter(wake => wake.sessionId === session.id))
-      return checkIn ? { ...session, checkIn } : session
+      const checkInAt = session.userId === user.id && nextCheckIn(wakes.filter(wake => wake.sessionId === session.id))
+      return checkInAt ? { ...session, checkInAt } : session
     })
   }
   // Name the owner, and leave out how they organize their own sidebar.

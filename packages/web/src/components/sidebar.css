@@ -67,7 +67,7 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-day summary::-webkit-details-marker { display: none; }
 .session-day:not([open]) summary svg { transform: rotate(-90deg); }
 .session-day summary:hover { color: var(--ui-foreground); }
-/* The filter sits beside search because both narrow the whole list. */
+/* The filter sits beside search because both narrow the list. */
 .sidebar-search-row { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 .sidebar-search-row .sidebar-search { flex: 1; width: auto; }
 .session-filter-label { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-accent); font-size: 11px; font-weight: 500; }
