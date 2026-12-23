@@ -251,11 +251,11 @@ describe("LinearAgent", () => {
 
   it("treats a redelivered created event as already handled, even delivered concurrently", async () => {
     const { sessions, agent } = await setup()
-    await agent.handle(parseLinearAgentEvent(createdBody())!)
-    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    // The very first two deliveries race: only the lock, not a saved mapping, separates them.
+    await Promise.all([agent.handle(parseLinearAgentEvent(createdBody())!), agent.handle(parseLinearAgentEvent(createdBody())!)])
     assert.equal(sessions.tasks.length, 1)
     assert.equal(sessions.turns.length, 0)
-    await Promise.all([agent.handle(parseLinearAgentEvent(createdBody())!), agent.handle(parseLinearAgentEvent(createdBody())!)])
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
     assert.equal(sessions.tasks.length, 1)
     assert.equal(sessions.turns.length, 0)
     const locks = (agent as unknown as { issueLocks: Map<string, unknown> }).issueLocks
