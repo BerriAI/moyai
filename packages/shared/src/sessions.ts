@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
-import { RuntimeProfileSchema } from "./catalog.js"
+import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
 
@@ -63,6 +63,16 @@ export const SessionGoalSchema = z.object({
 })
 export type SessionGoal = z.infer<typeof SessionGoalSchema>
 
+/** When a quiet session will pick its work back up by itself. */
+export const SessionCheckInSchema = z.object({
+  /** The next timer, or null while it only waits for a pull request event. */
+  at: z.string().nullable(),
+  waitingOn: z.enum(["review", "ci"]).optional(),
+  /** Every timer repeats, so the session is on a schedule rather than in the middle of a task. */
+  recurring: z.boolean().optional(),
+})
+export type SessionCheckIn = z.infer<typeof SessionCheckInSchema>
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -80,6 +90,11 @@ export const SessionSchema = z.object({
   botPersonalTools: z.boolean().optional(),
   // Computed on authenticated session detail and list responses. Never accepted as input.
   goal: SessionGoalSchema.nullable().optional(),
+  // Computed on authenticated session list responses, for the owner only. Never accepted as input.
+  checkIn: SessionCheckInSchema.optional(),
+  // The owner's name, for a viewer who reached this session through its Slack channel.
+  // Computed on authenticated responses. Never accepted as input.
+  sharedBy: z.string().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
@@ -88,6 +103,8 @@ export const SessionSchema = z.object({
   // Null or absent means the model's default; set only for models that support it.
   reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
+  // Absent means the harness default from harnesses.json.
+  permissionMode: PermissionModeSchema.optional(),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
@@ -117,7 +134,7 @@ export const RunSchema = z.object({
   sessionId: z.string(),
   operationKey: z.string(),
   initiatorUserId: z.string().nullable().optional(),
-  initiatorSource: z.enum(["web", "github", "slack", "teams", "automation", "system"]).optional(),
+  initiatorSource: z.enum(["web", "github", "slack", "teams", "automation", "connector", "delegation", "system"]).optional(),
   status: RunStatusSchema,
   prompt: z.string(),
   harnessId: z.string(),
@@ -185,6 +202,7 @@ export const ApprovalSchema = z.object({
   status: ApprovalStatusSchema.default("pending"),
   decidedBy: z.string().nullable().default(null),
   decidedAt: z.string().nullable().default(null),
+  always: z.boolean().optional(),
   createdAt: z.string(),
 })
 export type Approval = z.infer<typeof ApprovalSchema>

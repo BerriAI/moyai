@@ -7,6 +7,7 @@ import { DeliveryError, deliverOnce } from "./delivery.js"
 import { canSyncTo, postWebMessage, slackConversationId } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
+import { recordRunTiming } from "../telemetry.js"
 
 export type ReplyRefusal =
   | "thread_changed"
@@ -24,8 +25,12 @@ export interface Destination {
   cursor: number
   /** Absent on older turns whose output must stay private. */
   nativeReply?: boolean
-  /** Sequences of the composer's own messages in a web-synced session. Only these are shared, never the answers. */
+  /** Sequences of the composer's own messages, shared in the session's Slack conversation. */
   webMessages?: number[]
+  /** Last of `webMessages` handled. Older records kept this in `through`. */
+  webThrough?: number
+  /** Set on a web turn in a session that started in Slack: its answers and notices go there too. */
+  webAnswers?: boolean
   issue?: "missing_scope" | "unavailable"
   refusal?: ReplyRefusal
   through?: number
@@ -94,7 +99,10 @@ async function postRefusal(
       }
     } else {
       const bot = await workspace.botClient(installation)
-      try {
+      if (watch.webAnswers) {
+        // No signed Slack message vouches for the room, so answers need the same check as the web message.
+        if (!await canSyncTo(bot, thread.workspaceId, target.senderId, thread.channel)) return "channel_access"
+      } else try {
         await checkMembership(bot, thread.channel, target.senderId)
       } catch (error) {
         // Older installs can post but cannot list members. A signed owner
@@ -127,8 +135,11 @@ export async function replyInPlace(
   renew: () => Promise<void>,
 ) {
   const { target, installation, linkId } = watch
-  const start = await store.turnStart(session.id, run.id)
-  const source = start?.source as Record<string, string> | undefined
+  // A web turn has no Slack event. Its watch was bound to the owner's own conversation when it was queued.
+  const source = watch.webAnswers
+    ? { kind: "slack", linkId, channel: target.channel, senderId: target.senderId,
+      delivery: target.channel.startsWith("D") ? "dm" : "thread", ...(target.threadTs && { threadTs: target.threadTs }) } as Record<string, string>
+    : (await store.turnStart(session.id, run.id))?.source as Record<string, string> | undefined
   if (!watch.nativeReply || source?.kind !== "slack" || source.linkId !== linkId ||
     source.channel !== target.channel || (source.ownerId ?? source.senderId) !== target.senderId) return
   const events = (await store.listEvents(session.id, watch.through ?? watch.cursor)).filter(e => e.runId === run.id)
@@ -183,6 +194,7 @@ export async function replyInPlace(
         // Consume muted output so recovery cannot replay it after a later mention.
         if (asleep) return { channel: target.channel }
         const ts = await post(target, text)
+        if (ts) recordRunTiming(store, run, "slack", status ? "progress" : "assistant", Date.now())
         return { channel: target.channel, ts: ts || undefined }
       }, async () => {
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
@@ -253,12 +265,12 @@ export async function shareWebMessages(
       return "Slack did not accept or confirm your web message. It may be missing from the Slack thread."
     }
   }
-  for (const seq of watch.webMessages?.filter(seq => seq > (watch.through ?? 0)) ?? []) {
+  for (const seq of watch.webMessages?.filter(seq => seq > (watch.webThrough ?? watch.through ?? 0)) ?? []) {
     const { text, uploads } = (await store.listEvents(session.id, seq - 1, 1, seq))[0]?.payload ?? {}
     // Attachments stay in Moyai. So does the text the composer fills in for a message with nothing else.
     const typed = typeof text === "string" && !(uploads && text === ATTACHMENT_PROMPT) && text.trim()
     const kept = typed && await share(seq, typed)
     if (kept) await store.appendEvent(session.id, run.id, "status", { code: "web_message_kept", message: kept })
-    watch.through = seq
+    watch.webThrough = seq
   }
 }

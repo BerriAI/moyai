@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
-import { approvalReference, type Run } from "@moyai/shared"
+import { approvalReference, profileModelPattern, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
+import { unthreadedDM } from "./sync.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 import type { SlackClick } from "./profiles.js"
 import type { SlackWorkspaceSessions } from "./commands.js"
@@ -16,12 +17,25 @@ interface Watch extends Destination {
 }
 
 const leaseMs = 60_000
-const unthreadedDM = "0.0"
 
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
   interrupted: "The task was interrupted in Moyai.",
   reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
+}
+
+function failedModelNotice(run: Run, botSession: boolean): string | undefined {
+  const error = run.error
+  if (!error || !/\b(?:HTTP|API Error:)\s*(?:400|404)\b/i.test(error)) return
+  const reason = /\b(?:the provided model identifier is invalid|invalid model(?: identifier)?)\b/i.test(error)
+    ? "the provider rejected the model identifier"
+    : /\b(?:model[ _]not[ _]found|model (?:was not found|does not exist))\b/i.test(error)
+      ? "the provider couldn’t find the model" : undefined
+  if (!reason) return
+  const model = profileModelPattern.test(run.modelId) ? `Model \`${run.modelId}\`` : "This model"
+  const recover = botSession ? "Ask the bot owner to choose another model."
+    : "The session owner can switch with `!model`, then resend the request."
+  return `${model} can’t be called: ${reason}. ${recover}`
 }
 
 export class SlackNotices {
@@ -109,6 +123,7 @@ export class SlackNotices {
         if (sent && typeof notice === "string" && notice !== "message") return null
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
         current.through = claimed.through
+        current.webThrough = claimed.webThrough
         current.replyPosted = claimed.replyPosted
         current.longWaitThrough = claimed.longWaitThrough
         current.longWaitRetry = claimed.longWaitRetry
@@ -129,8 +144,12 @@ export class SlackNotices {
     const session = await this.store.getSession(run.sessionId)
     if (!session || session.status === "archived") return
     const followUpSenderId = typeof notice === "object" ? notice.followUpSenderId : undefined
-    // A web turn mirrors only the owner's messages. Follow-up acknowledgments are independent of mirroring.
-    if (watch.webMessages && !followUpSenderId) return shareWebMessages(this.store, this.box, this.workspace, session, run, watch, renew)
+    // A session synced from the web shares only the owner's messages. One that started in Slack also
+    // gets the answers and notices below. Follow-up acknowledgments are independent of mirroring.
+    if (watch.webMessages && !followUpSenderId) {
+      await shareWebMessages(this.store, this.box, this.workspace, session, run, watch, renew)
+      if (!watch.webAnswers) return
+    }
     const sender = await this.workspace.messages.linkedSender(watch.installation, session, watch.target.senderId)
     if (sender?.linkId !== watch.linkId) {
       if (watch.nativeReply && (notice === "completed" || notice === "message")) {
@@ -177,7 +196,7 @@ export class SlackNotices {
         ],
       }, approval.id)
     } else {
-      return notify(messages[notice])
+      return notify((notice === "failed" && failedModelNotice(run, Boolean(session.botId))) || messages[notice])
     }
   }
 

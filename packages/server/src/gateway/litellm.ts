@@ -4,8 +4,8 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
-import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
+import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
+import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
@@ -440,7 +440,12 @@ export class LiteLLMGateway {
     userId?: string,
     revision?: string,
     scope?: "sender",
-    { includeAutoRouterLabels = true, fallbackDefaultModel }: { includeAutoRouterLabels?: boolean; fallbackDefaultModel?: string } = {},
+    { includeAutoRouterLabels = true, fallbackDefaultModel, fallback = true }: {
+      includeAutoRouterLabels?: boolean
+      fallbackDefaultModel?: string
+      /** False when absence from the list must mean the gateway lacks the model, so a failed discovery throws. */
+      fallback?: boolean
+    } = {},
   ): Promise<ModelEntry[]> {
     const connection = await this.settings?.current()
     if (this.settings && !connection) return []
@@ -457,11 +462,11 @@ export class LiteLLMGateway {
           if (account && connection?.method === "personal-key") {
             if (!requestRevision?.startsWith("password:")) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
             const personal = await this.settings?.personal(account.user.id, connection)
-            if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
+            if (!personal) throw new AccountError("Connect your virtual key in Settings → Personal credentials.", 403)
             if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
           const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
-            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel])
+            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel, fallback])
           const models = await this.cachedModelCatalog(key, async preventCaching => {
             const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
             upstream = true
@@ -499,7 +504,7 @@ export class LiteLLMGateway {
                 if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
               }
             }
-            if (!models.length) return this.fallbackModels(fallbackDefaultModel)
+            if (!models.length) return fallback ? this.fallbackModels(fallbackDefaultModel) : []
             const metadata = await this.modelMetadata()
             if (!metadata) preventCaching()
             return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
@@ -524,6 +529,7 @@ export class LiteLLMGateway {
             console.warn("LiteLLM model discovery failed", { source, type, status })
             throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
           }
+          if (!fallback) throw error
           return this.fallbackModels(fallbackDefaultModel)
         }
       },
@@ -663,6 +669,7 @@ export class LiteLLMGateway {
                 ...(logoUrl ? { logoUrl } : {}),
                 ...(this.login?.connectorRequest && requiresUserOAuth(rec) && !rec.is_byok ? { authType: "oauth2" } : {}),
                 ...(userConnection ? { userConnection } : {}),
+                ...(typeof rec.needs_oauth_client === "string" && rec.needs_oauth_client ? { needsOAuthClient: rec.needs_oauth_client } : {}),
               } satisfies GatewayMcpServer
             })
           } catch (error) {
@@ -674,6 +681,29 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  /**
+   * The gateway's catalog of well-known remote connectors. Undefined when the
+   * gateway predates the endpoint or won't share it with this user, so the
+   * Connectors page can fall back to the installed-only view.
+   */
+  async listMcpCatalog(userId?: string, revision?: string): Promise<CatalogEntry[] | undefined> {
+    if (this.settings && !(await this.settings.current())) return undefined
+    try {
+      const res = await this.connectorCatalog(userId, "/v1/mcp/discover?deployment_mode=remote", revision)
+      // A gateway that rejects discover (401/403/404) just has no catalog for this user; the
+      // installed-server request is what reports a lapsed sign-in.
+      if (!res.ok) {
+        await res.body?.cancel()
+        return undefined
+      }
+      return parseCatalogEntries(await res.json())
+    } catch {
+      // The catalog is optional: a rejected discover (including a sign-in or
+      // account error mapped from 401/403) must not hide installed servers.
+      return undefined
+    }
   }
 
   // Ask the same MCP endpoint as the runner. The REST catalog uses native

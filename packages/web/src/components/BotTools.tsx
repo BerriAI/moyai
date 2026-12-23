@@ -86,7 +86,7 @@ function Connectors({ value, onChange }: { value: BotMcpAccess; onChange: (value
         <span>Unavailable connector · {entry.tools.join(", ")}</span>
         <Button type="button" variant="ghost" size="sm" onClick={() => select(entry.serverId, [])}>Remove</Button>
       </div>)}
-      {!visible.length && <p className="management-muted">{servers.length ? "No matching connectors." : "Connect an MCP server in Integrations to choose its tools."}</p>}
+      {!visible.length && <p className="management-muted">{servers.length ? "No matching connectors." : "Connect an MCP server in Connectors to choose its tools."}</p>}
     </div>
   </>
 }

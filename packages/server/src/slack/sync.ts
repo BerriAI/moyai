@@ -13,6 +13,9 @@ export type WebSync = Pick<Destination, "installation" | "linkId" | "target">
 export const webSyncKey = (sessionId: string) => `slack:web-sync:${sessionId}`
 
 // How a session's Slack binding names its conversation: a thread, or a whole DM.
+/** Stands in for a thread in the control IDs of a DM reply that has none. */
+export const unthreadedDM = "0.0"
+
 export const slackConversationId = (channel: string, threadTs?: string) => threadTs ? `${channel}:${threadTs}` : channel
 
 export function slackDestinationUrl(workspaceId: string, channel: string, threadTs?: string) {
