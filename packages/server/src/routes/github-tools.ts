@@ -1,9 +1,9 @@
 import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { GitHubRepoName, toolErrorContent, type GitHubActionErrorReason, type GitHubChecksErrorClass, type GitHubClassifiedAction } from "@moyai/shared"
+import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubToolGuidanceError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
 const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
@@ -16,7 +16,7 @@ const PR_TEMPLATE_PATHS = [
   "docs/pull_request_template.md",
 ]
 
-function repoPath(repository: string): string {
+export function repoPath(repository: string): string {
   const [owner, name] = repository.split("/")
   return `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
 }
@@ -30,26 +30,7 @@ function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] }
 }
 
-function failedChecks(errorClass: GitHubChecksErrorClass, message: string) {
-  return { isError: true, content: [toolErrorContent(errorClass, message)] }
-}
-
-function prChecksError(error: unknown): GitHubChecksErrorClass {
-  const status = error instanceof GitHubApiError ? error.failureStatus
-    : error instanceof GitHubAccessError ? error.statusCode : undefined
-  switch (status) {
-    case 401:
-    case 403: return "github.checks_access_denied"
-    case 404: return "github.checks_not_found"
-    case 429: return "github.checks_rate_limited"
-    default: return status !== undefined && status >= 400 && status < 500
-      ? "github.checks_request_rejected" : "github.checks_unavailable"
-  }
-}
-
-function githubActionFailure(error: unknown, action: GitHubClassifiedAction): GitHubActionErrorReason {
-  const status = error instanceof GitHubApiError ? error.failureStatus
-    : error instanceof GitHubAccessError ? error.statusCode : undefined
+function githubActionFailure(status: number, action: GitHubToolAction) {
   switch (status) {
     case 400: return "invalid_arguments"
     case 401:
@@ -59,25 +40,96 @@ function githubActionFailure(error: unknown, action: GitHubClassifiedAction): Gi
     case 409: return "conflict"
     case 422: return "validation_failed"
     case 429: return "rate_limited"
-    default: return status !== undefined && status >= 500 ? "unavailable" : "failed"
+    default: return status >= 500 ? "unavailable" : status >= 400 ? "request_rejected" : "failed"
   }
 }
 
-type ClassifiedAction = GitHubClassifiedAction | "pr_checks"
+const pushDenialHint = "GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes."
+const recoveryHints = new Map([
+  ["invalid_arguments", "GitHub rejected the request arguments. Check the tool inputs."],
+  ["access_denied", "GitHub denied access. Check your repository permissions and the GitHub App installation."],
+  ["not_found", "GitHub could not find the target. Check the repository, number, or ref."],
+  ["conflict", "The target changed on GitHub since it was read. Refresh its state and retry."],
+  ["not_mergeable", "The pull request cannot be merged. Resolve conflicts or failing merge requirements first."],
+  ["validation_failed", "GitHub rejected the request as invalid. Check the arguments against the GitHub API requirements."],
+  ["rate_limited", "GitHub rate limit reached. Wait before retrying."],
+  ["unavailable", "GitHub returned a server error. Try again shortly."],
+  ["request_rejected", "GitHub rejected the request. Try again shortly."],
+  ["failed", "GitHub did not complete the request. Try again shortly."],
+  ["github_timeout", "GitHub timed out. Try again shortly."],
+  ["invalid_github_response", "GitHub returned an unexpected response. Try again shortly."],
+  ["api_transport_error", "GitHub could not be reached. Try again shortly."],
+  ["log_download_transport_error", "GitHub job log download failed. Try again shortly."],
+  ["log_download_failed", "GitHub job log download failed. Try again shortly."],
+  ["invalid_log_download_url", "GitHub returned an invalid job log download URL. Try again shortly."],
+  ["repo_outside_grant", "This repository is outside the run's GitHub grant."],
+  ["repo_write_denied", pushDenialHint],
+  ["user_lacks_push", pushDenialHint],
+  ["app_not_installed", "Ask a GitHub organization owner to add the repository to the Moyai GitHub App installation."],
+  ["app_missing_contents_write", "Ask a GitHub organization owner to approve Contents: write for the Moyai GitHub App."],
+  ["github_not_connected", "Connect your GitHub account or ask an administrator to configure the GitHub App."],
+  ["github_auth_expired", "Reconnect your GitHub account in Settings."],
+  ["github_transport_error", "GitHub could not be reached. Try again shortly."],
+  ["handoff_only_turn", "This turn can only request a handoff to the original requester."],
+  ["handoff_missing_base_branch", "Specify the exact base branch before requesting a handoff."],
+  ["credential_handoff_required", "The original requester must start a fresh turn before this operation can continue."],
+  ["default_branch_head", "Create a feature branch and commit your changes before opening a pull request."],
+  ["non_fast_forward", "Update your branch before opening a pull request."],
+  ["checkout_changed", "Refresh the checkout's Git status and try again."],
+  ["sandbox_mismatch", "The request reached a stale session workspace sandbox. Try again shortly, or start a fresh turn if it persists."],
+  ["stale_writer", "The session workspace changed. Refresh the Git status and try again."],
+  ["push_in_progress", "Another branch push is already in progress. Wait for it to finish and try again."],
+  ["run_inactive", "This run is no longer active. Start a fresh turn and try again."],
+  ["desktop_in_use", "A person is using the desktop. Wait for them to finish and try again."],
+  ["rebase_dirty_worktree", "The remote branch has newer commits and the checkout has uncommitted changes. Commit or stash your changes, rebase onto the remote branch, and try again."],
+  ["rebase_conflict", "The remote branch has newer commits and automatic rebase hit conflicts. Fetch the remote branch, rebase onto it, resolve the conflicts, and try again."],
+  ["rebase_failed", "The remote branch has newer commits and automatic rebase failed. Fetch the remote branch, rebase onto it, and try again."],
+  ["request_body_limit", "Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead."],
+  ["app_permission_missing", "GitHub denied access. Check your repository write access and the GitHub App permissions."],
+  ["repo_outside_org", "This repository is outside the configured GitHub organization."],
+  ["repo_archived", "This repository is archived, so GitHub rejects writes to it."],
+  ["github_repository_mismatch", "GitHub could not find this repository. Check your access and that the GitHub App is installed on it."],
+  ["installation_not_authorized", "GitHub could not find this repository. Check your access and that the GitHub App is installed on it."],
+  ["base_branch_not_found", "The base branch does not exist in this repository. Check the baseBranch argument."],
+  ["github_installation_token_failed", "GitHub repository credentials could not be issued. Ask your organization administrator to check the app installation."],
+  ["github_oauth_failed", "GitHub authorization failed. Reconnect your GitHub account in Settings."],
+  ["automation_initiator", "A linked user must start a new turn to open a pull request."],
+  ["turn_inactive", "This turn is no longer active. Start a fresh turn and try again."],
+  ["workspace_inactive", "The session workspace is not active. Try again shortly."],
+  ["workspace_changed", "The session workspace changed. Commit on the current branch and try again."],
+  ["workspace_changed_before_push", "The session workspace changed. Refresh the Git status and try again."],
+  ["runner_unreachable", "Could not reach the session workspace. Try again shortly."],
+  ["runner_unauthorized", "The session workspace rejected the request. Try again shortly."],
+  ["invalid_rebase_response", "The session workspace returned an invalid rebase response. Try again."],
+  ["original_requester_unverified", "The original requester could not be verified."],
+  ["handoff_invalid", "This handoff is invalid, expired, or already used."],
+  ["unexpected_error", "Try again."],
+])
 
-function fail(error: unknown, action?: ClassifiedAction) {
-  const message = error instanceof GitHubAccessError
-    ? error.message
-    : error instanceof Error ? error.message : "GitHub request failed."
-  if (action === "pr_checks") return failedChecks(prChecksError(error), message)
-  const content = action
-    ? toolErrorContent(`github.${action}_${githubActionFailure(error, action)}`, message)
-    : { type: "text" as const, text: message }
-  return { isError: true, content: [content] }
+export function githubToolFailure(action: GitHubToolAction, error: unknown) {
+  const access = error instanceof GitHubAccessError ? error : undefined
+  const upstream = access?.upstream?.statusCode
+  const status = upstream !== undefined && Number.isInteger(upstream) && upstream >= 100 && upstream <= 599 ? upstream : undefined
+  const reason = access?.reason && isGitHubToolErrorReason(access.reason) ? access.reason
+    : access ? githubActionFailure(error instanceof GitHubApiError ? error.failureStatus : status ?? access.statusCode, action)
+    : error instanceof DOMException && error.name === "TimeoutError" ? "github_timeout"
+    : error instanceof z.ZodError ? "invalid_github_response"
+    : "unexpected_error"
+  // Only GitHubToolGuidanceError messages are agent-safe by construction. Other error
+  // messages can embed upstream GitHub response text (GitHubApiError) or runner git
+  // output (push failures), so those fall back to the static per-reason guidance.
+  const hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  return githubToolErrorResult(action, reason, status, hint)
 }
 
-async function readApiJson<T = unknown>(response: Response): Promise<T> {
-  const text = await response.text()
+export function githubToolErrorResult(action: GitHubToolAction, reason: string, status?: number, hint = recoveryHints.get(reason)) {
+  const operation = status === undefined ? "GitHub operation failed" : `GitHub HTTP ${status}`
+  const errorClass = `github.${action}_${status === undefined ? "" : `http_${status}_`}${reason}`
+  return { isError: true, content: [toolErrorContent(errorClass, `${operation}: ${reason}.${hint ? ` ${hint}` : ""}`)] }
+}
+
+export async function readApiJson<T = unknown>(response: Response): Promise<T> {
+  const text = response.ok ? await response.text() : await response.text().catch(() => "")
   let parsed: unknown
   try {
     parsed = text ? JSON.parse(text) : undefined
@@ -89,7 +141,7 @@ async function readApiJson<T = unknown>(response: Response): Promise<T> {
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
     throw new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
-      response.status >= 400 && response.status < 500 ? response.status : 502, githubHttpFailureStatus(response, detail))
+      response.status >= 400 && response.status < 500 ? response.status : 502, githubHttpFailureStatus(response, detail), response.status)
   }
   return parsed as T
 }
@@ -228,31 +280,73 @@ async function requireReviewThread(
   throw new GitHubAccessError("Review thread does not belong to this pull request.", 403)
 }
 
+/**
+ * GitHub access that acts as the Moyai GitHub App for a bot owner. Reads use the
+ * App's installation token. Writes also require the owner's own write access to
+ * the repository, so the App never does more than the owner could.
+ */
+// Owner write checks, shared across the separate tool calls of one run. Each
+// entry expires so a changed GitHub permission takes effect within minutes.
+const OWNER_WRITE_TTL_MS = 5 * 60_000
+const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean> }>()
+
+export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: string): GitHubAccess {
+  const canWrite = (repository: string) => {
+    const now = Date.now()
+    for (const [key, entry] of ownerWriteChecks) if (entry.expires <= now) ownerWriteChecks.delete(key)
+    const key = JSON.stringify([runId, ownerId, repository.toLowerCase()])
+    const cached = ownerWriteChecks.get(key)
+    if (cached) return cached.allowed
+    // Cache a definite answer only. A failed lookup denies every caller waiting
+    // on it, then drops out of the cache so the next call retries.
+    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve(false) }
+    entry.allowed = github.linkedUserPermissions(ownerId, repository)
+      .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => {
+        if (ownerWriteChecks.get(key) === entry) ownerWriteChecks.delete(key)
+        return false
+      })
+    ownerWriteChecks.set(key, entry)
+    return entry.allowed
+  }
+  const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
+    const method = (options.method ?? "GET").toUpperCase()
+    const write = path === "/graphql" ? !!options.graphqlMutation : method !== "GET" && method !== "HEAD"
+    if (write && !await canWrite(options.repository)) {
+      throw new GitHubAccessError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App.", 403)
+    }
+    return github.apiRequest(undefined, path, options)
+  }
+  return new Proxy(github, {
+    get(target, property, receiver) {
+      return property === "apiRequest" ? apiRequest : Reflect.get(target, property, receiver)
+    },
+  })
+}
+
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
-  const wrap = <T>(fn: (input: T) => Promise<unknown>, action?: ClassifiedAction) => async (input: T) => {
-    try {
-      if (input && typeof input === "object" && "repository" in input &&
-          (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
-        const message = "This repository is outside the run's GitHub grant."
-        if (action === "pr_checks") return failedChecks("github.checks_repo_outside_grant", message)
-        throw new GitHubAccessError(message, 403)
+  const register = <T extends z.ZodRawShape>(action: Exclude<GitHubToolAction, "open_pull_request">,
+    config: { description: string; inputSchema: T }, fn: (input: z.output<z.ZodObject<T>>) => Promise<unknown>) =>
+    server.registerTool<never, z.ZodRawShape>(`github_${action}`, config, async input => {
+      try {
+        if ("repository" in input && (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
+          throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
+        }
+        return ok(await fn(input as z.output<z.ZodObject<T>>))
+      } catch (error) {
+        return githubToolFailure(action, error)
       }
-      return ok(await fn(input))
-    } catch (error) {
-      return fail(error, action)
-    }
-  }
+    })
 
   // --- Repositories & Metadata ---
 
-  server.registerTool("github_list_repos", {
+  register("list_repos", {
     description: "List GitHub repositories accessible in this workspace, optionally filtered by a substring query.",
     inputSchema: {
       query: z.string().optional().describe("Optional case-insensitive filter matched against repository fullName or description"),
       limit: z.number().int().min(1).max(200).optional().describe("Max repositories to return (default 50)"),
     },
-  }, wrap(async ({ query, limit }) => {
+  }, async ({ query, limit }) => {
     const catalog = await github.repositoryCatalog(userId)
     const needle = query?.trim().toLowerCase()
     const filtered = catalog.repositories.filter(r => allowed.has(r.fullName.toLowerCase()) &&
@@ -262,12 +356,12 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       total: filtered.length,
       repositories: filtered.slice(0, limit ?? 50),
     }
-  }))
+  })
 
-  server.registerTool("github_repo_info", {
+  register("repo_info", {
     description: "Get repository metadata (default branch, visibility, archive status, topics, open issues, permissions).",
     inputSchema: { repository: GitHubRepoName },
-  }, wrap(async ({ repository }) => {
+  }, async ({ repository }) => {
     const res = await github.apiRequest(userId, repoPath(repository), { repository })
     const data = await readApiJson<Record<string, unknown>>(res)
     return {
@@ -286,15 +380,15 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       allowAutoMerge: data.allow_auto_merge,
       permissions: data.permissions,
     }
-  }))
+  })
 
-  server.registerTool("github_branch_protection", {
+  register("branch_protection", {
     description: "Read branch protection rules for a branch (defaults to the repository default branch).",
     inputSchema: {
       repository: GitHubRepoName,
       branch: z.string().trim().min(1).optional(),
     },
-  }, wrap(async ({ repository, branch }) => {
+  }, async ({ repository, branch }) => {
     let target = branch
     if (!target) {
       const repoRes = await github.apiRequest(userId, repoPath(repository), { repository })
@@ -305,15 +399,15 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     if (res.status === 404) return { repository, branch: target, protected: false }
     if (res.status === 403) return { repository, branch: target, protected: "unknown", note: "Branch protection requires Administration: read permission on the GitHub App or user admin access." }
     return { repository, branch: target, protected: true, rules: await readApiJson(res) }
-  }))
+  })
 
-  server.registerTool("github_fetch_pr_template", {
+  register("fetch_pr_template", {
     description: "Fetch the repository's pull request template (if one exists).",
     inputSchema: {
       repository: GitHubRepoName,
       ref: z.string().trim().min(1).optional().describe("Branch or commit SHA to read the template from"),
     },
-  }, wrap(async ({ repository, ref }) => {
+  }, async ({ repository, ref }) => {
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ""
     for (const templatePath of PR_TEMPLATE_PATHS) {
       const res = await github.apiRequest(userId, `${repoPath(repository)}/contents/${templatePath}${query}`, { repository })
@@ -324,11 +418,11 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       }
     }
     return { found: false, content: "" }
-  }))
+  })
 
   // --- Pull Request Lifecycle ---
 
-  server.registerTool("github_list_prs", {
+  register("list_prs", {
     description: "List pull requests in a repository with optional state, head, base, author, and query filters.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -340,7 +434,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       perPage: z.number().int().min(1).max(100).optional().default(30),
       page: z.number().int().min(1).optional().default(1),
     },
-  }, wrap(async ({ repository, state, head, base, author, query, perPage, page }) => {
+  }, async ({ repository, state, head, base, author, query, perPage, page }) => {
     const { owner } = splitRepo(repository)
     const params = new URLSearchParams({ state, per_page: String(perPage), page: String(page) })
     if (head) params.set("head", head.includes(":") ? head : `${owner}:${head}`)
@@ -359,15 +453,16 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       state: pr.state,
       draft: pr.draft,
       author: (pr.user as { login?: string } | null)?.login,
+      authorAssociation: pr.author_association,
       head: (pr.head as { ref?: string } | null)?.ref,
       base: (pr.base as { ref?: string } | null)?.ref,
       labels: ((pr.labels as Array<{ name: string }>) ?? []).map(l => l.name),
       htmlUrl: pr.html_url,
       updatedAt: pr.updated_at,
     }))
-  }))
+  })
 
-  server.registerTool("github_view_pr", {
+  register("view_pr", {
     description: "Inspect a pull request, including CI checks and up to 50 review threads with GraphQL IDs. Failed optional lookups return null and are listed in unavailable. When reviewThreadsPageInfo.hasNextPage is true, pass its endCursor as threadsAfter for the next page.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -376,7 +471,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       includeThreads: z.boolean().optional().default(true),
       threadsAfter: z.string().min(1).optional(),
     },
-  }, wrap(async ({ repository, prNumber, includeChecks, includeThreads, threadsAfter }) => {
+  }, async ({ repository, prNumber, includeChecks, includeThreads, threadsAfter }) => {
     const base = repoPath(repository)
     const prRes = await github.apiRequest(userId, `${base}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<Record<string, unknown>>(prRes)
@@ -418,6 +513,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       mergeable: pr.mergeable,
       mergeableState: pr.mergeable_state,
       author: (pr.user as { login?: string } | null)?.login,
+      authorAssociation: pr.author_association,
       head: { ref: (pr.head as { ref?: string })?.ref, sha: headSha },
       base: { ref: (pr.base as { ref?: string })?.ref, sha: (pr.base as { sha?: string })?.sha },
       labels: ((pr.labels as Array<{ name: string }>) ?? []).map(l => l.name),
@@ -434,9 +530,9 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       checks,
       unavailable: unavailable.sort(),
     }
-  }))
+  })
 
-  server.registerTool("github_pr_events", {
+  register("pr_events", {
     description: "Fetch paginated PR comments, inline review comments, reviews, or commits.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -445,7 +541,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       perPage: z.number().int().min(1).max(100).optional().default(30),
       page: z.number().int().min(1).optional().default(1),
     },
-  }, wrap(async ({ repository, prNumber, kind, perPage, page }) => {
+  }, async ({ repository, prNumber, kind, perPage, page }) => {
     const base = repoPath(repository)
     const suffix = kind === "issue_comments" ? `issues/${prNumber}/comments`
       : kind === "review_comments" ? `pulls/${prNumber}/comments`
@@ -454,9 +550,9 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       : `pulls/${prNumber}/files`
     const res = await github.apiRequest(userId, `${base}/${suffix}?per_page=${perPage}&page=${page}`, { repository })
     return readApiJson(res)
-  }))
+  })
 
-  server.registerTool("github_update_pr", {
+  register("update_pr", {
     description: "Update a pull request's title, body, and/or base branch.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -465,7 +561,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       body: z.string().max(65_536).optional(),
       base: z.string().trim().min(1).optional().describe("New base branch name"),
     },
-  }, wrap(async ({ repository, prNumber, title, body, base }) => {
+  }, async ({ repository, prNumber, title, body, base }) => {
     const payload: Record<string, unknown> = {}
     if (title !== undefined) payload.title = title
     if (body !== undefined) payload.body = body
@@ -475,12 +571,12 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     const pr = await readApiJson<Record<string, unknown>>(res)
     return { number: pr.number, title: pr.title, base: (pr.base as { ref?: string })?.ref, state: pr.state, htmlUrl: pr.html_url }
-  }))
+  })
 
-  server.registerTool("github_mark_pr_ready", {
+  register("mark_pr_ready", {
     description: "Mark a draft pull request as ready for review.",
     inputSchema: { repository: GitHubRepoName, prNumber: z.number().int().positive() },
-  }, wrap(async ({ repository, prNumber }) => {
+  }, async ({ repository, prNumber }) => {
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ node_id: string }>(prRes)
     const data = await github.graphql<{ markPullRequestReadyForReview?: { pullRequest?: { number: number; isDraft: boolean; url: string } } }>(
@@ -495,12 +591,12 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       throw new GitHubAccessError("GitHub did not confirm the pull request is ready for review.")
     }
     return updated
-  }))
+  })
 
-  server.registerTool("github_convert_pr_to_draft", {
+  register("convert_pr_to_draft", {
     description: "Convert an open pull request to draft.",
     inputSchema: { repository: GitHubRepoName, prNumber: z.number().int().positive() },
-  }, wrap(async ({ repository, prNumber }) => {
+  }, async ({ repository, prNumber }) => {
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ node_id: string }>(prRes)
     const data = await github.graphql<{ convertPullRequestToDraft?: { pullRequest?: { number: number; isDraft: boolean; url: string } } }>(
@@ -515,31 +611,31 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       throw new GitHubAccessError("GitHub did not confirm the pull request is a draft.")
     }
     return updated
-  }))
+  })
 
-  server.registerTool("github_close_pr", {
+  register("close_pr", {
     description: "Close an open pull request.",
     inputSchema: { repository: GitHubRepoName, prNumber: z.number().int().positive() },
-  }, wrap(async ({ repository, prNumber }) => {
+  }, async ({ repository, prNumber }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, {
       repository, method: "PATCH", body: JSON.stringify({ state: "closed" }),
     })
     const pr = await readApiJson<Record<string, unknown>>(res)
     return { number: pr.number, state: pr.state, htmlUrl: pr.html_url }
-  }, "close_pr"))
+  })
 
-  server.registerTool("github_reopen_pr", {
+  register("reopen_pr", {
     description: "Reopen a closed pull request.",
     inputSchema: { repository: GitHubRepoName, prNumber: z.number().int().positive() },
-  }, wrap(async ({ repository, prNumber }) => {
+  }, async ({ repository, prNumber }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, {
       repository, method: "PATCH", body: JSON.stringify({ state: "open" }),
     })
     const pr = await readApiJson<Record<string, unknown>>(res)
     return { number: pr.number, state: pr.state, htmlUrl: pr.html_url }
-  }))
+  })
 
-  server.registerTool("github_merge_pr", {
+  register("merge_pr", {
     description: "Merge a pull request (or enable auto-merge via GraphQL when autoMerge is true).",
     inputSchema: {
       repository: GitHubRepoName,
@@ -550,7 +646,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       sha: z.string().optional().describe("Optional expected head SHA"),
       autoMerge: z.boolean().optional().default(false),
     },
-  }, wrap(async ({ repository, prNumber, mergeMethod, commitTitle, commitMessage, sha, autoMerge }) => {
+  }, async ({ repository, prNumber, mergeMethod, commitTitle, commitMessage, sha, autoMerge }) => {
     if (autoMerge) {
       const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
       const pr = await readApiJson<{ node_id: string }>(prRes)
@@ -582,33 +678,33 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       }),
     })
     return readApiJson(res)
-  }, "merge_pr"))
+  })
 
   // --- PR Triage, Comments & Reviews ---
 
-  server.registerTool("github_add_labels", {
+  register("add_labels", {
     description: "Add labels to a pull request or issue.",
     inputSchema: {
       repository: GitHubRepoName,
       number: z.number().int().positive(),
       labels: z.array(z.string().min(1)).min(1),
     },
-  }, wrap(async ({ repository, number, labels }) => {
+  }, async ({ repository, number, labels }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/labels`, {
       repository, method: "POST", body: JSON.stringify({ labels }),
     })
     const result = await readApiJson<Array<{ name: string }>>(res)
     return { number, labels: result.map(l => l.name) }
-  }))
+  })
 
-  server.registerTool("github_remove_labels", {
+  register("remove_labels", {
     description: "Remove one or more labels from a pull request or issue.",
     inputSchema: {
       repository: GitHubRepoName,
       number: z.number().int().positive(),
       labels: z.array(z.string().min(1)).min(1),
     },
-  }, wrap(async ({ repository, number, labels }) => {
+  }, async ({ repository, number, labels }) => {
     for (const label of labels) {
       const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/labels/${encodeURIComponent(label)}`, {
         repository, method: "DELETE",
@@ -616,9 +712,9 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       if (res.status !== 404 && !res.ok) await readApiJson(res)
     }
     return { number, removed: labels }
-  }))
+  })
 
-  server.registerTool("github_request_reviewers", {
+  register("request_reviewers", {
     description: "Request individual users or teams to review a pull request.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -626,7 +722,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       reviewers: z.array(z.string().min(1)).optional().default([]),
       teamReviewers: z.array(z.string().min(1)).optional().default([]),
     },
-  }, wrap(async ({ repository, prNumber, reviewers, teamReviewers }) => {
+  }, async ({ repository, prNumber, reviewers, teamReviewers }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}/requested_reviewers`, {
       repository, method: "POST", body: JSON.stringify({ reviewers, team_reviewers: teamReviewers }),
     })
@@ -636,39 +732,39 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       requestedReviewers: ((pr.requested_reviewers as Array<{ login: string }>) ?? []).map(r => r.login),
       requestedTeams: ((pr.requested_teams as Array<{ slug: string }>) ?? []).map(t => t.slug),
     }
-  }))
+  })
 
-  server.registerTool("github_add_assignees", {
+  register("add_assignees", {
     description: "Add assignees to a pull request or issue.",
     inputSchema: {
       repository: GitHubRepoName,
       number: z.number().int().positive(),
       assignees: z.array(z.string().min(1)).min(1),
     },
-  }, wrap(async ({ repository, number, assignees }) => {
+  }, async ({ repository, number, assignees }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/assignees`, {
       repository, method: "POST", body: JSON.stringify({ assignees }),
     })
     const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res)
     return { number, assignees: (data.assignees ?? []).map(a => a.login) }
-  }))
+  })
 
-  server.registerTool("github_remove_assignees", {
+  register("remove_assignees", {
     description: "Remove assignees from a pull request or issue.",
     inputSchema: {
       repository: GitHubRepoName,
       number: z.number().int().positive(),
       assignees: z.array(z.string().min(1)).min(1),
     },
-  }, wrap(async ({ repository, number, assignees }) => {
+  }, async ({ repository, number, assignees }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/assignees`, {
       repository, method: "DELETE", body: JSON.stringify({ assignees }),
     })
     const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res)
     return { number, assignees: (data.assignees ?? []).map(a => a.login) }
-  }))
+  })
 
-  server.registerTool("github_comment_on_pr", {
+  register("comment_on_pr", {
     description: "Post a general PR comment, reply to an inline review comment (inReplyTo), post a new inline diff comment (path + line), and/or resolve a review thread (resolveThreadId).",
     inputSchema: {
       repository: GitHubRepoName,
@@ -682,7 +778,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       commitId: z.string().optional().describe("Commit SHA for an inline comment (defaults to PR head SHA)"),
       resolveThreadId: z.string().min(1).optional().describe("GraphQL review thread node ID (PRRT_...) to resolve"),
     },
-  }, wrap(async ({ repository, prNumber, body, inReplyTo, path, line, startLine, side, commitId, resolveThreadId }) => {
+  }, async ({ repository, prNumber, body, inReplyTo, path, line, startLine, side, commitId, resolveThreadId }) => {
     const base = repoPath(repository)
     const out: Record<string, unknown> = {}
     if (resolveThreadId) await requireReviewThread(github, userId, repository, prNumber, resolveThreadId)
@@ -737,9 +833,9 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       out.resolvedThread = thread
     }
     return out
-  }))
+  })
 
-  server.registerTool("github_edit_comment", {
+  register("edit_comment", {
     description: "Edit an existing issue/PR comment or inline PR review comment.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -747,32 +843,32 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       body: z.string().min(1),
       kind: z.enum(["issue_comment", "review_comment"]).optional().default("issue_comment"),
     },
-  }, wrap(async ({ repository, commentId, body, kind }) => {
+  }, async ({ repository, commentId, body, kind }) => {
     const segment = kind === "review_comment" ? "pulls/comments" : "issues/comments"
     const res = await github.apiRequest(userId, `${repoPath(repository)}/${segment}/${commentId}`, {
       repository, method: "PATCH", body: JSON.stringify({ body }),
     })
     const c = await readApiJson<{ id: number; html_url: string }>(res)
     return { id: c.id, htmlUrl: c.html_url }
-  }))
+  })
 
-  server.registerTool("github_delete_comment", {
+  register("delete_comment", {
     description: "Delete an existing issue/PR comment or inline PR review comment.",
     inputSchema: {
       repository: GitHubRepoName,
       commentId: z.number().int().positive(),
       kind: z.enum(["issue_comment", "review_comment"]).optional().default("issue_comment"),
     },
-  }, wrap(async ({ repository, commentId, kind }) => {
+  }, async ({ repository, commentId, kind }) => {
     const segment = kind === "review_comment" ? "pulls/comments" : "issues/comments"
     const res = await github.apiRequest(userId, `${repoPath(repository)}/${segment}/${commentId}`, {
       repository, method: "DELETE",
     })
     if (!res.ok) await readApiJson(res)
     return { deleted: true, commentId, kind }
-  }))
+  })
 
-  server.registerTool("github_submit_pr_review", {
+  register("submit_pr_review", {
     description: "Submit a pull request review (COMMENT, APPROVE, or REQUEST_CHANGES) with optional grouped inline diff comments.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -788,7 +884,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
         body: z.string().min(1),
       })).optional(),
     },
-  }, wrap(async ({ repository, prNumber, event, body, commitId, comments }) => {
+  }, async ({ repository, prNumber, event, body, commitId, comments }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}/reviews`, {
       repository,
       method: "POST",
@@ -809,11 +905,11 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     const review = await readApiJson<{ id: number; state: string; html_url: string }>(res)
     return { id: review.id, state: review.state, htmlUrl: review.html_url }
-  }))
+  })
 
   // --- CI, Checks & Actions ---
 
-  server.registerTool("github_pr_checks", {
+  register("pr_checks", {
     description: `Get CI check runs and commit statuses for a pull request, with optional server-side polling until completion or first failure (capped at ${MAX_POLL_TIMEOUT_SECONDS} seconds).`,
     inputSchema: {
       repository: GitHubRepoName,
@@ -822,14 +918,14 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       timeoutSeconds: z.number().int().min(1).max(600).optional().default(180),
       pollIntervalSeconds: z.number().int().min(2).max(60).optional().default(15),
     },
-  }, wrap(async ({ repository, prNumber, wait, timeoutSeconds, pollIntervalSeconds }) => {
+  }, async ({ repository, prNumber, wait, timeoutSeconds, pollIntervalSeconds }) => {
     const deadline = checksDeadline(timeoutSeconds)
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ head: { sha: string } }>(prRes)
     return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds)
-  }, "pr_checks"))
+  })
 
-  server.registerTool("github_commit_checks", {
+  register("commit_checks", {
     description: `Get CI check runs and commit statuses for a commit SHA or branch ref, with optional server-side polling (capped at ${MAX_POLL_TIMEOUT_SECONDS} seconds).`,
     inputSchema: {
       repository: GitHubRepoName,
@@ -838,25 +934,25 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       timeoutSeconds: z.number().int().min(1).max(600).optional().default(180),
       pollIntervalSeconds: z.number().int().min(2).max(60).optional().default(15),
     },
-  }, wrap(async ({ repository, ref, wait, timeoutSeconds, pollIntervalSeconds }) =>
-    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds)))
+  }, async ({ repository, ref, wait, timeoutSeconds, pollIntervalSeconds }) =>
+    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds))
 
-  server.registerTool("github_ci_job_logs", {
+  register("ci_job_logs", {
     description: "Fetch plain-text logs for a GitHub Actions job by jobId.",
     inputSchema: {
       repository: GitHubRepoName,
       jobId: z.number().int().positive(),
       tailLines: z.number().int().min(1).max(2_000).optional().default(200),
     },
-  }, wrap(async ({ repository, jobId, tailLines }) => {
+  }, async ({ repository, jobId, tailLines }) => {
     const logs = await github.fetchJobLogs(userId, repository, jobId)
     const text = typeof logs === "string" ? logs : await readApiJson<never>(logs)
     const lines = text.split("\n")
     const sliced = lines.length > tailLines ? lines.slice(-tailLines) : lines
     return { jobId, totalLines: lines.length, returnedLines: sliced.length, logs: sliced.join("\n") }
-  }))
+  })
 
-  server.registerTool("github_workflow_runs", {
+  register("workflow_runs", {
     description: "List GitHub Actions workflow runs, rerun a workflow run (or failed jobs), or dispatch a workflow.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -868,7 +964,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       inputs: z.record(z.string(), z.unknown()).optional(),
       perPage: z.number().int().min(1).max(100).optional().default(20),
     },
-  }, wrap(async ({ repository, action, branch, runId, workflowId, ref, inputs, perPage }) => {
+  }, async ({ repository, action, branch, runId, workflowId, ref, inputs, perPage }) => {
     const base = repoPath(repository)
     if (action === "list") {
       const params = new URLSearchParams({ per_page: String(perPage) })
@@ -881,23 +977,23 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       }))
     }
     if (action === "rerun" || action === "rerun_failed") {
-      if (!runId) throw new GitHubAccessError("runId is required to rerun a workflow.", 400)
+      if (!runId) throw new GitHubToolGuidanceError("runId is required to rerun a workflow.", 400)
       const suffix = action === "rerun_failed" ? "rerun-failed-jobs" : "rerun"
       const res = await github.apiRequest(userId, `${base}/actions/runs/${runId}/${suffix}`, { repository, method: "POST" })
       if (!res.ok) await readApiJson(res)
       return { ok: true, action, runId }
     }
-    if (!workflowId || !ref) throw new GitHubAccessError("workflowId and ref are required to dispatch a workflow.", 400)
+    if (!workflowId || !ref) throw new GitHubToolGuidanceError("workflowId and ref are required to dispatch a workflow.", 400)
     const res = await github.apiRequest(userId, `${base}/actions/workflows/${encodeURIComponent(String(workflowId))}/dispatches`, {
       repository, method: "POST", body: JSON.stringify({ ref, inputs: inputs ?? {} }),
     })
     if (!res.ok) await readApiJson(res)
     return { ok: true, action, workflowId, ref }
-  }, "workflow_runs"))
+  })
 
   // --- Issues & Repository Labels ---
 
-  server.registerTool("github_list_issues", {
+  register("list_issues", {
     description: "List issues in a repository (excludes pull requests).",
     inputSchema: {
       repository: GitHubRepoName,
@@ -908,7 +1004,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       perPage: z.number().int().min(1).max(100).optional().default(30),
       page: z.number().int().min(1).optional().default(1),
     },
-  }, wrap(async ({ repository, state, labels, assignee, creator, perPage, page }) => {
+  }, async ({ repository, state, labels, assignee, creator, perPage, page }) => {
     const params = new URLSearchParams({ state, per_page: String(perPage), page: String(page) })
     if (labels) params.set("labels", labels)
     if (assignee) params.set("assignee", assignee)
@@ -925,12 +1021,12 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       htmlUrl: i.html_url,
       updatedAt: i.updated_at,
     }))
-  }))
+  })
 
-  server.registerTool("github_view_issue", {
+  register("view_issue", {
     description: "View a GitHub issue and its comments.",
     inputSchema: { repository: GitHubRepoName, issueNumber: z.number().int().positive() },
-  }, wrap(async ({ repository, issueNumber }) => {
+  }, async ({ repository, issueNumber }) => {
     const base = repoPath(repository)
     const [issueRes, commentsRes] = await Promise.all([
       github.apiRequest(userId, `${base}/issues/${issueNumber}`, { repository }),
@@ -949,9 +1045,9 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       htmlUrl: i.html_url,
       comments: comments.map(c => ({ id: c.id, author: (c.user as { login?: string } | null)?.login, body: c.body, createdAt: c.created_at })),
     }
-  }))
+  })
 
-  server.registerTool("github_create_issue", {
+  register("create_issue", {
     description: "Create a new GitHub issue.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -960,7 +1056,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       labels: z.array(z.string().min(1)).optional(),
       assignees: z.array(z.string().min(1)).optional(),
     },
-  }, wrap(async ({ repository, title, body, labels, assignees }) => {
+  }, async ({ repository, title, body, labels, assignees }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues`, {
       repository,
       method: "POST",
@@ -968,9 +1064,9 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res)
     return { number: i.number, title: i.title, state: i.state, htmlUrl: i.html_url }
-  }))
+  })
 
-  server.registerTool("github_update_issue", {
+  register("update_issue", {
     description: "Update a GitHub issue's title, body, state, labels, or assignees.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -982,7 +1078,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       labels: z.array(z.string().min(1)).optional(),
       assignees: z.array(z.string().min(1)).optional(),
     },
-  }, wrap(async ({ repository, issueNumber, title, body, state, stateReason, labels, assignees }) => {
+  }, async ({ repository, issueNumber, title, body, state, stateReason, labels, assignees }) => {
     const payload: Record<string, unknown> = {}
     if (title !== undefined) payload.title = title
     if (body !== undefined) payload.body = body
@@ -995,36 +1091,36 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res)
     return { number: i.number, title: i.title, state: i.state, htmlUrl: i.html_url }
-  }))
+  })
 
-  server.registerTool("github_comment_on_issue", {
+  register("comment_on_issue", {
     description: "Add a comment to a GitHub issue.",
     inputSchema: {
       repository: GitHubRepoName,
       issueNumber: z.number().int().positive(),
       body: z.string().min(1),
     },
-  }, wrap(async ({ repository, issueNumber, body }) => {
+  }, async ({ repository, issueNumber, body }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${issueNumber}/comments`, {
       repository, method: "POST", body: JSON.stringify({ body }),
     })
     const c = await readApiJson<{ id: number; html_url: string }>(res)
     return { id: c.id, htmlUrl: c.html_url }
-  }))
+  })
 
-  server.registerTool("github_list_labels", {
+  register("list_labels", {
     description: "List labels defined on a GitHub repository.",
     inputSchema: {
       repository: GitHubRepoName,
       perPage: z.number().int().min(1).max(100).optional().default(100),
     },
-  }, wrap(async ({ repository, perPage }) => {
+  }, async ({ repository, perPage }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/labels?per_page=${perPage}`, { repository })
     const items = await readApiJson<Array<{ name: string; color: string; description: string | null }>>(res)
     return items.map(l => ({ name: l.name, color: l.color, description: l.description ?? "" }))
-  }))
+  })
 
-  server.registerTool("github_create_label", {
+  register("create_label", {
     description: "Create a label on a GitHub repository.",
     inputSchema: {
       repository: GitHubRepoName,
@@ -1032,32 +1128,32 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       color: z.string().regex(/^[0-9a-fA-F]{6}$/).describe("6-character hex color without leading #"),
       description: z.string().max(100).optional(),
     },
-  }, wrap(async ({ repository, name, color, description }) => {
+  }, async ({ repository, name, color, description }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/labels`, {
       repository, method: "POST", body: JSON.stringify({ name, color, ...(description ? { description } : {}) }),
     })
     const l = await readApiJson<{ name: string; color: string; description: string | null }>(res)
     return { name: l.name, color: l.color, description: l.description ?? "" }
-  }))
+  })
 
   // --- Releases & Tags ---
 
-  server.registerTool("github_list_releases", {
+  register("list_releases", {
     description: "List GitHub releases for a repository.",
     inputSchema: {
       repository: GitHubRepoName,
       perPage: z.number().int().min(1).max(100).optional().default(20),
     },
-  }, wrap(async ({ repository, perPage }) => {
+  }, async ({ repository, perPage }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/releases?per_page=${perPage}`, { repository })
     const items = await readApiJson<Array<Record<string, unknown>>>(res)
     return items.map(r => ({
       id: r.id, tagName: r.tag_name, name: r.name, draft: r.draft, prerelease: r.prerelease,
       htmlUrl: r.html_url, publishedAt: r.published_at,
     }))
-  }))
+  })
 
-  server.registerTool("github_create_release", {
+  register("create_release", {
     description: "Create a GitHub release (tag, title, notes, draft/prerelease).",
     inputSchema: {
       repository: GitHubRepoName,
@@ -1069,7 +1165,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       prerelease: z.boolean().optional().default(false),
       generateReleaseNotes: z.boolean().optional().default(false),
     },
-  }, wrap(async ({ repository, tagName, targetCommitish, name, body, draft, prerelease, generateReleaseNotes }) => {
+  }, async ({ repository, tagName, targetCommitish, name, body, draft, prerelease, generateReleaseNotes }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/releases`, {
       repository,
       method: "POST",
@@ -1085,5 +1181,5 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     const r = await readApiJson<{ id: number; tag_name: string; html_url: string; draft: boolean }>(res)
     return { id: r.id, tagName: r.tag_name, draft: r.draft, htmlUrl: r.html_url }
-  }))
+  })
 }

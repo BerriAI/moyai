@@ -1,10 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises"
-import { z } from "zod"
 import type { OpenSessionPullRequest, Session } from "@moyai/shared"
 import type { WatchEvent } from "./session-wakes.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
+import { githubWebhooks } from "../git-providers/github.js"
+import { repoKey, type GitProviderRegistry } from "../git-providers/registry.js"
+import type { ChangeRef, GitEvent, GitProviderId } from "../git-providers/types.js"
 
-const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"])
 const DETAIL_CHAR_LIMIT = 4_000
 // GitHub only redelivers webhooks on request, so transient failures retry in-process first.
 const RETRY_DELAYS_MS = [250, 1_000]
@@ -23,61 +24,18 @@ export interface PullRequestGateway {
   sessionPullRequestDetails(userId: string, repository: string, prNumber: number): Promise<PullRequestDetails>
 }
 
-const prNumberSchema = z.number().int().positive()
-const repositorySchema = z.object({ full_name: z.string().min(1) })
-const actorSchema = z.object({ login: z.string().min(1) })
-
-const PullRequestEvent = z.object({
-  action: z.string(),
-  repository: repositorySchema,
-  pull_request: z.object({
-    number: prNumberSchema,
-    head: z.object({ sha: z.string().min(1) }),
-    merged: z.boolean().optional(),
-  }),
-})
-
-const CommentEvent = z.object({
-  action: z.string(),
-  repository: repositorySchema,
-  sender: actorSchema.optional(),
-  comment: z.object({
-    body: z.string().default(""),
-    user: actorSchema,
-    author_association: z.string().optional(),
-    commit_id: z.string().optional(),
-  }).optional(),
-  review: z.object({
-    body: z.string().nullable().default(""),
-    user: actorSchema,
-    author_association: z.string().optional(),
-    commit_id: z.string().optional(),
-  }).optional(),
-  issue: z.object({ number: prNumberSchema, pull_request: z.object({}).passthrough().optional() }).optional(),
-  pull_request: z.object({ number: prNumberSchema }).optional(),
-})
-
-const checkSchema = z.object({
-  head_sha: z.string().min(1),
-  conclusion: z.string().nullable().default(null),
-  name: z.string().optional(),
-  app: z.object({ name: z.string() }).nullable().optional(),
-  pull_requests: z.array(z.object({ number: prNumberSchema })).default([]),
-})
-
-const CheckEvent = z.object({
-  action: z.string(),
-  repository: repositorySchema,
-  check_run: checkSchema.optional(),
-  check_suite: checkSchema.optional(),
-})
+interface ProviderGateway {
+  botLogin(): Promise<string | null>
+  isRegisteredLogin(login: string): Promise<boolean>
+  details(userId: string, ref: ChangeRef): Promise<PullRequestDetails>
+}
 
 function excerpt(text: string): string {
   const trimmed = text.trim()
   return trimmed.length > DETAIL_CHAR_LIMIT ? `${trimmed.slice(0, DETAIL_CHAR_LIMIT)}…` : trimmed
 }
 
-/** Track session PRs and forward GitHub events to explicit watches. */
+/** Track session PRs/MRs and forward normalized git provider events to explicit watches. */
 export class PullRequestEvents {
   constructor(
     private readonly store: Store,
@@ -85,6 +43,8 @@ export class PullRequestEvents {
     private readonly options: {
       retryDelaysMs?: readonly number[]
       notify?: (event: WatchEvent) => Promise<Set<string>>
+      /** Non-GitHub providers. GitHub goes through the gateway so existing wiring is unchanged. */
+      providers?: GitProviderRegistry
       /** Runs once per tracked PR, after the delivery that first records its merge. */
       onMerged?: (pr: SessionPullRequest) => Promise<void>
     } = {},
@@ -102,7 +62,9 @@ export class PullRequestEvents {
   }
 
   async trackPullRequest(session: Session, input: OpenSessionPullRequest, url: string): Promise<void> {
-    const prNumber = Number(/\/pull\/(\d+)$/.exec(url)?.[1])
+    const resolved = await this.options.providers?.resolve(input.repository)
+    const change = await resolved?.provider.changes.urlToRef(url)
+    const prNumber = change?.number ?? Number(/\/pull\/(\d+)$/.exec(url)?.[1])
     if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return
     await this.store.upsertSessionPullRequest({
       repository: input.repository,
@@ -114,113 +76,130 @@ export class PullRequestEvents {
     })
   }
 
+  /** GitHub entry point, kept for callers that pass raw GitHub payloads. */
   async handleWebhook(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean }> {
-    switch (event) {
-      case "pull_request":
-        return this.onPullRequest(payload, eventId)
-      case "pull_request_review":
-      case "pull_request_review_comment":
-      case "issue_comment":
-        return this.onComment(payload, eventId)
-      case "check_suite":
-      case "check_run":
-        return this.onCheck(event, payload, eventId)
-      default:
-        return { handled: false }
+    return this.handleEvents(await githubWebhooks.normalize(event, payload), eventId)
+  }
+
+  async handleEvents(events: GitEvent[], deliveryId: string): Promise<{ handled: boolean }> {
+    let handled = false
+    for (const event of events) {
+      if ((await this.handleEvent(event, deliveryId)).handled) handled = true
+    }
+    return { handled }
+  }
+
+  private gateway(provider: GitProviderId): ProviderGateway {
+    if (provider === "github") {
+      const github = this.github
+      return {
+        botLogin: async () => {
+          const slug = await github.appSlug()
+          return slug ? `${slug}[bot]` : null
+        },
+        isRegisteredLogin: login => github.isRegisteredGitHubLogin(login),
+        details: (userId, ref) => github.sessionPullRequestDetails(userId, repoKey(ref.repo), ref.number),
+      }
+    }
+    const found = this.options.providers?.get(provider)
+    if (!found) throw new Error(`Git provider ${provider} is not configured.`)
+    return {
+      botLogin: () => found.credentials.botLogin(),
+      isRegisteredLogin: login => found.repositories.isRegisteredLogin(login),
+      details: (userId, ref) => found.changes.details(userId, ref),
     }
   }
 
-  private async onPullRequest(payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean }> {
-    const parsed = PullRequestEvent.safeParse(payload)
-    if (!parsed.success) return { handled: false }
-    const { action, repository, pull_request } = parsed.data
-    let row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
-    if (action === "closed") {
-      // A merge is final. A delayed ordinary close may already have been superseded
-      // by a reopen. Keep its verification due until the watch worker can reach GitHub.
-      if (pull_request.merged) {
-        while (row && row.status !== "merged") {
-          // Only the delivery that wins the transition announces the merge.
-          const merged = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-            status: "merged", headSha: pull_request.head.sha, closeCheckAt: null,
-          }, row)
-          if (merged) {
-            await this.options.onMerged?.(merged).catch(() => {})
-            row = merged
-          } else row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
-        }
-      } else {
-        while (row && row.status !== "merged") {
-          const queued = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-            closeCheckAt: new Date().toISOString(),
-          }, row)
-          if (queued) return { handled: true }
-          row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
-        }
-      }
-      // A PR opened outside Moyai can have watches but no tracking row.
-      const watching = await this.options.notify?.({
-        event: pull_request.merged || row?.status === "merged" ? "closed" : "verify_closed",
-        repository: repository.full_name, prNumber: pull_request.number, detail: "", deliveryId,
-      })
-      return { handled: !!row || !!watching?.size }
+  private handleEvent(event: GitEvent, deliveryId: string): Promise<{ handled: boolean }> {
+    switch (event.type) {
+      case "change.closed":
+        return this.onClosed(event, deliveryId)
+      case "change.updated":
+        return this.onUpdated(event)
+      case "change.comment":
+        return this.onComment(event, deliveryId)
+      case "checks.completed":
+        return this.onCheck(event, deliveryId)
     }
-    if (!row) return { handled: false }
-    if (action === "synchronize" || action === "reopened") {
-      const headSha = pull_request.head.sha
-      for (let current: SessionPullRequest | null = row; current && current.status !== "merged";
-        current = await this.store.getSessionPullRequest(row.repository, row.prNumber)) {
-        const session = await this.store.getSession(current.sessionId)
-        if (!session) return { handled: false }
-        const details = await this.withRetries(() =>
-          this.github.sessionPullRequestDetails(session.userId, row.repository, row.prNumber))
-        if (details.state !== "open" || details.headSha !== headSha) return { handled: false }
-        const updated = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-          headSha, status: headSha === current.headSha && current.status === "clean" ? "clean" : "open", closeCheckAt: null,
-        }, current)
-        if (!updated) continue
-        return { handled: true }
+  }
+
+  private async onClosed(event: Extract<GitEvent, { type: "change.closed" }>, deliveryId: string): Promise<{ handled: boolean }> {
+    const repository = repoKey(event.ref.repo)
+    const prNumber = event.ref.number
+    let row = await this.store.getSessionPullRequest(repository, prNumber)
+    // A merge is final. A delayed ordinary close may already have been superseded
+    // by a reopen. Keep its verification due until the watch worker can reach the provider.
+    if (event.merged) {
+      while (row && row.status !== "merged") {
+        // Only the delivery that wins the transition announces the merge.
+        const merged = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+          status: "merged", headSha: event.headSha, closeCheckAt: null,
+        }, row)
+        if (merged) {
+          await this.options.onMerged?.(merged).catch(() => {})
+          row = merged
+        } else row = await this.store.getSessionPullRequest(repository, prNumber)
       }
+    } else {
+      while (row && row.status !== "merged") {
+        const queued = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+          closeCheckAt: new Date().toISOString(),
+        }, row)
+        if (queued) return { handled: true }
+        row = await this.store.getSessionPullRequest(repository, prNumber)
+      }
+    }
+    // A PR opened outside Moyai can have watches but no tracking row.
+    const watching = await this.options.notify?.({
+      event: event.merged || row?.status === "merged" ? "closed" : "verify_closed",
+      repository, prNumber, detail: "", deliveryId,
+    })
+    return { handled: !!row || !!watching?.size }
+  }
+
+  private async onUpdated(event: Extract<GitEvent, { type: "change.updated" }>): Promise<{ handled: boolean }> {
+    const row = await this.store.getSessionPullRequest(repoKey(event.ref.repo), event.ref.number)
+    if (!row) return { handled: false }
+    const headSha = event.headSha
+    const gateway = this.gateway(event.ref.repo.provider)
+    for (let current: SessionPullRequest | null = row; current && current.status !== "merged";
+      current = await this.store.getSessionPullRequest(row.repository, row.prNumber)) {
+      const session = await this.store.getSession(current.sessionId)
+      if (!session) return { handled: false }
+      const repo = event.ref.repo.provider === "github" ? { ...event.ref.repo, path: row.repository } : event.ref.repo
+      const ref: ChangeRef = { repo, number: row.prNumber }
+      const details = await this.withRetries(() => gateway.details(session.userId, ref))
+      if (details.state !== "open" || details.headSha !== headSha) return { handled: false }
+      const updated = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+        headSha, status: headSha === current.headSha && current.status === "clean" ? "clean" : "open", closeCheckAt: null,
+      }, current)
+      if (!updated) continue
+      return { handled: true }
     }
     return { handled: false }
   }
 
-  private async onComment(payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean }> {
-    const parsed = CommentEvent.safeParse(payload)
-    if (!parsed.success) return { handled: false }
-    const { action, repository, comment, review, issue, pull_request } = parsed.data
-    if (!["created", "submitted"].includes(action)) return { handled: false }
-    const prNumber = pull_request?.number ?? (issue?.pull_request ? issue.number : undefined)
-    if (prNumber === undefined) return { handled: false }
-    const author = comment?.user.login ?? review?.user.login ?? parsed.data.sender?.login
-    const body = comment?.body ?? review?.body ?? ""
-    if (!author || !body?.trim()) return { handled: false }
-    const commitId = comment?.commit_id ?? review?.commit_id
-    const association = comment?.author_association ?? review?.author_association
-    if (!TRUSTED_ASSOCIATIONS.has(association ?? "")) return { handled: false }
-    const appSlug = await this.github.appSlug().catch(() => null)
-    if (appSlug && author === `${appSlug}[bot]`) return { handled: false }
-    if (!await this.github.isRegisteredGitHubLogin(author)) return { handled: false }
-    const detail = `${author} commented:\n${excerpt(body)}`
+  private async onComment(event: Extract<GitEvent, { type: "change.comment" }>, deliveryId: string): Promise<{ handled: boolean }> {
+    if (!event.trusted) return { handled: false }
+    const gateway = this.gateway(event.ref.repo.provider)
+    const bot = await gateway.botLogin().catch(() => null)
+    if (bot && event.author === bot) return { handled: false }
+    if (!await gateway.isRegisteredLogin(event.author)) return { handled: false }
+    const detail = `${event.author} commented:\n${excerpt(event.body)}`
     const watching = await this.options.notify?.({
-      event: "pr_comment", repository: repository.full_name, prNumber, head: commitId, detail, deliveryId: eventId,
+      event: "pr_comment", repository: repoKey(event.ref.repo), prNumber: event.ref.number, head: event.commitSha, detail, deliveryId,
     })
     return { handled: !!watching?.size }
   }
 
-  private async onCheck(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean }> {
-    const parsed = CheckEvent.safeParse(payload)
-    if (!parsed.success || parsed.data.action !== "completed") return { handled: false }
-    const check = event === "check_run" ? parsed.data.check_run : parsed.data.check_suite
-    if (!check?.conclusion) return { handled: false }
-    const name = check.name ?? check.app?.name ?? event
+  private async onCheck(event: Extract<GitEvent, { type: "checks.completed" }>, deliveryId: string): Promise<{ handled: boolean }> {
     let watched = false
-    const detail = `CI check "${name}" concluded ${check.conclusion} on commit ${check.head_sha}.`
-    const numbers = check.pull_requests.length ? check.pull_requests.map(pr => pr.number) : [undefined]
+    const detail = `CI check "${event.name}" concluded ${event.conclusion} on commit ${event.headSha}.`
+    const numbers = event.changes.length ? event.changes : [undefined]
     for (const number of numbers) {
-      const watching = event === "check_run" && !check.name ? undefined : await this.options.notify?.({
-        event: "ci_completed", repository: parsed.data.repository.full_name, prNumber: number,
-        checkName: event === "check_run" ? check.name : undefined, head: check.head_sha, detail, deliveryId: eventId,
+      const watching = await this.options.notify?.({
+        event: "ci_completed", repository: repoKey(event.repo), prNumber: number,
+        checkName: event.checkName, head: event.headSha, detail, deliveryId,
       })
       if (watching?.size) watched = true
     }

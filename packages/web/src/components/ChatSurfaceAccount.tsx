@@ -10,13 +10,37 @@ interface ChatSurfaceAccessProps {
   /** Display name, matching what the bot tells users to click: "Link <name>". */
   name: string
   allowToolChoice?: boolean
+  /** For admins: shown instead while the surface isn't set up, given a callback for when it is. */
+  setup?: (done: () => void) => React.ReactNode
+}
+
+/** Whether web messages in this session are shared on a surface now. Unlinking or leaving the chat stops it. */
+export function useChatSharing(surface: string, sessionId: string | undefined) {
+  const [shared, setShared] = React.useState(false)
+  React.useEffect(() => {
+    setShared(false)
+    if (!sessionId) return
+    let active = true
+    const check = () => {
+      if (document.hidden) return
+      void api.chatSurfaceSharing(surface, sessionId).then(result => { if (active) setShared(result.shared) })
+        .catch(() => { if (active) setShared(false) })
+    }
+    check()
+    document.addEventListener("visibilitychange", check)
+    return () => {
+      active = false
+      document.removeEventListener("visibilitychange", check)
+    }
+  }, [surface, sessionId])
+  return shared
 }
 
 /**
  * Links a Moyai account to an AgentChat surface that uses the shared linking
  * routes (`/api/integrations/<surface>`). Hidden when the surface isn't set up.
  */
-export function ChatSurfaceAccess({ surface, name, allowToolChoice }: ChatSurfaceAccessProps) {
+export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: ChatSurfaceAccessProps) {
   const [status, setStatus] = React.useState<{ available: boolean; linked: boolean } | null>()
   const [failed, setFailed] = React.useState(false)
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
@@ -52,7 +76,7 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice }: ChatSurfac
     finally { setBusy(false) }
   }
 
-  if (status === null || status?.available === false) return null
+  if (status === null || status?.available === false) return setup?.(refresh) ?? null
   const linked = !!status?.linked
   return <>
     <section className="management-row integration-access" aria-label={name}>

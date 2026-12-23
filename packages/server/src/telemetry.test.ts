@@ -1,10 +1,12 @@
 import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
 import { mkdtemp, rm } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, before, after, beforeEach } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import { promisify } from "node:util"
 import Fastify from "fastify"
 import { context, metrics, SpanStatusCode, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
@@ -40,6 +42,60 @@ it("reuses instruments for each meter provider without retaining no-op instrumen
   assert.deepEqual(outcome?.dataPoints.map(point => ({ ...point.attributes, value: point.value })), [
     { outcome: "success", value: 1 },
   ])
+})
+
+it("exports distinct run outcome counter series for each server process", async t => {
+  type Attribute = { key: string; value: { stringValue: string } }
+  const exports: Array<{
+    resourceMetrics: Array<{
+      resource: { attributes: Attribute[] }
+      scopeMetrics: Array<{
+        metrics: Array<{ name: string; sum: { dataPoints: Array<{ attributes: Attribute[]; asDouble: number }> } }>
+      }>
+    }>
+  }> = []
+  const receiver = createServer(async (req, res) => {
+    if (req.url !== "/v1/metrics") {
+      res.writeHead(404).end()
+      return
+    }
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    exports.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+    res.writeHead(200, { "content-type": "application/json" }).end("{}")
+  })
+  await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => receiver.close(() => resolve())))
+  const address = receiver.address()
+  assert.ok(address && typeof address === "object")
+  const runServerProcess = (count: number) => promisify(execFile)(process.execPath, [
+    "--import", "tsx", "--input-type=module", "-e", `
+      import { loadConfig } from "./config.ts"
+      import { getMoyaiMetrics, initTelemetry, shutdownTelemetry } from "./telemetry.ts"
+      initTelemetry(loadConfig({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:${address.port}" }))
+      for (let i = 0; i < ${count}; i++) {
+        getMoyaiMetrics().runOutcomes.add(1, { harness: "codex", outcome: "success" })
+      }
+      await shutdownTelemetry()
+    `,
+  ], { cwd: new URL(".", import.meta.url), timeout: 10_000 })
+
+  await runServerProcess(2)
+  await runServerProcess(1)
+  assert.equal(exports.length, 2)
+  const instanceIds = exports.map(({ resourceMetrics }, i) => {
+    const [resource] = resourceMetrics
+    const outcome = resource.scopeMetrics.flatMap(scope => scope.metrics)
+      .find(metric => metric.name === "moyai.run.outcomes")
+    assert.deepEqual(outcome?.sum.dataPoints.map(point => point.asDouble), [2 - i])
+    assert.deepEqual(outcome?.sum.dataPoints.map(point => Object.fromEntries(
+      point.attributes.map(({ key, value }) => [key, value.stringValue]),
+    )), [{ harness: "codex", outcome: "success" }])
+    const id = resource.resource.attributes.find(({ key }) => key === "service.instance.id")?.value.stringValue
+    assert.ok(id, "run outcome metrics must carry a service.instance.id resource attribute")
+    return id
+  })
+  assert.notEqual(instanceIds[0], instanceIds[1])
 })
 
 it("observes current PostgreSQL pool utilization and acquire waiters by pool", async t => {

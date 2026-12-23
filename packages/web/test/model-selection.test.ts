@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { profileNamePattern, resolveSessionPreference } from "@moyai/shared"
+import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, matchingProfile, modelAfterHarnessChange, modelDisplay, modelForHarness, modelsForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, suggestProfileName, suggestedModels } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
   const requests = new Map<string, symbol>()
@@ -32,14 +33,27 @@ test("other sessions and accounts do not supersede a pending profile application
   assert.equal(requests.size, 0)
 })
 
-test("a draft uses its pick, then its chosen agent's model, then the person's last pick, each only while the gateway offers it", () => {
-  const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: "openai/gpt-5.4" }]
-  const [haiku, gpt] = models.map(model => model.id)
-  assert.deepEqual(resolveDraftChoice(models, { modelId: gpt }, haiku), { modelId: gpt })
-  assert.deepEqual(resolveDraftChoice(models, { modelId: "gone" }, haiku), { modelId: haiku })
-  assert.deepEqual(resolveDraftChoice(models, { harnessId: "codex", modelId: "gone" }, haiku), { harnessId: "codex", modelId: gpt })
-  assert.deepEqual(resolveDraftChoice(models, { harnessId: "hermes" }, haiku), { harnessId: "hermes", modelId: haiku })
-  assert.deepEqual(resolveDraftChoice(models, undefined, "gone"), { modelId: undefined })
+test("a draft uses its pick or its chosen harness's model only while the gateway offers it", () => {
+  const gpt = "openai/gpt-5.4"
+  const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: gpt }]
+  assert.deepEqual(resolveDraftChoice(models, { modelId: gpt }), { modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { modelId: "gone" }), { modelId: undefined })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "codex", modelId: "gone" }), { harnessId: "codex", modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "hermes" }), { harnessId: "hermes", modelId: undefined })
+  assert.deepEqual(resolveDraftChoice(models), { modelId: undefined })
+})
+
+test("a web model pick is local to its draft and a fresh draft uses the available Settings default", () => {
+  const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-sonnet-5" }
+  const preference = { kind: "model", id: "anthropic/claude-opus-5" } as const
+  const picked = "anthropic/claude-haiku-5"
+  const models = [defaults.modelId, preference.id, picked].map(id => ({ id }))
+  const currentModel = (offered: typeof models, draft?: { modelId: string }) => selectDraftDefaults(
+    offered, resolveSessionPreference(preference, defaults, () => true, offered) ?? defaults, resolveDraftChoice(offered, draft),
+  ).modelId
+  assert.equal(currentModel(models, { modelId: picked }), picked)
+  assert.equal(currentModel(models), preference.id)
+  assert.equal(currentModel(models.filter(model => model.id !== preference.id)), defaults.modelId)
 })
 
 test("uses the refreshed catalog default for both the picker and submission after disabling a draft agent", () => {
@@ -263,4 +277,71 @@ test("prefers direct family models over auto routers with family tokens in their
   ])
   assert.equal(modelForHarness(models, "codex"), "openai/gpt-5.5")
   assert.equal(modelForHarness(models, "claude-code"), "anthropic/claude-sonnet")
+})
+
+test("model names shorten only well-known IDs and never collide within a provider", () => {
+  const names = {
+    "anthropic/claude-opus-latest": "Opus", "anthropic/claude-opus-5-6": "Opus 5.6", "anthropic/claude-sonnet-5": "Sonnet 5",
+    "anthropic/claude-opus-4-5-20251101": "claude-opus-4-5-20251101", "openai/gpt-astra-latest": "GPT Astra",
+    "openai/gpt-6.2-sol": "GPT 6.2 Sol", "openai/gpt-5.3-chat-latest": "gpt-5.3-chat-latest",
+    "bedrock/us.anthropic.claude-opus-5": "us.anthropic.claude-opus-5", "openrouter/x/y": "x/y", "test-model": "test-model",
+  }
+  for (const [id, name] of Object.entries(names)) assert.equal(modelDisplay(id).name, name)
+  assert.equal(modelDisplay("bedrock/claude-opus-latest").provider, "bedrock")
+  assert.equal(modelDisplay("test-model").provider, "")
+})
+
+test("a harness leads with its own model family without dropping the rest", () => {
+  const models = ["openai/gpt-6.2-sol", "anthropic/claude-opus-latest", "groq/kimi"].map(id => ({ id }))
+  assert.deepEqual(modelsForHarness(models, "claude-code").map(model => model.id),
+    ["anthropic/claude-opus-latest", "openai/gpt-6.2-sol", "groq/kimi"])
+  assert.deepEqual(modelsForHarness(models, "opencode"), models)
+})
+
+test("a matching profile needs no explicit pick, and suggested names are valid and unused", () => {
+  const opus = { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" }
+  const profiles = { zed: opus, opus }
+  assert.equal(matchingProfile(profiles, opus), "opus")
+  assert.equal(matchingProfile(profiles, opus, ["zed"]), "zed")
+  assert.equal(matchingProfile(profiles, opus, ["unrelated", "zed"]), "zed")
+  assert.equal(matchingProfile(profiles, { ...opus, harnessId: "codex" }, ["zed"]), undefined)
+  assert.equal(matchingProfile(undefined, opus), undefined)
+  assert.equal(suggestProfileName({}, opus), "claude-code-opus")
+  assert.equal(suggestProfileName({ "claude-code-opus": opus }, opus), "claude-code-opus-2")
+  assert.match(suggestProfileName({}, { harnessId: "claude-code", modelId: "bedrock/us.anthropic.claude-opus-5" }), profileNamePattern)
+})
+
+test("suggested models lead with the harness's own latest aliases and skip routers and non-chat models", () => {
+  const models = sortModels([
+    "openai/text-embedding-3-small", "openai/gpt-5.4", "openai/gpt-sol-latest", "openai/gpt-astra-latest", "anthropic/claude-fable-5",
+    "anthropic/claude-opus-latest", "anthropic/claude-sonnet-latest", "bedrock/claude-opus-latest",
+  ].map(id => ({ id })).concat({ id: "org-router", isAutoRouter: true } as { id: string }))
+  const ids = (harness: string) => suggestedModels(models, harness).map(model => model.id)
+  assert.deepEqual(ids("claude-code"),
+    ["anthropic/claude-opus-latest", "anthropic/claude-sonnet-latest", "bedrock/claude-opus-latest", "anthropic/claude-fable-5"])
+  assert.deepEqual(ids("codex"), ["openai/gpt-sol-latest", "openai/gpt-astra-latest", "openai/gpt-5.4"])
+  assert.equal(ids("opencode").length, 4)
+})
+
+test("changing harness keeps a model that suits it and otherwise picks one that does", () => {
+  const models = ["anthropic/claude-fable-5", "anthropic/claude-opus-latest", "openai/gpt-5.4", "gemini-4-neon"].map(id => ({ id }))
+  assert.equal(modelAfterHarnessChange(models, "antigravity", "openai/gpt-5.4"), "gemini-4-neon")
+  assert.equal(modelAfterHarnessChange(models, "opencode", ""), "anthropic/claude-opus-latest")
+  assert.equal(modelAfterHarnessChange(models, "claude-code", "anthropic/claude-opus-latest"), "anthropic/claude-opus-latest")
+  assert.equal(modelAfterHarnessChange(models, "codex", "anthropic/claude-fable-5"), "openai/gpt-5.4")
+  assert.equal(modelAfterHarnessChange(models, "opencode", "openai/gpt-5.4"), "openai/gpt-5.4")
+})
+
+test("automatic and suggested models skip image, audio and realtime models", () => {
+  const claude = "anthropic/claude-fable-5"
+  const nonChat = ["openai/gpt-image-1", "openai/gpt-4o-audio-preview", "openai/gpt-4o-realtime-preview"]
+  const catalog = (...ids: string[]) => sortModels([...nonChat, claude, ...ids].map(id => ({ id })))
+  assert.equal(modelAfterHarnessChange(catalog("auto_router/dev"), "codex", claude), "auto_router/dev")
+  assert.equal(modelAfterHarnessChange(catalog("openai/o3"), "codex", claude), "openai/o3")
+  assert.equal(modelAfterHarnessChange(catalog(), "codex", claude), claude)
+  assert.equal(modelAfterHarnessChange(catalog("openai/o3"), "codex", "openai/gpt-image-1"), "openai/o3")
+  assert.equal(modelAfterHarnessChange(catalog(), "opencode", "openai/gpt-image-1"), claude)
+  const fineTuned = "openai/ft:gpt-5.4:org::abc"
+  assert.equal(modelAfterHarnessChange(catalog("openai/gpt-5.4", fineTuned), "opencode", fineTuned), fineTuned)
+  assert.deepEqual(suggestedModels(catalog("openai/o3"), "codex").map(({ id }) => id), ["openai/o3"])
 })
