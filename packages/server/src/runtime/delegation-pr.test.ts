@@ -518,7 +518,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const conflict = await call()
   assert.equal(conflict.isError, true)
-  assert.match(conflict.content[0].text, /^Moyai tool error: github\.open_pull_request_non_fast_forward\n.*Update your branch before opening a pull request\.$/)
+  assert.match(conflict.content[0].text, /^Moyai tool error: github\.open_pull_request_non_fast_forward\n.*The remote branch has newer commits\. Update your branch before opening a pull request\. \(non_fast_forward\)$/)
   assert.ok(!githubCalls.includes("pr-create"))
 
   const success = await call({ ...prInput, commit: "b".repeat(40) })
@@ -580,7 +580,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
   const limited = await call()
   assert.equal(limited.isError, true)
   assert.equal(limited.content[0].text,
-    "Moyai tool error: github.open_pull_request_http_403_github_rate_limited\nGitHub HTTP 403: github_rate_limited.")
+    "Moyai tool error: github.open_pull_request_http_403_github_rate_limited\nGitHub HTTP 403: github_rate_limited. GitHub rate limit reached. Try again shortly.")
   assert.equal(pushBodies.length, 3)
 })
 
@@ -832,8 +832,11 @@ it("preserves GitHub rate-limit statuses during PR listing, base lookup, creatio
       assert.equal(result.isError, true)
       const { status } = upstream
       const reason = test.reason ?? "github_rate_limited"
+      const guidance = reason === "github_access_denied"
+        ? "GitHub denied access. Check your repository write access and the GitHub App permissions."
+        : "GitHub rate limit reached. Try again shortly."
       assert.equal(result.content[0].text,
-        `Moyai tool error: github.open_pull_request_http_${status}_${reason}\nGitHub HTTP ${status}: ${reason}.`)
+        `Moyai tool error: github.open_pull_request_http_${status}_${reason}\nGitHub HTTP ${status}: ${reason}. ${guidance}`)
     })
   }
 })

@@ -46,6 +46,18 @@ function githubActionFailure(status: number, action: GitHubToolAction) {
 
 const pushDenialHint = "GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes."
 const recoveryHints = new Map([
+  ["invalid_arguments", "GitHub rejected the request arguments. Check the tool inputs."],
+  ["access_denied", "GitHub denied access. Check your repository permissions and the GitHub App installation."],
+  ["not_found", "GitHub could not find the target. Check the repository, number, or ref."],
+  ["conflict", "The target changed on GitHub since it was read. Refresh its state and retry."],
+  ["not_mergeable", "The pull request cannot be merged. Resolve conflicts or failing merge requirements first."],
+  ["validation_failed", "GitHub rejected the request as invalid. Check the arguments against the GitHub API requirements."],
+  ["rate_limited", "GitHub rate limit reached. Wait before retrying."],
+  ["unavailable", "GitHub returned a server error. Try again shortly."],
+  ["request_rejected", "GitHub rejected the request. Try again shortly."],
+  ["failed", "GitHub did not complete the request. Try again shortly."],
+  ["github_timeout", "GitHub timed out. Try again shortly."],
+  ["invalid_github_response", "GitHub returned an unexpected response. Try again shortly."],
   ["repo_outside_grant", "This repository is outside the run's GitHub grant."],
   ["repo_write_denied", pushDenialHint],
   ["user_lacks_push", pushDenialHint],
@@ -71,8 +83,11 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
   const reason = access?.reason && isGitHubToolErrorReason(access.reason) ? access.reason
     : access ? githubActionFailure(error instanceof GitHubApiError ? error.failureStatus : status ?? access.statusCode, action)
     : error instanceof DOMException && error.name === "TimeoutError" ? "github_timeout"
+    : error instanceof z.ZodError ? "invalid_github_response"
     : "unexpected_error"
-  const hint = error instanceof GitHubToolGuidanceError ? error.message : recoveryHints.get(reason)
+  // GitHubApiError messages embed upstream GitHub response text, which must stay out of
+  // the agent-visible result; every other GitHubAccessError message is server-authored guidance.
+  const hint = access && !(error instanceof GitHubApiError) ? access.message || recoveryHints.get(reason) : recoveryHints.get(reason)
   return githubToolErrorResult(action, reason, status, hint)
 }
 

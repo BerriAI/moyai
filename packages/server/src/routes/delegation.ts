@@ -128,10 +128,22 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       inputSchema: openPullRequestInputSchema,
     }, async (input) => withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {
-        const parsed = OpenSessionPullRequest.parse(input)
+        const parsed = OpenSessionPullRequest.safeParse(input)
+        if (!parsed.success) {
+          const fields = [...new Set(parsed.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
+          span.setAttributes({
+            "moyai.pull_request.failure_reason": "invalid_arguments",
+            "moyai.pull_request.error_class": "ValidationError",
+            "moyai.pull_request.status_code": 400,
+            ...(fields.length ? { "moyai.pull_request.invalid_fields": fields.join(",") } : {}),
+          })
+          span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
+          return githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
+            `Check the pull request arguments${fields.length ? `: ${fields.join(", ")}` : ""}.`)
+        }
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
-        const result = await sessions.openPullRequestFromRun(run, parsed, scope)
+        const result = await sessions.openPullRequestFromRun(run, parsed.data, scope)
         if ("code" in result) {
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
           span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")
