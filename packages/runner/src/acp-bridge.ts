@@ -248,6 +248,24 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
+const CLAUDE_NON_EXECUTION_KINDS = new Set([
+  "automode-blocked", "automode-unavailable", "automode-parsing-error", "permission-rule", "user-rejected",
+])
+const CLAUDE_PERMISSION_REASON_TYPES = new Set([
+  "rule", "mode", "subcommandResults", "permissionPromptTool", "hook", "asyncAgent", "sandboxOverride",
+  "workingDir", "safetyCheck", "classifier", "other",
+])
+
+function claudePermissionSpanAttributes(update: ToolCall | ToolCallUpdate) {
+  const meta = update._meta?.claudeCode
+  const kind = textField(meta, "nonExecutionKind")
+  const reasonType = textField(field(meta, "toolResponse"), "decisionReasonType")
+  return {
+    ...(kind && CLAUDE_NON_EXECUTION_KINDS.has(kind) ? { "moyai.tool.permission.non_execution_kind": kind } : {}),
+    ...(reasonType && CLAUDE_PERMISSION_REASON_TYPES.has(reasonType) ? { "moyai.tool.permission.decision_reason_type": reasonType } : {}),
+  }
+}
+
 function terminalExit(update: ToolCall | ToolCallUpdate) {
   const exit = update._meta?.terminal_exit
   if (textField(exit, "terminal_id") === update.toolCallId) return exit
@@ -2000,6 +2018,24 @@ export class AcpBridge {
             progressTimer?: NodeJS.Timeout
             computer: boolean
           }>()
+          const pendingDenialSpans = new Map<string, {
+            span: Span
+            endTime: number
+            attributes: ReturnType<typeof claudePermissionSpanAttributes>
+          }>()
+          const endDenialSpan = (callId: string) => {
+            const denial = pendingDenialSpans.get(callId)
+            if (!denial) return
+            pendingDenialSpans.delete(callId)
+            denial.span.setAttributes(denial.attributes)
+            denial.span.end(denial.endTime)
+          }
+          const collectDenialAttributes = (callId: string, update: ToolCall | ToolCallUpdate) => {
+            const denial = pendingDenialSpans.get(callId)
+            if (!denial) return
+            Object.assign(denial.attributes, claudePermissionSpanAttributes(update))
+            if (Object.keys(denial.attributes).length === 2) endDenialSpan(callId)
+          }
           const flushUnfinishedTools = () => {
             for (const [callId, tool] of activeTools) {
               if (tool.progressTimer) clearTimeout(tool.progressTimer)
@@ -2113,6 +2149,7 @@ export class AcpBridge {
               if (update.sessionUpdate === "tool_call") flushThought()
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
+              if (update.sessionUpdate === "tool_call_update") collectDenialAttributes(callId, update)
               if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
                 const approval = hermesApprovals.get(callId)
                 if (approval && this.resolveApproval(approval.id, false)) {
@@ -2239,16 +2276,23 @@ export class AcpBridge {
                   tool.progressTimer = undefined
                 }
                 activeTools.delete(callId)
+                let deferSpanEnd = false
                 if (isError) {
                   const { reason, type, httpStatus } = toolCallFailure(update, tool, denial)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
+                  if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
+                    deferSpanEnd = true
+                    if (pendingDenialSpans.size === MAX_ACTIVE_TOOLS) endDenialSpan(pendingDenialSpans.keys().next().value!)
+                    pendingDenialSpans.set(callId, { span: tool.span, endTime: performance.now(), attributes: {} })
+                    collectDenialAttributes(callId, update)
+                  }
                 } else {
                   tool.span.setStatus({ code: SpanStatusCode.OK })
                 }
-                tool.span.end()
+                if (!deferSpanEnd) tool.span.end()
               }
               const failureOutput = denial ?? (isError && tool && !tool.computer ? pullRequestFailureOutput(update, tool.name) : undefined)
               const details = failureOutput && !tool?.details?.output ? { ...tool?.details, output: failureOutput } : tool?.details
@@ -2727,6 +2771,7 @@ export class AcpBridge {
                       toolSpan.end()
                     }
                     activeTools.clear()
+                    for (const callId of pendingDenialSpans.keys()) endDenialSpan(callId)
                     for (const approvalSpan of activeApprovalSpans.values()) {
                       approvalSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended while approval pending" })
                       approvalSpan.end()
