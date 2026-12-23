@@ -670,8 +670,12 @@ function harnessInvocation(command: string): { executable: string; args: string[
   }
 }
 
+function isClaudeModel(model: string) {
+  return /^anthropic\/|(?:^|[/.])claude-/i.test(model)
+}
+
 function codexContextConfig(configJson: string | undefined, model: string) {
-  if (!/^anthropic\/|(?:^|[/.])claude-/i.test(model)) return configJson
+  if (!isClaudeModel(model)) return configJson
   const config = JSON.parse(configJson || "{}")
   if (config?.model_context_window != null && config?.model_auto_compact_token_limit != null) return configJson
   const window = config?.model_context_window ?? 200_000
@@ -859,10 +863,16 @@ function piAgentDirectory(model: string, gateway: string) {
   try {
     // Pi takes lock files beside its config, so the isolated agent group needs write access.
     chmodSync(directory, agentIsolation ? 0o770 : 0o700)
+    // Claude can think for minutes before its first visible token. Chat completions sends nothing
+    // until then, so a load balancer's idle timeout answers 504. Messages streams from the start.
+    // Pi's Anthropic client appends /v1/messages itself.
+    const endpoint = isClaudeModel(model)
+      ? { baseUrl: gateway.replace(/\/v1\/?$/, ""), api: "anthropic-messages" }
+      : { baseUrl: gateway, api: "openai-completions" }
     writeFileSync(join(directory, "models.json"), JSON.stringify({
       providers: {
         [PI_PROVIDER]: {
-          name: "Moyai", baseUrl: gateway, api: "openai-completions", apiKey: "$MOYAI_PI_API_KEY",
+          name: "Moyai", ...endpoint, apiKey: "$MOYAI_PI_API_KEY",
           models: [{ id: model, name: model }],
         },
       },

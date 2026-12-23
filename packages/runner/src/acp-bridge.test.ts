@@ -17,7 +17,7 @@ import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
-import { Agent } from "undici"
+import { Agent, setGlobalDispatcher } from "undici"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
@@ -31,6 +31,13 @@ import { registerImages } from "./images.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
 import { createWorkspaceBundle } from "./workspace.js"
+
+// Node 22's bundled undici (6.x) can kill this process after every test passes: an idle
+// keep-alive parser may be garbage collected before its timer fires, and its onParserTimeout
+// destructures parser.deref() without checking for undefined. The npm undici Agent (7.x)
+// guards that deref, and node's global fetch adopts it through the shared
+// Symbol.for("undici.globalDispatcher.1") registry.
+setGlobalDispatcher(new Agent())
 
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
@@ -1045,6 +1052,26 @@ describe("ACP process reuse", () => {
     await bridge.close()
     await assert.rejects(access(setup.piAgentDir), { code: "ENOENT" })
   })
+
+  for (const modelId of ["anthropic/claude-opus-5-6", "bedrock/us.anthropic.claude-opus-5-6", "claude-sonnet-5-5"]) {
+    it(`routes Pi through the Messages API for ${modelId}`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const harness = DEFAULT_HARNESSES.find(harness => harness.id === "pi")!
+      const executable = join(root, harness.command)
+      await writeFile(executable, adapter, { mode: 0o700 })
+      t.after(() => rm(executable))
+      const log = join(root, `pi-${modelId.replaceAll("/", "-")}.log`)
+      const req = request()
+      await turn(bridge, { ...req, harness, modelId, env: { ACP_TEST_LOG: log } })
+      const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      const provider = lines.find(line => line.method === "session/new").piConfig["models.json"].providers.moyai
+      assert.deepEqual(provider, {
+        name: "Moyai", baseUrl: req.gatewayBaseUrl.replace(/\/v1$/, ""), api: "anthropic-messages",
+        apiKey: "$MOYAI_PI_API_KEY", models: [{ id: modelId, name: modelId }],
+      })
+    })
+  }
 
   it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
     const bridge = new AcpBridge()
