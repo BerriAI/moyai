@@ -64,3 +64,10 @@ test("activity, failures and approval prompts never count as unseen finishes", (
   assert.deepEqual(updateUnseen(seen, current, [], null), new Set())
   assert.deepEqual(updateUnseen(seen, current, alerts, null), new Set(["d"]))
 })
+
+test("a finish first seen while the sandbox suspends still counts as unseen", () => {
+  for (const status of ["checkpointing", "paused"] as const) {
+    const alerts = sessionAlerts(new Map([["a", "running"]]), [{ id: "a", title: "A", status, parentSessionId: null }])
+    assert.deepEqual(updateUnseen(new Set(), new Map([["a", status]]), alerts, null), new Set(["a"]))
+  }
+})
