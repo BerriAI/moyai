@@ -133,6 +133,7 @@ export const SandboxPluginSchema = z.object({
   enabled: z.boolean().default(true),
   allowedTeamIds: z.array(z.string().trim().min(1)).nullable().default(null),
   imageRef: z.string().trim().min(1),
+  inheritsDefaultImage: z.boolean().optional(),
   imagePullSecret: z.string().trim().min(1).nullable().default(null),
   entrypoint: z.array(z.string().min(1)).optional(),
   computerUseEnabled: z.boolean().default(false),
@@ -388,6 +389,7 @@ export function resolveSandboxPluginManifest(
     enabled: true,
     allowedTeamIds: meta.allowedTeamIds ?? null,
     imageRef,
+    inheritsDefaultImage: manifest.image === undefined && (base?.source === "builtin" || base?.inheritsDefaultImage === true),
     imagePullSecret: manifest.imagePullSecret !== undefined ? manifest.imagePullSecret : (base?.imagePullSecret ?? null),
     entrypoint: manifest.entrypoint ?? base?.entrypoint,
     computerUseEnabled: manifest.computerUseEnabled ?? base?.computerUseEnabled ?? false,
@@ -437,6 +439,7 @@ export function sandboxPluginToBlueprint(plugin: SandboxPlugin): Blueprint {
     network: plugin.network,
     cleanupMode: plugin.lifecycle.cleanupMode,
     pluginSource: plugin.source,
+    inheritsDefaultImage: plugin.inheritsDefaultImage,
     computerUseEnabled: plugin.computerUseEnabled,
   }
 }

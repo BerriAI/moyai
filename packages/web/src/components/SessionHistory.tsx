@@ -1,8 +1,9 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionCheckIn, type SessionFolder } from "@moyai/shared"
 import { UnopenedSessions, UnseenSessions } from "../desktop"
+import { sessionPath } from "../sessionRoute"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -148,6 +149,24 @@ export function SlackSyncAction({ session, isSlack, onAction }: {
   </DropdownMenu.Item>
 }
 
+function CopyLinkAction({ session }: { session: Session }) {
+  const [result, setResult] = React.useState<"copied" | "failed">()
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(location.origin + sessionPath(session.id))
+      setResult("copied")
+    } catch { setResult("failed") }
+  }
+  const label = result === "copied" ? "Link copied" : result === "failed" ? "Couldn’t copy link" : "Copy link"
+  // The menu stays open so the item itself can report the result.
+  return <>
+    <DropdownMenu.Item onSelect={event => { event.preventDefault(); void copy() }}>
+      {result === "copied" ? <Check size={15} /> : <Link size={15} />}{label}
+    </DropdownMenu.Item>
+    <span className="sr-only" role="status">{result && label}</span>
+  </>
+}
+
 type Actions = {
   selected: string | null
   onOpen(id: string): void
@@ -218,13 +237,16 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
     </button>
-    {/* Only the owner organizes, renames or deletes a session. */}
-    {!session.sharedBy && <ActionsMenu name={title}>
-      <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
-      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
-      <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
-      <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
-    </ActionsMenu>}
+    <ActionsMenu name={title}>
+      <CopyLinkAction session={session} />
+      {/* Only the owner organizes, renames or deletes a session. */}
+      {!session.sharedBy && <>
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
+        <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+        <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
+      </>}
+    </ActionsMenu>
   </div>
 }
 

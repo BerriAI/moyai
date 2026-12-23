@@ -235,6 +235,30 @@ describe("UsageAnalyticsService", () => {
     assert.equal(automationsOnly.summary.costPerMergedPrUsd, 3.0)
   })
 
+  it("names users whose sessions are owned by a team-scoped sign-in ID", async () => {
+    const store = await seedAnalyticsFixture()
+    await store.updateUser("user-dev", { addGrantId: "oidc-dev-team-infra" })
+    await store.createSession(makeSession({
+      id: "sess-sso",
+      userId: "oidc-dev-team-infra",
+      teamId: "team-infra",
+      createdAt: "2026-04-14T12:00:00.000Z",
+    }))
+    const service = new UsageAnalyticsService(store, { async fetchSpend() { return { source: "litellm", entries: [] } } }, () => NOW)
+
+    const report = await service.getUsage(
+      { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin", teamId: "team-core" },
+      { days: 7, scope: "all", refresh: false },
+    )
+
+    const session = report.sessions.find(row => row.id === "sess-sso")
+    assert.equal(session?.userName, "Bob Developer")
+    assert.equal(session?.userEmail, "dev@example.com")
+    const userRow = report.users.find(row => row.userId === "oidc-dev-team-infra")
+    assert.equal(userRow?.name, "Bob Developer")
+    assert.equal(userRow?.email, "dev@example.com")
+  })
+
   it("restricts non-admin users to their own sessions even when requesting scope=all", async () => {
     const store = await seedAnalyticsFixture()
     const spendClient: GatewaySpendFetcher = {
@@ -290,6 +314,40 @@ describe("UsageAnalyticsService", () => {
     assert.equal(report.summary.sessionsCount, 3)
     assert.equal(report.summary.prsCreatedCount, 3)
     assert.equal(report.summary.prsMergedCount, 2)
+  })
+
+  it("counts subagents started by an automation, at any depth, under automations", async () => {
+    const store = await seedAnalyticsFixture()
+    const spend: Record<string, number> = { "sess-2": 3, "auto-child": 2, "auto-grandchild": 1, "manual-child": 4 }
+    const parents = { "auto-child": "sess-2", "auto-grandchild": "auto-child", "manual-child": "sess-1" }
+    for (const [id, parentSessionId] of Object.entries(parents)) {
+      await store.createSession(makeSession({
+        id, parentSessionId, userId: "user-dev", teamId: "team-infra", createdAt: "2026-04-13T09:00:00.000Z",
+      }))
+    }
+    const spendClient: GatewaySpendFetcher = {
+      async fetchSpend({ sessionIds = [] }) {
+        return {
+          source: "litellm",
+          entries: sessionIds.filter(id => spend[id]).map(sessionId => ({
+            sessionId, userId: null, teamId: null, model: "", provider: "",
+            spendUsd: spend[sessionId], totalTokens: 10, promptTokens: 5, completionTokens: 5,
+            date: "2026-04-13", tags: ["moyai"],
+          })),
+        }
+      },
+    }
+    const service = new UsageAnalyticsService(store, spendClient, () => NOW)
+    const user = { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin" as const, teamId: "team-core" }
+
+    const report = await service.getUsage(user, { days: 7, scope: "all", refresh: false })
+    const spendByFeature = Object.fromEntries(report.features.map(row => [row.feature, row.spendUsd]))
+    assert.deepEqual(spendByFeature, { bots: 0, sessions: 0, automations: 6, subagents: 4 })
+    assert.equal(report.summary.totalSpendUsd, 10)
+
+    const filtered = await service.getUsage(user, { days: 7, scope: "all", feature: "automations", refresh: false })
+    assert.equal(filtered.summary.totalSpendUsd, 6)
+    assert.deepEqual(filtered.sessions.map(row => row.id).sort(), ["auto-child", "auto-grandchild", "sess-2"])
   })
 
   it("includes current-window spend from older sessions and classifies bot subagents under subagents", async () => {

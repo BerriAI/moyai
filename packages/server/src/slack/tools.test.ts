@@ -1678,6 +1678,7 @@ test("Invalid Slack uploads report their rejected preflight without exposing req
     await provider.shutdown()
   })
   const valid = JSON.stringify({ requestId: 1, filename: "private-name.png", text: "private comment" })
+  assert.equal(turn.slackOrigin, false)
   for (const [reason, metadata, length, contentType] of [
     ["invalid_framing", valid, 0],
     ["invalid_framing", valid, Buffer.byteLength(valid) + 10],
@@ -2042,6 +2043,7 @@ test("explicit sends replay once and never suppress a later assistant message", 
   controls.question = "Start a new thread in <#C5|release>."
   const turn = await start()
   assert.ok(turn.slackToken)
+  assert.equal(turn.slackOrigin, true)
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /Skip progress updates/)
   controls.stream = [{ type: "complete", text: "Results " + turn.slackToken }]

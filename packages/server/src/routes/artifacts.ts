@@ -25,20 +25,22 @@ const opened = summary.extend({
   team_id: z.string().nullish(), organization_id: z.string().nullish(),
   max_audience: z.string().nullish(), allow_sharing_with_everyone: z.boolean().optional(),
 })
-const list = z.object({ artifacts: summary.array(), next_offset: z.number().nullable() })
+// The gateway sends its viewer settings on the first page of a library, and only to a proxy admin.
+const list = z.object({ artifacts: summary.array(), next_offset: z.number().nullable(), viewer_policy: z.unknown() })
 
 // The gateway's "library" holds the person's own pages and those shared with them.
 const isOwn = (item: z.infer<typeof summary>) => !item.shared_via
 const views = {
-  all: { scope: "accessible", keep: () => true },
   mine: { scope: "library", keep: isOwn },
+  // "accessible" hands a proxy admin every page on the gateway, so only "manage" asks for that.
+  manage: { scope: "manage", keep: () => true },
   "shared-by-me": { scope: "library", keep: item => isOwn(item) && (item.visibility !== "private" || item.shared_with.length > 0) },
   "shared-with-me": { scope: "shared", keep: () => true },
   everyone: { scope: "accessible", keep: item => item.in_explore },
 } satisfies Record<string, { scope: string; keep: (item: z.infer<typeof summary>) => boolean }>
 const listing = z.object({
   search: z.string().max(256).default(""), offset: z.coerce.number().int().nonnegative().default(0),
-  view: z.enum(["all", "mine", "shared-by-me", "shared-with-me", "everyone"]).default("all"),
+  view: z.enum(["mine", "manage", "shared-by-me", "shared-with-me", "everyone"]).default("mine"),
   owner: z.string().max(256).optional(),
 })
 
@@ -67,13 +69,15 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
           const status = response.status === 401 ? 403 : response.status
           const error = status === 409 ? "Sharing changed. Reload before saving." : method === "PATCH"
             ? "Couldn’t change sharing. Check your permissions and recipients."
+            // A 401 is a rejected sign-in, not a missing role.
+            : response.status === 403 && params.view === "manage" ? "Only a gateway admin can see everyone’s artifacts."
             : item ? "This artifact is unavailable or you don’t have access." : "Artifacts are unavailable for this gateway account."
           return reply.code(status >= 400 ? status : 502).send({ error })
         }
         if (item) return (method === "PATCH" ? summary : opened).parse(await response.json())
         // A filtered page can be short or empty while next_offset still points at more.
-        const page = list.parse(await response.json())
-        return { ...page, artifacts: page.artifacts.filter(row => keep(row) && (!params.owner || row.owner_user_id === params.owner)) }
+        const { viewer_policy, ...page } = list.parse(await response.json())
+        return { ...page, can_manage: viewer_policy != null, artifacts: page.artifacts.filter(row => keep(row) && (!params.owner || row.owner_user_id === params.owner)) }
       } catch (error) {
         if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
         return reply.code(502).send({ error: "Couldn’t reach gateway artifacts. Check your connection and retry." })

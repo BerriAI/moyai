@@ -15,7 +15,7 @@ import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type 
 import type { AppConfig } from "../config.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import { emptySandboxPoolsConfig, resolveSandboxBlueprint } from "./sandbox-pools.js"
-import { getMoyaiMetrics, injectTraceHeaders, withSpan } from "../telemetry.js"
+import { clearSandboxTransportError, getMoyaiMetrics, injectTraceHeaders, recordSandboxTransportError, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
@@ -96,12 +96,17 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   })
 }
 
-async function retryTransient<T>(operation: () => Promise<T>, signal: AbortSignal, retry = isTransient): Promise<T> {
+async function retryTransient<T>(
+  operation: () => Promise<T>, signal: AbortSignal, retry = isTransient, clearOnSuccess = true,
+): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted()
     try {
-      return await operation()
+      const result = await operation()
+      if (clearOnSuccess) clearSandboxTransportError()
+      return result
     } catch (error) {
+      recordSandboxTransportError(error)
       if (signal.aborted || !retry(error)) throw error
       await backoff(attempt, signal)
     }
@@ -180,20 +185,26 @@ class TracedSandboxFactory extends DefaultAdapterFactory {
           if (budget && !budget.aborted && isTransient(error) && !isConnectionRefused(error)) {
             try {
               for (let attempt = 0; ; attempt++) {
-                const { items } = await retryTransient(() => stack.sandboxes.listSandboxes({ metadata }), budget)
+                const { items } = await retryTransient(
+                  () => stack.sandboxes.listSandboxes({ metadata }), budget, isTransient, false,
+                )
                 budget.throwIfAborted()
                 const sandbox = items.find(item => item.metadata?.[CREATE_ID_LABEL] === createId)
-                if (sandbox) return sandbox
+                if (sandbox) {
+                  clearSandboxTransportError()
+                  return sandbox
+                }
                 await backoff(attempt, budget)
               }
             } catch (reconciliationError) {
+              recordSandboxTransportError(error)
               budget.throwIfAborted()
               throw reconciliationError
             }
           }
           throw error
         }
-      })
+      }, { recordSandboxTransportError: true })
     return stack
   }
 }
@@ -650,14 +661,16 @@ export class OpenSandboxProvider implements SandboxProvider {
         skipHealthCheck: true,
         signal: budget,
       }))
-    })
+    }, { recordSandboxTransportError: true })
   }
 
   private async readyRunner(sandbox: Sandbox, signal?: AbortSignal) {
     const budget = this.sandboxBudget(signal)
     const runner = await withSpan("moyai.sandbox.runner_endpoint", {},
-      () => this.adapterFactory.budget.run(budget, () => this.resolveRunner(sandbox)))
-    await withSpan("moyai.sandbox.runner_ready", {}, () => this.waitForRunnerReady(runner, budget))
+      () => this.adapterFactory.budget.run(budget, () => this.resolveRunner(sandbox)),
+      { recordSandboxTransportError: true })
+    await withSpan("moyai.sandbox.runner_ready", {}, () => this.waitForRunnerReady(runner, budget),
+      { recordSandboxTransportError: true })
     return runner
   }
 
@@ -686,8 +699,10 @@ export class OpenSandboxProvider implements SandboxProvider {
         headers: injectTraceHeaders(headers), redirect: "error",
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       })
+      clearSandboxTransportError()
       await res.body?.cancel()
-    } catch {
+    } catch (error) {
+      recordSandboxTransportError(error)
       signal?.throwIfAborted()
       return false
     }
@@ -813,7 +828,7 @@ export class OpenSandboxProvider implements SandboxProvider {
                   await this.renew(entry.sandboxId, leaseSeconds(blueprint, runtime), deadline)
                   deadline.throwIfAborted()
                   return runner
-                })
+                }, { recordSandboxTransportError: true })
               } catch (error) {
                 reason = "unhealthy_idle"
                 if (!(error instanceof StaleRunnerIdentity)) {
@@ -870,6 +885,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         span.setAttribute("moyai.sandbox.id", sandbox.id)
         return { ...runner, sandboxId: sandbox.id, fromWarmPool: false, profile: blueprint.runtimeProfile }
       },
+      { recordSandboxTransportError: true },
     )
   }
 

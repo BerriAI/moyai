@@ -3,7 +3,7 @@ import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, GitHubToolGuidanceError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubToolGuidanceError, githubAppPermissionError, githubAppPermissionLabel, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
 const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
@@ -128,7 +128,18 @@ export function githubToolErrorResult(action: GitHubToolAction, reason: string, 
   return { isError: true, content: [toolErrorContent(errorClass, `${operation}: ${reason}.${hint ? ` ${hint}` : ""}`)] }
 }
 
-export async function readApiJson<T = unknown>(response: Response): Promise<T> {
+function formatAcceptedPermissions(header: string | null): string | undefined {
+  const alternatives = (header ?? "").split(";").flatMap(group => {
+    const labels = group.split(",").map(entry => {
+      const match = /^([a-z_]+)\s*=\s*([a-z]+)$/.exec(entry.trim())
+      return match && githubAppPermissionLabel(match[1]!, match[2]!)
+    })
+    return labels.every(Boolean) ? [labels.join(" and ")] : []
+  })
+  return alternatives.join(" or ") || undefined
+}
+
+export async function readApiJson<T = unknown>(response: Response, requiredPermission?: string): Promise<T> {
   const text = response.ok ? await response.text() : await response.text().catch(() => "")
   let parsed: unknown
   try {
@@ -140,8 +151,13 @@ export async function readApiJson<T = unknown>(response: Response): Promise<T> {
     const detail = parsed && typeof parsed === "object" && "message" in parsed && typeof (parsed as { message?: unknown }).message === "string"
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
+    const failureStatus = githubHttpFailureStatus(response, detail)
+    if (response.status === 403 && failureStatus === 403 && /resource not accessible by integration/i.test(detail)) {
+      const permission = formatAcceptedPermissions(response.headers.get("x-accepted-github-permissions")) ?? requiredPermission
+      throw githubAppPermissionError(permission, { errorClass: "http", statusCode: 403 })
+    }
     throw new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
-      response.status >= 400 && response.status < 500 ? response.status : 502, githubHttpFailureStatus(response, detail), response.status)
+      response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
   }
   return parsed as T
 }
@@ -153,8 +169,8 @@ async function fetchChecksSnapshot(github: GitHubAccess, userId: string, reposit
     github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/status`, { repository, signal }),
   ])
   const [runs, status] = await Promise.all([
-    readApiJson<{ check_runs: Array<Record<string, unknown>> }>(runsRes),
-    readApiJson<{ state: string; statuses: Array<Record<string, unknown>> }>(statusRes),
+    readApiJson<{ check_runs: Array<Record<string, unknown>> }>(runsRes, "Checks: read"),
+    readApiJson<{ state: string; statuses: Array<Record<string, unknown>> }>(statusRes, "Commit statuses: read"),
   ])
   if (!Array.isArray(runs?.check_runs) || !Array.isArray(status?.statuses) || !status.state) {
     throw new GitHubAccessError("GitHub returned incomplete check runs or commit statuses.")
@@ -921,7 +937,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
   }, async ({ repository, prNumber, wait, timeoutSeconds, pollIntervalSeconds }) => {
     const deadline = checksDeadline(timeoutSeconds)
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
-    const pr = await readApiJson<{ head: { sha: string } }>(prRes)
+    const pr = await readApiJson<{ head: { sha: string } }>(prRes, "Pull requests: read")
     return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds)
   })
 
@@ -946,7 +962,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     },
   }, async ({ repository, jobId, tailLines }) => {
     const logs = await github.fetchJobLogs(userId, repository, jobId)
-    const text = typeof logs === "string" ? logs : await readApiJson<never>(logs)
+    const text = typeof logs === "string" ? logs : await readApiJson<never>(logs, "Actions: read")
     const lines = text.split("\n")
     const sliced = lines.length > tailLines ? lines.slice(-tailLines) : lines
     return { jobId, totalLines: lines.length, returnedLines: sliced.length, logs: sliced.join("\n") }
@@ -970,7 +986,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       const params = new URLSearchParams({ per_page: String(perPage) })
       if (branch) params.set("branch", branch)
       const res = await github.apiRequest(userId, `${base}/actions/runs?${params}`, { repository })
-      const data = await readApiJson<{ workflow_runs?: Array<Record<string, unknown>> }>(res)
+      const data = await readApiJson<{ workflow_runs?: Array<Record<string, unknown>> }>(res, "Actions: read")
       return (data.workflow_runs ?? []).map(r => ({
         id: r.id, name: r.name, status: r.status, conclusion: r.conclusion,
         headBranch: r.head_branch, headSha: r.head_sha, htmlUrl: r.html_url, createdAt: r.created_at,
@@ -980,14 +996,14 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       if (!runId) throw new GitHubToolGuidanceError("runId is required to rerun a workflow.", 400)
       const suffix = action === "rerun_failed" ? "rerun-failed-jobs" : "rerun"
       const res = await github.apiRequest(userId, `${base}/actions/runs/${runId}/${suffix}`, { repository, method: "POST" })
-      if (!res.ok) await readApiJson(res)
+      if (!res.ok) await readApiJson(res, "Actions: write")
       return { ok: true, action, runId }
     }
     if (!workflowId || !ref) throw new GitHubToolGuidanceError("workflowId and ref are required to dispatch a workflow.", 400)
     const res = await github.apiRequest(userId, `${base}/actions/workflows/${encodeURIComponent(String(workflowId))}/dispatches`, {
       repository, method: "POST", body: JSON.stringify({ ref, inputs: inputs ?? {} }),
     })
-    if (!res.ok) await readApiJson(res)
+    if (!res.ok) await readApiJson(res, "Actions: write")
     return { ok: true, action, workflowId, ref }
   })
 

@@ -7,7 +7,7 @@ import {
   sharedMediaInfo, sharedMediaType, type RunnerTurnRequest, type SharedMediaKind,
 } from "@moyai/shared"
 import { z } from "zod"
-import { openAttachment, type ReadCapture } from "./attachments.js"
+import { attachmentErrorMessage, openAttachment, type ReadCapture } from "./attachments.js"
 import { configuredServer } from "./relay.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 
@@ -15,7 +15,9 @@ export const publicationsPath = "/publications/mcp"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
-export type ShareMediaResult = { ok: true; kind: SharedMediaKind } | { ok: false; message: string }
+export type ShareMediaFailureReason =
+  | "unreadable" | "unsupported_type" | "too_large" | "invalid_metadata" | "delivery_unconfirmed" | "transfer_failed"
+export type ShareMediaResult = { ok: true; kind: SharedMediaKind } | { ok: false; message: string; reason?: ShareMediaFailureReason }
 export type ShareMedia = (path: string, requestKey: string, text: string | undefined, signal: AbortSignal) => Promise<ShareMediaResult>
 
 const mediaFormats = "PNG, JPEG, GIF or WebP up to 10 MiB, or MP4 or WebM up to 50 MiB"
@@ -35,22 +37,24 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
   // too, so a Slack-linked session shows the same media in both places.
   const shareMedia: ShareMedia = async (path, requestKey, text, signal) => {
     const grant = current
-    if (!grant) return { ok: false, message: "Moyai chat is unavailable for this turn." }
+    if (!grant) return { ok: false, message: "Moyai chat is unavailable for this turn.", reason: "transfer_failed" }
     let file
-    try { file = await openAttachment(workspace, path, capture) } catch {
-      return { ok: false, message: "Choose a regular, non-secret workspace file or a saved desktop capture." }
+    try { file = await openAttachment(workspace, path, capture) } catch (err) {
+      return { ok: false, message: attachmentErrorMessage(err), reason: "unreadable" }
     }
     const { handle, size } = file
     try {
       const head = Buffer.alloc(Math.min(size, MEDIA_SNIFF_BYTES))
       await handle.read(head, 0, head.length, 0)
       const type = sharedMediaType(head)
-      if (!type) return { ok: false, message: `Only images and videos show inline: ${mediaFormats}. Use attach_file for other files.` }
+      if (!type) return { ok: false, message: `Only images and videos show inline: ${mediaFormats}. Use attach_file for other files.`, reason: "unsupported_type" }
       const { kind, maxBytes } = sharedMediaInfo(type)
-      if (size > maxBytes) return { ok: false, message: `This file is too large to show inline: ${mediaFormats}.` }
+      if (size > maxBytes) return { ok: false, message: `This file is too large to show inline: ${mediaFormats}.`, reason: "too_large" }
       const filename = SharedFile.shape.filename.safeParse(basename(path)).data ?? `file.${sharedMediaInfo(type).extension}`
-      const metadata = Buffer.from(JSON.stringify(SharedFileUpload.parse({ writerEpoch: grant.writerEpoch, requestKey, filename, text })))
-      if (metadata.length > MAX_SHARED_FILE_PREFIX_BYTES) return { ok: false, message: "Shorten the caption and try again." }
+      const parsed = SharedFileUpload.safeParse({ writerEpoch: grant.writerEpoch, requestKey, filename, text })
+      if (!parsed.success) return { ok: false, message: "Shorten the caption and try again.", reason: "invalid_metadata" }
+      const metadata = Buffer.from(JSON.stringify(parsed.data))
+      if (metadata.length > MAX_SHARED_FILE_PREFIX_BYTES) return { ok: false, message: "Shorten the caption and try again.", reason: "invalid_metadata" }
       const body = mediaBody(metadata, handle)
       try {
         const response = await fetch(grant.endpoint + "/media", {
@@ -63,12 +67,13 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
         } as RequestInit)
         await response.body?.cancel()
         if (response.ok) return { ok: true, kind }
-        if (response.status === 413) return { ok: false, message: `This file is too large to show inline: ${mediaFormats}.` }
-        if (response.status === 415) return { ok: false, message: `Only images and videos show inline: ${mediaFormats}.` }
-        return { ok: false, message: "Moyai did not accept this file. Check the chat before retrying." }
+        if (response.status === 413) return { ok: false, message: `This file is too large to show inline: ${mediaFormats}.`, reason: "too_large" }
+        if (response.status === 415) return { ok: false, message: `Only images and videos show inline: ${mediaFormats}.`, reason: "unsupported_type" }
+        if (response.status < 500 && response.status !== 409) return { ok: false, message: "Moyai did not accept this file. No file was shown.", reason: "transfer_failed" }
+        return { ok: false, message: "Moyai did not accept this file. Check the chat before retrying.", reason: "delivery_unconfirmed" }
       } finally { await body.return(undefined).catch(() => {}) }
     } catch {
-      return { ok: false, message: "Delivery to the Moyai chat is unconfirmed. Check the chat before retrying." }
+      return { ok: false, message: "Delivery to the Moyai chat is unconfirmed. Check the chat before retrying.", reason: "delivery_unconfirmed" }
     } finally { await handle.close() }
   }
 

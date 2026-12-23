@@ -17,7 +17,7 @@ const config = loadConfig({
 const box = new SecretBox(config.sessionSecret)
 const installation = "inst-1"
 
-async function fixture(
+async function slackTurn(
   channel: string, link: Record<string, unknown> | null, correction?: Partial<Record<string, string>>,
   opening?: Record<string, string>,
 ) {
@@ -48,8 +48,37 @@ async function fixture(
     const key = `slack:sender:${installation}:U2`
     await store.updateGatewayGrant(key, async () => box.seal(key, { linkId, ...link }))
   }
-  return slackContinuation(store, box, (await store.getSession(session.id))!, run.id, "Scheduled check")
+  return { store, parent: (await store.getSession(session.id))!, parentRunId: run.id, linkId }
 }
+
+async function fixture(...args: Parameters<typeof slackTurn>) {
+  const { store, parent, parentRunId } = await slackTurn(...args)
+  return slackContinuation(store, box, parent, parentRunId, "Scheduled check")
+}
+
+test("a delegated continuation watches the originating Slack workspace thread", async () => {
+  const { store, parent, parentRunId, linkId } = await slackTurn("C1", null, undefined, { ts: "1700.2" })
+  const continuation = await slackContinuation(store, box, parent, parentRunId)
+  assert.ok(continuation, "Expected a workspace continuation for a delegated task result")
+
+  const runId = randomUUID()
+  const key = `slack:turn:${runId}:watch`
+  await continuation.onQueued(store, runId, 7)
+  assert.deepEqual(box.open(key, await store.getGatewayGrant(key)), {
+    installation, target: { channel: "C1", threadTs: "1700.1", senderId: "U2" },
+    linkId, cursor: 7, nativeReply: true,
+  })
+})
+
+test("a delegated continuation requires an eligible Slack parent and the same workspace bot", async () => {
+  const { store, parent, parentRunId } = await slackTurn("C1", null)
+  assert.equal(await slackContinuation(store, box, { ...parent, isBotChat: true }, parentRunId), undefined)
+  assert.equal(await slackContinuation(store, box, { ...parent, taskKey: "task" }, parentRunId), undefined)
+  assert.equal(await slackContinuation(store, box, parent), undefined)
+
+  const mismatch = await slackTurn("C1", null, undefined, { botUserId: "U3" })
+  assert.equal(await slackContinuation(mismatch.store, box, mismatch.parent, mismatch.parentRunId), undefined)
+})
 
 test("a continuation carries the owner's current tool consent for its destination", async () => {
   const owner = { account: { userId: "owner", teamId: "team" } }

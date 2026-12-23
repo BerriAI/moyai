@@ -1,6 +1,6 @@
 import React from "react"
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query"
-import { Building2, Globe, Inbox, Layers, LockKeyhole, Search, Send, User, Users, type LucideIcon } from "lucide-react"
+import { Building2, Globe, Inbox, LockKeyhole, Search, Send, ShieldCheck, User, Users, type LucideIcon } from "lucide-react"
 import { Link } from "react-router"
 import { Button } from "@/components/ui/button"
 import { appRouteUrl, type ArtifactRoute, type ArtifactView } from "../appRoute"
@@ -11,14 +11,14 @@ import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { SidebarPane } from "./Sidebar"
 import "./artifact-library.css"
 
-type Library = { artifacts: ArtifactItem[]; next_offset: number | null }
+type Library = { artifacts: ArtifactItem[]; next_offset: number | null; can_manage?: boolean }
 
 const sections: readonly (readonly [ArtifactView, string, LucideIcon, string])[] = [
-  ["all", "All", Layers, "Pages you publish or have access to will appear here."],
   ["mine", "Created by me", User, "Pages you publish will appear here."],
   ["shared-by-me", "Shared by me", Send, "Pages you share will appear here."],
   ["shared-with-me", "Shared with me", Inbox, "Pages sent to you or your team will appear here."],
   ["everyone", "Open to everyone", Globe, "Pages open to everyone on this gateway will appear here."],
+  ["manage", "Everyone’s artifacts", ShieldCheck, "Every page on this gateway will appear here."],
 ]
 
 const personName = (id?: string | null, email?: string | null) => email?.split("@")[0] || id || "Unknown"
@@ -59,6 +59,7 @@ function useLibrary(view: ArtifactView, owner: string | null, search: string) {
     // A page can move between offsets while the list loads.
     select: data => ({
       pages: data.pages.length,
+      canManage: data.pages[0]?.can_manage === true,
       rows: [...new Map(data.pages.flatMap(page => page.artifacts).map(item => [item.artifact_id, item])).values()],
     }),
   })
@@ -89,7 +90,12 @@ export function ArtifactLibrary({ route, navigate }: {
   const search = useSettled(route.q)
   const library = useLibrary(route.view, route.owner, search)
   const rows = library.data?.rows ?? []
-  const people = usePeople(route.owner)
+  const everyone = route.view === "manage"
+  // People are those who shared a page with this person, or every owner once an admin asks for every page.
+  const peopleView = everyone ? "manage" : "shared-with-me"
+  const people = usePeople(peopleView, route.owner)
+  // Asking for every page is an admin's choice, so the link to it shows only to them.
+  const canManage = useLibrary("mine", null, "").data?.canManage || everyone
   const wide = useWide()
   const [covers] = React.useState<ArtifactCache>(() => new Map())
   const [expanded, setExpanded] = React.useState(false)
@@ -124,14 +130,14 @@ export function ArtifactLibrary({ route, navigate }: {
   const section = sections.find(([view]) => view === route.view)!
   const owner = people.find(person => person.id === route.owner)
   const scope = (view: ArtifactView, person: string | null) => appRouteUrl({ tab: "artifacts", artifactId: null, q: "", view, owner: person })
-  const label = owner ? `Search from ${owner.name}` : route.view === "all" ? "Search artifacts" : `Search ${section[1].toLowerCase()}`
+  const label = owner ? `Search from ${owner.name}` : `Search ${section[1].toLowerCase()}`
   let day = ""
   return <div className="artifact-library" data-open={route.artifactId ? true : undefined} data-expanded={(expanded && !!selected) || undefined}>
     <SidebarPane title="Artifacts" className="artifact-nav" header={<h2>Artifacts</h2>}>
-      {sections.map(([view, name, Icon]) => <Link key={view} className="sidebar-link" to={scope(view, null)}
+      {sections.filter(([view]) => view !== "manage" || canManage).map(([view, name, Icon]) => <Link key={view} className="sidebar-link" to={scope(view, null)}
         aria-current={!route.owner && route.view === view ? "page" : undefined}><Icon size={16} aria-hidden />{name}</Link>)}
       {people.length > 0 && <h3>People</h3>}
-      {people.map(person => <Link key={person.id} className="sidebar-link" to={scope("all", person.id)} title={person.email ?? person.id}
+      {people.map(person => <Link key={person.id} className="sidebar-link" to={scope(peopleView, person.id)} title={person.email ?? person.id}
         aria-current={route.owner === person.id ? "page" : undefined}><Initials name={person.name} /><span>{person.name}</span></Link>)}
     </SidebarPane>
     <section className="artifact-list" aria-label={owner ? `Artifacts from ${owner.name}` : section[1]} onKeyDown={step}>
@@ -164,9 +170,9 @@ export function ArtifactLibrary({ route, navigate }: {
   </div>
 }
 
-/** People who own the newest pages this person can open, plus the one being filtered on. */
-function usePeople(owner: string | null) {
-  const { data } = useLibrary("all", null, "")
+/** People who own the newest pages in this list, plus the one being filtered on. */
+function usePeople(view: "shared-with-me" | "manage", owner: string | null) {
+  const { data } = useLibrary(view, null, "")
   const people = new Map<string, { id: string; name: string; email?: string | null }>()
   for (const { owner_user_id: id, owner_user_email: email } of data?.rows ?? []) {
     if (id && !people.has(id)) people.set(id, { id, name: personName(id, email), email })
