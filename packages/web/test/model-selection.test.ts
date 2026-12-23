@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { profileNamePattern, resolveSessionPreference } from "@moyai/shared"
-import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, matchingProfile, modelDisplay, modelForHarness, modelsForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, suggestProfileName } from "../src/modelSelection.js"
+import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, matchingProfile, modelAfterHarnessChange, modelDisplay, modelForHarness, modelsForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, suggestProfileName, suggestedModels } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
   const requests = new Map<string, symbol>()
@@ -309,4 +309,39 @@ test("a matching profile needs no explicit pick, and suggested names are valid a
   assert.equal(suggestProfileName({}, opus), "claude-code-opus")
   assert.equal(suggestProfileName({ "claude-code-opus": opus }, opus), "claude-code-opus-2")
   assert.match(suggestProfileName({}, { harnessId: "claude-code", modelId: "bedrock/us.anthropic.claude-opus-5" }), profileNamePattern)
+})
+
+test("suggested models lead with the harness's own latest aliases and skip routers and non-chat models", () => {
+  const models = sortModels([
+    "openai/text-embedding-3-small", "openai/gpt-5.4", "openai/gpt-sol-latest", "openai/gpt-astra-latest", "anthropic/claude-fable-5",
+    "anthropic/claude-opus-latest", "anthropic/claude-sonnet-latest", "bedrock/claude-opus-latest",
+  ].map(id => ({ id })).concat({ id: "org-router", isAutoRouter: true } as { id: string }))
+  const ids = (harness: string) => suggestedModels(models, harness).map(model => model.id)
+  assert.deepEqual(ids("claude-code"),
+    ["anthropic/claude-opus-latest", "anthropic/claude-sonnet-latest", "bedrock/claude-opus-latest", "anthropic/claude-fable-5"])
+  assert.deepEqual(ids("codex"), ["openai/gpt-sol-latest", "openai/gpt-astra-latest", "openai/gpt-5.4"])
+  assert.equal(ids("opencode").length, 4)
+})
+
+test("changing harness keeps a model that suits it and otherwise picks one that does", () => {
+  const models = ["anthropic/claude-fable-5", "anthropic/claude-opus-latest", "openai/gpt-5.4", "gemini-4-neon"].map(id => ({ id }))
+  assert.equal(modelAfterHarnessChange(models, "antigravity", "openai/gpt-5.4"), "gemini-4-neon")
+  assert.equal(modelAfterHarnessChange(models, "opencode", ""), "anthropic/claude-opus-latest")
+  assert.equal(modelAfterHarnessChange(models, "claude-code", "anthropic/claude-opus-latest"), "anthropic/claude-opus-latest")
+  assert.equal(modelAfterHarnessChange(models, "codex", "anthropic/claude-fable-5"), "openai/gpt-5.4")
+  assert.equal(modelAfterHarnessChange(models, "opencode", "openai/gpt-5.4"), "openai/gpt-5.4")
+})
+
+test("automatic and suggested models skip image, audio and realtime models", () => {
+  const claude = "anthropic/claude-fable-5"
+  const nonChat = ["openai/gpt-image-1", "openai/gpt-4o-audio-preview", "openai/gpt-4o-realtime-preview"]
+  const catalog = (...ids: string[]) => sortModels([...nonChat, claude, ...ids].map(id => ({ id })))
+  assert.equal(modelAfterHarnessChange(catalog("auto_router/dev"), "codex", claude), "auto_router/dev")
+  assert.equal(modelAfterHarnessChange(catalog("openai/o3"), "codex", claude), "openai/o3")
+  assert.equal(modelAfterHarnessChange(catalog(), "codex", claude), claude)
+  assert.equal(modelAfterHarnessChange(catalog("openai/o3"), "codex", "openai/gpt-image-1"), "openai/o3")
+  assert.equal(modelAfterHarnessChange(catalog(), "opencode", "openai/gpt-image-1"), claude)
+  const fineTuned = "openai/ft:gpt-5.4:org::abc"
+  assert.equal(modelAfterHarnessChange(catalog("openai/gpt-5.4", fineTuned), "opencode", fineTuned), fineTuned)
+  assert.deepEqual(suggestedModels(catalog("openai/o3"), "codex").map(({ id }) => id), ["openai/o3"])
 })

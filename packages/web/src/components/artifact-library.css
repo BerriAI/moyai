@@ -1,0 +1,57 @@
+.artifact-library { display: flex; flex: 1; min-width: 0; min-height: 0; }
+.artifact-nav { overflow-y: auto; scrollbar-width: thin; }
+.artifact-nav h3 { padding: 18px 10px 6px; color: var(--ui-muted); font-size: 11px; font-weight: 500; }
+.artifact-nav .sidebar-link > svg { flex: none; }
+.artifact-nav .sidebar-link > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifact-nav .initials { width: 18px; height: 18px; margin-inline: -1px; font-size: 9px; background: var(--ui-selection); }
+
+.artifact-list { display: flex; flex-direction: column; flex: none; width: clamp(290px, 28vw, 400px); min-height: 0; }
+.artifact-list > .management-search { width: auto; margin: 10px 10px 6px; }
+.artifact-rows { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 16px; scrollbar-width: thin; }
+.artifact-rows h3 { padding: 12px 8px 6px; color: var(--ui-muted); font-size: 11px; font-weight: 500; }
+.artifact-rows > p { padding: 12px 8px; color: var(--ui-muted); font-size: 13px; }
+.artifact-row {
+  display: grid; grid-template-columns: 66px minmax(0, 1fr); align-items: center; gap: 12px;
+  padding: 8px; border-radius: var(--ui-radius); outline-offset: -2px;
+}
+.artifact-row:hover { background: var(--ui-hover); }
+.artifact-row[aria-current] { background: var(--ui-selection); }
+.artifact-row .artifact-cover { border-radius: 5px; box-shadow: none; }
+/* The edge sits above the page, which would otherwise cover it. */
+.artifact-row .artifact-cover::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--ui-border); }
+/* A page's words cannot be read this small. Its shape still tells pages apart. */
+.artifact-row .artifact-cover-title { color: transparent; }
+.artifact-row .artifact-cover-sheet { font-size: 3px; border-top-width: 1px; }
+.artifact-row strong {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  font-weight: 500; line-height: 1.35; overflow-wrap: anywhere;
+}
+.artifact-row small { display: flex; align-items: center; gap: 5px; margin-top: 2px; font-size: 12px; font-weight: 400; }
+.artifact-row small > svg { flex: none; }
+.artifact-row small > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifact-row time { flex: none; margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; }
+
+.artifact-library > .artifact-viewer { border-left: 1px solid var(--ui-border); }
+@media (min-width: 901px) {
+  .artifact-back { display: none; }
+  .artifact-library[data-expanded] > :is(.artifact-nav, .artifact-list) { display: none; }
+}
+/* One column: the list, then the page on its own. */
+@media (max-width: 900px) {
+  .artifact-expand-view { display: none; }
+  .artifact-list { flex: 1; width: auto; }
+  .artifact-library > .artifact-viewer { border-left: 0; }
+  .artifact-library:not([data-open]) > .artifact-viewer { display: none; }
+  .artifact-library[data-open] > :is(.artifact-nav, .artifact-list) { display: none; }
+}
+@media (max-width: 720px) {
+  .artifact-library { flex-direction: column; }
+  .artifact-nav {
+    flex-direction: row; width: 100%; padding: 8px; overflow-x: auto; scrollbar-width: none;
+    border-right: 0; border-bottom: 1px solid var(--ui-border);
+  }
+  .artifact-nav :is(header, h3) { display: none; }
+  .artifact-nav .sidebar-link { width: auto; min-height: 44px; white-space: nowrap; }
+  /* The list is one tap back, so the title keeps the room. */
+  .artifact-library > .artifact-viewer > header > :is(span, a, [aria-label="Previous artifact"], [aria-label="Next artifact"]) { display: none; }
+}

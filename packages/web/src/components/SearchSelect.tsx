@@ -13,6 +13,8 @@ export type Choice<T extends string> = {
   icon?: React.ReactNode
   badge?: { label: string; icon?: React.ReactNode }
   disabled?: boolean
+  // Heading shown above the first option of each run that shares it.
+  group?: string
 }
 
 function choiceLabel(choice: Choice<string>) {
@@ -66,8 +68,10 @@ export function SearchOptions<T extends string>({ label, options, value, onChoos
         onChange={event => { setQuery(event.target.value); setHighlight(undefined) }} />
     </label>
     <div className="select-options" role="listbox" aria-label={label} id={list}>
-      {filtered.map((option, index) => (
-        <button key={option.value} type="button" role="option" tabIndex={-1} title={option.title}
+      {filtered.map((option, index) => <React.Fragment key={option.value}>
+        {option.group && option.group !== filtered[index - 1]?.group
+          && <div className="select-group" role="presentation">{option.group}</div>}
+        <button type="button" role="option" tabIndex={-1} title={option.title}
           id={`${list}-${index}`} disabled={disabled || option.disabled} aria-selected={option.value === value}
           data-highlighted={option === active || undefined} onPointerMove={event => {
             if (event.pointerType === "mouse" && !option.disabled) setHighlight(option.value)
@@ -81,7 +85,7 @@ export function SearchOptions<T extends string>({ label, options, value, onChoos
           {option.hint && <span className="select-hint">{option.hint}</span>}
           {option.value === value && <Check size={15} aria-hidden />}
         </button>
-      ))}
+      </React.Fragment>)}
     </div>
     {!filtered.length && <p role="status">No matches</p>}
   </>
