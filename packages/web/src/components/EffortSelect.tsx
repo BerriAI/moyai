@@ -27,48 +27,35 @@ function EffortGlyph({ selectedIndex, count }: { selectedIndex: number; count: n
   </svg>
 }
 
-interface EffortSelectProps {
-  modelId: string
-  value: ReasoningEffort | null
-  onChange: (value: ReasoningEffort | null) => void | Promise<void>
-  disabled?: boolean
-}
-
 /**
- * Reasoning-effort control: lazily loads the levels the selected model accepts
- * and renders nothing when it takes none. The picked level rides on the session
- * (or the new-session draft); "default" hands control back to the model.
+ * Lazily loads the levels a model accepts and tracks the choice while it saves.
+ * `efforts` is empty until they load, or when the model takes none.
  */
-export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelectProps) {
-  const [efforts, setEfforts] = React.useState<ReasoningEffort[]>()
-  const [open, setOpen] = React.useState(false)
+export function useEffort(modelId: string, value: ReasoningEffort | null,
+  onChange?: (value: ReasoningEffort | null) => void | Promise<void>) {
+  const [efforts, setEfforts] = React.useState<ReasoningEffort[]>([])
   // Shown while a change is in flight, so keyboard stepping on an active
   // session (where the new value lands only after the PATCH) stays responsive.
   const [pending, setPending] = React.useState<ReasoningEffort | null>()
-  const stops = React.useRef<Array<HTMLButtonElement | null>>([])
   const request = React.useRef(0)
-  const group = React.useId()
+  const enabled = Boolean(onChange)
 
   React.useEffect(() => {
-    setEfforts(undefined)
+    setEfforts([])
     setPending(undefined)
-    if (!modelId) return
+    if (!modelId || !enabled) return
     // The server caches metadata by gateway and account revision. Reopening the
     // composer after changing settings must consult that cache again.
     const controller = new AbortController()
     api.modelEfforts(modelId, controller.signal).then(
-      result => { if (!controller.signal.aborted) setEfforts(result.efforts) },
-      () => { if (!controller.signal.aborted) setEfforts([]) },
+      result => { if (!controller.signal.aborted) setEfforts(result.efforts ?? []) },
+      () => {},
     )
     return () => controller.abort()
-  }, [modelId])
+  }, [modelId, enabled])
 
-  if (!efforts?.length) return null
   const shown = pending !== undefined ? pending : value
   const selectedIndex = shown ? efforts.indexOf(shown) : -1
-  const label = shown && selectedIndex >= 0 ? effortLabel(shown) : null
-  const at = (index: number) => `calc(16px + (100% - 32px) * ${position(index, efforts.length)})`
-
   const select = (effort: ReasoningEffort | null) => {
     const token = ++request.current
     setPending(effort)
@@ -78,8 +65,32 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
     // Only the newest request may clear, so a slow early save cannot wipe a
     // newer selection.
     const settle = () => { if (request.current === token) setPending(undefined) }
-    Promise.resolve(onChange(effort)).then(settle, settle)
+    Promise.resolve(onChange?.(effort)).then(settle, settle)
   }
+  return { efforts, shown, selectedIndex, label: shown && selectedIndex >= 0 ? effortLabel(shown) : null, select }
+}
+
+interface EffortSelectProps {
+  modelId: string
+  value: ReasoningEffort | null
+  onChange: (value: ReasoningEffort | null) => void | Promise<void>
+  disabled?: boolean
+}
+
+/**
+ * Reasoning-effort control: renders nothing when the selected model takes no
+ * levels. The picked level rides on the new-session draft; "default" hands
+ * control back to the model.
+ */
+export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelectProps) {
+  const [open, setOpen] = React.useState(false)
+  const { efforts, shown, selectedIndex, label, select } = useEffort(modelId, value, onChange)
+  const stops = React.useRef<Array<HTMLButtonElement | null>>([])
+  const group = React.useId()
+
+  if (!efforts.length) return null
+  const at = (index: number) => `calc(16px + (100% - 32px) * ${position(index, efforts.length)})`
+
   const goTo = (index: number) => {
     // While disabled (the composer is saving) a change would be silently
     // dropped by the busy guard upstream, so refuse it instead of losing it.

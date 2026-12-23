@@ -1221,13 +1221,13 @@ test("reopening the composer reloads effort levels for the same model after a ga
     Response.json(path.includes("/models/efforts") ? { efforts } : { bots: [] }))
   const { render, renderProfiles, container } = await sessionView(t)
   const open = () => render(false, null, [], undefined, [], { selectedEffort: "max", onChangeEffort: () => {} })
-  const label = () => container.querySelector(".effort-trigger")?.getAttribute("aria-label")
+  const label = () => container.querySelector(".setup-trigger")?.getAttribute("aria-label")
   await open()
-  assert.equal(label(), "Reasoning effort, Max")
+  assert.equal(label(), "Session setup, test-model, Max effort")
   await renderProfiles()
   efforts = ["low", "high"]
   await open()
-  assert.equal(label(), "Reasoning effort, model default")
+  assert.equal(label(), "Session setup, test-model")
 })
 
 test("the composer distinguishes auto routers in model options and the selected value", async t => {
@@ -1240,7 +1240,7 @@ test("the composer distinguishes auto routers in model options and the selected 
   ]
   const onChangeModel = t.mock.fn<(id: string) => void>()
   await render(false, null, [], undefined, [], { models, selectedModel: "direct-model", onChangeModel })
-  const trigger = () => form().querySelector<HTMLButtonElement>('[aria-label^="Model, "]')!
+  const trigger = () => form().querySelector<HTMLButtonElement>('[aria-label^="Session setup, "]')!
   assert.equal(trigger().querySelector(".select-badge"), null)
 
   await act(async () => trigger().click())
@@ -1258,7 +1258,7 @@ test("the composer distinguishes auto routers in model options and the selected 
   await render(false, null, [], undefined, [], { models, selectedModel: "balanced", onChangeModel })
   assert.equal(trigger().querySelector(".select-badge")?.textContent, "Auto router")
   assert.equal(trigger().querySelector(".select-value")?.textContent, "balanced")
-  assert.equal(trigger().getAttribute("aria-label"), "Model, balanced (Auto router)")
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, balanced, Auto router")
 })
 
 test("the new-session composer holds a typed draft until models finish loading", async t => {
@@ -1283,34 +1283,113 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(input.value, "")
 })
 
-test("the composer displays the applied profile name only while its choices match", async t => {
+test("the setup picker names what will run and marks the matching profile, including an unpicked default", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { render, form } = await sessionView(t)
-  const profile = { harnessId: "claude-code", modelId: "test-model" }
+  const profile = { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" }
   const onApplyProfile = t.mock.fn(async () => {})
   const choices = {
-    profiles: { fast: profile, "quick-review": profile },
+    profiles: { fast: profile, "quick-review": profile, astra: { harnessId: "codex", modelId: "openai/gpt-astra-latest" } },
+    models: [{ id: profile.modelId, provider: "anthropic" }, { id: "openai/gpt-astra-latest", provider: "openai" }],
     onApplyProfile, selectedHarness: profile.harnessId, selectedModel: profile.modelId,
   }
-  const show = (overrides = {}) => render(false, null, [], undefined, [], { ...choices, ...overrides })
-  const picker = () => form().querySelector<HTMLButtonElement>('button[aria-label^="Profile"]')!
-  const text = () => picker().querySelector(".select-value")?.textContent
+  const harnesses = [{ ...computerHarness("claude-code"), name: "Claude Code" }, computerHarness("codex")]
+  const show = (overrides = {}) => render(false, null, harnesses, undefined, [], { ...choices, ...overrides })
+  const trigger = () => form().querySelector<HTMLButtonElement>(".setup-trigger")!
+  const chips = () => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Profiles"] button')]
+  const pressed = () => chips().filter(chip => chip.getAttribute("aria-pressed") === "true").map(chip => chip.textContent)
 
   await show()
-  assert.equal(text(), "Profile")
-  await act(() => picker().click())
-  const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
-  await act(async () => options.find(option => option.textContent === "quick-review")!.click())
-  assert.deepEqual(onApplyProfile.mock.calls.map(call => call.arguments), [["quick-review", profile]])
-
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "Claude Code + Opus")
+  assert.equal(form().querySelectorAll(".composer-selects > button").length, 1)
+  await act(() => trigger().click())
+  assert.deepEqual(pressed(), ["fast"])
   await show({ appliedProfileName: "quick-review" })
-  assert.equal(text(), "quick-review")
-  assert.equal(picker().title, "quick-review")
-  assert.equal(picker().getAttribute("aria-label"), "Profile, quick-review")
-  await show({ appliedProfileName: "quick-review", selectedModel: "other-model" })
-  assert.equal(text(), "Profile")
-  await show({ appliedProfileName: "quick-review", profiles: { fast: profile } })
-  assert.equal(text(), "Profile")
+  assert.deepEqual(pressed(), ["quick-review"])
+  assert.match(trigger().title, /^Profile: quick-review/)
+  await show({ appliedProfileName: "astra", defaultProfileName: "quick-review" })
+  assert.deepEqual(pressed(), ["quick-review"])
+  await show({ appliedProfileName: "quick-review", selectedModel: "openai/gpt-astra-latest" })
+  assert.deepEqual(pressed(), [])
+  await show()
+  await act(async () => chips().find(chip => chip.textContent === "astra")!.click())
+  assert.deepEqual(onApplyProfile.mock.calls.map(call => call.arguments), [["astra", choices.profiles.astra]])
+  assert.equal(document.querySelector(".setup-menu"), null)
+})
+
+test("the setup picker changes harness, model and effort in place and saves the updated setup", async t => {
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path.includes("/models/efforts") ? { efforts: ["low", "high"] } : { bots: [], installed: false, available: false }))
+  const { window, render, form, container } = await sessionView(t)
+  let choices: Partial<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>> = {
+    models: [{ id: "openai/gpt-sol-latest", provider: "openai" }, { id: "anthropic/claude-opus-latest", provider: "anthropic" }],
+    profiles: { taken: { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" } },
+    selectedHarness: "claude-code", selectedModel: "anthropic/claude-opus-latest", selectedEffort: "max",
+  }
+  let saves = 0
+  let failSave!: (error: Error) => void
+  const update = (next: typeof choices) => {
+    choices = { ...choices, ...next }
+    return render(false, null, [computerHarness("claude-code"), computerHarness("codex")], undefined, [], {
+      onApplyProfile: async () => {},
+      onSaveProfile: async (name, profile) => {
+        if (++saves === 1) return new Promise((_resolve, reject) => { failSave = reject })
+        choices.profiles = { ...choices.profiles, [name]: profile }
+      },
+      onChangeHarness: selectedHarness => { choices.selectedHarness = selectedHarness },
+      onChangeModel: selectedModel => { choices.selectedModel = selectedModel },
+      onChangeEffort: selectedEffort => { choices.selectedEffort = selectedEffort },
+      ...choices,
+    })
+  }
+  await update({})
+  const trigger = () => form().querySelector<HTMLButtonElement>(".setup-trigger")!
+  const menu = () => document.querySelector(".setup-menu")!
+  const click = async (selector: string, text: string) => {
+    await act(async () => [...menu().querySelectorAll<HTMLButtonElement>(selector)].find(item => item.textContent!.includes(text))!.click())
+    await update({})
+  }
+  await act(async () => { trigger().dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })) })
+  // The harness's own family leads, but no model is hidden.
+  assert.deepEqual([...menu().querySelectorAll("[role=option]")].map(option => option.getAttribute("title")),
+    ["anthropic/claude-opus-latest", "openai/gpt-sol-latest"])
+  // An effort the model does not accept is not shown as the default, which can clear it.
+  assert.equal(menu().querySelector("[role=radio][aria-checked=true]"), null)
+  await click("[role=radio]", "Default")
+  assert.equal(choices.selectedEffort, null)
+
+  await click(".setup-harnesses button", "codex")
+  await click("[role=option]", "GPT Sol")
+  await click("[role=radio]", "High")
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, codex + GPT Sol, High effort")
+
+  await click("button", "Save as profile")
+  const input = () => menu().querySelector<HTMLInputElement>('[aria-label="Profile name"]')!
+  assert.equal(input().value, "codex-gpt-sol")
+  const type = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input(), value)
+    input().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await type("taken")
+  await click("button", "Save")
+  assert.match(menu().querySelector("[role=alert]")!.textContent!, /taken/)
+  assert.equal(saves, 0)
+
+  // A save that fails after the panel closes is reported in the composer.
+  await type("mine")
+  await click("button", "Save")
+  await act(async () => trigger().click())
+  assert.equal(menu(), null)
+  await act(async () => failSave(new Error("Couldn’t save the profile.")))
+  assert.match(container.querySelector('[role="alert"]')!.textContent!, /Couldn’t save the profile/)
+
+  await act(async () => trigger().click())
+  await click("button", "Save as profile")
+  await type("mine")
+  await click("button", "Save")
+  assert.equal(container.querySelector('[role="alert"]'), null)
+  assert.deepEqual(choices.profiles!.mine, { harnessId: "codex", modelId: "openai/gpt-sol-latest" })
+  assert.equal(menu().querySelector('[aria-label="Profiles"] [aria-pressed=true]')?.textContent, "mine")
 })
 
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
@@ -1344,9 +1423,8 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
 
   await render(session({ isBotChat: true, botId: "bot1" }), [claude])
-  assert.ok(container.querySelector(".composer-selects button[aria-label^='Harness,']"))
-  assert.ok(container.querySelector(".composer-selects button[aria-label^='Model,']"))
-  assert.equal(container.querySelector(".composer-selects button[aria-label='Profile']"), null)
+  const trigger = () => container.querySelector<HTMLButtonElement>(".composer-selects .setup-trigger")!
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, Claude Code + test-model")
   await sendPrompt("!model test-model")
   assert.equal(submit.mock.callCount(), 1)
   await sendPrompt("!agent codex")
@@ -1355,24 +1433,26 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   assert.equal(submit.mock.callCount(), 3)
 
   const onApplyProfile = t.mock.fn(async () => { throw new Error("This profile’s model is unavailable.") })
-  const choices = { profiles: { fast: { harnessId: "claude", modelId: "test-model" } }, onApplyProfile }
-  const picker = () => container.querySelector<HTMLButtonElement>(".composer-selects button[aria-label='Profile']")!
+  const choices = { profiles: { fast: { harnessId: "claude", modelId: "other-model" } }, onApplyProfile }
+  const picker = () => document.querySelector<HTMLButtonElement>('[aria-label="Profiles"] button')!
   await show(true, null, [claude], false, [], choices)
+  await act(() => trigger().click())
   assert.equal(picker().disabled, true)
   await show(false, null, [claude], false, [], { ...choices, models: [] })
   assert.equal(picker().disabled, true)
   for (const current of [null, session({ isBotChat: true, botId: "bot1" })]) {
     await show(false, current, [claude], false, [], choices)
+    if (!document.querySelector(".setup-menu")) await act(() => trigger().click())
     assert.equal(picker().disabled, false)
-    assert.equal(picker().title, "Profile")
-    await act(() => picker().click())
-    await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
+    await act(async () => picker().click())
     assert.match(notice(), /model is unavailable/)
-    assert.equal(picker().querySelector(".select-value")?.textContent, "Profile")
   }
   assert.equal(onApplyProfile.mock.callCount(), 2)
   await show(false, session({ status: "running" }), [claude], false, [], choices)
+  await act(() => trigger().click())
   assert.equal(picker().disabled, true)
+  assert.match(document.querySelector(".setup-note")!.textContent!, /when this task finishes/)
+  assert.equal(document.querySelector<HTMLButtonElement>(".setup-models [role=option]")!.disabled, false)
 
   // While a turn runs, agent switches are refused like the disabled dropdown;
   // model changes, the bare info form, and the current agent (no switch — it

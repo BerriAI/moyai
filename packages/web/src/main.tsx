@@ -957,7 +957,12 @@ function App({ account, onAccountChange }: {
             profiles={profiles}
             appliedProfileName={appliedProfile?.accountId === accountId && appliedProfile?.sessionId === activeSessionId
               ? appliedProfile.name : undefined}
+            defaultProfileName={account?.sessionPreference?.kind === "profile" ? account.sessionPreference.id : undefined}
             onApplyProfile={applyProfile}
+            onSaveProfile={async (name, profile) => {
+              onProfilesChange((await api.createProfile(name, profile)).profiles)
+              if (activeSessionIdRef.current === activeSessionId) setAppliedProfile({ accountId, sessionId: activeSessionId, name })
+            }}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}

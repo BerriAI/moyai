@@ -249,9 +249,8 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .composer-tools button { padding: 6px; min-height: 34px; gap: 6px; border-radius: 7px; font-weight: 460; color: var(--ui-muted); font-size: 13px; }
 .composer-tools button:hover { color: var(--ui-foreground); background: var(--ui-hover); }
 .composer-selects { min-width: 0; justify-content: flex-end; }
-.composer-selects .search-select { max-width: 240px; }
-.composer-selects .search-select:first-child { flex-shrink: 0; max-width: min(180px, 46cqi); }
-.composer-selects .search-select:last-child { color: var(--ui-muted); }
+.composer-selects .search-select:not(.setup-trigger) { flex-shrink: 0; max-width: min(180px, 46cqi); }
+.composer-selects .setup-trigger { max-width: min(320px, 60cqi); }
 .composer-send, .composer-stop {
   border-radius: 50%; flex: none;
   width: 32px; height: 32px; margin-left: 6px; display: grid; place-items: center;
@@ -282,6 +281,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .composer-actions { flex-wrap: wrap; }
   .composer-selects { order: -1; width: 100%; justify-content: flex-start; }
   .composer-selects .search-select { max-width: 60%; }
+  .composer-selects .setup-trigger { max-width: 100%; }
   .composer-actions:has(.composer-selects) .composer-tools span { display: inline; }
 }
 @container chat (max-width: 560px) {
