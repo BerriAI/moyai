@@ -1,13 +1,14 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen,
+  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand, SidebarLogo } from "../brand"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
+import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
 import { filterableRows, filterHistoryRows, historyRows, SessionHistory, useMinuteClock, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
@@ -50,6 +51,15 @@ interface SidebarProps {
   onExternalActionHandled?: () => void
   externalDeleting?: Session
   onExternalDeletingHandled?: () => void
+}
+
+// Settings needs an account, so without one the rail keeps the only way to change the theme.
+function AppearanceButton() {
+  const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
+  const dark = theme === "dark"
+  return <RailButton label={dark ? "Light mode" : "Dark mode"} onClick={() => setAppearance(dark ? "light" : "dark")}>
+    {dark ? <Sun size={18} /> : <Moon size={18} />}
+  </RailButton>
 }
 
 function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onOpenSettings: () => void }) {
@@ -253,6 +263,7 @@ export function Sidebar({
             </RailButton>)}
         </nav>
         <footer>
+          {!account && <AppearanceButton />}
           <RailButton label="Customizations" active={activeTab === "customizations"} onClick={() => onSelectTab("customizations")}>
             <SlidersHorizontal size={18} />
           </RailButton>
