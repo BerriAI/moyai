@@ -605,6 +605,8 @@ export const api = {
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
     req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
+  saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
+    req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),

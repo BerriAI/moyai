@@ -18,11 +18,18 @@ function fakeGateway() {
     stored: [] as unknown[],
     /** Body for GET /v1/mcp/discover; a gateway without the endpoint leaves this unset. */
     catalog: undefined as unknown,
+    role: "proxy_admin",
+    /** What the gateway reports for Gmail. The server is absent until a test sets this. */
+    gmail: undefined as { needs_oauth_client: string | null; credentials?: { scopes: string[] } } | undefined,
+    updates: [] as unknown[],
+    /** Status for PUT /v1/mcp/server. */
+    updateStatus: 202,
   }
   const server = createHttpServer((request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? "/", "http://gateway.example")
     const catalog = url.pathname === "/mcp" || url.pathname === "/v1/mcp/server" || url.pathname === "/v1/mcp/discover" || url.pathname.endsWith("/user-credentials")
-    if (request.headers.authorization !== (catalog ? `Bearer ${gatewayKey}` : "Bearer example-delegated-grant")) {
+    const delegated = "Bearer example-delegated-grant"
+    if (request.headers.authorization !== delegated && request.headers.authorization !== (catalog ? `Bearer ${gatewayKey}` : delegated)) {
       response.writeHead(401).end()
       return
     }
@@ -30,8 +37,24 @@ function fakeGateway() {
       response.writeHead(status, { "content-type": "application/json" })
       response.end(JSON.stringify(body))
     }
+    const gmail = () => ({ server_id: "gmail-1", alias: "gmail", transport: "http", auth_type: "oauth2", oauth2_flow: "authorization_code", ...state.gmail })
+    if (url.pathname === "/user/info") return send(200, { user_info: { user_role: state.role, user_id: "ada" } })
+    if (url.pathname === "/key/info") return send(200, { info: { user_id: "ada" } })
+    if (url.pathname === "/v1/mcp/server/gmail-1" && state.gmail) return send(200, gmail())
+    if (url.pathname === "/v1/mcp/server" && request.method === "PUT") {
+      let body = ""
+      request.on("data", chunk => { body += chunk })
+      request.on("end", () => {
+        state.updates.push(JSON.parse(body))
+        if (state.updateStatus !== 202) return send(state.updateStatus, { detail: { error: body } })
+        state.gmail = { needs_oauth_client: null }
+        send(202, gmail())
+      })
+      return
+    }
     if (url.pathname === "/v1/mcp/server") {
       return send(200, [
+        ...(state.gmail ? [gmail()] : []),
         { server_id: "linear-1", alias: "Linear", url: "http://gateway.example/mcp", transport: "http", auth_type: "oauth2", oauth2_flow: "authorization_code" },
         { server_id: "docs-1", alias: "Docs", transport: "http" },
       ])
@@ -105,7 +128,7 @@ async function moyai(t: TestContext, delegated = true) {
   const server = await createServer({ config, store: new MemoryStore() })
   t.after(() => server.close())
   const { app } = server
-  const call = async (method: "GET" | "POST", url: string, cookies: Record<string, string> = {}, payload?: object) =>
+  const call = async (method: "GET" | "POST" | "PUT", url: string, cookies: Record<string, string> = {}, payload?: object) =>
     app.inject({ method, url, cookies, ...(payload ? { payload } : {}) })
   const cookieFrom = (response: Awaited<ReturnType<typeof call>>, name: string) => {
     const cookie = response.cookies.find(c => c.name === name)
@@ -141,6 +164,64 @@ describe("connector OAuth routes", () => {
     state.connected = true
     const after = (await call("GET", "/api/integrations/mcps", admin)).json()
     assert.equal(after.catalog[0].userConnection, "connected")
+  })
+
+  it("lets a gateway admin add a missing OAuth client with the catalog's scopes", async t => {
+    const { call, admin, state } = await moyai(t)
+    state.gmail = { needs_oauth_client: "gmail" }
+    state.catalog = { servers: [{ name: "gmail", oauth_client: { vendor: "google", scopes: ["mail.read"] } }] }
+    const client = { clientId: " client-1 ", clientSecret: "example-value" }
+    const save = (body: object = client) => call("PUT", "/api/integrations/mcps/gmail-1/oauth-client", admin, body)
+
+    const list = (await call("GET", "/api/integrations/mcps", admin)).json()
+    assert.equal(list.mcps.find((server: { id: string }) => server.id === "gmail-1").needsOAuthClient, "gmail")
+    const start = await call("GET", "/api/integrations/connectors/gmail-1/oauth/start", admin)
+    assert.equal(start.statusCode, 409)
+    assert.match(start.body, /admin needs to finish setting up/)
+
+    assert.equal((await call("PUT", "/api/integrations/mcps/gmail-1/oauth-client", {}, client)).statusCode, 401)
+    assert.equal((await save({ clientId: "client-1" })).statusCode, 400)
+    state.role = "internal_user"
+    assert.equal((await save()).statusCode, 403)
+    state.role = "proxy_admin"
+    assert.deepEqual(state.updates, [])
+
+    state.updateStatus = 500
+    const failed = await save()
+    assert.equal(failed.statusCode, 502)
+    assert.doesNotMatch(failed.body, /example-value/)
+    state.updateStatus = 202
+    const saved = await save()
+    assert.equal(saved.statusCode, 200, saved.body)
+    assert.deepEqual(saved.json(), { saved: true })
+    assert.deepEqual(state.updates.at(-1), {
+      server_id: "gmail-1", credentials: { client_id: "client-1", client_secret: "example-value", scopes: ["mail.read"] },
+    })
+
+    // A client that already works must not be replaced: that would sign everyone out.
+    const writes = state.updates.length
+    assert.equal((await save()).statusCode, 409)
+    assert.equal(state.updates.length, writes)
+  })
+
+  it("keeps scopes an admin chose, and saves nothing when the catalog can't supply them", async t => {
+    const { call, admin, state } = await moyai(t)
+    const save = () => call("PUT", "/api/integrations/mcps/gmail-1/oauth-client", admin, { clientId: "client-1", clientSecret: "example-value" })
+    state.gmail = { needs_oauth_client: "gmail" }
+    assert.equal((await save()).statusCode, 502)
+    assert.deepEqual(state.updates, [])
+    state.gmail = { needs_oauth_client: "gmail", credentials: { scopes: ["mail.custom"] } }
+    assert.equal((await save()).statusCode, 200)
+    assert.deepEqual(state.updates, [{ server_id: "gmail-1", credentials: { client_id: "client-1", client_secret: "example-value" } }])
+  })
+
+  it("lets only one of two simultaneous saves set the client", async t => {
+    const { call, admin, state } = await moyai(t)
+    state.gmail = { needs_oauth_client: "gmail", credentials: { scopes: ["mail.read"] } }
+    const save = (clientId: string) => call("PUT", "/api/integrations/mcps/gmail-1/oauth-client", admin, { clientId, clientSecret: "example-value" })
+    const saves = await Promise.all([save("client-1"), save("client-2")])
+    assert.deepEqual(saves.map(response => response.statusCode).sort(), [200, 409])
+    assert.equal(state.updates.length, 1)
   })
 
   it("shows installed servers only when the gateway has no catalog", async t => {

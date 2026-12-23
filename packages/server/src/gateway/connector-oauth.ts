@@ -131,6 +131,9 @@ export class ConnectorOAuth {
     if (!mcpAuthTypeNeedsUserOAuth(server.authType)) {
       throw new ConnectorOAuthError("This connector does not use a per-user OAuth sign-in.")
     }
+    if (server.needsOAuthClient) {
+      throw new ConnectorOAuthError("An admin needs to finish setting up this connector first. Open it in Connectors and choose Set up.", 409)
+    }
     if (serverId === "." || serverId === "..") throw new ConnectorOAuthError("Invalid connector ID.")
     const verifier = randomBytes(32).toString("base64url")
     const state: OAuthState = {
