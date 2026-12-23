@@ -3669,6 +3669,10 @@ test("a managed bot shares files and channel posts through its own app, and stop
   const bot = await store.upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
+  await store.createUser({
+    id: owner.id, email: "owner@example.com", name: "Owner", role: "member", teamId: owner.teamId,
+    passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
   const auth = await workspace.managed.start(owner, bot.id, chat.id)
   assert.ok("url" in auth)
@@ -3731,6 +3735,21 @@ test("a managed bot shares files and channel posts through its own app, and stop
   // Adding the bot makes the same request safe to retry.
   controls.botAbsent.clear()
   assert.equal((await post(2)).isError, undefined)
+
+  // A bot predating file sharing is repaired from the owner's stored
+  // authorization instead of waiting for a manual update in Slack.
+  const { installation } = (await workspace.current())!
+  const key = `slack:managed:${installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  const { filesEnabled, ...older } = (await workspace.managed.get(installation, bot.id))!
+  assert.equal(filesEnabled, true)
+  await store.updateGatewayGrant(key, async () => box.seal(key, older))
+  const updates = controls.manifestUpdates.length
+  assert.equal((await upload({ topLevel: true })).statusCode, 200)
+  assert.ok(controls.manifestUpdates.length > updates, "the repair must update the app manifest")
+  assert.deepEqual((controls.manifestUpdates.at(-1) as { oauth_config: { scopes: { bot: string[] } } }).oauth_config.scopes.bot
+    .filter(scope => scope.startsWith("files:")), ["files:read", "files:write"])
+  assert.equal((await workspace.managed.get(installation, bot.id))!.filesEnabled, true)
 })
 
 test("ordinary sessions still post as Moyai", async t => {

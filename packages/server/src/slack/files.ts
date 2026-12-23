@@ -268,14 +268,29 @@ async function upload(
 ) {
   const input = await readMetadata(stream, length)
   const { filename, requestId, text, ...target } = input
-  const { publisher, channel, threadTs, check } = await access.fileTarget(target)
+  const resolved = await access.fileTarget(target)
+  const { channel, threadTs, check } = resolved
+  let { publisher } = resolved
   const span = trace.getActiveSpan()
   span?.setAttributes({ "moyai.session_id": access.sessionId, "moyai.run_id": access.runId })
   const receipt = await access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
     span?.setAttribute("moyai.slack.upload_stage", "ticket")
-    const ticket = await publisher.client.files.getUploadURLExternal({ filename, length: size }).catch(error => {
-      // Bots added before file sharing need their owner to approve the new permissions.
+    const requestTicket = () => publisher.client.files.getUploadURLExternal({ filename, length: size })
+    const ticket = await requestTicket().catch(async error => {
+      // A bot added before file sharing lacks the new scopes even though our
+      // flags said otherwise. Moyai manages its app: record the stale flag,
+      // repair with the owner's stored authorization, and retry once.
       if (publisher.managed && error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
+        span?.setAttribute("moyai.slack.file_repair", "started")
+        if (await access.repairFilePublisher()) {
+          ({ publisher } = await access.fileTarget(target))
+          const retried = await requestTicket().catch(() => null)
+          if (retried) {
+            span?.setAttribute("moyai.slack.file_repair", "repaired")
+            return retried
+          }
+        }
+        span?.setAttribute("moyai.slack.file_repair", "failed")
         throw new SlackAccessDenied("bot_update_required", "Update this bot in Slack before sharing files.")
       }
       throw error
