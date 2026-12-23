@@ -3798,7 +3798,7 @@ test("only a current owner, linked sender and channel member can page through a 
     }
     if (method === "users.info") {
       const profiles: Record<string, unknown> = {
-        U3: { profile: { real_name: "Sam" } },
+        U3: { profile: { real_name: "Sam", image_192: "https://avatars.slack-edge.com/sam.png" } },
         U9: { profile: { real_name: "Riley" } },
       }
       const user = profiles[String(body.user)]
@@ -3809,7 +3809,10 @@ test("only a current owner, linked sender and channel member can page through a 
     assert.equal(body.ts, root)
     if (unlink) await send(slackEvent("unlink"))
     if (failure) throw Object.assign(new Error("Slack error"), { data: { error: failure } })
-    if (body.cursor) return { ok: true, messages: [{ ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed" }] }
+    if (body.cursor) return { ok: true, messages: [
+      { ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed", icons: { image_48: "https://tracker.example/ci.png" } },
+      { ts: "1700.106", bot_id: "B1", username: "Sam", text: "from the web", icons: { image_48: "https://avatars.slack-edge.com/sam-48.png" } },
+    ] }
     return { ok: true, messages: [
       { ts: root, user: "U2", text: "run checks" },
       { ts: "1700.101", user: "U3", text: "new report", edited: { ts: "1700.105" } },
@@ -3827,6 +3830,7 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.deepEqual(first.messages.map(m => m.author), ["U2", "Sam", "Sam"])
   assert.equal(first.messages[1].edited, true)
   assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
+  assert.deepEqual(first.avatars, { U3: "https://avatars.slack-edge.com/sam.png" })
   assert.equal(first.webMessages, true)
   // The room check adds conversations.info and both members pages. The channel name adds another info.
   assert.equal(calls.mock.callCount(), 10)
@@ -3838,6 +3842,8 @@ test("only a current owner, linked sender and channel member can page through a 
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.threadTs, root)
   assert.equal(next.messages[0].author, "CI")
+  // A web message keeps the picture it was posted with, unless Slack does not host it.
+  assert.deepEqual(next.messages.map(m => m.avatar), [undefined, "https://avatars.slack-edge.com/sam-48.png"])
   assert.equal(next.users, undefined)
   for (failure of ["fatal_error", "invalid_cursor", "invalid_arguments", "ratelimited"]) {
     await assert.rejects(workspace.sessionThread(user, id, first.nextCursor), { statusCode: 502 })
@@ -6047,4 +6053,30 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)
+})
+
+test("a mentioned channel is named for linked viewers, and a private one only for its members", async t => {
+  const { send, signIn, link, workspace } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const rooms: Record<string, object> = {
+    CPUBLIC: { name: "team-eng", is_channel: true, is_private: false },
+    CMEMBER: { name: "launch", is_channel: true, is_private: true },
+    CSECRET: { name: "layoffs", is_channel: true, is_private: true },
+    CGROUPDM: { name: "mpdm-a--b-1", is_mpim: true, is_private: true },
+  }
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    const channel = String(body.channel)
+    if (method === "conversations.members") return { ok: true, members: channel === "CMEMBER" ? ["U2"] : ["U4"] }
+    assert.equal(method, "conversations.info")
+    return { ok: true, channel: { id: channel, ...rooms[channel] } }
+  })
+  const name = (channel: string, viewer = user) => workspace.mentionedChannelName(viewer, channel)
+  assert.equal(await name("CPUBLIC"), "team-eng")
+  assert.equal(await name("CMEMBER"), "launch")
+  assert.equal(await name("CSECRET"), undefined)
+  assert.equal(await name("CGROUPDM"), undefined)
+  assert.equal(await name("../users"), undefined)
+  assert.equal(await name("CPUBLIC", { ...user, id: "unlinked" }), undefined)
 })

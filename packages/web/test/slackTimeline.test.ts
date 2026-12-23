@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { Markdown } from "../src/components/Markdown"
 import type { SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { slackTimeline } from "../src/components/slackTimeline"
@@ -202,14 +203,18 @@ test("a full refresh without a channel label keeps the known one until the threa
   assert.equal(latest?.channelName, undefined)
 })
 
-test("thread pages accumulate mention display names across reads", async () => {
+test("thread pages accumulate mention display names and pictures across reads", async () => {
   let latest: SlackThreadPage | undefined
+  let picture = "https://a.example/1.png"
   const refresh = slackHistory(async (cursor): Promise<SlackThreadPage> => {
-    if (!cursor) return { ...page, users: { U9: "Riley" }, nextCursor: "next" }
+    if (!cursor) return { ...page, users: { U9: "Riley" }, avatars: { U9: picture }, nextCursor: "next" }
     return { ...page, users: { U7: "Sam" } }
   }, result => { latest = result }, new AbortController().signal)
   await refresh()
   assert.deepEqual(latest?.users, { U9: "Riley", U7: "Sam" })
+  picture = "https://a.example/2.png"
+  await refresh()
+  assert.deepEqual(latest?.avatars, { U9: picture })
 })
 
 test("a delayed Slack direction stays between its grant and revocation across local updates", () => {
@@ -275,4 +280,35 @@ test("a channel member sees their own messages as theirs and everyone else by na
   assert.deepEqual(authors(shared), ["Sam", "You"])
   // The owner sees a web message, which the bot posted, under its author's name.
   assert.deepEqual(authors({ ...shared, viewerId: undefined }), ["You", "Taylor"])
+})
+
+test("a mentioned channel links to Slack by name, and code keeps the raw text", () => {
+  const client = new QueryClient()
+  client.setQueryData(["slack-channel", "C123"], { name: "team-eng" })
+  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, channels: true })))
+  assert.match(render("Posted in <#C123>, thanks"), /Posted in <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#team-eng<\/a>, thanks/)
+  assert.match(render("**<#C123|>**"), /<strong><a [^>]*>#team-eng<\/a><\/strong>/)
+  assert.match(render("in <#C999>"), />Slack channel<\/a>/)
+  assert.match(render("`<#C123>`"), /<code>&lt;#C123&gt;<\/code>/)
+  const named = slackTimeline([], { ...page, messages: [{ ts: "10", senderId: "U3", author: "Jo", text: "see <#C123|release>" }] })
+  assert.match(render(String(named[0].payload.text)), /see <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#release<\/a>/)
+  assert.match(render("`<#C123|release>`"), /<code>&lt;#C123\|release&gt;<\/code>/)
+  assert.match(render("see <#C123 not finished"), /see &lt;#C123 not finished/)
+  assert.match(renderToStaticMarkup(createElement(Markdown, { text: "a file with <#C123>" })), /a file with &lt;#C123&gt;/)
+})
+
+test("other people's messages carry their picture, and the reader's and bots' do not", () => {
+  const avatars = { U2: "https://a.example/2.png", U3: "https://a.example/3.png", B1: "https://a.example/b.png" }
+  const mine = event(13, "user_message", { text: "check", source })
+  const pictures = slackTimeline([mine], { ...page, avatars }).map(e => {
+    const { author, avatar } = e.payload.slack as { author: string; avatar?: string }
+    return [author, avatar]
+  })
+  assert.deepEqual(pictures.slice(0, 3), [["Jo", avatars.U3], ["CI", undefined], ["You", undefined]])
+  // A teammate's web message is posted by the bot with their picture, whether or not it started a turn here.
+  const web = { ts: "13", senderId: "B1", author: "Riley", bot: true, avatar: "https://a.example/r.png", text: "from the web" }
+  for (const events of [[], [event(13, "user_message", { text: "from the web", source: { ...source, ts: "13", senderId: "U9" } })]]) {
+    const [{ payload }] = slackTimeline(events, { ...page, messages: [web] })
+    assert.equal((payload.slack as { avatar?: string }).avatar, web.avatar)
+  }
 })

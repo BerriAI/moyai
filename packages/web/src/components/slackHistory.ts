@@ -30,6 +30,8 @@ export function slackHistory(
       let channelName = known?.channelName
       let cursor: string | undefined
       const seen = new Set<string>()
+      const users = { ...known?.users }
+      const avatars = { ...known?.avatars }
       const messages = new Map(current?.messages.filter(m => from && Number(m.ts) < Number(from)).map(m => [m.ts, m]))
       try {
         do {
@@ -39,6 +41,8 @@ export function slackHistory(
             channelName = page.channelName ?? (page.channel === known?.channel ? known.channelName : undefined)
           }
           for (const message of page.messages) messages.set(message.ts, message)
+          Object.assign(users, page.users)
+          Object.assign(avatars, page.avatars)
           cursor = page.nextCursor
           if (cursor && seen.has(cursor)) throw new Error("Repeated Slack cursor")
           if (cursor) seen.add(cursor)
@@ -46,8 +50,7 @@ export function slackHistory(
           // refresh must retain the last good snapshot until all pages arrive.
           if (!cursor || initial) {
             current = { ...page, channelName, turns: page.turns ?? current?.turns,
-              users: page.users || current?.users ? { ...current?.users, ...page.users } : undefined,
-              messages: [...messages.values()] }
+              users: { ...users }, avatars: { ...avatars }, messages: [...messages.values()] }
             publish(current, false)
           }
         } while (cursor)

@@ -62,6 +62,30 @@
 .slack-message > a:hover { color: var(--ui-accent); }
 .slack-message > a strong { font-weight: 550; }
 .slack-message > a svg { flex: none; }
+/* Shared threads: every speaker but the reader gets a picture in the gutter and a name. */
+.shared-transcript { --speaker-gutter: 40px; padding-left: var(--speaker-gutter); }
+.speaker-avatar {
+  position: absolute; left: calc(-1 * var(--speaker-gutter)); top: 0; display: grid; place-items: center; flex: none;
+  width: 28px; height: 28px; border-radius: 50%; object-fit: cover; color: var(--ui-muted); background: var(--ui-secondary);
+}
+.moyai-byline .speaker-avatar { border-radius: 8px; }
+.moyai-byline strong, .slack-message:not(.user-message) > a strong { font-size: 14px; font-weight: 550; color: var(--ui-foreground); }
+.moyai-byline, .slack-message:not(.user-message) > a { display: flex; align-items: center; position: relative; min-height: 28px; }
+/* The name sits in the summary, so its picture is placed from there. */
+.turn-work .moyai-byline { position: static; }
+.turn-work .speaker-avatar { top: calc(50% - 14px); }
+.turn-work { position: relative; min-width: 0; margin-block: -5px; color: var(--ui-muted); font-size: 13px; line-height: 1.55; font-variant-numeric: tabular-nums; }
+.shared-transcript > :is(.turn-work, .moyai-byline) { margin-block: 0 -12px; }
+.turn-work > summary, div.turn-work { display: flex; align-items: center; gap: 7px; width: fit-content; min-height: 30px; }
+.turn-work > summary { position: relative; list-style: none; cursor: pointer; }
+.turn-work > summary::-webkit-details-marker { display: none; }
+.turn-work > summary:hover { color: var(--ui-foreground); }
+.turn-work > summary > svg { flex: none; transition: transform 120ms ease; }
+.turn-work[open] > summary > svg { transform: rotate(90deg); }
+.turn-steps { display: flex; flex-direction: column; gap: 18px; margin: 8px 0 12px; padding-left: 14px; border-left: 1px solid var(--ui-border); color: var(--ui-foreground); }
+.turn-steps > .session-activity { margin-block: -5px; }
+.markdown .slack-channel { padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); font-weight: 500; text-decoration: none; white-space: nowrap; }
+.markdown .slack-channel:hover { text-decoration: underline; }
 .shared-message > strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--ui-muted); }
 .user-message {
   position: relative;
@@ -299,7 +323,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .topbar { padding: 4px 16px; }
   .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
   .header-controls > button { padding-inline: 8px; }
-  .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary { min-height: 44px; min-width: 44px; }
+  .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
 }

@@ -21,5 +21,11 @@ export function AccountQueries({ children }: { children: React.ReactNode }) {
       mutations: { networkMode: "always" },
     },
   }))
+  React.useEffect(() => {
+    // Linking or reconnecting Slack changes which channels this reader can see by name.
+    const refresh = () => { void client.invalidateQueries({ queryKey: ["slack-channel"] }) }
+    window.addEventListener("moyai-slack-changed", refresh)
+    return () => window.removeEventListener("moyai-slack-changed", refresh)
+  }, [client])
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>
 }

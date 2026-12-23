@@ -4,6 +4,7 @@ import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
+import { visibleRoom } from "./access.js"
 import { slackClient } from "./client.js"
 import { definitelyRejected, deliverOnce, digestOf, slackDeliveryPolicy, type Receipt } from "./delivery.js"
 import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
@@ -715,10 +716,10 @@ export class SlackWorkspace extends AgentChatSurface {
     const channelName = cursor || oldest ? undefined
       : client.conversations.info({ channel }).then(({ channel: room }) => room?.is_mpim ? undefined : room?.name, () => undefined)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
-    const names = new Map<string, Promise<string | undefined>>()
+    const profiles = new Map<string, ReturnType<typeof lookupSlackUser>>()
     const resolve = (id: string) => {
-      if (!names.has(id)) names.set(id, lookupSlackUser(token, id).then(profile => profile.displayName))
-      return names.get(id)!
+      if (!profiles.has(id)) profiles.set(id, lookupSlackUser(token, id))
+      return profiles.get(id)!
     }
     for (const message of page.messages) {
       const id = message.senderId
@@ -728,13 +729,17 @@ export class SlackWorkspace extends AgentChatSurface {
       }
     }
     const users: Record<string, string> = {}
-    for (const [id, pending] of names) {
-      const name = await pending
-      if (name) users[id] = name
+    const avatars: Record<string, string> = {}
+    for (const [id, pending] of profiles) {
+      const { displayName, avatarUrl } = await pending
+      if (displayName) users[id] = displayName
+      if (avatarUrl) avatars[id] = avatarUrl
     }
     for (const message of page.messages) {
       const id = message.senderId
       if (id && !message.bot && id !== readerId && users[id]) message.author = users[id]
+      const avatar = message.bot && page.avatars.get(message.ts)
+      if (avatar) message.avatar = avatar
     }
     // The thread is ready, so a slow name may hold it up only briefly.
     const name = channelName && await Promise.race([channelName, delay(750)])
@@ -744,7 +749,19 @@ export class SlackWorkspace extends AgentChatSurface {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
     return { ...base, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
-      ...(Object.keys(users).length ? { users } : {}) }
+      ...(Object.keys(users).length ? { users } : {}), ...(Object.keys(avatars).length ? { avatars } : {}) }
+  }
+
+  /** The name of a channel mentioned in a message, for a linked viewer who can see it in Slack. */
+  async mentionedChannelName(viewer: Pick<AuthUser, "id" | "teamId">, channel: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !/^[CG][A-Z0-9]+$/.test(channel)) return undefined
+    const { installation } = settings
+    const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
+    if (!sender) return undefined
+    // A name that cannot be read is left out. The mention still links to Slack.
+    return this.botClient(installation).then(bot => visibleRoom(bot, channel, [sender.senderId]))
+      .then(room => room.name, () => undefined)
   }
 
   async attachmentSource(viewer: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
