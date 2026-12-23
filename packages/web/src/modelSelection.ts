@@ -65,7 +65,9 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
 const FAMILY_HARNESSES = new Set(["claude-code", "codex", "antigravity"])
 
 function isNonChat(id: string): boolean {
-  return rankModel(id) === 99 || (!looksLikeAutoRouterModel(id) && nonChatVariant.test(id))
+  // Fine-tuned models rank with the non-chat ones to sort last, but they can chat.
+  const fineTuned = /(?:^|\/)ft:/i.test(id)
+  return (rankModel(id) === 99 && !fineTuned) || (!looksLikeAutoRouterModel(id) && nonChatVariant.test(id))
 }
 
 /** Up to four models to offer first for a harness, from a catalog already in sortModels order. */

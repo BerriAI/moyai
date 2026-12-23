@@ -309,5 +309,7 @@ test("automatic and suggested models skip image, audio and realtime models", () 
   assert.equal(modelAfterHarnessChange(catalog(), "codex", claude), claude)
   assert.equal(modelAfterHarnessChange(catalog("openai/o3"), "codex", "openai/gpt-image-1"), "openai/o3")
   assert.equal(modelAfterHarnessChange(catalog(), "opencode", "openai/gpt-image-1"), claude)
+  const fineTuned = "openai/ft:gpt-5.4:org::abc"
+  assert.equal(modelAfterHarnessChange(catalog("openai/gpt-5.4", fineTuned), "opencode", fineTuned), fineTuned)
   assert.deepEqual(suggestedModels(catalog("openai/o3"), "codex").map(({ id }) => id), ["openai/o3"])
 })
