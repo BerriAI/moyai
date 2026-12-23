@@ -14,6 +14,12 @@ import { registerSkills } from "./skills.js"
 const ref = { name: "handoff", id: "one", version: "1", updatedAt: null }
 const archive = Buffer.from(zipSync({ "SKILL.md": strToU8("Use notes.txt"), "notes.txt": strToU8("Test notes") }))
 
+// What Finder's Compress produces for a skill folder.
+const wrapped = Buffer.from(zipSync({
+  "handoff/": new Uint8Array(), "handoff/SKILL.md": strToU8("Use notes.txt"), "handoff/docs/": new Uint8Array(),
+  "handoff/docs/notes.txt": strToU8("Test notes"), "handoff/.DS_Store": strToU8("x"), "__MACOSX/handoff/._SKILL.md": strToU8("x"),
+}))
+
 it("offers lazy discovery, isolates credentials and cleans up selected files at turn end", async t => {
   const app = Fastify()
   const calls: unknown[] = []
@@ -26,6 +32,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     if (body.action === "load" && (body.skill as unknown) === "missing") return reply.code(404).send("upstream detail")
     if (body.action === "load" && (body.skill as unknown) === "stale") return reply.code(409).send("upstream detail")
     if (body.action === "load" && (body.skill as unknown) === "unportable") return reply.code(422).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "wrapped") return reply.type("application/zip").send(wrapped)
     if (body.action === "load" && (body.skill as unknown) === "garbage") return reply.type("application/zip").send(Buffer.from("not a zip archive"))
     if ((body.skill as unknown) === "dropped" || (body as { query?: string }).query === "dropped") {
       reply.hijack()
@@ -108,6 +115,21 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   await classified("unportable", /^Moyai tool error: skills\.archive_invalid\n[^]*SKILL\.md/)
   await classified("garbage", /^Moyai tool error: skills\.archive_invalid\n[^]*archive is invalid/)
   await classified("dropped", /^Moyai tool error: skills\.hub_unavailable\n/)
+  // A name the schema used to reject as a bare "invalid arguments" either
+  // resolves to the skill it plainly means or says what a name looks like.
+  for (const name of ["/Missing", "litellm:missing", " skills/MISSING "]) {
+    await classified(name, /^Moyai tool error: skills\.not_found\n/)
+    assert.deepEqual(calls.at(-1), { action: "load", skill: "missing" })
+  }
+  const before = calls.length
+  for (const name of ["my skill", "release_notes", "", "../missing/.."]) {
+    await classified(name, /^Moyai tool error: skills\.invalid_name\n[^]*lowercase letters, digits and hyphens[^]*search_skills/)
+  }
+  assert.equal(calls.length, before)
+  const folder = await client.callTool({ name: "load_skill", arguments: { name: "wrapped" } })
+  const folderText = (folder.content as { text: string }[])[0].text
+  assert.match(folderText, /^Skill \/wrapped\nDirectory: .*\nFiles: SKILL\.md, docs\/notes\.txt\n\nUse notes\.txt$/)
+  assert.equal(await readFile(join(/Directory: (.*)/.exec(folderText)![1], "docs/notes.txt"), "utf8"), "Test notes")
   const droppedSearch = await client.callTool({ name: "search_skills", arguments: { query: "dropped", offset: 2 } })
   assert.equal(droppedSearch.isError, true)
   assert.match((droppedSearch.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
@@ -116,7 +138,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.match((malformedSearch.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
   const loaded = await load()
   assert.deepEqual(await load(), loaded)
-  assert.equal(calls.length, 11)
+  assert.equal(calls.length, 15)
   const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
   assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
   const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })
