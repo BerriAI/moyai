@@ -448,7 +448,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     // MCP input-schema rejections never carry a server-emitted error class, so
     // label them here; the call failed before the tool handler could classify it.
     if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) {
-      const mcpCall = !tool.shell && (tool.name.startsWith("mcp__") || /^[\w.-]+: /.test(tool.name))
+      const mcpCall = !tool.shell && (tool.name.startsWith("mcp__") || /^[\w.-]+(?:: | · )/.test(tool.name))
       return { reason: "invalid arguments", ...(mcpCall && { type: "mcp.invalid_arguments" }) }
     }
     if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return { reason: "credential handoff required" }

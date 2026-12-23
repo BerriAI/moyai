@@ -35,8 +35,16 @@ function hubFailure(status: number, action: "load" | "search") {
   if (status === 401 || status === 403) {
     return new SkillsError("skills.access_denied", "Your LiteLLM account doesn’t have access to these skills. Ask the user to check their LiteLLM access.")
   }
-  if (status === 404 && action === "load") {
-    return new SkillsError("skills.not_found", "This skill is no longer available. Use search_skills to check the name against the current catalog.")
+  if (action === "load") {
+    if (status === 404) {
+      return new SkillsError("skills.not_found", "This skill is no longer available. Use search_skills to check the name against the current catalog.")
+    }
+    if (status === 409) {
+      return new SkillsError("skills.not_found", "This skill changed since it was selected. Use search_skills and load the current version.")
+    }
+    if (status === 422) {
+      return new SkillsError("skills.archive_invalid", "This skill has no downloadable SKILL.md in LiteLLM. Report this to the skill’s publisher.")
+    }
   }
   if (status === 429) return new SkillsError("skills.rate_limited", "Skills Hub is busy. Try again in a moment.")
   return new SkillsError("skills.hub_unavailable", "Skills Hub could not complete the request. Try again shortly.")
@@ -99,7 +107,15 @@ class TurnSkills {
         if (builtins.length > 0) return JSON.stringify({ skills: builtins, nextOffset: null })
         throw hubFailure(response.status, "search")
       }
-      const { skills, nextOffset } = await response.json() as SkillPage
+      let page: SkillPage
+      try {
+        page = await response.json() as SkillPage
+      } catch (error) {
+        // The body can fail after the headers arrived (stream reset, timeout
+        // mid-read), which is still a Hub failure, not a load failure.
+        throw this.classifyTransport(error)
+      }
+      const { skills, nextOffset } = page
       const remote = skills.filter(s => s.portable).map(({ name, description }) => ({ name, description }))
       const seen = new Set(remote.map(s => s.name))
       return JSON.stringify({
@@ -141,24 +157,32 @@ class TurnSkills {
     try {
       zip = await readSkillZip(response)
     } catch (error) {
-      if (this.done.signal.aborted || this.signal.aborted) throw error
-      if (error instanceof DOMException && error.name === "TimeoutError") {
-        throw new SkillsError("skills.hub_unavailable", "Skills Hub timed out. Try again shortly.")
+      // readSkillZip only streams and size-checks bytes: an oversized archive is
+      // the publisher's fault, anything else is a download (transport) failure.
+      if (error instanceof Error && error.message === "Skill exceeds LiteLLM’s archive size limit.") {
+        throw new SkillsError("skills.archive_invalid", "This skill’s archive exceeds LiteLLM’s size limit. Report this to the skill’s publisher.")
       }
-      throw new SkillsError("skills.archive_invalid", "This skill’s archive is invalid or exceeds LiteLLM’s size limit. Report this to the skill’s publisher.")
+      throw this.classifyTransport(error)
     }
     // A fresh directory outside the checkout cannot shadow a local skill or
     // be captured by a workspace checkpoint. Nothing in the ZIP is executed.
     const directory = await mkdtemp(join(tmpdir(), "moyai-skill-"))
     this.directories.add(directory)
     await chmod(directory, agentDirectoryMode)
-    const { instructions, files } = await readSkillArchive(zip, async (file, data, executable) => {
-      this.signal.throwIfAborted()
-      this.done.signal.throwIfAborted()
-      const path = join(directory, file)
-      await mkdir(dirname(path), { recursive: true })
-      await writeFile(path, data, { flag: "wx", mode: executable ? agentDirectoryMode : agentFileMode })
-    })
+    let unpacked: Awaited<ReturnType<typeof readSkillArchive>>
+    try {
+      unpacked = await readSkillArchive(zip, async (file, data, executable) => {
+        this.signal.throwIfAborted()
+        this.done.signal.throwIfAborted()
+        const path = join(directory, file)
+        await mkdir(dirname(path), { recursive: true })
+        await writeFile(path, data, { flag: "wx", mode: executable ? agentDirectoryMode : agentFileMode })
+      })
+    } catch (error) {
+      if (this.done.signal.aborted || this.signal.aborted) throw error
+      throw new SkillsError("skills.archive_invalid", "This skill’s archive is invalid. Report this to the skill’s publisher.")
+    }
+    const { instructions, files } = unpacked
     return `Skill /${name}\nDirectory: ${directory}\nFiles: ${files.join(", ")}\n\n${instructions}`
   }
 

@@ -24,6 +24,16 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     const body = request.body as { action: string; skill?: { name: string } }
     if (offline || (body.action === "load" && body.skill?.name === "broken")) return reply.code(503).send("upstream detail")
     if (body.action === "load" && (body.skill as unknown) === "missing") return reply.code(404).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "stale") return reply.code(409).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "unportable") return reply.code(422).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "garbage") return reply.type("application/zip").send(Buffer.from("not a zip archive"))
+    if ((body.skill as unknown) === "dropped" || (body as { query?: string }).query === "dropped") {
+      reply.hijack()
+      reply.raw.writeHead(200, { "content-type": "application/zip" })
+      reply.raw.write("PK")
+      reply.raw.destroy()
+      return reply
+    }
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
@@ -87,9 +97,22 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal(missing.isError, true)
   assert.doesNotMatch(JSON.stringify(missing), /upstream detail|example-skills/)
   assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
+  const classified = async (name: string, pattern: RegExp) => {
+    const failure = await client.callTool({ name: "load_skill", arguments: { name } })
+    assert.equal(failure.isError, true)
+    assert.doesNotMatch(JSON.stringify(failure), /upstream detail|example-skills/)
+    assert.match((failure.content as { text: string }[])[0].text, pattern)
+  }
+  await classified("stale", /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
+  await classified("unportable", /^Moyai tool error: skills\.archive_invalid\n[^]*SKILL\.md/)
+  await classified("garbage", /^Moyai tool error: skills\.archive_invalid\n[^]*archive is invalid/)
+  await classified("dropped", /^Moyai tool error: skills\.hub_unavailable\n/)
+  const droppedSearch = await client.callTool({ name: "search_skills", arguments: { query: "dropped", offset: 2 } })
+  assert.equal(droppedSearch.isError, true)
+  assert.match((droppedSearch.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
   const loaded = await load()
   assert.deepEqual(await load(), loaded)
-  assert.equal(calls.length, 5)
+  assert.equal(calls.length, 10)
   const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
   assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
   const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })
