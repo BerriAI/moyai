@@ -22,10 +22,12 @@ import { taskFollowupPrefix, wakePrefix } from "./tasks.js"
  * Whether the current turn was typed by a person, so the voice prompt may learn from it.
  * `userId` is the human principal (absent for automation and connector runs). Wake and
  * delegated-result follow-ups, and the admitted task turn itself, carry text the requester
- * didn't write. Later messages a person sends to a task session still learn.
+ * didn't write, as does a turn another agent started (a create_session child inherits the
+ * owner's account but its brief is the parent agent's text). Later messages a person sends
+ * to a task session still learn.
  */
-export function learnsFromTurn(userId: string | null | undefined, taskKey: string | null | undefined, operationKey: string): boolean {
-  return Boolean(userId) && taskKey !== operationKey
+export function learnsFromTurn(userId: string | null | undefined, taskKey: string | null | undefined, operationKey: string, agentStarted = false): boolean {
+  return Boolean(userId) && !agentStarted && taskKey !== operationKey
     && !operationKey.startsWith(taskFollowupPrefix) && !operationKey.startsWith(wakePrefix)
 }
 

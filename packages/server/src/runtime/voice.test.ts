@@ -51,5 +51,8 @@ describe("voice prompt", () => {
     assert.equal(learnsFromTurn("user-1", task, `${wakePrefix}1`), false, "wake turn")
     assert.equal(learnsFromTurn("user-1", task, `${taskFollowupPrefix}1`), false, "delegated result follow-up")
     assert.equal(learnsFromTurn(null, task, "message:later"), false, "automation or connector turn")
+    // A create_session child inherits the owner's account and has no task key, but its brief is agent text.
+    assert.equal(learnsFromTurn("user-1", undefined, "orch-create:1", true), false, "agent-started child turn")
+    assert.equal(learnsFromTurn("user-1", undefined, "message:later", false), true, "later person-typed turn in that child")
   })
 })
