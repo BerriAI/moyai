@@ -91,7 +91,8 @@ export async function readHarnessPolicy(store: Store, subject?: HarnessSubject, 
     const teamId = config?.authMode === "proxy" && subject.teamId != null
       ? proxyTeamId(config)
       : grantTeamId ?? (user ? user.teamId : subject.teamId)
-    const role: UserRole = user?.role ?? (subject.isAdmin ? "admin" : "member")
+    // Custom roles are Member plus admin grants, so Member harness rules still bind them.
+    const role: UserRole = (user?.role ?? (subject.isAdmin ? "admin" : "member")) === "admin" ? "admin" : "member"
     for (const rule of roleRules) {
       if (rule.teamId === teamId && rule.role === role) for (const id of rule.disabledHarnessIds) disabled.add(id)
     }

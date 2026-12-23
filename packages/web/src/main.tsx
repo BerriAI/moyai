@@ -37,7 +37,7 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
-import type { ConnectionProvider } from "./appRoute"
+import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
@@ -51,6 +51,15 @@ import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 
+/** The workspace apps this account may configure: every app for Admin, otherwise those its role grants. */
+function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions: GatewayAccount["permissions"]): WorkspaceApps {
+  if (role === "admin") return true
+  const apps = new Set<ConnectionProvider>()
+  if (permissions?.includes("github.manage")) apps.add("github")
+  if (permissions?.includes("slack.manage")) apps.add("slack")
+  return apps
+}
+
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -59,7 +68,8 @@ const defaultBoardScope: BoardScope = { kind: "all" }
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
-  const isAdmin = account?.role === "admin"
+  const workspaceApps = React.useMemo(() => workspaceAppsFor(account?.role, account?.permissions),
+    [account?.role, account?.permissions])
   const {
     route,
     githubReturn,
@@ -68,7 +78,7 @@ function App({ account, onAccountChange }: {
     slackError,
     clearSlackError,
     navigate: navigateRoute,
-  } = useAppRoute(isAdmin)
+  } = useAppRoute(workspaceApps)
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
@@ -342,8 +352,8 @@ function App({ account, onAccountChange }: {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
   }
-  const openSlackSettings = isAdmin ? () => openConnection("slack", true) : undefined
-  const openGitHubSettings = () => openConnection("github", isAdmin ? true : undefined)
+  const openSlackSettings = canManageWorkspaceApp(workspaceApps, "slack") ? () => openConnection("slack", true) : undefined
+  const openGitHubSettings = () => openConnection("github", canManageWorkspaceApp(workspaceApps, "github") ? true : undefined)
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
@@ -852,7 +862,7 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
-        onOpenSlackConnection={workspace => openConnection("slack", workspace && isAdmin ? true : undefined)}
+        onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
@@ -1111,7 +1121,7 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
               connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
-                admin={isAdmin} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
+                workspaceApps={workspaceApps} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
                 allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
                 gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}

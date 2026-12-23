@@ -260,7 +260,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
         const principal = access.service ? null : access.userId
         const automation = run.initiatorSource === "automation"
-        const grantPrincipal = automation && access.service ? run.initiatorUserId ?? null : principal
+        // Automation and delegated bot task runs record their creator as the
+        // initiator but relay models with the service credential.
+        const taskPrincipal = automation || run.initiatorSource === "delegation"
+        const grantPrincipal = taskPrincipal && access.service ? run.initiatorUserId ?? null : principal
         if ((run.initiatorUserId ?? null) !== grantPrincipal) return refuseInactive("user_mismatch")
         if (run.writerEpoch !== session.writerEpoch) return refuseInactive("writer_epoch_mismatch")
         if (run.sandboxId !== session.sandboxId) return refuseInactive("sandbox_mismatch")

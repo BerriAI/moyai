@@ -1,7 +1,7 @@
 import React from "react"
 import { ArrowLeft } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import type { ConnectionProvider } from "../appRoute"
+import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "../appRoute"
 import { ApiError, api } from "../v2-api"
 import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 import { ConnectionOverview, connectionNames, type ConnectionStatus } from "./ConnectionOverview"
@@ -18,10 +18,10 @@ const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations")
 
 type OAuthReturn = { result: string | null; error: string | null }
 
-export function Connections({ provider, workspace, admin, allowOnePassword, allowToolChoice, onSelect, githubReturn, onGitHubReturnHandled, gitLabReturn, slackError, onSlackReturnHandled }: {
+export function Connections({ provider, workspace, workspaceApps, allowOnePassword, allowToolChoice, onSelect, githubReturn, onGitHubReturnHandled, gitLabReturn, slackError, onSlackReturnHandled }: {
   provider?: ConnectionProvider
   workspace?: true
-  admin: boolean
+  workspaceApps: WorkspaceApps
   allowOnePassword: boolean
   allowToolChoice?: boolean
   onSelect: (provider?: ConnectionProvider, workspace?: true) => void
@@ -31,7 +31,8 @@ export function Connections({ provider, workspace, admin, allowOnePassword, allo
   slackError: string | null
   onSlackReturnHandled: () => void
 }) {
-  const managingWorkspace = admin && workspace === true
+  const admin = canManageWorkspaceApp(workspaceApps)
+  const managingWorkspace = workspace === true && canManageWorkspaceApp(workspaceApps, provider)
   const activeProvider = provider === "onepassword" && !(allowOnePassword && managingWorkspace) ? undefined : provider
   return activeProvider ? <ProviderConnection key={`${managingWorkspace}:${activeProvider}`} provider={activeProvider} workspace={managingWorkspace}
     allowToolChoice={allowToolChoice} onBack={() => onSelect()} githubReturn={githubReturn}
@@ -40,7 +41,8 @@ export function Connections({ provider, workspace, admin, allowOnePassword, allo
     : <div className="settings-section connections-overview">
       <PanelHeader title="Connections" description={admin ? "Link your accounts or manage workspace apps." : "Link your accounts to use them with Moyai."} />
       <ConnectionList onSelect={provider => onSelect(provider)} />
-      {admin && <ConnectionList workspace allowOnePassword={allowOnePassword} onSelect={provider => onSelect(provider, true)} />}
+      {admin && <ConnectionList workspace visible={provider => canManageWorkspaceApp(workspaceApps, provider)}
+        allowOnePassword={allowOnePassword && canManageWorkspaceApp(workspaceApps, "onepassword")} onSelect={provider => onSelect(provider, true)} />}
     </div>
 }
 
@@ -124,14 +126,19 @@ function connectionStatus(data: boolean | undefined, error: string): ConnectionS
 }
 
 const skipOnePassword = async () => undefined
+const skipConnection = async () => false
+const showAll = () => true
 
-function ConnectionList({ workspace = false, allowOnePassword = false, onSelect }: {
-  workspace?: boolean; allowOnePassword?: boolean; onSelect: (provider: ConnectionProvider) => void
+function ConnectionList({ workspace = false, visible = showAll, allowOnePassword = false, onSelect }: {
+  workspace?: boolean; visible?: (provider: ConnectionProvider) => boolean; allowOnePassword?: boolean
+  onSelect: (provider: ConnectionProvider) => void
 }) {
-  const github = useConnectionStatus(workspace ? loadGitHub : loadGitHubAccount)
-  const gitlab = useConnectionStatus(workspace ? loadGitLab : loadGitLabAccount)
-  const slack = useConnectionStatus(workspace ? loadSlackWorkspace : loadSlackAccount)
-  const teams = useConnectionStatus(workspace ? loadTeamsWorkspace : loadTeamsAccount)
+  const status = (provider: ConnectionProvider, workspaceLoad: () => Promise<boolean>, accountLoad: () => Promise<boolean>) =>
+    !visible(provider) ? skipConnection : workspace ? workspaceLoad : accountLoad
+  const github = useConnectionStatus(status("github", loadGitHub, loadGitHubAccount))
+  const gitlab = useConnectionStatus(status("gitlab", loadGitLab, loadGitLabAccount))
+  const slack = useConnectionStatus(status("slack", loadSlackWorkspace, loadSlackAccount))
+  const teams = useConnectionStatus(status("microsoft-teams", loadTeamsWorkspace, loadTeamsAccount))
   const { data: onePassword, error: onePasswordError } = useLoad(allowOnePassword ? api.onePassword : skipOnePassword)
   const vaultCount = onePassword?.vaults.length
   const title = workspace ? "Workspace apps" : "Your accounts"
@@ -139,6 +146,6 @@ function ConnectionList({ workspace = false, allowOnePassword = false, onSelect 
     <h2>{title}</h2>
     <ConnectionOverview statuses={{ github, gitlab, slack, "microsoft-teams": teams }} onSelect={onSelect}
       onePassword={allowOnePassword ? { status: connectionStatus(vaultCount === undefined ? undefined : vaultCount > 0, onePasswordError), vaultCount } : undefined}
-      TeamsIcon={TeamsLogo} action={workspace ? "Configure" : "Manage"} nested />
+      TeamsIcon={TeamsLogo} visible={visible} action={workspace ? "Configure" : "Manage"} nested />
   </section>
 }

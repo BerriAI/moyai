@@ -2,7 +2,7 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, SessionPreference, UserRole } from "@moyai/shared"
+import type { AuthOptions, Permission, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
@@ -23,6 +23,8 @@ export interface GatewayAccount {
   sessionPreference?: SessionPreference | null
   responsePreference?: string | null
   role: UserRole
+  /** Resolved for the session's role; gates which settings surfaces appear. */
+  permissions?: Permission[]
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
   subject?: string

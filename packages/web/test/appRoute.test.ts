@@ -165,6 +165,17 @@ test("OAuth returns choose the relevant connection and strip only consumed param
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), false).slackError, null)
 })
 
+test("a scoped workspace grant opens only its own workspace apps", () => {
+  const slackOnly = new Set(["slack"] as const)
+  assert.equal(readAppRoute(new URL("/?slack_error=denied", base), slackOnly).slackError, "denied")
+  assert.deepEqual(readAppRoute(new URL("/settings/connections?provider=slack&view=workspace", base), slackOnly).route,
+    { tab: "settings", section: "connections", provider: "slack", workspace: true })
+  assert.deepEqual(readAppRoute(new URL("/settings/connections?provider=github&view=workspace", base), slackOnly).route,
+    { tab: "settings", section: "connections", provider: "github" })
+  assert.deepEqual(readAppRoute(new URL("/settings/connections?provider=onepassword&view=workspace", base), slackOnly).route,
+    { tab: "settings", section: "connections" })
+})
+
 test("Slack OAuth errors survive a reload until settings handles them", () => {
   const initial = new URL("/?slack_error=denied", base)
   const { route, consumed } = readAppRoute(initial, true)
