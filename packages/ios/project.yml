@@ -1,0 +1,78 @@
+# XcodeGen spec. Run `xcodegen` in this directory to create Moyai.xcodeproj, which is not checked in.
+name: Moyai
+options:
+  bundleIdPrefix: ai.litellm
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Moyai:
+    type: application
+    platform: iOS
+    sources: [Moyai]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.litellm.moyai
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: false
+    info:
+      path: Moyai/Info.plist
+      properties:
+        CFBundleDisplayName: Moyai
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        CFBundleURLTypes:
+          - CFBundleURLName: ai.litellm.moyai
+            CFBundleURLSchemes: [moyai]
+        # Only http://localhost is allowed besides https, matching the desktop app.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: ai.litellm.moyai.new-session
+            UIApplicationShortcutItemTitle: New Session
+            UIApplicationShortcutItemIconSymbolName: square.and.pencil
+          - UIApplicationShortcutItemType: ai.litellm.moyai.search
+            UIApplicationShortcutItemTitle: Search Sessions
+            UIApplicationShortcutItemIconSymbolName: magnifyingglass
+          - UIApplicationShortcutItemType: ai.litellm.moyai.change-server
+            UIApplicationShortcutItemTitle: Change Server
+            UIApplicationShortcutItemIconSymbolName: server.rack
+  MoyaiTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [MoyaiTests]
+    dependencies: [{ target: Moyai }]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: true
+  MoyaiUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [MoyaiUITests]
+    dependencies: [{ target: Moyai }]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: true
+        TEST_TARGET_NAME: Moyai
+schemes:
+  Moyai:
+    build:
+      targets: { Moyai: all, MoyaiTests: [test], MoyaiUITests: [test] }
+    test:
+      targets: [MoyaiTests, MoyaiUITests]
+      gatherCoverageData: false
