@@ -90,7 +90,7 @@ test("a mention starts one session, and the answer reaches Jira's panel and the 
 
   const { task } = (await t.mention()).result
   assert.equal(task.status.state, "TASK_STATE_WORKING")
-  assert.match(t.prompts[0]!, /mentioned on Jira work item PAY-42 "Refund fails"[\s\S]*untrusted[\s\S]*@Moyai fix this/)
+  assert.match(t.prompts[0]!, /mentioned on Jira work item PAY-42\.[\s\S]*untrusted[\s\S]*Summary: Refund fails[\s\S]*@Moyai fix this/)
   assert.equal((await t.mention()).result.task.id, task.id)
   assert.equal(t.prompts.length, 1)
   const state = async () => (await t.rpc("GetTask", { id: task.id }, caller, "system-2")).result.status.state
