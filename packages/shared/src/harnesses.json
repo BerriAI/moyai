@@ -1,0 +1,234 @@
+[
+  {
+    "id": "claude-code",
+    "slug": "claude-code",
+    "name": "Claude Code",
+    "version": "0.118.0",
+    "adapterType": "acp",
+    "command": "claude-code-acp",
+    "args": [],
+    "nativeStatePaths": [
+      ".claude"
+    ],
+    "settingsFile": ".claude/settings.json",
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": true
+    },
+    "certified": true,
+    "description": "Anthropic Claude Code via Zed ACP v1 stdio adapter",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {
+        "MCP_TOOL_TIMEOUT": "900000",
+        "CLAUDE_CODE_EFFORT_LEVEL": "medium"
+      }
+    }
+  },
+  {
+    "id": "codex",
+    "slug": "codex",
+    "name": "Codex",
+    "version": "2.16.0",
+    "adapterType": "acp",
+    "command": "codex-acp",
+    "args": [],
+    "nativeStatePaths": [
+      ".codex"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": true
+    },
+    "certified": true,
+    "description": "OpenAI Codex via ACP v1 stdio adapter",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {
+        "CODEX_CONFIG": "{\"sandbox_workspace_write\":{\"network_access\":true}}"
+      }
+    }
+  },
+  {
+    "id": "hermes",
+    "slug": "hermes",
+    "name": "Hermes",
+    "version": "1.0.0",
+    "adapterType": "acp",
+    "command": "hermes",
+    "args": [
+      "acp"
+    ],
+    "nativeStatePaths": [
+      ".hermes"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": false
+    },
+    "certified": true,
+    "description": "Hermes coding harness via native ACP v1 stdio mode",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {}
+    }
+  },
+  {
+    "id": "antigravity",
+    "slug": "antigravity",
+    "name": "Antigravity",
+    "version": "1.5.32",
+    "adapterType": "acp",
+    "command": "agy",
+    "args": [
+      "acp"
+    ],
+    "nativeStatePaths": [
+      ".antigravity"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": false
+    },
+    "certified": true,
+    "description": "Google Antigravity CLI (agy) via native ACP v1 stdio mode",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {}
+    }
+  },
+  {
+    "id": "opencode",
+    "slug": "opencode",
+    "name": "OpenCode",
+    "version": "2.6.6",
+    "adapterType": "acp",
+    "command": "opencode",
+    "args": [
+      "acp"
+    ],
+    "nativeStatePaths": [
+      ".local/share/opencode"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": false
+    },
+    "certified": true,
+    "description": "OpenCode coding agent via native ACP v1 stdio mode",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {}
+    }
+  },
+  {
+    "id": "pi",
+    "slug": "pi",
+    "name": "Pi",
+    "version": "1.10.0",
+    "adapterType": "acp",
+    "command": "pi-acp",
+    "args": [],
+    "nativeStatePaths": [
+      ".pi"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": false,
+      "supportsStreaming": true,
+      "supportsComputerUse": false
+    },
+    "certified": true,
+    "description": "Pi coding agent via the pi-acp ACP v1 stdio adapter",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {}
+    }
+  },
+  {
+    "id": "copilot",
+    "slug": "copilot",
+    "name": "GitHub Copilot",
+    "version": "1.0.129",
+    "adapterType": "acp",
+    "command": "copilot",
+    "args": [
+      "--acp"
+    ],
+    "nativeStatePaths": [
+      ".copilot"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": false
+    },
+    "certified": true,
+    "description": "GitHub Copilot CLI via native ACP v1 stdio mode",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {
+        "COPILOT_AUTO_UPDATE": "false"
+      }
+    }
+  },
+  {
+    "id": "custom",
+    "slug": "custom",
+    "name": "Custom ACP Harness",
+    "version": "1.0.0",
+    "adapterType": "acp",
+    "command": "moyai-custom-acp",
+    "args": [],
+    "nativeStatePaths": [
+      ".moyai-harness"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": false
+    },
+    "certified": false,
+    "description": "Bring your own ACP v1 compliant coding harness",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {}
+    }
+  }
+]

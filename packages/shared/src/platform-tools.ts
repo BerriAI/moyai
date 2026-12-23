@@ -7,7 +7,7 @@ export type PlatformCallerRole = z.infer<typeof PlatformCallerRoleSchema>
 export const PlatformToolAccessSchema = z.enum(["read", "write"])
 export type PlatformToolAccess = z.infer<typeof PlatformToolAccessSchema>
 
-export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots", "outcomes"])
+export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots", "outcomes", "api"])
 export type PlatformFeatureId = z.infer<typeof PlatformFeatureIdSchema>
 
 export const PlatformToolSpecSchema = z.object({
@@ -34,6 +34,7 @@ export const PlatformToolCatalogSchema = z.object({
     sessions: PlatformFeatureSpecSchema,
     bots: PlatformFeatureSpecSchema,
     outcomes: PlatformFeatureSpecSchema,
+    api: PlatformFeatureSpecSchema,
   }),
 })
 export type PlatformToolCatalog = z.infer<typeof PlatformToolCatalogSchema>
@@ -47,6 +48,20 @@ export const orchestrationToolErrorClasses = [
   "orchestration.operation_conflict", "orchestration.operation_failed",
 ] as const
 export type OrchestrationToolErrorClass = typeof orchestrationToolErrorClasses[number]
+
+export const MOYAI_API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const
+export const MOYAI_API_ROUTE_SLUG_LIMIT = 64
+// orchestration.moyai_api.<method>.<route slug>.<HTTP status>, or a terminal
+// "failed" when the call threw before an HTTP response existed.
+export const moyaiApiErrorClassPattern = new RegExp(
+  `^orchestration\\.moyai_api\\.(${MOYAI_API_METHODS.join("|").toLowerCase()})\\.[a-z0-9_]{1,${MOYAI_API_ROUTE_SLUG_LIMIT}}\\.([45]\\d{2}|failed)$`,
+)
+
+export function moyaiApiErrorStatus(errorClass: string): number | undefined {
+  if (!moyaiApiErrorClassPattern.test(errorClass)) return undefined
+  const status = Number(errorClass.slice(errorClass.lastIndexOf(".") + 1))
+  return Number.isNaN(status) ? undefined : status
+}
 
 export interface ResolvedPlatformFeatures {
   version: string

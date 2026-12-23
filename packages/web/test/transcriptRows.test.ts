@@ -1,0 +1,75 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { SessionEvent } from "@moyai/shared"
+import { createSessionTimeline } from "../src/components/sessionTimeline"
+import { slackTimeline } from "../src/components/slackTimeline"
+import { hasOtherSpeakers, transcriptRows } from "../src/components/transcriptRows"
+
+let seq = 0
+function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], at: number, runId: string | null = "run"): SessionEvent {
+  return { id: `e${++seq}`, seq, sessionId: "session", runId, kind, payload, createdAt: new Date(at * 1000).toISOString() }
+}
+const prompt = (at: number, runId?: string | null) => event("user_message", { text: "fix it" }, at, runId)
+const running = (at: number, runId?: string) => event("status", { status: "running" }, at, runId)
+const say = (text: string, at: number, runId?: string | null) => event("assistant_segment", { text }, at, runId)
+const tool = (at: number, runId?: string | null) => event("tool_call", { callId: `c${seq}`, name: "Read" }, at, runId)
+const answer = (at: number, runId?: string | null) => event("assistant_message", { text: "Done." }, at, runId)
+
+function rows(events: SessionEvent[], options: { shared?: boolean; activeRunId?: string } = {}) {
+  return transcriptRows(createSessionTimeline(events).snapshot(), { shared: false, ...options })
+}
+const shape = (list: ReturnType<typeof rows>): unknown[] => list.map(row =>
+  row.kind === "work" ? { work: row.items.map(item => item.kind) } : row.kind === "message" ? row.event.kind : row.kind)
+
+test("an answered turn folds its steps and keeps the answer and shared images in view", () => {
+  const list = rows([prompt(0), running(5), say("Looking.", 6), tool(7),
+    event("generated_image", { name: `image-${"a".repeat(36)}.png` }, 8), tool(9), answer(139)])
+  const work = list.find(row => row.kind === "work")
+  assert.deepEqual(work && [work.startedAt, work.endedAt].map(at => Date.parse(at!) / 1000), [5, 139])
+  assert.deepEqual(work?.items.map(item => item.kind), ["message", "activity", "activity"])
+  assert.equal(shape(list).at(-1), "assistant_message")
+})
+
+test("a turn without steps, or one that failed or stopped, has nothing folded", () => {
+  assert.deepEqual(shape(rows([prompt(0), running(1), answer(2)])), ["user_message", "assistant_message"])
+  for (const end of [event("error", { message: "Failed" }, 9), event("status", { status: "interrupted" }, 9)]) {
+    const list = rows([prompt(0), running(1), say("Partial.", 2), tool(3), end], { activeRunId: "run" })
+    assert.deepEqual(shape(list), ["user_message", "assistant_segment", "activity", end.kind])
+  }
+})
+
+test("a running turn keeps its steps open under a clock, and only the last part of a steered turn is timed", () => {
+  const events = [prompt(0), running(1), say("Looking.", 2), tool(3), event("user_message", { text: "also this", steered: true }, 4), tool(5)]
+  assert.deepEqual(shape(rows(events, { activeRunId: "run" })),
+    ["user_message", "assistant_segment", "activity", "user_message", { work: [] }, "activity"])
+  const done = rows([...events, answer(11)]).filter(row => row.kind === "work")
+  assert.deepEqual(done.map(row => [row.items.length, row.endedAt && Date.parse(row.endedAt) / 1000]), [[2, undefined], [1, 11]])
+})
+
+test("back to back turns fold separately, and a finished one does not fold the one still running", () => {
+  const events = [prompt(0, "a"), running(1, "a"), tool(2, "a"), answer(3, "a"), running(4, "b"), tool(5, "b")]
+  assert.deepEqual(shape(rows(events, { activeRunId: "b" })),
+    ["user_message", { work: ["activity"] }, "assistant_message", { work: [] }, "activity"])
+})
+
+test("copied turns without a run fold without a time", () => {
+  const list = rows([prompt(0, null), tool(1, null), answer(2, null), prompt(3, null), tool(4, null)])
+  assert.deepEqual(shape(list), ["user_message", { work: ["activity"] }, "assistant_message", "user_message", "activity"])
+  assert.equal(list.find(row => row.kind === "work")?.endedAt, undefined)
+  const copied = [prompt(0, null), say("Looking.", 1, null), tool(2, null), answer(3, null)]
+  for (const { payload } of copied) payload.sourceRunId = "original"
+  assert.deepEqual(shape(rows(copied)), ["user_message", { work: ["message", "activity"] }, "assistant_message"])
+})
+
+test("shared threads name Moyai once each time it starts speaking", () => {
+  const list = rows([prompt(0, "a"), running(1, "a"), tool(2, "a"), answer(3, "a"), prompt(4, "b"), answer(5, "b")], { shared: true })
+  assert.deepEqual(shape(list), ["user_message", { work: ["activity"] }, "assistant_message", "user_message", "byline", "assistant_message"])
+  assert.equal(list.find(row => row.kind === "work")?.byline, true)
+})
+
+test("a Slack thread that has not loaded is shared only when two people wrote in it", () => {
+  const from = (senderId: string, ts: string) => event("user_message", { text: "hi", source: { kind: "slack", channel: "C1", ts, senderId } }, Number(ts))
+  const shared = (events: SessionEvent[]) => hasOtherSpeakers(createSessionTimeline(slackTimeline(events)).snapshot().items)
+  assert.equal(shared([from("U2", "1"), from("U2", "2")]), false)
+  assert.equal(shared([from("U2", "1"), from("U3", "2")]), true)
+})

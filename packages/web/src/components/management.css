@@ -25,6 +25,9 @@
 .management-search input { flex: 1; min-width: 0; height: var(--ui-control-height); outline: 0; background: none; padding: 0; color: var(--ui-foreground); }
 .management-search:focus-within { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 .management-count, .management-muted { color: var(--ui-muted); font-size: 13px; }
+/* Loads that finish fast shouldn't flash a loading message. */
+.loading-hint { animation: loading-hint-reveal 0.15s ease 0.4s backwards; }
+@keyframes loading-hint-reveal { from { opacity: 0; } }
 .management-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .management-filters { display: flex; flex-wrap: wrap; gap: 4px; }
 .management-filters button {
@@ -92,7 +95,7 @@
 .management-check input { width: 16px; height: 16px; margin: 0; flex: none; }
 
 .menu, .prompt-menu { z-index: 1010; border-radius: 12px; padding: 5px; color: var(--ui-foreground); background: var(--ui-background); box-shadow: var(--ui-shadow); }
-.menu :is([role=menuitem], [role=option]), .prompt-menu button {
+.menu :is([role=menuitem], [role=menuitemradio], [role=option]), .prompt-menu button {
   display: flex; align-items: center; gap: 10px; cursor: pointer; min-height: var(--ui-control-height);
   padding: 7px 10px; text-align: left; border-radius: var(--ui-radius); font-size: 14px;
 }

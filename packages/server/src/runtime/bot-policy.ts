@@ -1,4 +1,4 @@
-import type { Bot, Session } from "@moyai/shared"
+import { sharedBot, type Bot, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "./bot-access.js"
 
@@ -58,7 +58,8 @@ export class BotPolicy {
     if (isRoot) return owned ? new BotPolicy(bot, "owner-thread") : undefined
     const origin = await BotPolicy.originOf(store, session)
     if (!origin) return
-    return new BotPolicy(bot, BotPolicy.classify(origin, owned))
+    // Another member's chat runs the text the workspace saved for a public bot.
+    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned))
   }
 
   /** The bot's own private chat with its owner. */
@@ -66,8 +67,8 @@ export class BotPolicy {
     return this.kind === "private-chat"
   }
 
-  /** The bot's private memory (Hindsight, test services). Both kinds are owner-only. */
-  get hasMemory() {
+  /** Test services are available only in owner chats and automations. */
+  get allowsTestServices() {
     return this.kind === "private-chat" || this.kind === "automation"
   }
 
@@ -102,7 +103,7 @@ export class BotPolicy {
 
   /**
    * The owner's Slack tools (read the thread, post to channels they are in),
-   * posted through the workspace's Moyai app. The owner's own bot thread gets
+   * posted through the bot's own Slack app when it has one. The owner's own bot thread gets
    * the same tools as their other Slack threads; the turn must still be theirs.
    */
   canUseSlackTools(principal: string | null | undefined) {

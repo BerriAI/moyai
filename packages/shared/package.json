@@ -14,6 +14,10 @@
       "types": "./dist/mcp-http.d.ts",
       "import": "./dist/mcp-http.js"
     },
+    "./desktop-sign-in": {
+      "types": "./dist/desktop-sign-in.d.ts",
+      "import": "./dist/desktop-sign-in.js"
+    },
     "./skill-archive": {
       "types": "./dist/skill-archive.d.ts",
       "import": "./dist/skill-archive.js"

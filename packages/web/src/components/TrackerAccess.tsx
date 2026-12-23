@@ -6,6 +6,7 @@ import { ApiError, api } from "../v2-api"
 import { gatewayAction, useGatewayActions } from "./gatewayActions"
 import { ConnectorIcon } from "./Mention"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import "./integrations.css"
 
 /** A Linear workspace or Jira site that can mention Moyai. */
 interface Place { id: string; name: string; botId: string | null; botName: string | null; botAvailable: boolean }
@@ -36,6 +37,7 @@ const hostOf = (url?: string) => url && URL.canParse(url) ? new URL(url).host : 
 
 /** The Linear callback lands on /integrations?linear=<result>. Read it once, then drop it from the URL. */
 function takeResult(id: string) {
+  if (typeof window === "undefined") return undefined
   const url = new URL(window.location.href)
   const result = url.searchParams.get(id)
   if (!result) return undefined

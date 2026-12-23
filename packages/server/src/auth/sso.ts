@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID, scryptSync } from "node:crypto"
 import { z } from "zod"
-import type { SsoSettingsView } from "@moyai/shared"
+import type { EntraAppDetails, SsoSettingsView } from "@moyai/shared"
 import type { AppConfig, SsoSeed } from "../config.js"
 import type { Store } from "../db/store.js"
 import { signInEndpoint } from "../gateway/url.js"
@@ -10,6 +10,8 @@ import type { GatewaySettings } from "../gateway/settings.js"
 
 const SETTING_KEY = SSO_SETTING_KEY
 const SEED_KEY = "sso_seed"
+/** Written when SSO is turned off, which deletes the settings and their timestamp. */
+const CLEARED_KEY = "sso_cleared"
 
 /** Identifies a set of deployment values without depending on the session secret or revealing the client secret. */
 function seedFingerprint({ clientSecret, ...values }: SsoSeed, salt = randomBytes(16).toString("base64url")) {
@@ -36,6 +38,11 @@ const StoredSso = z.object({
   teamClaim: z.string(),
   audience: z.string().nullable(),
   connectionId: z.string().optional(),
+  entra: z.object({
+    assignUrl: z.string(),
+    secretExpiresAt: z.string().optional(),
+    api: z.object({ assignUrl: z.string(), environment: z.string() }).optional(),
+  }).optional(),
 })
 type StoredSso = z.infer<typeof StoredSso>
 
@@ -63,6 +70,14 @@ export const SsoInput = z.object({
   removeClientSecret: z.boolean().optional(),
 })
 export type SsoInput = z.infer<typeof SsoInput>
+
+/** A save by automatic Entra setup, which must not land after the admin leaves or changes SSO another way. */
+export interface EntraSave {
+  details: EntraAppDetails
+  /** `SsoConfiguration.revision()` when setup started. */
+  revision: string
+  signal: AbortSignal
+}
 
 /** OIDC sign-in configured by an admin in Settings. The client secret is encrypted at rest. */
 export class SsoConfiguration {
@@ -93,6 +108,12 @@ export class SsoConfiguration {
     return login
   }
 
+  /** Changes whenever SSO is saved or turned off. */
+  async revision(store = this.store): Promise<string> {
+    const [saved, cleared] = await Promise.all([store.getSetting(SETTING_KEY), store.getSetting(CLEARED_KEY)])
+    return `${saved?.updatedAt ?? ""}/${cleared?.updatedAt ?? ""}`
+  }
+
   async view(): Promise<SsoSettingsView> {
     const stored = await this.store.getSetting(SETTING_KEY)
     const settings = stored ? parseStored(stored.value) : null
@@ -106,10 +127,11 @@ export class SsoConfiguration {
       audience: settings?.audience ?? "",
       callbackUrl: this.callbackUrl,
       updatedAt: stored?.updatedAt ?? null,
+      entra: settings?.entra,
     }
   }
 
-  async save(input: SsoInput): Promise<SsoSettingsView> {
+  async save(input: SsoInput, setup?: EntraSave): Promise<SsoSettingsView> {
     const stored = await this.store.getSetting(SETTING_KEY)
     const previous = stored ? parseStored(stored.value) : null
     let issuer: string
@@ -125,22 +147,33 @@ export class SsoConfiguration {
     const clientSecret = input.clientSecret?.trim()
       ? input.clientSecret.trim()
       : sameClient && !input.removeClientSecret ? this.readSecret(previous.clientSecret) : null
+    const scopes = input.scopes || DEFAULT_SCOPES
+    const kept = sameClient ? previous.entra : undefined
     const settings = {
       issuer,
       clientId: input.clientId,
       clientSecret,
-      scopes: input.scopes || DEFAULT_SCOPES,
+      scopes,
       teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
       audience: input.audience || null,
       connectionId: sameClient && previous.connectionId ? previous.connectionId : randomUUID(),
+      entra: setup?.details ?? (kept && {
+        ...kept,
+        secretExpiresAt: input.clientSecret?.trim() || input.removeClientSecret ? undefined : kept.secretExpiresAt,
+        api: scopes === previous?.scopes ? kept.api : undefined,
+      }),
     }
     try {
       await this.build(settings).check()
     } catch {
-      throw new AccountError("Moyai could not read OpenID Connect discovery from this issuer. Check the issuer URL.", 400)
+      throw new AccountError("Moyai could not read OpenID Connect discovery from this issuer. Check the tenant ID or issuer URL.", 400)
     }
     await this.store.withDirectoryLock(async store => {
       if (replacesIssuer) await requirePasswordAdmin(store, switchMessage)
+      if (setup) {
+        if (await this.revision(store) !== setup.revision) throw new AccountError("Single sign-on changed while Entra was connecting. Check the current settings, then try again.", 409)
+        if (setup.signal.aborted) throw new AccountError("Entra setup was cancelled.", 409)
+      }
       await store.putSetting(SETTING_KEY, { ...settings, clientSecret: this.encrypt(clientSecret) } satisfies StoredSso)
     })
     this.cached = undefined
@@ -197,6 +230,7 @@ export class SsoConfiguration {
     await this.store.withDirectoryLock(async store => {
       await requirePasswordAdmin(store, "Add an admin who signs in with a password before turning off single sign-on.")
       await store.putSetting(SETTING_KEY, null)
+      await store.putSetting(CLEARED_KEY, {})
     })
     this.cached = undefined
     return this.view()
