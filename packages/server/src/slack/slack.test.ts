@@ -950,6 +950,8 @@ test("new Slack threads use the linked person's profile unless it is unavailable
   await writeSessionPreference(store, ownerId, { kind: "harness", id: "codex" })
   offered = ["openai/text-embedding-3-small", modelId]
   assert.deepEqual(await opened(), ["codex", modelId])
+  await writeSessionPreference(store, ownerId, { kind: "pair", harnessId: "claude-code", modelId })
+  assert.deepEqual(await opened(), ["claude-code", modelId])
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
