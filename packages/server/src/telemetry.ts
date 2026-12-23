@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { IncomingHttpHeaders } from "node:http"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
@@ -31,6 +34,22 @@ import type { Store } from "./db/store.js"
 
 const w3cPropagator = new W3CTraceContextPropagator()
 const serviceInstanceId = randomUUID()
+
+let serviceVersion: string | undefined
+
+/** The deployed server version from package.json, or "unknown" outside a packaged build. */
+export function getServiceVersion(): string {
+  if (!serviceVersion) {
+    try {
+      serviceVersion = String(JSON.parse(
+        readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"),
+      ).version)
+    } catch {
+      serviceVersion = "unknown"
+    }
+  }
+  return serviceVersion
+}
 
 let sdk: NodeSDK | null = null
 
