@@ -1,10 +1,9 @@
-import buddyIcon from "../assets/buddy.png"
 import { buddyTitle } from "./buddyTitle"
 import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  CircleDot, PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -271,7 +270,7 @@ export function Sidebar({
             <House size={18} />
           </RailButton>
           <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
-            <img src={buddyIcon} alt="" width={20} height={24} />
+            <CircleDot size={18} />
           </RailButton>
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
