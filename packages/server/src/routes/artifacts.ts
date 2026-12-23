@@ -69,7 +69,8 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
           const status = response.status === 401 ? 403 : response.status
           const error = status === 409 ? "Sharing changed. Reload before saving." : method === "PATCH"
             ? "Couldn’t change sharing. Check your permissions and recipients."
-            : status === 403 && params.view === "manage" ? "Only a gateway admin can see everyone’s artifacts."
+            // A 401 is a rejected sign-in, not a missing role.
+            : response.status === 403 && params.view === "manage" ? "Only a gateway admin can see everyone’s artifacts."
             : item ? "This artifact is unavailable or you don’t have access." : "Artifacts are unavailable for this gateway account."
           return reply.code(status >= 400 ? status : 502).send({ error })
         }

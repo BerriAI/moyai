@@ -38,7 +38,7 @@ it("lists each library view from the gateway scope that holds it", async () => {
   const scopes: Record<string, object[]> = {
     accessible: [...own, ...received, open, hidden], library: [...own, ...received], shared: received, manage: [...own, ...received, open, hidden],
   }
-  let admin = true
+  let admin = true, signedOut = false
   const requests: URLSearchParams[] = []
   const app = Fastify()
   registerArtifacts(app, { authMode: "accounts" } as never, { login: {
@@ -46,6 +46,7 @@ it("lists each library view from the gateway scope that holds it", async () => {
     connectorRequest: async (_user: string, path: string) => {
       const params = new URL(path, "https://gateway.example").searchParams
       requests.push(params)
+      if (signedOut) return Response.json({ detail: "Invalid token" }, { status: 401 })
       if (params.get("scope") === "manage" && !admin) return Response.json({ detail: "Only a proxy admin can manage all artifacts" }, { status: 403 })
       return Response.json({ artifacts: scopes[params.get("scope")!], next_offset: 100, viewer_policy: admin && params.get("scope") === "library" ? {} : null })
     },
@@ -61,6 +62,10 @@ it("lists each library view from the gateway scope that holds it", async () => {
   assert.equal((await get("")).json().can_manage, false)
   const refused = await get("view=manage")
   assert.deepEqual([refused.statusCode, refused.json().error], [403, "Only a gateway admin can see everyone’s artifacts."])
+  signedOut = true
+  const expired = await get("view=manage")
+  assert.deepEqual([expired.statusCode, expired.json().error], [403, "Artifacts are unavailable for this gateway account."], "a rejected sign-in is not called a missing role")
+  signedOut = false
   assert.deepEqual(await titles("view=mine"), ["draft", "invited", "published"])
   assert.deepEqual(await titles("view=shared-by-me"), ["invited", "published"])
   assert.deepEqual(await titles("view=shared-with-me"), ["direct", "team"])
