@@ -95,7 +95,7 @@
 .management-check input { width: 16px; height: 16px; margin: 0; flex: none; }
 
 .menu, .prompt-menu { z-index: 1010; border-radius: 12px; padding: 5px; color: var(--ui-foreground); background: var(--ui-background); box-shadow: var(--ui-shadow); }
-.menu :is([role=menuitem], [role=option]), .prompt-menu button {
+.menu :is([role=menuitem], [role=menuitemradio], [role=option]), .prompt-menu button {
   display: flex; align-items: center; gap: 10px; cursor: pointer; min-height: var(--ui-control-height);
   padding: 7px 10px; text-align: left; border-radius: var(--ui-radius); font-size: 14px;
 }

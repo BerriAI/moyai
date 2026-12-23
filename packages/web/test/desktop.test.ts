@@ -71,3 +71,14 @@ test("a finish first seen while the sandbox suspends still counts as unseen", ()
     assert.deepEqual(updateUnseen(new Set(), new Map([["a", status]]), alerts, null), new Set(["a"]))
   }
 })
+
+test("the same tracking can also keep failures, for sessions nobody has opened since they stopped", () => {
+  const stopped = new Set(["idle", "checkpointing", "paused", "failed"] as const)
+  const statuses = new Map([["done", "idle"], ["broken", "failed"], ["asking", "waiting_approval"]] as const)
+  const alerts = [{ id: "done" }, { id: "broken" }, { id: "asking" }]
+  assert.deepEqual([...updateUnseen(new Set(), statuses, alerts, null)], ["done"])
+  const unopened = updateUnseen(new Set(), statuses, alerts, null, stopped)
+  assert.deepEqual([...unopened].sort(), ["broken", "done"])
+  // Opening one clears just that one.
+  assert.deepEqual([...updateUnseen(unopened, statuses, [], "broken", stopped)], ["done"])
+})
