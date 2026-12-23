@@ -29,7 +29,7 @@ import type {
   HarnessEntry,
   KnowledgeResult,
   LiveSessionWake,
-  ManualBoardStage,
+  BoardColumn,
   ReasoningEffort,
   Run,
   SandboxPlugin,
@@ -353,11 +353,18 @@ export const api = {
   deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setDefaultFolder: (id: string, isDefault: boolean) => req<{ ok: true }>(
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
-  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
+  saveBoardColumn: (name: string, id?: string) => req<{ column: BoardColumn }>(
+    id ? `/api/board-columns/${encodeURIComponent(id)}` : "/api/board-columns",
+    { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
+  moveBoardColumn: (id: string, move: -1 | 1) => req<{ ok: true }>(
+    `/api/board-columns/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ move }) }),
+  deleteBoardColumn: (id: string) => req<{ ok: true }>(`/api/board-columns/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  // A board stage is a built-in manual stage or the id of one of the user's own columns.
+  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: string | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }>("/api/sessions"),
+  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; boardColumns?: BoardColumn[]; sharedPending?: string[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,

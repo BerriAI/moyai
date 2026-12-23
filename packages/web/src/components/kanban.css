@@ -234,20 +234,60 @@
   background: var(--ui-subtle);
 }
 
+/* Chrome and Safari hide an overlay scrollbar until you scroll. Keep the bar visible so extra columns are easy to reach. */
+.kanban-board-scroll::-webkit-scrollbar {
+  height: 12px;
+}
+
+.kanban-board-scroll::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-muted) 55%, transparent);
+  background-clip: content-box;
+}
+
+.kanban-board-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--ui-muted);
+}
+
 .kanban-columns {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(252px, 1fr);
+  display: flex;
   gap: 16px;
+  /* Grow with the columns so the scroll area keeps its right padding at the far end. */
+  width: max-content;
+  min-width: 100%;
   height: 100%;
   min-height: 0;
 }
 
 .kanban-column {
+  flex: 1 0 252px;
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   background: transparent;
+}
+
+.kanban-add-column {
+  flex: none;
+  align-self: flex-start;
+  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--ui-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: background-color 140ms, color 140ms;
+}
+
+.kanban-add-column:hover {
+  background: var(--ui-hover);
+  color: var(--ui-foreground);
 }
 
 .kanban-column[data-drop-target="true"] {
@@ -261,6 +301,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  /* Headers with and without an action button keep one height so cards line up across columns. */
+  box-sizing: border-box;
+  min-height: 36px;
   padding: 2px 4px 10px;
   flex-shrink: 0;
 }
@@ -784,10 +827,14 @@
   }
 
   .kanban-columns {
-    grid-auto-flow: row;
-    grid-auto-columns: auto;
+    flex-direction: column;
+    width: auto;
     height: auto;
     gap: 18px;
+  }
+
+  .kanban-column {
+    flex: none;
   }
 
   .kanban-column-body {

@@ -202,6 +202,37 @@ export function registerSessionRoutes(
     return { ok: true }
   })
 
+  for (const method of ["POST", "PATCH"] as const) {
+    app.route({
+      method, url: method === "POST" ? "/api/board-columns" : "/api/board-columns/:id",
+      async handler(request, reply) {
+        const user = getRequestUser(request, config)
+        if (!user) return reply.status(401).send({ error: "Not authenticated" })
+        const rename = z.object({ name }).strict()
+        const input = method === "POST" ? rename.parse(request.body)
+          : z.union([rename, z.object({ move: z.union([z.literal(-1), z.literal(1)]) }).strict()]).parse(request.body)
+        const { id } = request.params as { id?: string }
+        if ("move" in input) {
+          if (!id || !await store.moveBoardColumn(user.id, id, input.move)) {
+            return reply.code(404).send({ error: "Column not found" })
+          }
+          return { ok: true }
+        }
+        const column = await store.saveBoardColumn(user.id, input.name, id)
+        if (!column) return reply.code(409).send({ error: "Column name already in use or column no longer available." })
+        return { column }
+      },
+    })
+  }
+
+  app.delete("/api/board-columns/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    if (!await store.deleteBoardColumn(user.id, id)) return reply.code(404).send({ error: "Column not found" })
+    return { ok: true }
+  })
+
   app.patch("/api/sessions/:id", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -218,7 +249,7 @@ export function registerSessionRoutes(
       z.object({ title: z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f]+$/) }).strict(),
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
-      z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ boardStage: z.union([ManualBoardStageSchema, z.string().uuid()]).nullable() }).strict(),
       z.object({ permissionMode: PermissionModeSchema }).strict(),
       z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
@@ -229,6 +260,10 @@ export function registerSessionRoutes(
     } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input || "permissionMode" in input) {
       if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
         return reply.code(403).send({ error: new YoloDisabledError().message })
+      }
+      if ("boardStage" in input && input.boardStage && !ManualBoardStageSchema.safeParse(input.boardStage).success &&
+        !(await store.listBoardColumns(user.id)).some(column => column.id === input.boardStage)) {
+        return reply.code(404).send({ error: "Column not found" })
       }
       const session = await store.updateSession(id, input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
@@ -242,11 +277,12 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const [owned, shared, folders] = await Promise.all([
+    const [owned, shared, folders, boardColumns] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
+      store.listBoardColumns(user.id),
     ])
     const sessions = await attachGoals([...owned, ...shared.sessions])
-    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
+    return { folders, boardColumns, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
   })

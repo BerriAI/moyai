@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { ManualBoardStageSchema, SessionSchema, SessionStatusSchema } from "@moyai/shared"
 import {
+  boardColumnSpecs,
   boardTasks,
   canMoveToStage,
   columnForSession,
@@ -219,4 +220,27 @@ test("formatRelativeTime formats seconds, minutes, hours, and days", () => {
   assert.equal(formatRelativeTime(new Date("2026-12-17T11:55:00Z"), now), "5m ago")
   assert.equal(formatRelativeTime(new Date("2026-12-17T09:00:00Z"), now), "3h ago")
   assert.equal(formatRelativeTime(new Date("2026-12-15T12:00:00Z"), now), "2d ago")
+})
+
+test("a custom column holds a session until live state or a deleted column moves it", () => {
+  const qa = { id: "0b0e9c2e-5a53-4a0f-9a8e-0a4d1c7b6f10", name: "QA" }
+  const ids = new Set([qa.id])
+  const placed = { ...base, latestEventSeq: 3, boardStage: qa.id }
+  assert.equal(columnForSession(placed, ids), qa.id)
+  assert.equal(columnForSession({ ...placed, pullRequests: [{ repository: "example/web", prNumber: 1, branch: "work", status: "open" }] }, ids), qa.id)
+  assert.equal(columnForSession({ ...placed, status: "running" }, ids), "in_progress")
+  assert.equal(columnForSession({ ...placed, status: "waiting_approval" }, ids), "needs_input")
+  assert.equal(columnForSession({ ...placed, status: "failed" }, ids), "needs_input")
+  assert.equal(columnForSession(placed, new Set()), "in_progress")
+  assert.equal(canMoveToStage(placed, qa.id), true)
+  assert.equal(canMoveToStage({ ...placed, status: "running" }, qa.id), false)
+
+  assert.deepEqual(boardColumnSpecs([qa]).map(column => column.id),
+    ["backlog", "in_progress", "needs_input", "in_review", qa.id, "done"])
+  const tasks = boardTasks([placed, { ...base, id: "s-2" }], [], new Set(), [qa])
+  const groups = groupBoardColumns(tasks, [qa])
+  assert.deepEqual(groups.map(group => [group.label, group.tasks.length]),
+    [["Backlog", 1], ["In progress", 0], ["Needs input", 0], ["In review", 0], ["QA", 1], ["Done", 0]])
+  assert.equal(groupBoardByProject(tasks, [])[0].counts[qa.id], 1)
+  assert.deepEqual(groupBoardColumns(boardTasks([placed], [], new Set()), []).map(group => group.tasks.length), [0, 1, 0, 0, 0])
 })

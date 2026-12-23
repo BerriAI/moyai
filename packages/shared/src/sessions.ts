@@ -33,6 +33,9 @@ export const BoardStageSchema = z.enum(["backlog", "in_progress", "needs_input",
 export type BoardStage = z.infer<typeof BoardStageSchema>
 export const ManualBoardStageSchema = z.enum(["backlog", "in_review", "done"])
 export type ManualBoardStage = z.infer<typeof ManualBoardStageSchema>
+// A column a user added to their own board. Sessions placed in it store its id as their board stage.
+export const BoardColumnSchema = z.object({ id: z.string().uuid(), name: z.string() })
+export type BoardColumn = z.infer<typeof BoardColumnSchema>
 
 export const SessionPullRequestSummarySchema = z.object({
   repository: z.string(),
@@ -94,7 +97,7 @@ export const SessionSchema = z.object({
   // Absent means the harness default from harnesses.json.
   permissionMode: PermissionModeSchema.optional(),
   status: SessionStatusSchema.default("idle"),
-  boardStage: BoardStageSchema.nullable().optional(),
+  boardStage: z.union([BoardStageSchema, z.string().uuid()]).nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),

@@ -2,9 +2,12 @@ import React from "react"
 import { DropdownMenu } from "radix-ui"
 import {
   Archive,
+  ArrowLeft,
+  ArrowRight,
   Bot,
   CircleAlert,
   CircleCheck,
+  CircleDashed,
   CircleDot,
   Clock3,
   Ellipsis,
@@ -23,7 +26,7 @@ import {
   Trash2,
   X,
 } from "lucide-react"
-import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
+import type { BoardColumn, HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
 import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
@@ -33,6 +36,7 @@ import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMes
 import { SlackSyncAction, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import {
+  boardColumnSpecs,
   boardTasks,
   canMoveToStage,
   defaultFolderForNewTask,
@@ -42,13 +46,13 @@ import {
   groupBoardByProject,
   isStaleNeedsInput,
   isWorkingStatus,
-  PRIMARY_COLUMNS,
   resolveBoardScope,
   scopeHeading,
   summarizeBoard,
   type BoardLayout,
   type BoardScope,
   type BoardSummary,
+  type KanbanColumnSpec,
   type KanbanTask,
 } from "./kanbanState"
 import "./kanban.css"
@@ -85,7 +89,71 @@ function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
       return <CircleCheck size={14} className="kanban-col-icon" data-tone="done" aria-hidden />
     case "archived":
       return <Archive size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
+    default:
+      return <CircleDashed size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
   }
+}
+
+type ColumnAction = { kind: "add" } | { kind: "rename" | "delete"; column: BoardColumn }
+
+function ColumnDialog({ action, onClose, onSaved }: {
+  action: ColumnAction | null
+  onClose: () => void
+  onSaved: () => Promise<void>
+}) {
+  const [name, setName] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+
+  React.useEffect(() => {
+    if (!action) return
+    setName(action.kind === "rename" ? action.column.name : "")
+    setBusy(false)
+    setError("")
+  }, [action])
+
+  const removing = action?.kind === "delete"
+  const disabled = busy || (!removing && !name.trim())
+
+  async function submit() {
+    if (!action || disabled) return
+    setBusy(true)
+    setError("")
+    try {
+      if (action.kind === "delete") await api.deleteBoardColumn(action.column.id)
+      else await api.saveBoardColumn(name.trim(), action.kind === "rename" ? action.column.id : undefined)
+      await onSaved()
+      onClose()
+    } catch (err) {
+      setError(errorMessage(err))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <ManagementDialog
+      open={action !== null}
+      onOpenChange={next => { if (!next && !busy) onClose() }}
+      title={removing ? "Delete column" : action?.kind === "rename" ? "Rename column" : "New column"}
+      description={removing
+        ? `Sessions in “${action.column.name}” return to the stage their state implies.`
+        : "Columns you add appear on your board in every project."}
+      footer={<>
+        <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
+        <Button form="kanban-column-form" type="submit" variant={removing ? "destructive" : "default"} disabled={disabled}>
+          {busy ? "Saving…" : removing ? "Delete column" : action?.kind === "rename" ? "Rename" : "Add column"}
+        </Button>
+      </>}
+    >
+      <form id="kanban-column-form" className="management-form" onSubmit={event => { event.preventDefault(); void submit() }}>
+        {!removing && <Field label="Column name">
+          <input autoFocus value={name} maxLength={80} disabled={busy} placeholder="e.g. Waiting on customer"
+            onChange={event => setName(event.target.value)} />
+        </Field>}
+        {error && <ErrorNotice>{error}</ErrorNotice>}
+      </form>
+    </ManagementDialog>
+  )
 }
 
 export function BoardSidebarContent({
@@ -218,6 +286,7 @@ export function BoardSidebarContent({
 
 function KanbanCard({
   task,
+  columns,
   harnesses,
   showProjectTag,
   layout,
@@ -232,6 +301,7 @@ function KanbanCard({
   onStart,
 }: {
   task: KanbanTask
+  columns: readonly KanbanColumnSpec[]
   harnesses: HarnessEntry[]
   showProjectTag: boolean
   layout: BoardLayout
@@ -242,7 +312,7 @@ function KanbanCard({
   onSelectProject: (folderId: string) => void
   onAction: (action: OrganizationAction) => void
   onDelete: (session: Session) => void
-  onMoveStage: (session: Session, stage: ManualBoardStage) => void
+  onMoveStage: (session: Session, stage: string) => void
   onStart: (session: Session) => void
 }) {
   const { session, title, isSlack, folderName } = task
@@ -258,6 +328,7 @@ function KanbanCard({
     session.status === "failed" ? "danger" : "muted"
   const updated = new Date(session.updatedAt)
   const list = layout === "list"
+  const columnLabel = columns.find(column => column.id === task.column)?.label ?? "Archived"
 
   return (
     <article
@@ -273,8 +344,7 @@ function KanbanCard({
       onDragEnd={() => onDragTask(null)}
     >
       <div className="kanban-card-meta">
-        {list ? <span aria-label={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}
-          title={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}><ColumnIcon id={task.column} /></span>
+        {list ? <span aria-label={columnLabel} title={columnLabel}><ColumnIcon id={task.column} /></span>
         : <span className="kanban-card-key">
           <SourceIcon size={11} aria-hidden />
           <span>{shortTaskKey(session.id)}</span>
@@ -338,6 +408,11 @@ function KanbanCard({
                 {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
                   <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
                     <Icon size={15} />{label}
+                  </DropdownMenu.Item>
+                ))}
+                {columns.filter(column => column.custom && column.id !== task.column && canMoveToStage(session, column.id)).map(column => (
+                  <DropdownMenu.Item key={column.id} disabled={pending} onSelect={() => onMoveStage(session, column.id)}>
+                    <CircleDashed size={15} />Move to {column.label}
                   </DropdownMenu.Item>
                 ))}
                 <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
@@ -582,6 +657,7 @@ function NewTaskDialog({
 export function KanbanBoard({
   sessions,
   folders,
+  boardColumns,
   harnesses,
   models,
   defaults,
@@ -607,6 +683,7 @@ export function KanbanBoard({
 }: {
   sessions: Session[]
   folders: SessionFolder[]
+  boardColumns: BoardColumn[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
@@ -636,7 +713,8 @@ export function KanbanBoard({
   const [creating, setCreating] = React.useState(false)
   const [notice, setNotice] = React.useState<{ session: Session; backlog: boolean } | null>(null)
   const [moveError, setMoveError] = React.useState("")
-  const [dropStage, setDropStage] = React.useState<ManualBoardStage | null>(null)
+  const [dropStage, setDropStage] = React.useState<string | null>(null)
+  const [columnAction, setColumnAction] = React.useState<ColumnAction | null>(null)
   const [draggedTaskId, setDraggedTaskId] = React.useState<string | null>(null)
   const pendingEdits = React.useRef(new Set<string>())
   const [pending, setPending] = React.useState<ReadonlySet<string>>(new Set())
@@ -658,8 +736,18 @@ export function KanbanBoard({
     }
   }
 
-  function moveStage(session: Session, stage: ManualBoardStage) {
+  function moveStage(session: Session, stage: string) {
     void changeTask(session, () => api.editSession(session.id, { boardStage: stage }))
+  }
+
+  async function moveColumn(column: BoardColumn, move: -1 | 1) {
+    setMoveError("")
+    try {
+      await api.moveBoardColumn(column.id, move)
+      await onOrganized()
+    } catch (err) {
+      setMoveError(errorMessage(err))
+    }
   }
 
   function startTask(session: Session) {
@@ -672,13 +760,14 @@ export function KanbanBoard({
   }
 
   const resolvedScope = React.useMemo(() => resolveBoardScope(scope, folders), [scope, folders])
-  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack), [sessions, folders, slack])
+  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack, boardColumns), [sessions, folders, slack, boardColumns])
+  const columnSpecs = React.useMemo(() => boardColumnSpecs(boardColumns), [boardColumns])
   const summary = React.useMemo(() => summarizeBoard(allTasks, folders), [allTasks, folders])
   const visibleTasks = React.useMemo(
     () => filterBoardTasks(allTasks, resolvedScope, search, harnessFilter, showArchived),
     [allTasks, resolvedScope, search, harnessFilter, showArchived],
   )
-  const columns = React.useMemo(() => groupBoardColumns(visibleTasks), [visibleTasks])
+  const columns = React.useMemo(() => groupBoardColumns(visibleTasks, boardColumns), [visibleTasks, boardColumns])
   const projectGroups = React.useMemo(() => groupBoardByProject(visibleTasks, folders), [visibleTasks, folders])
   const draggedTask = draggedTaskId ? visibleTasks.find(task => task.session.id === draggedTaskId) : undefined
 
@@ -710,7 +799,7 @@ export function KanbanBoard({
   }
 
   function renderTask(task: KanbanTask) {
-    return <KanbanCard key={task.session.id} task={task} harnesses={harnesses} layout={layout}
+    return <KanbanCard key={task.session.id} task={task} columns={columnSpecs} harnesses={harnesses} layout={layout}
       pending={pending.has(task.session.id)} showProjectTag={layout === "board" && resolvedScope.kind === "all"}
       dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
       onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
@@ -850,9 +939,9 @@ export function KanbanBoard({
           {projectGroups.filter(group => group.tasks.length > 0).map(group => (
             <section className="kanban-list-group" key={group.folderId ?? "unassigned"} aria-label={group.name}>
               <header><h2>{group.name}</h2>
-                <div className="kanban-stage-pills">{PRIMARY_COLUMNS.map(column => (
+                <div className="kanban-stage-pills">{columnSpecs.map(column => (
                   <span key={column.id} className="kanban-status-tag" data-tone={column.tone}>
-                    <ColumnIcon id={column.id} />{column.label} {group.counts[column.id]}
+                    <ColumnIcon id={column.id} />{column.label} {group.counts[column.id] ?? 0}
                   </span>
                 ))}</div>
               </header>
@@ -864,22 +953,24 @@ export function KanbanBoard({
         <div className="kanban-board-scroll">
           <div className="kanban-columns">
             {columns.map(column => {
-              const stage = stageActions.find(action => action.stage === column.id)?.stage
+              const stage = column.custom || stageActions.some(action => action.stage === column.id) ? column.id : undefined
+              const custom = column.custom ? boardColumns.find(item => item.id === column.id) : undefined
+              const customIndex = custom ? boardColumns.indexOf(custom) : -1
               return <section className="kanban-column" key={column.id} aria-label={column.label}
                 data-drop-target={stage != null && dropStage === stage && draggedTask && canMoveToStage(draggedTask.session, stage) || undefined}
-                onDragOver={stage && (event => {
+                onDragOver={!stage ? undefined : (event => {
                   if (!event.dataTransfer.types.includes(DRAG_MIME) || !draggedTask ||
                     draggedTask.column === stage || !canMoveToStage(draggedTask.session, stage)) return
                   event.preventDefault()
                   event.dataTransfer.dropEffect = "move"
                   setDropStage(stage)
                 })}
-                onDragLeave={stage && (event => {
+                onDragLeave={!stage ? undefined : (event => {
                   if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
                     setDropStage(current => current === stage ? null : current)
                   }
                 })}
-                onDrop={stage && (event => {
+                onDrop={!stage ? undefined : (event => {
                   setDropStage(null)
                   const id = event.dataTransfer.getData(DRAG_MIME)
                   const task = visibleTasks.find(item => item.session.id === id)
@@ -903,6 +994,29 @@ export function KanbanBoard({
                       <Plus size={14} />
                     </button>
                   )}
+                  {custom && (
+                    <DropdownMenu.Root>
+                      <DropdownMenu.Trigger className="kanban-column-add" aria-label={`Actions for column ${custom.name}`}>
+                        <Ellipsis size={14} />
+                      </DropdownMenu.Trigger>
+                      <DropdownMenu.Portal>
+                        <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+                          <DropdownMenu.Item onSelect={() => setColumnAction({ kind: "rename", column: custom })}>
+                            <Pencil size={15} />Rename column
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item disabled={customIndex === 0} onSelect={() => void moveColumn(custom, -1)}>
+                            <ArrowLeft size={15} />Move left
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item disabled={customIndex === boardColumns.length - 1} onSelect={() => void moveColumn(custom, 1)}>
+                            <ArrowRight size={15} />Move right
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item data-danger onSelect={() => setColumnAction({ kind: "delete", column: custom })}>
+                            <Trash2 size={15} />Delete column
+                          </DropdownMenu.Item>
+                        </DropdownMenu.Content>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Root>
+                  )}
                 </header>
                 <div className="kanban-column-body">
                   {column.tasks.length === 0 ? (
@@ -913,9 +1027,14 @@ export function KanbanBoard({
                 </div>
               </section>
             })}
+            <button type="button" className="kanban-add-column" onClick={() => setColumnAction({ kind: "add" })}>
+              <Plus size={14} aria-hidden />Add column
+            </button>
           </div>
         </div>
       )}
+
+      <ColumnDialog action={columnAction} onClose={() => setColumnAction(null)} onSaved={onOrganized} />
 
       <NewTaskDialog
         open={creating}
