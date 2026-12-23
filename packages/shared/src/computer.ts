@@ -2,7 +2,6 @@ import { z } from "zod"
 
 export const ComputerActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("open") }),
-  z.object({ action: z.literal("signOutClaude") }),
   z.object({ action: z.literal("paste"), clientId: z.string().uuid(), text: z.string().min(1).max(20000) }),
   z.object({ action: z.literal("release"), clientId: z.string().uuid() }),
   z.object({ action: z.literal("confirm"), requestId: z.string().uuid(), clientId: z.string().uuid() }),
@@ -21,7 +20,6 @@ export interface ComputerMedia {
 
 export interface ComputerState {
   subscriptions?: boolean
-  nativeClaude?: boolean
   available: boolean
   running: boolean
   controlled: boolean

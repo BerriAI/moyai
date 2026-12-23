@@ -62,8 +62,6 @@ it("keeps app-level settings out of the Deployment env so the admin UI owns them
 })
 
 it("references an existing runner bind signing Secret only when configured", () => {
-  assert.doesNotMatch(renderDeployment([]), /MOYAI_NATIVE_CLAUDE_USER_ID/)
-  assert.match(renderDeployment(["nativeClaudeUserId=owner"]), /MOYAI_NATIVE_CLAUDE_USER_ID\n\s+value: "owner"/)
   assert.doesNotMatch(renderDeployment([]), /MOYAI_RUNNER_BIND_PRIVATE_KEY/)
   assert.match(renderDeployment(["runnerBind.existingSecret=runner-bind", "runnerBind.secretKey=signing.pem"]),
     /MOYAI_RUNNER_BIND_PRIVATE_KEY\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "runner-bind"\n\s+key: "signing.pem"/)

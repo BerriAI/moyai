@@ -17,10 +17,7 @@
 #define AGENT_GID 1001
 #define AGENT_HOME "/home/moyai-agent"
 
-#define CLAUDE_UID 1002
-#define CLAUDE_HOME "/home/moyai-claude"
-
-static int live_agent_processes(uid_t uid) {
+static int live_agent_processes(void) {
     DIR *proc = opendir("/proc");
     if (!proc) return -1;
     struct dirent *entry;
@@ -43,7 +40,7 @@ static int live_agent_processes(uid_t uid) {
             if (sscanf(line, "Uid: %u %u %u", &real, &effective, &saved) == 3) break;
         }
         fclose(status);
-        if ((real == uid || effective == uid || saved == uid) &&
+        if ((real == AGENT_UID || effective == AGENT_UID || saved == AGENT_UID) &&
             state != 'Z' && state != 'X') {
             result = 1;
             break;
@@ -55,29 +52,16 @@ static int live_agent_processes(uid_t uid) {
 
 int main(int argc, char **argv) {
     if (getuid() != RUNNER_UID || geteuid() != 0 || argc < 2) return 1;
-    // Claude Code owns its login under a separate UID without workspace
-    // group access. Only the runner may start, stop or clear this client.
-    int native = strcmp(argv[1], "native") == 0;
-    if (native) {
-        argv++;
-        argc--;
-        if (argc < 2) return 1;
-        if (strcmp(argv[1], "stop") && strcmp(argv[1], "reset") &&
-            (argc < 3 || strcmp(argv[1], "exec") ||
-             (strcmp(argv[2], "/usr/local/bin/claude") && strcmp(argv[2], "/usr/bin/xterm")))) return 1;
-    }
-    uid_t uid = native ? CLAUDE_UID : AGENT_UID;
-    gid_t gid = native ? CLAUDE_UID : AGENT_GID;
     int reset = argc == 2 && strcmp(argv[1], "reset") == 0;
     int stop = argc == 2 && strcmp(argv[1], "stop") == 0;
     int signal_group = argc == 4 && strcmp(argv[1], "signal") == 0;
     int git = argc >= 3 && strcmp(argv[1], "workspace-git") == 0;
     if (!reset && !stop && !signal_group && !git && (argc < 3 || strcmp(argv[1], "exec") != 0 || argv[2][0] != '/')) return 1;
     gid_t groups[] = { WORKSPACE_GID };
-    if (setgroups(native ? 0 : 1, groups) || setresgid(gid, gid, gid) ||
-        setresuid(uid, uid, uid) ||
+    if (setgroups(1, groups) || setresgid(AGENT_GID, AGENT_GID, AGENT_GID) ||
+        setresuid(AGENT_UID, AGENT_UID, AGENT_UID) ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return 1;
-    umask(native ? 0077 : 0002);
+    umask(0002);
     if (signal_group) {
         char *end;
         long group = strtol(argv[2], &end, 10);
@@ -89,23 +73,17 @@ int main(int argc, char **argv) {
         const struct timespec delay = { .tv_nsec = 20 * 1000 * 1000 };
         for (int attempts = 0; attempts < 250; attempts++) {
             if (kill(-1, SIGKILL) && errno != ESRCH) return 1;
-            int live = live_agent_processes(uid);
+            int live = live_agent_processes();
             if (live < 0) return 1;
             if (!live) {
                 if (stop) return 0;
-                char *args[] = { "/usr/bin/find", native ? CLAUDE_HOME : AGENT_HOME, "-xdev", "-mindepth", "1", "-delete", NULL };
+                char *args[] = { "/usr/bin/find", AGENT_HOME, "-xdev", "-mindepth", "1", "-delete", NULL };
                 char *env[] = { "PATH=/usr/bin:/bin", NULL };
                 execve(args[0], args, env);
                 return 1;
             }
             nanosleep(&delay, NULL);
         }
-        return 1;
-    }
-    if (native) {
-        if (chdir(CLAUDE_HOME) || setenv("HOME", CLAUDE_HOME, 1) ||
-            setenv("USER", "moyai-claude", 1) || setenv("LOGNAME", "moyai-claude", 1)) return 1;
-        execv(argv[2], argv + 2);
         return 1;
     }
     if (setenv("HOME", AGENT_HOME, 1) || setenv("USER", "moyai-agent", 1) ||

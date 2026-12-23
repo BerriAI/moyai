@@ -6,19 +6,7 @@ Start a chat with **Codex** or **Claude Code** using the Moyai image for the san
 
 Open **Computer** in a trusted personal workspace. Once the desktop starts, choose **Claude via Claude Code** or **ChatGPT via Codex**. Sign in with your plan in the CLI and enter prompts in its terminal. The CLI works in the session workspace. Regular Moyai chat continues to use the configured gateway.
 
-The interactive terminal runs as the desktop user and can access workspace files. Only use it with code and processes you trust. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
-
-### Use a personal login in a Slack DM
-
-This pilot is off by default. Deploy the updated control plane and runner with OpenSandbox or runner binding keys, harness isolation, the Computer panel and direct outbound access for the official Claude Code client. Set `nativeClaudeUserId` in Helm or `MOYAI_NATIVE_CLAUDE_USER_ID` on the server to **one authenticated Moyai user ID**. Use the ID that owns the session. Keep it in private deployment configuration. OpenSandbox automatically provisions a public key for verifying signed native turns. Static runners need the existing runner binding keys. The account needs a verified email, a linked Slack identity with DM tools enabled and Claude Code selected.
-
-1. Send a DM to Moyai. Open the returned session link, then **Computer → Open desktop → Sign in to Claude Code**.
-2. Complete the client's own sign-in on the private display with your matching Claude account. Keep login codes out of Slack and chat.
-3. When the login window closes, resend the request in the same Slack conversation. For a smoke test, ask for exactly `pong`. Verify the exact Slack message and the same run's `native_claude` status. It requires a matching first-party Max 20× login before and after inference, no API key, positive output tokens and no reported overage. The client reports overage after inference. Disable extra usage in Claude for a hard spending limit.
-
-This mode handles text only and uses Claude Code's default model. The client has no workspace tools, project settings, MCP servers, gateway key or gateway endpoint. Only the CLI owns the account home. The runner keeps the CLI session ID in memory and excludes this home from checkpoints. An unverified run stops without a gateway retry. Shared channels, bots, web turns and scheduled work retain their existing routing.
-
-Use **Clear login** to erase the sandbox login. A different principal, a switch to ordinary chat, a new sandbox or a new writer requires signing in again. Closing the login window leaves the account available only in the current sandbox for the linked owner's DMs.
+The CLI shares the sandbox's operating system account and files with the agent. Only use it with code and processes you trust. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
 
 ## Record a demo
 

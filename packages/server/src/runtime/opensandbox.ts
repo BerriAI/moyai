@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { createHash, createPrivateKey, createPublicKey, hkdfSync, randomUUID, sign, type KeyObject } from "node:crypto"
+import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto"
 import {
   ConnectionConfig,
   DefaultAdapterFactory,
@@ -41,19 +41,6 @@ export function bindSigningKey(pem?: string) {
   const key = createPrivateKey(pem)
   if (key.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
   return key
-}
-
-// OpenSandbox can provision the verification key when it creates a runner.
-// Replicas share the session secret. Derive a separate key for native turns
-// only, never a reset or workspace preparation key.
-export function nativeClaudeSigningKey(config: AppConfig) {
-  if (!config.nativeClaudeUserId) return
-  if (config.runnerBindPrivateKey) return bindSigningKey(config.runnerBindPrivateKey)
-  if (!config.openSandboxDomain || config.sessionSecret.length < 32 || !["accounts", "litellm"].includes(config.authMode)) return
-  const seed = hkdfSync("sha256", config.sessionSecret, "moyai-native-claude-v1", config.nativeClaudeUserId, 32)
-  // RFC 8410 PKCS#8 PrivateKeyInfo header for an Ed25519 seed.
-  const key = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed)])
-  return createPrivateKey({ key, format: "der", type: "pkcs8" })
 }
 
 function isConnectionRefused(error: unknown): boolean {
@@ -373,7 +360,6 @@ export class OpenSandboxProvider implements SandboxProvider {
   private checkpointOrigins?: Promise<string[]>
   private warmGeneration?: WarmGeneration
   private readonly bindPublicKey?: string
-  private readonly nativeClaudePublicKey?: string
   private timer?: ReturnType<typeof setInterval>
   private refillTask?: Promise<void>
   private refillRequested = false
@@ -396,8 +382,6 @@ export class OpenSandboxProvider implements SandboxProvider {
   ) {
     this.adapterFactory = new TracedSandboxFactory(Boolean(config.openSandboxReadyReserve))
     const key = bindSigningKey(config.runnerBindPrivateKey)
-    const nativeKey = nativeClaudeSigningKey(config)
-    this.nativeClaudePublicKey = nativeKey && createPublicKey(nativeKey).export({ type: "spki", format: "pem" }).toString()
     this.bindPublicKey = key && createPublicKey(key).export({ type: "spki", format: "pem" }).toString()
     this.connectionConfig = new ConnectionConfig({
       domain: config.openSandboxDomain,
@@ -654,7 +638,6 @@ export class OpenSandboxProvider implements SandboxProvider {
         MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
         MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
         MOYAI_RUNNER_BIND_PUBLIC_KEY: this.bindPublicKey ?? "",
-        ...(this.nativeClaudePublicKey && { MOYAI_NATIVE_CLAUDE_PUBLIC_KEY: this.nativeClaudePublicKey }),
         MOYAI_RUNNER_REQUIRE_SANDBOX_ID: String(this.config.openSandboxRequireRunnerSandboxId),
         ...(this.prewarmsAcp ? { MOYAI_ACP_PREWARM: "true" } : {}),
       },

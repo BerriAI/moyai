@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto"
-import type { ComputerAction, ComputerState, RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
+import type { ComputerAction, ComputerState } from "@moyai/shared"
 import type { WebSocket } from "ws"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
-import { NativeClaude, stopNativeClaude } from "../native-claude.js"
 import { Capture } from "./capture.js"
 import { Display } from "./display.js"
 import { streamDesktop } from "./stream.js"
@@ -45,21 +44,6 @@ function busy(message: string): never {
 export class Computer {
   constructor(private readonly workspace = "/workspace") {}
 
-  private native?: NativeClaude
-
-  nativeTurn(req: RunnerTurnRequest, signal: AbortSignal, emit: (event: RunnerStreamEvent) => void) {
-    return this.serial(async () => {
-      if (this.owner) busy("Finish signing in before sending another message.")
-      const email = req.nativeClaude!.email
-      if (!this.native) {
-        await stopNativeClaude(true)
-        this.native = new NativeClaude(email)
-      }
-      if (this.native.email !== email) busy("Claude Code account changed. Start a new session.")
-      await this.native.turn(req.prompt, signal, emit)
-    })
-  }
-
   private display?: Display
   private readonly helpers = new Set<number>()
   private capture?: Capture
@@ -84,7 +68,7 @@ export class Computer {
   async state(): Promise<ComputerState> {
     const media = await this.capture?.files.list() ?? []
     return {
-      available: true, subscriptions: true, nativeClaude: this.native ? true : undefined, running: !!this.display, controlled: !!this.owner,
+      available: true, subscriptions: true, running: !!this.display, controlled: !!this.owner,
       recording: !!this.capture?.recording, recordingError: this.capture?.recordingError,
       request: this.handoff?.request ?? null,
       media,
@@ -201,7 +185,6 @@ export class Computer {
       if (this.owner) busy("Another tab has control.")
       const control = mode !== "view"
       const subscription = mode === "claude" || mode === "codex"
-      if (this.native && mode === "codex") busy("This session uses Claude Code.")
       if (subscription && this.handoff) busy("Finish the handoff first.")
       const { display, capture } = await this.open()
       if (socket.readyState !== socket.OPEN) return
@@ -213,13 +196,7 @@ export class Computer {
           await capture.pause()
           await Promise.all([...this.viewers].map(v => this.disconnect(v)))
         }
-        if (subscription) {
-          if (this.native) {
-            await stopNativeClaude(true)
-            this.native = new NativeClaude(this.native.email)
-          }
-          screen = await Display.start({ command: mode, workspace: this.workspace, login: this.native?.email })
-        }
+        if (subscription) screen = await Display.start({ command: mode, workspace: this.workspace })
         if (socket.readyState !== socket.OPEN) throw new Error("Viewer disconnected")
         stopStream = await streamDesktop(screen, socket, control)
       } catch (error) {
@@ -248,11 +225,7 @@ export class Computer {
 
   action(command: ComputerAction) {
     return this.serial(async () => {
-      if (command.action === "signOutClaude") {
-        if (!this.native || this.owner) busy("Close the sign-in screen first.")
-        await stopNativeClaude(true)
-        this.native = new NativeClaude(this.native.email)
-      } else if (command.action === "paste") {
+      if (command.action === "paste") {
         if (this.owner?.clientId !== command.clientId) busy("Take control before pasting.")
         await this.owner.display.paste(command.text)
       } else if ("clientId" in command) {
@@ -287,6 +260,5 @@ export class Computer {
     await Promise.all([...this.viewers].map(view => this.disconnect(view)))
     await this.capture?.pause()
     await this.display?.close()
-    if (this.native) await stopNativeClaude(true)
   }
 }

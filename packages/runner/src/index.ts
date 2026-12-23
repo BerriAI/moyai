@@ -29,7 +29,6 @@ import {
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
-  nativeClaudePayload,
   workspacePreparationPayload,
   hasVisibleText,
   SessionGitBinding,
@@ -38,7 +37,6 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { validateNativeRequest } from "./native-claude.js"
 import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
@@ -91,7 +89,6 @@ export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 export interface ComputerHandle {
   readonly busy: boolean
   readonly hasHumanControl: boolean
-  nativeTurn?(req: RunnerTurnRequest, signal: AbortSignal, emit: (event: RunnerStreamEvent) => void): Promise<void>
   helperPids(): Iterable<number>
   readCapture: ReadCapture
   reset(): Promise<void>
@@ -194,9 +191,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
   const publicPem = options.bindPublicKey ?? process.env.MOYAI_RUNNER_BIND_PUBLIC_KEY
   const publicKey = publicPem ? createPublicKey(publicPem) : undefined
-  const nativePem = process.env.MOYAI_NATIVE_CLAUDE_PUBLIC_KEY
-  const nativeKey = nativePem ? createPublicKey(nativePem) : publicKey
-  if (nativeKey && nativeKey.asymmetricKeyType !== "ed25519") throw new Error("Native turn key must be Ed25519")
   if (publicKey && publicKey.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
   const configuredOrigins = checkpointOrigins(options.allowedCheckpointOrigins ??
     (process.env.MOYAI_ALLOWED_CHECKPOINT_ORIGINS?.split(",") ?? []))
@@ -278,7 +272,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const publications = registerPublications(app, workspaceDir, computer?.readCapture)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
-  let nativeBinding: string | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
   // Once a field has been read, only resume an ID issued by a subsequent
@@ -362,7 +355,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
-      ...(agentIsolation && computer?.nativeTurn && nativeKey && { supportsNativeClaude: true }),
       ...(publicKey && { supportsWorkspacePreparation: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
@@ -761,7 +753,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await Promise.all(
         entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
       )
-      nativeBinding = undefined
       previousPrincipal = undefined
       nativeStateKey = undefined
       allowedNativeSessionId = undefined
@@ -925,16 +916,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
     assertTurnAdmissionScope(scope, scoped)
-    if (parsed.nativeClaude) {
-      const { email, expiresAt, signature } = parsed.nativeClaude
-      const now = Date.now()
-      if (!scoped || typeof scope !== "string" || !agentIsolation || !computer?.nativeTurn || !nativeKey ||
-          expiresAt <= now || expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
-          !verify(null, nativeClaudePayload(parsed, scope, email, expiresAt), nativeKey, Buffer.from(signature, "base64url"))) {
-        return reply.code(401).send({ error: "Invalid native Claude Code authorization" })
-      }
-      validateNativeRequest(parsed)
-    }
     if (resetting) {
       // Rejected before any admission bookkeeping: nothing was claimed and nothing ran.
       // A caller that proved the current reservation gets a typed busy conflict it may
@@ -993,8 +974,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
-    const binding = parsed.nativeClaude && JSON.stringify([parsed.sessionId, parsed.writerEpoch, parsed.initiatorUserId, parsed.nativeClaude.email])
-    const principalChanged = nativeBinding !== binding || (previousPrincipal !== undefined && previousPrincipal !== (parsed.initiatorUserId ?? null))
+    const principalChanged = previousPrincipal !== undefined && previousPrincipal !== (parsed.initiatorUserId ?? null)
     const reuseFiles = Boolean(!principalChanged && pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
       !pending.cancel.signal.aborted && pending.slackToken === parsed.slackToken && !parsed.restoreUrl &&
       parsed.harness.id === "claude-code" && !parsed.nativeSessionId)
@@ -1094,7 +1074,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             await computer?.reset()
             if (agentIsolation && !parsed.restoreUrl) parsed.nativeSessionId = null
           }
-          nativeBinding = binding
           previousPrincipal = parsed.initiatorUserId ?? null
           nativeStateKey = parsed.nativeStateKey
           if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
@@ -1146,11 +1125,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
             if (agentIsolation && !nativeRestored) parsed.nativeSessionId = null
-          }
-          if (parsed.nativeClaude) {
-            computer!.begin(parsed, controller.signal)
-            await computer!.nativeTurn!(parsed, controller.signal, emit)
-            return
           }
           if (parsed.acpPeerToken) {
             acpPeer.bind({

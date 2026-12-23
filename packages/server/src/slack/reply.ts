@@ -186,8 +186,7 @@ export async function replyInPlace(
       }
       // Fetch credentials before claiming a delivery. A failed refresh
       // cannot have sent anything, so the next worker can safely retry.
-      const nativeClaude = events.some(e => e.kind === "status" && e.payload.code === "native_claude")
-      const post = await workspace.prepareReply(installation, session.id, watch.managedBotId, !nativeClaude)
+      const post = await workspace.prepareReply(installation, session.id, watch.managedBotId)
       await renew()
       const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
       let asleep = false
