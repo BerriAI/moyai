@@ -4540,6 +4540,8 @@ describe("ACP process reuse", () => {
   })
 
   it("instructs agents to verify checks, browser surfaces, and background waits", () => {
+    assert.match(MOYAI_PRODUCT_PROMPT, /start child sessions with create_session for the side work so they run in parallel/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Do not delegate a quick check you can run inline/)
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
     assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
