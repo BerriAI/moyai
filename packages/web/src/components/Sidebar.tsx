@@ -223,7 +223,8 @@ export function Sidebar({
   }
 
   const selected = sessions.find(item => item.id === activeSessionId)
-  const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
+  const botChat = activeTab === "sessions" && selected?.botId &&
+    (selected.isBotChat || selected.taskKey || !selected.parentSessionId) ? selected : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
   const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
