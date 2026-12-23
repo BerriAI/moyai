@@ -4,7 +4,7 @@
 
 ### Self-hosted coding agents for background work.
 
-Moyai runs coding harnesses — **Claude Code, Codex, Hermes, OpenCode, Pi, GitHub Copilot, and custom ACP harnesses** — inside isolated sandboxes on your own Kubernetes cluster. Start work from the web app, Slack, Teams, webhooks, or automations; Moyai keeps every session durable, attributed, and recoverable.
+Moyai runs coding harnesses (**Claude Code, Codex, Hermes, OpenCode, Pi, GitHub Copilot, and custom ACP harnesses**) inside isolated sandboxes on your own Kubernetes cluster. Start work from the web app, Slack, Teams, webhooks, or automations; Moyai keeps every session durable, attributed, and recoverable.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/BerriAI/moyai/actions/workflows/ci.yml/badge.svg)](https://github.com/BerriAI/moyai/actions/workflows/ci.yml)
@@ -31,17 +31,17 @@ flowchart LR
 
 ## Why Moyai?
 
-- **🤖 Any harness, one platform.** Run Claude Code, Codex, Hermes, OpenCode, Pi, GitHub Copilot, or your own ACP adapter — switch harness or model mid-thread with `!harness` and `!model`.
+- **Any harness, one platform.** Run Claude Code, Codex, Hermes, OpenCode, Pi, GitHub Copilot, or your own ACP adapter, and switch harness or model mid-thread with `!harness` and `!model`.
 
-- **💬 Work where your team works.** Mention Moyai in Slack or Teams, chat on the web, or trigger sessions from webhooks and scheduled automations. Sync a web session into a Slack thread and back.
+- **Work where your team works.** Mention Moyai in Slack or Teams, chat on the web, or trigger sessions from webhooks and scheduled automations. Sync a web session into a Slack thread and back.
 
-- **📦 Isolated, durable sandboxes.** Each session gets its own sandbox with shell, git, and workspace checkpoints. Turns run through Temporal in the background: close the tab, lose a pod, and the work continues — a replacement worker reconnects and replays from the last committed event.
+- **Isolated, durable sandboxes.** Each session gets its own sandbox with shell, git, and workspace checkpoints. Turns run through Temporal in the background: close the tab, lose a pod, and the work continues: a replacement worker reconnects and replays from the last committed event.
 
-- **🔑 Your models, your credentials.** Sign in through [LiteLLM](docs/connect-litellm.md), Moyai accounts, or [Okta](docs/connect-okta.md) / [Entra ID](docs/connect-entra.md) SSO. Every model call carries user, team, session, and trace attribution. [Workload identity](docs/workload-identity.md) mints short-lived cloud credentials per turn — no static secrets in sandboxes.
+- **Your models, your credentials.** Sign in through [LiteLLM](docs/connect-litellm.md), Moyai accounts, or [Okta](docs/connect-okta.md) / [Entra ID](docs/connect-entra.md) SSO. Every model call carries user, team, session, and trace attribution. [Workload identity](docs/workload-identity.md) mints short-lived cloud credentials per turn, with no static secrets in sandboxes.
 
-- **🖥️ Watch and take over.** Use **Computer** to watch the sandbox desktop live, take control, and hand it back to the harness. [Try a handoff](docs/computer.md).
+- **Watch and take over.** Use **Computer** to watch the sandbox desktop live, take control, and hand it back to the harness. [Try a handoff](docs/computer.md).
 
-- **🛠️ Skills, bots, and orchestration.** Share skills through LiteLLM Skills Hub, chat with configured bots, spawn child sessions, and let agents search your past sessions. See [Using Moyai](docs/using-moyai.md).
+- **Skills, bots, and orchestration.** Share skills through LiteLLM Skills Hub, chat with configured bots, spawn child sessions, and let agents search your past sessions. See [Using Moyai](docs/using-moyai.md).
 
 ---
 
