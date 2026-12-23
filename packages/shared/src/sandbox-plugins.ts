@@ -202,7 +202,7 @@ export const DEFAULT_SANDBOX_PLUGINS: readonly SandboxPlugin[] = [
   {
     id: "ubuntu-dev",
     name: "Ubuntu Dev (Optional Root)",
-    description: "Ubuntu 24.04 developer sandbox matching GitHub Actions tooling, with optional sudo/root and persistent /workspace runtimes via mise and uv.",
+    description: "Developer sandbox matching GitHub Actions tooling, with optional sudo/root and persistent /workspace runtimes.",
     version: "1.0.0",
     source: "builtin",
     extendsTemplateId: null,
