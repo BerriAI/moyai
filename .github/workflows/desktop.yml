@@ -23,8 +23,10 @@ jobs:
       run:
         working-directory: packages/desktop
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -38,7 +40,7 @@ jobs:
           # electron-builder skips signing on pull requests to protect certificates. This job has none.
           CSC_FOR_PULL_REQUEST: true
       - run: codesign --verify --deep --strict release/mac-arm64/Moyai.app
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: moyai-desktop-unsigned
           path: packages/desktop/release/*.dmg

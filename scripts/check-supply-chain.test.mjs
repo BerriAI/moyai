@@ -1,0 +1,347 @@
+import assert from "node:assert/strict"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { describe, it } from "node:test"
+import { checkFile, checkRepo, kindOf } from "./check-supply-chain.mjs"
+
+const D = "@sha256:" + "a".repeat(64)
+const SHA = "b".repeat(40)
+
+function rules(path, text) {
+  return checkFile(path, text).findings.map((f) => `${f.line}:${f.rule}`)
+}
+
+describe("file classification", () => {
+  it("recognizes the checked file kinds", () => {
+    assert.equal(kindOf("Dockerfile"), "dockerfile")
+    assert.equal(kindOf("sandboxes/x/Dockerfile"), "dockerfile")
+    assert.equal(kindOf("build/app.Dockerfile"), "dockerfile")
+    assert.equal(kindOf(".github/workflows/ci.yml"), "workflow")
+    assert.equal(kindOf("sandboxes/x/.github/workflows/publish.yaml"), "workflow")
+    assert.equal(kindOf("scripts/install.sh"), "shell")
+    assert.equal(kindOf("charts/moyai/templates/networkpolicy.yaml"), "chart")
+    assert.equal(kindOf("packages/server/src/index.ts"), null)
+  })
+})
+
+describe("image-digest", () => {
+  it("flags unpinned FROM, syntax directive, COPY --from and RUN --mount images", () => {
+    const text = [
+      "# syntax=docker/dockerfile:1",
+      "FROM node:22-slim AS base",
+      "COPY --from=busybox:1 /bin/sh /bin/sh",
+      "RUN --mount=type=bind,from=alpine:3,source=/x,target=/x true",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), ["1:image-digest", "2:image-digest", "3:image-digest", "4:image-digest"])
+  })
+
+  it("passes digest-pinned images and build-stage aliases", () => {
+    const text = [
+      `# syntax=docker/dockerfile:1${D}`,
+      `FROM node:22-slim${D} AS base`,
+      "FROM base AS build",
+      "FROM scratch",
+      `COPY --from=busybox${D} /bin/sh /bin/sh`,
+      "COPY --from=build /app /app",
+      "COPY --from=0 /x /x",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), [])
+  })
+
+  it("requires digest-pinned ARG defaults for images", () => {
+    assert.deepEqual(rules("Dockerfile", "ARG IMG=ghcr.io/o/r:latest\nFROM ${IMG} AS r\nFROM r"), ["1:image-digest"])
+    assert.deepEqual(rules("Dockerfile", "ARG IMG\nFROM $IMG"), ["2:image-digest"])
+    assert.deepEqual(rules("Dockerfile", `ARG IMG=ghcr.io/o/r:1${D}\nFROM \${IMG} AS r\nCOPY --from=r /a /a`), [])
+  })
+
+  it("requires digest-pinned workflow images", () => {
+    assert.deepEqual(rules(".github/workflows/ci.yml", "services:\n  db:\n    image: postgres:16\n"), ["3:image-digest"])
+    assert.deepEqual(rules(".github/workflows/ci.yml", `services:\n  db:\n    image: postgres:16${D}\n`), [])
+  })
+
+  it("requires a digest on the short `container:` form", () => {
+    assert.deepEqual(rules(".github/workflows/ci.yml", "jobs:\n  j:\n    container: node:22\n"), ["3:image-digest"])
+    assert.deepEqual(rules(".github/workflows/ci.yml", `jobs:\n  j:\n    container: node:22${D}\n`), [])
+    assert.deepEqual(rules(".github/workflows/ci.yml", "jobs:\n  j:\n    container:\n      image: node:22\n"), ["4:image-digest"])
+  })
+})
+
+describe("remote-exec", () => {
+  it("flags remote content piped or substituted into a shell", () => {
+    const text = [
+      "FROM scratch",
+      "RUN curl -fsSL https://example.test/setup | bash -",
+      "RUN apt-get update \\",
+      "    && curl -fsSL https://example.test/i | MISE_INSTALL_PATH=/usr/local/bin/mise sh",
+      "RUN wget -qO- https://example.test/i | sudo /bin/sh -s -- -y",
+      'RUN sh -c "$(curl -fsSL https://example.test/i)"',
+      "RUN bash <(curl -fsSL https://example.test/i)",
+      "RUN curl -fsSL https://example.test/i.py | python3",
+      "ADD https://example.test/tool.tgz /tmp/",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), [
+      "2:remote-exec",
+      "4:remote-exec",
+      "5:remote-exec",
+      "6:remote-exec",
+      "7:remote-exec",
+      "8:remote-exec",
+      "9:remote-exec",
+    ])
+  })
+
+  it("passes download, checksum, then run", () => {
+    const text = [
+      "FROM scratch",
+      "RUN curl -fsSL https://example.test/i.sh -o /tmp/i.sh && \\",
+      "    echo 'abc  /tmp/i.sh' | sha256sum -c - && sh /tmp/i.sh",
+      "RUN curl -fsSL https://example.test/x | sha256sum",
+      `ADD --checksum=sha256:${"c".repeat(64)} https://example.test/tool.tgz /tmp/`,
+      "# curl https://example.test | sh is never done here",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), [])
+  })
+
+  it("checks workflow run steps and shell scripts", () => {
+    const wf = ["steps:", "  - run: |", "      echo hi", "      curl -fsSL https://example.test/i | bash", "  - run: echo ok"].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", wf), ["4:remote-exec"])
+    assert.deepEqual(rules("scripts/x.sh", "#!/bin/sh\ncurl -fsSL https://example.test/i |\n  sh\n"), ["2:remote-exec"])
+  })
+
+  it("folds `run: >` blocks before checking them", () => {
+    const wf = ["steps:", "  - run: >", "      curl -fsSL", "      https://example.test/i | bash"].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", wf), ["3:remote-exec"])
+  })
+
+  it("sees through sudo flag values and absolute env paths", () => {
+    const text = [
+      "FROM scratch",
+      "RUN curl -fsSL https://example.test/i | sudo -u root bash",
+      "RUN curl -fsSL https://example.test/i | /usr/bin/env bash",
+      'RUN python3 -c "$(curl -fsSL https://example.test/i.py)"',
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), ["2:remote-exec", "3:remote-exec", "4:remote-exec"])
+  })
+
+  it("is not fooled by comment lines inside continued commands", () => {
+    const docker = [
+      "FROM scratch",
+      "RUN curl -fsSL https://example.test/i \\",
+      "    # explanation of the next line",
+      "    | bash",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", docker), ["2:remote-exec"])
+    const sh = ["curl -fsSL https://example.test/i |", "# explanation", "  sh"].join("\n")
+    assert.deepEqual(rules("scripts/x.sh", sh), ["1:remote-exec"])
+  })
+})
+
+describe("unverified-archive", () => {
+  it("flags a download piped into tar without a checksum in the same unit", () => {
+    assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSL https://example.test/t.tgz | tar -xz -C /opt"), ["2:unverified-archive"])
+    const wf = ["steps:", "  - run: |", "      curl -fsSL https://example.test/t.tgz | tar -xz", "  - run: sha256sum -c sums.txt"].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", wf), ["3:unverified-archive"])
+    assert.deepEqual(rules("scripts/x.sh", 'curl -fsSL "$url" |\n  tar -xz -C "$dir"\n\nsha256sum -c sums\n'), ["1:unverified-archive"])
+  })
+
+  it("passes when the same unit verifies a sha256/sha512 checksum", () => {
+    const wf = [
+      "steps:",
+      "  - run: |",
+      "      curl -fsSLo t.tgz https://example.test/t.tgz",
+      "      echo \"abc  t.tgz\" | sha256sum -c -",
+      "      tar -xzf t.tgz",
+    ].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", wf), [])
+    assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSL https://example.test/t | tar -x && shasum -a 512 -c s"), [])
+  })
+
+  it("flags a saved download extracted without a checksum", () => {
+    const wf = [
+      "steps:",
+      "  - run: |",
+      "      curl -fsSLo t.tgz https://example.test/t.tgz",
+      "      tar -xzf t.tgz",
+    ].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", wf), ["3:unverified-archive"])
+    assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN wget -qO t.tgz https://example.test/t.tgz && tar xzf t.tgz"), ["2:unverified-archive"])
+  })
+})
+
+describe("package-install", () => {
+  it("flags global installs, npx --yes and unhashed pip installs in Dockerfiles", () => {
+    const text = [
+      "FROM scratch",
+      "RUN npm install -g --no-audit \\",
+      "      some-cli@1.0.0",
+      "RUN npm i some-cli --global",
+      "RUN npx -y some-cli",
+      "RUN pip install requests",
+      "RUN python3 -m pip install -r requirements.txt",
+      "RUN yarn global add some-cli",
+      'RUN ["npm", "install", "-g", "some-cli@1.0.0"]',
+      "RUN npm install \\",
+      "    # why this tool",
+      "    -g some-cli",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), [
+      "2:package-install",
+      "4:package-install",
+      "5:package-install",
+      "6:package-install",
+      "7:package-install",
+      "8:package-install",
+      "9:package-install",
+      "10:package-install",
+    ])
+  })
+
+  it("passes lockfile installs and hashed pip installs", () => {
+    const text = [
+      "FROM scratch",
+      "RUN npm ci --omit=dev && npm install --no-save left-pad && npm run build",
+      "RUN pip install --require-hashes -r requirements.txt",
+      "RUN python3 -m pip --version && npx tsc -p .",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), [])
+  })
+})
+
+describe("action-pin", () => {
+  it("flags tag and branch refs", () => {
+    const wf = ["steps:", "  - uses: actions/checkout@v4", "  - uses: 'owner/repo/path@main'", "  - uses: docker://alpine:3"].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", wf), ["2:action-pin", "3:action-pin", "4:action-pin"])
+  })
+
+  it("passes commit SHAs, local actions and digest-pinned docker actions", () => {
+    const wf = [
+      "jobs:",
+      `  call:\n    uses: owner/repo/.github/workflows/x.yml@${SHA}`,
+      "  j:",
+      "    steps:",
+      `      - uses: actions/checkout@${SHA} # v4.4.0`,
+      "      - uses: ./.github/actions/local",
+      `      - uses: docker://alpine${D}`,
+    ].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", wf), [])
+  })
+})
+
+describe("mutable-download", () => {
+  it("flags archive downloads by tag or without a following checksum", () => {
+    const sh = [
+      'VERSION="${VERSION:-1.2.3}"',
+      "",
+      'curl -fsSLo "$t" "https://github.com/o/r/archive/refs/tags/v$VERSION.tar.gz"',
+      'tar -xzf "$t"',
+      "",
+      `curl -fsSLo "$t" "https://codeload.github.com/o/r/tar.gz/${SHA}"`,
+      'tar -xzf "$t"',
+    ].join("\n")
+    assert.deepEqual(rules("scripts/install.sh", sh), [
+      "3:unverified-archive", "3:mutable-download",
+      "6:unverified-archive", "6:mutable-download",
+    ])
+  })
+
+  it("passes a commit SHA (literal or variable default) followed by a checksum", () => {
+    const sh = [
+      `REF="\${REF:-${SHA}}"`,
+      "",
+      'curl -fsSLo "$t" "https://github.com/o/r/archive/$REF.tar.gz"',
+      'echo "$SUM  $t" | sha256sum -c -',
+      'tar -xzf "$t"',
+    ].join("\n")
+    assert.deepEqual(rules("scripts/install.sh", sh), [])
+  })
+})
+
+describe("sandbox-egress", () => {
+  const server = ["kind: NetworkPolicy", "metadata:", "  name: {{ .Release.Name }}", "spec:", "  egress:", "    - {}"]
+  const sandbox = ["kind: NetworkPolicy", "metadata:", "  name: {{ .Release.Name }}-sandbox-acp", "spec:", "  egress:"]
+
+  it("flags an allow-all rule only in the sandbox policy", () => {
+    const text = [...server, "---", ...sandbox, "    - to: []", "    - {}"].join("\n")
+    assert.deepEqual(rules("charts/moyai/templates/networkpolicy.yaml", text), ["14:sandbox-egress"])
+  })
+
+  it("ignores an allow-all entry under ingress", () => {
+    const text = [...sandbox.slice(0, 4), "  ingress:", "    - {}", "  egress: []"].join("\n")
+    assert.deepEqual(rules("charts/moyai/templates/networkpolicy.yaml", text), [])
+    const flagged = [...sandbox.slice(0, 4), "  ingress:", "    - {}", "  egress:", "    - {}"].join("\n")
+    assert.deepEqual(rules("charts/moyai/templates/networkpolicy.yaml", flagged), ["8:sandbox-egress"])
+  })
+
+  it("passes a configurable server default and a scoped sandbox policy", () => {
+    const text = [...server, "---", ...sandbox, "    - to:", "        - podSelector: {}"].join("\n")
+    assert.deepEqual(rules("charts/moyai/templates/networkpolicy.yaml", text), [])
+  })
+})
+
+describe("suppression", () => {
+  it("suppresses one finding with a reason and reports it", () => {
+    const text = [
+      "FROM scratch",
+      "# supply-chain-allow: vendor installer verified out of band in release checklist",
+      "RUN curl -fsSL https://example.test/i | sh",
+      "RUN curl -fsSL https://example.test/j | sh",
+    ].join("\n")
+    const result = checkFile("Dockerfile", text)
+    assert.deepEqual(result.findings.map((f) => f.line), [4])
+    assert.equal(result.suppressed.length, 1)
+    assert.equal(result.suppressed[0].line, 3)
+    assert.match(result.suppressed[0].reason, /verified out of band/)
+  })
+
+  it("accepts a same-line comment and the // form", () => {
+    const wf = "steps:\n  - uses: actions/checkout@v4 # supply-chain-allow: temporary, tracked in release notes\n"
+    assert.equal(checkFile(".github/workflows/ci.yml", wf).suppressed.length, 1)
+    const yaml = ["kind: NetworkPolicy", "metadata:", "  name: x-sandbox", "spec:", "  egress:", "    // supply-chain-allow: test fixture", "    - {}"].join("\n")
+    assert.equal(checkFile("charts/c/templates/np.yaml", yaml).suppressed.length, 1)
+  })
+
+  it("consumes each allow comment for exactly one finding", () => {
+    const one = [
+      "FROM scratch",
+      "# supply-chain-allow: installer reviewed by release admins",
+      "RUN curl -fsSL https://example.test/i | sh && npm install -g some-cli",
+    ].join("\n")
+    const partial = checkFile("Dockerfile", one)
+    assert.equal(partial.suppressed.length, 1)
+    assert.deepEqual(partial.findings.map((f) => f.rule), ["package-install"])
+
+    const two = [
+      "FROM scratch",
+      "# supply-chain-allow: installer reviewed by release admins",
+      "RUN curl -fsSL https://example.test/i | sh && npm install -g some-cli # supply-chain-allow: lockfile tracked in LIT-12202",
+    ].join("\n")
+    const full = checkFile("Dockerfile", two)
+    assert.equal(full.suppressed.length, 2)
+    assert.deepEqual(full.findings, [])
+  })
+
+  it("ignores a suppression without a reason or on a code line above", () => {
+    assert.equal(rules("Dockerfile", "FROM scratch\n# supply-chain-allow:\nRUN curl -fsSL https://e.test | sh").length, 1)
+    const text = "FROM scratch\nRUN true # supply-chain-allow: unrelated\nRUN curl -fsSL https://e.test | sh"
+    assert.equal(rules("Dockerfile", text).length, 1)
+  })
+})
+
+describe("checkRepo", () => {
+  it("walks the tree, skipping node_modules", () => {
+    const root = mkdtempSync(join(tmpdir(), "supply-chain-"))
+    const files = {
+      "Dockerfile": "FROM node:22\n",
+      "node_modules/x/Dockerfile": "FROM node:22\n",
+      ".github/workflows/ci.yml": `steps:\n  - uses: actions/checkout@${SHA}\n`,
+      "docs/notes.sh": "curl https://e.test | sh\n",
+    }
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true })
+      writeFileSync(join(root, path), text)
+    }
+    const { findings } = checkRepo(root)
+    assert.deepEqual(findings.map((f) => `${f.file}:${f.line}:${f.rule}`), ["Dockerfile:1:image-digest"])
+  })
+})
