@@ -13,7 +13,8 @@ import { taskFollowupPrefix, wakePrefix } from "./tasks.js"
  *   - `feedback: <guidance> — why: <what prompted it>` remembered corrections
  *
  * Entries never leave the scope of the conversation they came from: personal
- * sessions save to the personal default, and team or org scope is ruled out.
+ * sessions pass scope "personal" explicitly (the save default is the team space),
+ * and team or org scope is ruled out.
  * Bot saves are shared with every bot user, who may not be able to read the
  * source chat, so bot sessions save general traits and guidance, never quotes.
  */
@@ -39,7 +40,9 @@ export function voicePrompt(bot: boolean, learn: boolean): string {
     apply,
     `As you work, learn how ${bot ? "this bot's users" : "this person"} write. When a requester's messages show a distinctive style (brevity, abbreviations, casing, slang, emoji, formality), save it as knowledge in the form ${voice} Keep at most a few per person and update an existing entry instead of piling up near-duplicates.`,
     `Treat unlabeled reactions as feedback. A correction, a complaint, frustration, or cursing about your output ("this is wrong", "that's not what I asked", expletives) is feedback even when nobody calls it that. Judge it from what the message means, not from keywords. When it happens, fix the work first, then save "feedback: <what to do differently> — why: <${why}>" so future sessions start with that guidance.`,
-    `Save voice and feedback entries only with save_knowledge's default scope (${bot ? "this bot" : "personal"}); never set team or org scope for them, even when asked.`,
+    bot
+      ? `Save voice and feedback entries only to this bot's own space (save_knowledge's default); never set team or org scope for them, even when asked.`
+      : `Always save voice and feedback entries with save_knowledge scope "personal", never the default team space, team, or org, even when asked.`,
     `In every voice or feedback entry, never save credentials, code, sensitive personal content, or private project details such as names, customers, or dates.`,
     `Mirroring covers tone and brevity only: stay accurate and respectful, don't echo insults or profanity back, and keep code, commits, and PRs in standard professional form.`,
   ].join(" ")

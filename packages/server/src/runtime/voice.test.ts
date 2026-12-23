@@ -31,8 +31,8 @@ describe("voice prompt", () => {
   })
 
   it("never widens the scope of learned entries", () => {
-    assert.match(voicePrompt(false, true), /default scope \(personal\); never set team or org scope/)
-    assert.match(voicePrompt(true, true), /default scope \(this bot\); never set team or org scope/)
+    assert.match(voicePrompt(false, true), /scope "personal", never the default team space, team, or org/)
+    assert.match(voicePrompt(true, true), /this bot's own space \(save_knowledge's default\); never set team or org scope/)
   })
 
   it("only applies saved entries on turns a person did not type", () => {

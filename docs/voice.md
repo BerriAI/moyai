@@ -28,9 +28,10 @@ the sampling, the detecting, and the recall.
 - **Injection.** At the start of every later session, the agent searches
   knowledge for `voice:` and `feedback:` entries and applies them: replies in
   the team's register, guidance followed without a reminder.
-- **Storage.** Snippets are ordinary LiteLLM knowledge entries saved with the
-  default scope (personal, or bot-shared for bot sessions). The prompt never
-  lets them go to team or org scope, so an entry is never visible more widely
+- **Storage.** Snippets are ordinary LiteLLM knowledge entries. Personal
+  sessions save them with scope `personal` explicitly, since the save default
+  is the person's team space; bot sessions save to the bot's own space. The
+  prompt never lets them go to team or org scope, so an entry is never visible more widely
   than the conversation it came from. They use the existing `/api/knowledge`
   management UI. Nothing new to deploy.
 

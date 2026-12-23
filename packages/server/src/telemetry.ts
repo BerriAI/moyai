@@ -173,6 +173,12 @@ function createMoyaiMetrics(meter: Meter) {
     runOutcomes: meter.createCounter("moyai.run.outcomes", {
       description: "Finalized runs by outcome",
     }),
+    checkpointsAbandoned: meter.createCounter("moyai.sandbox.checkpoints_abandoned", {
+      description: "Sessions recovered after staying in checkpointing past the abandonment bound",
+    }),
+    acpSetupTimeouts: meter.createCounter("moyai.acp.setup_timeouts", {
+      description: "Runs that failed because the ACP adapter timed out during setup",
+    }),
   }
 }
 

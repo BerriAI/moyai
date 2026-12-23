@@ -301,11 +301,26 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
     return response.json().result
   }
   assert.deepEqual((await call(legacy, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
+  const [legacyPr] = (await call(legacy, true)).tools
+  assert.match(legacyPr.description, /^Open a ready-for-review pull request/)
+  assert.match(legacyPr.inputSchema.properties.baseBranch.description, /Required when asOriginalRequester is true/)
+  const emptyGrantPr = (await call(current.token, true)).tools.find((tool: { name: string }) => tool.name === "open_pull_request")
+  assert.ok(emptyGrantPr)
+  assert.match(emptyGrantPr.description, /No GitHub repositories are granted on this turn.*will be rejected/)
   assert.ok((await call(current.token, true)).tools.some((tool: { name: string }) => tool.name === "export_local_handoff"))
   assert.match((await call(current.token)).content[0].text, /outside the run's GitHub grant/)
   const requestOnly = internalMcpAccess(config, "delegation", { ...binding, handoffOnly: true })
+  const [handoffPr] = (await call(requestOnly.token, true)).tools
+  assert.equal(handoffPr.name, "open_pull_request")
+  assert.match(handoffPr.description, /handoff-only.*asOriginalRequester: true and an explicit baseBranch/)
+  assert.match(handoffPr.inputSchema.properties.asOriginalRequester.description, /Required \(true\) on this handoff-only turn/)
+  assert.match(handoffPr.inputSchema.properties.baseBranch.description, /Required on handoff-only turns/)
   assert.deepEqual((await call(requestOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
   assert.match((await call(requestOnly.token)).content[0].text, /only request a handoff/)
+  assert.deepEqual(await call(requestOnly.token), {
+    isError: true,
+    content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_handoff_only_turn\nGitHub operation failed: handoff_only_turn. This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch." }],
+  })
   const localOnly = internalMcpAccess(config, "delegation", { ...binding, localHandoffOnly: true })
   assert.deepEqual((await call(localOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["export_local_handoff"])
   const rejectedHandoff = await call(legacy, false, { ...prInput, handoffId: "f".repeat(64) })
@@ -465,6 +480,9 @@ it("checks the requesting and approving scopes before creating, notifying or con
   await assert.rejects(sessions.openPullRequestFromRun(run, approval, ["Example/other"]), { statusCode: 403 })
   await assert.rejects(sessions.openPullRequestFromRun(run, approval, "handoff-only"), { statusCode: 403 })
   await assert.rejects(sessions.openPullRequestFromRun(run, prInput, "handoff-only"), { statusCode: 403 })
+  await assert.rejects(sessions.openPullRequestFromRun(run, { ...prInput, asOriginalRequester: true }, "handoff-only"), {
+    statusCode: 422, message: "Specify the exact base branch before requesting a handoff.",
+  })
   assert.equal(consume.mock.callCount(), 0)
   const requestOnly = await sessions.openPullRequestFromRun(run, input, "handoff-only")
   assert.deepEqual(requestOnly, pending)
@@ -580,8 +598,56 @@ it("traces MCP pull request failures before push and on push conflict without ch
   const limited = await call()
   assert.equal(limited.isError, true)
   assert.equal(limited.content[0].text,
-    "Moyai tool error: github.open_pull_request_http_403_github_rate_limited\nGitHub HTTP 403: github_rate_limited.")
+    "Moyai tool error: github.open_pull_request_http_403_github_rate_limited\nGitHub HTTP 403: github_rate_limited. GitHub rate limit reached. Try again shortly.")
   assert.equal(pushBodies.length, 3)
+})
+
+it("explains how to supply the pull request checkout path and commit SHA over MCP", async t => {
+  const { config, sessions, run, store, pushBodies, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const call = async (args: Record<string, unknown>) => {
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: args } },
+    })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+
+  const invalid = await call({ ...prInput, path: undefined, commit: "abc1234" })
+  assert.equal(invalid.isError, true)
+  assert.equal(invalid.content[0].text, [
+    "MCP error -32602: Input validation error: Invalid arguments for tool open_pull_request: Missing checkout path (use the workspace-relative checkout directory containing .git, e.g. repositories/owner/name) at path",
+    'Expected a full 40- or 64-character lowercase hex SHA (run `git -C <path> rev-parse HEAD` after committing) at commit',
+  ].join("\n"))
+
+  const wrongTypes = await call({ ...prInput, path: 42, commit: 42 })
+  assert.equal(wrongTypes.isError, true)
+  assert.match(wrongTypes.content[0].text, /Expected a string.*workspace-relative checkout directory.*\) at path/)
+  assert.match(wrongTypes.content[0].text, /Expected a string.*git -C <path> rev-parse HEAD.*\) at commit/)
+
+  const emptyPath = await call({ ...prInput, path: "", commit: undefined })
+  assert.equal(emptyPath.isError, true)
+  assert.match(emptyPath.content[0].text, /Expected a nonempty path.*workspace-relative checkout directory/)
+  assert.match(emptyPath.content[0].text, /Missing commit SHA.*git -C <path> rev-parse HEAD/)
+
+  const emptyCommit = await call({ ...prInput, commit: "" })
+  assert.equal(emptyCommit.isError, true)
+  assert.match(emptyCommit.content[0].text, /Empty commit SHA.*git -C <path> rev-parse HEAD/)
+  assert.equal(pushBodies.length, 0)
+
+  const valid = await call(prInput)
+  assert.notEqual(valid.isError, true)
+  assert.equal(valid.content[0].text, "https://github.com/Example/project/pull/42")
+  assert.equal(pushBodies.length, 1)
 })
 
 it("records safe failure reasons for invalid arguments, handoff-required, and pre-MCP rejections", async t => {
@@ -610,6 +676,10 @@ it("records safe failure reasons for invalid arguments, handoff-required, and pr
     payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: { ...prInput, commit: secretValue } } },
   })
   assert.equal(invalid.statusCode, 200)
+  assert.deepEqual(invalid.json().result, {
+    isError: true,
+    content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_invalid_arguments\nGitHub operation failed: invalid_arguments. Check the pull request arguments: commit." }],
+  })
   const validateSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.stage"] === "validate")
   assert.ok(validateSpan, "must emit a validate span on invalid MCP arguments")
   assert.equal(validateSpan.status.code, SpanStatusCode.ERROR)
@@ -832,8 +902,11 @@ it("preserves GitHub rate-limit statuses during PR listing, base lookup, creatio
       assert.equal(result.isError, true)
       const { status } = upstream
       const reason = test.reason ?? "github_rate_limited"
+      const guidance = reason === "github_access_denied"
+        ? "GitHub denied access. Check your repository write access and the GitHub App permissions."
+        : "GitHub rate limit reached. Try again shortly."
       assert.equal(result.content[0].text,
-        `Moyai tool error: github.open_pull_request_http_${status}_${reason}\nGitHub HTTP ${status}: ${reason}.`)
+        `Moyai tool error: github.open_pull_request_http_${status}_${reason}\nGitHub HTTP ${status}: ${reason}. ${guidance}`)
     })
   }
 })

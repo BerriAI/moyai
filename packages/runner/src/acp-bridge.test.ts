@@ -17,7 +17,7 @@ import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
-import { Agent } from "undici"
+import { Agent, setGlobalDispatcher } from "undici"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
@@ -31,6 +31,13 @@ import { registerImages } from "./images.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
 import { createWorkspaceBundle } from "./workspace.js"
+
+// Node 22's bundled undici (6.x) can kill this process after every test passes: an idle
+// keep-alive parser may be garbage collected before its timer fires, and its onParserTimeout
+// destructures parser.deref() without checking for undefined. The npm undici Agent (7.x)
+// guards that deref, and node's global fetch adopts it through the shared
+// Symbol.for("undici.globalDispatcher.1") registry.
+setGlobalDispatcher(new Agent())
 
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
@@ -1045,6 +1052,26 @@ describe("ACP process reuse", () => {
     await bridge.close()
     await assert.rejects(access(setup.piAgentDir), { code: "ENOENT" })
   })
+
+  for (const modelId of ["anthropic/claude-opus-5-6", "bedrock/us.anthropic.claude-opus-5-6", "claude-sonnet-5-5"]) {
+    it(`routes Pi through the Messages API for ${modelId}`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const harness = DEFAULT_HARNESSES.find(harness => harness.id === "pi")!
+      const executable = join(root, harness.command)
+      await writeFile(executable, adapter, { mode: 0o700 })
+      t.after(() => rm(executable))
+      const log = join(root, `pi-${modelId.replaceAll("/", "-")}.log`)
+      const req = request()
+      await turn(bridge, { ...req, harness, modelId, env: { ACP_TEST_LOG: log } })
+      const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      const provider = lines.find(line => line.method === "session/new").piConfig["models.json"].providers.moyai
+      assert.deepEqual(provider, {
+        name: "Moyai", baseUrl: req.gatewayBaseUrl.replace(/\/v1$/, ""), api: "anthropic-messages",
+        apiKey: "$MOYAI_PI_API_KEY", models: [{ id: modelId, name: modelId }],
+      })
+    })
+  }
 
   it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
     const bridge = new AcpBridge()
@@ -3219,7 +3246,10 @@ describe("ACP process reuse", () => {
 
   it("streams a bounded, redacted Claude Code MCP denial as a failed tool result, not an approval", async t => {
     const bridge = new AcpBridge()
-    t.after(() => bridge.close())
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const secret = randomUUID()
     const req = request()
     const events: RunnerStreamEvent[] = []
@@ -3237,6 +3267,11 @@ describe("ACP process reuse", () => {
     assert.ok(Buffer.byteLength(output) <= TOOL_ACTIVITY_LIMITS.output)
     assert.ok(!JSON.stringify(events).includes(secret))
     assert.deepEqual(events.flatMap(e => e.type === "tool_result" && e.callId === "denied-pr" && e.details?.output ? [e.details.output] : []), [output])
+    const spans = exporter.getFinishedSpans().filter(span =>
+      span.name === "moyai.runner.tool_call" && span.attributes["moyai.tool.call_id"] === "denied-pr")
+    assert.equal(spans.length, 1)
+    assert.equal(spans[0]?.attributes["moyai.tool.permission.decision_reason_type"], "classifier")
+    assert.equal(spans[0]?.attributes["moyai.tool.permission.non_execution_kind"], "automode-blocked")
   })
 
   it("surfaces a Claude Code non-execution refusal without replacing ordinary command output", async t => {
@@ -3421,8 +3456,21 @@ describe("ACP process reuse", () => {
       { name: "orchestration: moyai_api", reason: "orchestration.moyai_api.post.bots.failed", errorClass: "orchestration.moyai_api.post.bots.failed",
         terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.post.bots.failed\nPOST /api/bots failed without an HTTP response: socket hang up")) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
+        nonExecutionKind: "automode-blocked", decisionReasonType: "classifier",
         terminal: { content: content(output("The classifier blocked this request.")),
-          _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
+          _meta: { claudeCode: { nonExecutionKind: "automode-blocked",
+            toolResponse: { decisionReasonType: "classifier", decisionReason: output("The classifier explanation.") } } } } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "permission denied",
+        nonExecutionKind: "permission-rule",
+        terminal: { content: content(output("Permission denied.")),
+          _meta: { claudeCode: { nonExecutionKind: "permission-rule",
+            toolResponse: { decisionReasonType: secrets[0], decisionReason: output("The rule explanation.") } } } } },
+      ...["automode-unavailable", "automode-parsing-error"].map(nonExecutionKind => ({
+        name: nonExecutionKind, reason: "permission denied", nonExecutionKind, decisionReasonType: undefined, errorClass: undefined,
+        terminal: { content: content(output("Permission denied.")), _meta: { claudeCode: { nonExecutionKind } } },
+      })),
+      { name: "unstructured-denial", reason: "permission denied",
+        terminal: { content: content(output("Permission denied.")) } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
       { name: "slack: read_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
@@ -3481,7 +3529,7 @@ describe("ACP process reuse", () => {
         terminal: { content: content("```\n" + output("Moyai tool error: github.checks_access_denied\nGitHub API error (403): Forbidden") + "\n```") } },
       { name: "mcp__moyai__github_pr_checks", reason: "request timed out",
         terminal: { content: content(output("Moyai tool error: github.checks_unknown\nGitHub request timed out")) } },
-      { name: "mcp__moyai__github_pr_checks", reason: "permission denied",
+      { name: "mcp__moyai__github_pr_checks", reason: "permission denied", nonExecutionKind: "automode-blocked",
         terminal: { content: content(output("Moyai tool error: github.checks_unavailable\nGitHub request timed out")),
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
@@ -3506,15 +3554,18 @@ describe("ACP process reuse", () => {
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
-    for (const [i, { name, reason, progress, errorClass }] of cases.entries()) {
+    for (const [i, outcome] of cases.entries()) {
+      const { name, reason, errorClass, nonExecutionKind, decisionReasonType } = outcome
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
-      assert.equal(span.attributes["moyai.tool.name"], progress ? "Bash" : name)
+      assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
+      assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
+      assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
         assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)))
       }

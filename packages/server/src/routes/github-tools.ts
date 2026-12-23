@@ -46,6 +46,22 @@ function githubActionFailure(status: number, action: GitHubToolAction) {
 
 const pushDenialHint = "GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes."
 const recoveryHints = new Map([
+  ["invalid_arguments", "GitHub rejected the request arguments. Check the tool inputs."],
+  ["access_denied", "GitHub denied access. Check your repository permissions and the GitHub App installation."],
+  ["not_found", "GitHub could not find the target. Check the repository, number, or ref."],
+  ["conflict", "The target changed on GitHub since it was read. Refresh its state and retry."],
+  ["not_mergeable", "The pull request cannot be merged. Resolve conflicts or failing merge requirements first."],
+  ["validation_failed", "GitHub rejected the request as invalid. Check the arguments against the GitHub API requirements."],
+  ["rate_limited", "GitHub rate limit reached. Wait before retrying."],
+  ["unavailable", "GitHub returned a server error. Try again shortly."],
+  ["request_rejected", "GitHub rejected the request. Try again shortly."],
+  ["failed", "GitHub did not complete the request. Try again shortly."],
+  ["github_timeout", "GitHub timed out. Try again shortly."],
+  ["invalid_github_response", "GitHub returned an unexpected response. Try again shortly."],
+  ["api_transport_error", "GitHub could not be reached. Try again shortly."],
+  ["log_download_transport_error", "GitHub job log download failed. Try again shortly."],
+  ["log_download_failed", "GitHub job log download failed. Try again shortly."],
+  ["invalid_log_download_url", "GitHub returned an invalid job log download URL. Try again shortly."],
   ["repo_outside_grant", "This repository is outside the run's GitHub grant."],
   ["repo_write_denied", pushDenialHint],
   ["user_lacks_push", pushDenialHint],
@@ -60,7 +76,33 @@ const recoveryHints = new Map([
   ["default_branch_head", "Create a feature branch and commit your changes before opening a pull request."],
   ["non_fast_forward", "Update your branch before opening a pull request."],
   ["checkout_changed", "Refresh the checkout's Git status and try again."],
+  ["sandbox_mismatch", "The request reached a stale session workspace sandbox. Try again shortly, or start a fresh turn if it persists."],
+  ["stale_writer", "The session workspace changed. Refresh the Git status and try again."],
+  ["push_in_progress", "Another branch push is already in progress. Wait for it to finish and try again."],
+  ["run_inactive", "This run is no longer active. Start a fresh turn and try again."],
+  ["desktop_in_use", "A person is using the desktop. Wait for them to finish and try again."],
+  ["rebase_dirty_worktree", "The remote branch has newer commits and the checkout has uncommitted changes. Commit or stash your changes, rebase onto the remote branch, and try again."],
+  ["rebase_conflict", "The remote branch has newer commits and automatic rebase hit conflicts. Fetch the remote branch, rebase onto it, resolve the conflicts, and try again."],
+  ["rebase_failed", "The remote branch has newer commits and automatic rebase failed. Fetch the remote branch, rebase onto it, and try again."],
   ["request_body_limit", "Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead."],
+  ["app_permission_missing", "GitHub denied access. Check your repository write access and the GitHub App permissions."],
+  ["repo_outside_org", "This repository is outside the configured GitHub organization."],
+  ["repo_archived", "This repository is archived, so GitHub rejects writes to it."],
+  ["github_repository_mismatch", "GitHub could not find this repository. Check your access and that the GitHub App is installed on it."],
+  ["installation_not_authorized", "GitHub could not find this repository. Check your access and that the GitHub App is installed on it."],
+  ["base_branch_not_found", "The base branch does not exist in this repository. Check the baseBranch argument."],
+  ["github_installation_token_failed", "GitHub repository credentials could not be issued. Ask your organization administrator to check the app installation."],
+  ["github_oauth_failed", "GitHub authorization failed. Reconnect your GitHub account in Settings."],
+  ["automation_initiator", "A linked user must start a new turn to open a pull request."],
+  ["turn_inactive", "This turn is no longer active. Start a fresh turn and try again."],
+  ["workspace_inactive", "The session workspace is not active. Try again shortly."],
+  ["workspace_changed", "The session workspace changed. Commit on the current branch and try again."],
+  ["workspace_changed_before_push", "The session workspace changed. Refresh the Git status and try again."],
+  ["runner_unreachable", "Could not reach the session workspace. Try again shortly."],
+  ["runner_unauthorized", "The session workspace rejected the request. Try again shortly."],
+  ["invalid_rebase_response", "The session workspace returned an invalid rebase response. Try again."],
+  ["original_requester_unverified", "The original requester could not be verified."],
+  ["handoff_invalid", "This handoff is invalid, expired, or already used."],
   ["unexpected_error", "Try again."],
 ])
 
@@ -71,8 +113,12 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
   const reason = access?.reason && isGitHubToolErrorReason(access.reason) ? access.reason
     : access ? githubActionFailure(error instanceof GitHubApiError ? error.failureStatus : status ?? access.statusCode, action)
     : error instanceof DOMException && error.name === "TimeoutError" ? "github_timeout"
+    : error instanceof z.ZodError ? "invalid_github_response"
     : "unexpected_error"
-  const hint = error instanceof GitHubToolGuidanceError ? error.message : recoveryHints.get(reason)
+  // Only GitHubToolGuidanceError messages are agent-safe by construction. Other error
+  // messages can embed upstream GitHub response text (GitHubApiError) or runner git
+  // output (push failures), so those fall back to the static per-reason guidance.
+  const hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
   return githubToolErrorResult(action, reason, status, hint)
 }
 

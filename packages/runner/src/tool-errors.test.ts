@@ -1,7 +1,24 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { toolErrorContent } from "@moyai/shared"
+import { githubToolActions, toolErrorContent } from "@moyai/shared"
 import { readToolErrorClass } from "./tool-errors.js"
+
+it("reads server-classified GitHub errors for every tool action in both tool name forms", () => {
+  for (const action of githubToolActions) {
+    const tool = action === "open_pull_request" ? action : `github_${action}`
+    for (const errorClass of [
+      `github.${action}_http_404_not_found`,
+      `github.${action}_http_429_rate_limited`,
+      `github.${action}_invalid_arguments`,
+      `github.${action}_github_transport_error`,
+      `github.${action}_invalid_github_response`,
+    ]) {
+      const { text } = toolErrorContent(errorClass, "safe guidance")
+      assert.equal(readToolErrorClass(`mcp__moyai__${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`moyai: ${tool}`, text), errorClass)
+    }
+  }
+})
 
 it("reads upstream error classes only for the matching MCP tool", () => {
   const cases = [
