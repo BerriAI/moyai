@@ -14,6 +14,7 @@ import {
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
+  RunnerLocalHandoff,
   type RunnerGitCheckoutMismatch,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
@@ -59,7 +60,7 @@ import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
-import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { checkoutChanges, exportLocalHandoff, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   addRedactedSecret,
@@ -77,7 +78,8 @@ import {
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
-  restoreNativeState,
+  extractWorkspaceStream,
+  streamBundle,
   uploadBundle,
   checkpointOrigins,
 } from "./workspace.js"
@@ -134,7 +136,6 @@ function collectTurnSecrets(req: {
   sessionLookup?: { token?: string }
   onePasswordGrant?: string
   orchestration?: { token?: string }
-  hindsight?: { token?: string }
   acpPeerToken?: string
   env?: Record<string, string>
   personalSecrets?: Record<string, string>
@@ -169,7 +170,6 @@ function collectTurnSecrets(req: {
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
-  if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.acpPeerToken) secrets.push(req.acpPeerToken)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
@@ -551,6 +551,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     assertCurrentWorkspace()
     return result
   }
+
+  app.post("/git/handoff", async (request, reply) => {
+    const parsed = RunnerLocalHandoff.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid local handoff request." })
+    const { sessionId, writerEpoch } = parsed.data
+    try {
+      const patch = await fencedWorkspaceRead(sessionId, writerEpoch, () => exportLocalHandoff(resolve(workspaceDir), parsed.data))
+      return { patch: patch.toString("base64") }
+    } catch (error) {
+      if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
 
   app.get("/git/changes", async (request, reply) => {
     const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
@@ -1089,13 +1102,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = false
                 }
                 try {
-                  await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
-                    span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async body => {
                     await restore(async () => {
-                      await extractWorkspaceBundle(workspaceDir, bundle, true)
-                      if (agentIsolation && parsed.nativeSessionId && nativeStateKey) {
-                        nativeRestored = await restoreNativeState(bundle, nativeStateKey)
-                      }
+                      const key = agentIsolation && parsed.nativeSessionId ? nativeStateKey : undefined
+                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal)
+                      span.setAttribute("moyai.checkpoint.bytes", result.bytes)
+                      span.setAttribute("moyai.restore.extract_ms", result.extractMs)
+                      span.setAttribute("moyai.restore.native_ms", result.nativeMs)
+                      nativeRestored = result.nativeRestored
                     })
                   }, controller.signal)
                 } catch (error) {
@@ -1204,7 +1218,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             }
           }
           controller.signal.throwIfAborted()
-          workloadIdentity.begin(parsed.workloadIdentity)
+          workloadIdentity.begin(parsed.workloadIdentity, parsed.workloadIdentityDenial ?? "unavailable_for_turn")
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken

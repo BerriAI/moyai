@@ -276,7 +276,7 @@ export class ManagedApps {
       throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
     }
     const { sender, managerKey, grant } = await this.manager(settings, user)
-    if (!sender) throw new WorkspaceError("Link your Slack account in Integrations first.")
+    if (!sender) throw new WorkspaceError("Link your Slack account in Settings → Connections first.")
     return { bot, settings, sender, managerKey, grant }
   }
 

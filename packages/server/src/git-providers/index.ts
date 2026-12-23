@@ -9,11 +9,11 @@ import type { GitProvider, GitProviderId } from "./types.js"
  * routes and webhooks all pick it up from the registry.
  */
 export const providerFactories: Record<Exclude<GitProviderId, "github">,
-  (config: AppConfig, store: Store) => GitProvider | undefined> = {
-  gitlab: (config, store) => GitLabProvider.fromConfig(config, store),
+  (config: AppConfig, store: Store) => GitProvider> = {
+  gitlab: (config, store) => new GitLabProvider(config, store),
 }
 
-/** The non-GitHub providers this deployment has configured. */
+/** The non-GitHub providers registered on this deployment. */
 export function configuredProviders(config: AppConfig, store: Store): GitProvider[] {
-  return Object.values(providerFactories).flatMap(create => create(config, store) ?? [])
+  return Object.values(providerFactories).map(create => create(config, store))
 }

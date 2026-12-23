@@ -60,11 +60,24 @@ test("RuntimeSettings persists overrides across instances and resets back to def
 
   assert.ok(saved.updatedAt)
   assert.equal(saved.sandboxIdleTimeoutSeconds, 420)
+  assert.equal(saved.defaults?.sandboxIdleTimeoutSeconds, DEFAULT_SANDBOX_IDLE_TIMEOUT_SECONDS)
+  assert.equal(saved.overrides?.sandboxIdleTimeoutSeconds, 420)
   assert.equal(saved.releaseTaskSandboxesAfterTurn, true)
   assert.equal(saved.openSandboxWarmPoolMin, 1)
   assert.equal(saved.openSandboxWarmPoolMax, 6)
   assert.equal(saved.openSandboxWarmPoolOverflow, "create")
   assert.equal(saved.checkpointMaxBytes, 128 * 1024 * 1024)
+
+  // Clearing warm pool overrides leaves lifecycle and blueprint overrides intact.
+  const partialReset = await settings.save({
+    openSandboxWarmPoolMin: null,
+    openSandboxWarmPoolMax: null,
+    openSandboxWarmPoolMaxConcurrentCreates: null,
+    openSandboxWarmPoolOverflow: null,
+  })
+  assert.equal(partialReset.overrides?.openSandboxWarmPoolMin, null)
+  assert.equal(partialReset.overrides?.sandboxIdleTimeoutSeconds, 420)
+  assert.equal(partialReset.blueprints.find(b => b.id === "portable-default")?.overrides.cpu, "4")
   const bp = saved.blueprints.find(b => b.id === "portable-default")!
   assert.equal(bp.effective.cpu, "4")
   assert.equal(bp.effective.cpuRequest, "1000m")
