@@ -27,6 +27,21 @@ it("treats zero-width and other format characters as blank text", () => {
   assert.equal(hasVisibleText("​*bold*​"), true)
 })
 
+it("treats a reply made only of blank HTML entities as blank text", () => {
+  assert.equal(hasVisibleText("&nbsp;"), false)
+  assert.equal(hasVisibleText(" &nbsp;\n&NBSP; &#160;&#xA0;&#8203;&zwj; "), false)
+  assert.equal(hasVisibleText("&nb\u200bsp;"), false)
+  assert.equal(hasVisibleText("&\u2060#160\ufeff;"), false)
+  assert.equal(hasVisibleText("&nbsp;done"), true)
+  assert.equal(hasVisibleText("a&nbsp;b"), true)
+  assert.equal(hasVisibleText("Use `&nbsp;` for a space"), true)
+  assert.equal(hasVisibleText("&amp;"), true)
+  assert.equal(hasVisibleText("&#65;"), true)
+  assert.equal(hasVisibleText("&#0;"), true)
+  assert.equal(hasVisibleText("&#x110000;"), true)
+  assert.equal(hasVisibleText("&nbsp"), true)
+})
+
 describe("@moyai/shared schemas", () => {
   it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, GitHub Copilot, and Custom", () => {
     const ids = DEFAULT_HARNESSES.map((h) => h.id)
