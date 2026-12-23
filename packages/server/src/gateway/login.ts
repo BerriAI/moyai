@@ -144,6 +144,8 @@ export async function endBrowserSession(
 
 export interface SessionLogin {
   readonly skillsHubUrl?: string
+  /** Browser-facing gateway UI root, for deep links such as the usage dashboard. */
+  readonly gatewayUiRoot?: string
   readonly publicUrl: string
   readonly sessionCookie: string
   readonly startPath: string
