@@ -46,6 +46,16 @@ test("starting a backlog task propagates a rejected model selection", async t =>
   })
 })
 
+test("session feedback rejects when delivery is disabled or fails", async t => {
+  let outcome = "disabled"
+  t.mock.method(globalThis, "fetch", async () => Response.json({ outcome }))
+  await assert.rejects(api.sendSessionFeedback("session", "Expected a check"), { message: "PostHog feedback is not enabled." })
+  outcome = "failed"
+  await assert.rejects(api.sendSessionFeedback("session", "Expected a check"), { message: "Couldn’t send feedback to PostHog. Try again." })
+  outcome = "sent"
+  assert.deepEqual(await api.sendSessionFeedback("session", "Expected a check"), { outcome: "sent" })
+})
+
 test("authConfig bypasses the browser HTTP cache and forwards its abort signal", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) =>
     Response.json({ mode: "accounts", setupRequired: false, passwordSignIn: true, ssoSignIn: true }))

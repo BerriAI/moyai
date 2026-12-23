@@ -1,7 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto"
 import { ReadStream } from "node:fs"
 import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -19,7 +19,7 @@ import {
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, streamBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
@@ -134,9 +134,107 @@ describe("@moyai/runner", () => {
     const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
     await assert.rejects(download("/relay"), CheckpointObjectMissing)
     await assert.rejects(download("/s3"), CheckpointObjectMissing)
+    const stream = (path: string) => streamBundle(url + path, allowed, async () => assert.fail("must not start restore"))
+    await assert.rejects(stream("/relay"), CheckpointObjectMissing)
+    await assert.rejects(stream("/s3"), CheckpointObjectMissing)
     for (const path of ["/unrouted", "/busy", "/denied"]) {
       await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
+      await assert.rejects(stream(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
     }
+  })
+
+  describe("streaming workspace restore", () => {
+    const nativeEntry = ".moyai-private-native-state-v1"
+    const fixture = async (t: Cleanup) => {
+      const root = await mkdtemp(join(tmpdir(), "moyai-stream-restore-"))
+      t.after(() => rm(root, { recursive: true, force: true }))
+      const source = join(root, "source")
+      const workspace = join(root, "workspace")
+      const path = join(root, "checkpoint.tar.gz")
+      await mkdir(source)
+      await mkdir(workspace)
+      await writeFile(join(source, "work.txt"), "restored work")
+      return { source, workspace, path, archive: (...names: string[]) => execFileSync("tar", ["-czf", path, "-C", source, "work.txt", ...names]) }
+    }
+
+    it("starts extraction before an HTTP download finishes and counts bytes without exposing native state", async t => {
+      const { source, workspace, path, archive } = await fixture(t)
+      await writeFile(join(source, nativeEntry), randomBytes(64))
+      archive(nativeEntry)
+      const checkpoint = await readFile(path)
+      let sendBody: () => void = () => assert.fail("missing HTTP response")
+      const server = createServer((_req, res) => {
+        res.writeHead(200, { "content-length": checkpoint.length }).flushHeaders()
+        sendBody = () => { res.end(checkpoint) }
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const signal = AbortSignal.timeout(5_000)
+      const restored = await streamBundle(origin, checkpointOrigins([origin]), body => {
+        sendBody()
+        return extractWorkspaceStream(workspace, body, undefined, signal)
+      }, signal)
+      assert.equal(restored.bytes, checkpoint.length)
+      assert.equal(restored.nativeRestored, false)
+      assert.ok(restored.extractMs >= 0)
+      assert.equal(restored.nativeMs, 0)
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+      assert.deepEqual(await readdir(workspace), ["work.txt"])
+    })
+
+    it("rejects an HTTP restore aborted during workspace cleanup", { timeout: 5_000 }, async t => {
+      const { workspace } = await fixture(t)
+      await writeFile(join(workspace, "stale.txt"), "stale")
+      const server = createServer((_req, res) => {
+        res.writeHead(200).flushHeaders()
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }))
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const controller = new AbortController()
+      await assert.rejects(streamBundle(origin, checkpointOrigins([origin]), async body => {
+        await clearWorkspace(workspace, async (path, options) => {
+          const closed = new Promise<void>(resolve => body.once("close", resolve))
+          controller.abort()
+          await closed
+          await rm(path, options)
+        })
+        return extractWorkspaceStream(workspace, body, undefined, controller.signal)
+      }, controller.signal), { name: "AbortError" })
+      assert.deepEqual(await readdir(workspace), [])
+    })
+
+    it("handles absent or unauthenticated native state and cleans up the reserved entry", async t => {
+      const { source, workspace, path, archive } = await fixture(t)
+      const url = pathToFileURL(path).href
+      const key = randomBytes(32).toString("base64url")
+      const restore = () => streamBundle(url, new Set(), body => extractWorkspaceStream(workspace, body, key))
+      await assert.rejects(restore(), CheckpointObjectMissing)
+      archive()
+      assert.equal((await restore()).nativeRestored, false)
+      await clearWorkspace(workspace)
+      await writeFile(join(source, nativeEntry), randomBytes(64))
+      archive(nativeEntry)
+      const restored = await restore()
+      assert.equal(restored.nativeRestored, false)
+      assert.ok(restored.nativeMs >= 0)
+      assert.deepEqual(await readdir(workspace), ["work.txt"])
+    })
+
+    it("rejects and removes a symlink at the native state path without following it", async t => {
+      const { source, workspace, path, archive } = await fixture(t)
+      await symlink("work.txt", join(source, nativeEntry))
+      archive(nativeEntry)
+      const key = randomBytes(32).toString("base64url")
+      await assert.rejects(streamBundle(pathToFileURL(path).href, new Set(), body => extractWorkspaceStream(workspace, body, key)),
+        { message: "Checkpoint native state is not a regular file." })
+      assert.deepEqual(await readdir(workspace), ["work.txt"])
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+    })
   })
 
   it("does not publish a native session ID before initial model configuration succeeds", async t => {
@@ -198,26 +296,20 @@ createInterface({ input: process.stdin }).on("line", line => {
 
   it("allows internal delegation MCP even when MOYAI_ALLOWED_GATEWAY_HOSTS is set", () => {
     const previous = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
-    process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test,hindsight.example.test"
+    process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test"
     try {
       const http = { mcpCapabilities: { http: true } }
       const servers = turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
         delegation: { url: "https://moyai.example.test/api/internal/delegation/run-1", token: "del-tok" },
-        hindsight: { url: "https://hindsight.example.test/mcp/bank-1/", token: "hs-tok" },
       }, http)
       assert.deepEqual(servers, [
         { type: "http", name: "moyai", url: "https://moyai.example.test/api/internal/delegation/run-1", headers: [{ name: "Authorization", value: "Bearer del-tok" }] },
-        { type: "http", name: "hindsight", url: "https://hindsight.example.test/mcp/bank-1/", headers: [{ name: "Authorization", value: "Bearer hs-tok" }] },
       ])
       assert.throws(() => turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
         delegation: { url: "http://169.254.169.254/api/internal/delegation/run-1", token: "del-tok" },
       }, http), /Disallowed gateway host/)
-      assert.throws(() => turnMcpServers({
-        gatewayBaseUrl: "https://gateway.example.test/v1",
-        hindsight: { url: "https://unlisted.example.test/mcp/bank-1/", token: "hs-tok" },
-      }, http), /MOYAI_ALLOWED_GATEWAY_HOSTS/)
     } finally {
       if (previous === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
       else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previous
@@ -1260,6 +1352,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         })
         assert.equal(stale.statusCode, 409)
         assert.equal(stale.json().code, "STALE_WRITER")
+        assert.equal(stale.json().reason, "admission_scope_mismatch")
         assert.match(stale.json().error, /admission scope changed/)
         const legacy = await app.inject({ method: "POST", url: "/turns", payload: turnPayload })
         assert.equal(legacy.statusCode, 409)
@@ -1275,6 +1368,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         const staleReplay = await app.inject({ url: replay, headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() } })
         assert.equal(staleReplay.statusCode, 409)
         assert.equal(staleReplay.json().code, "STALE_WRITER")
+        assert.equal(staleReplay.json().reason, "admission_scope_mismatch")
       } finally {
         await writeFile(release, "1")
         finished = await checkpoint

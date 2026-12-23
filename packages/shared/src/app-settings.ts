@@ -19,23 +19,3 @@ export interface GatewayOptionsView {
   loginRegistrationSummary: GatewayLoginRegistrationSummary | null
   updatedAt: string | null
 }
-
-export interface HindsightEntryInput {
-  userId: string
-  botId: string
-  url: string
-  /** Required when creating an entry; omit or pass empty string to keep existing token when updating. */
-  token?: string
-}
-
-export interface HindsightEntryView {
-  userId: string
-  botId: string
-  url: string
-  hasToken: boolean
-}
-
-export interface HindsightSettingsView {
-  entries: HindsightEntryView[]
-  updatedAt: string | null
-}

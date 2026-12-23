@@ -264,10 +264,18 @@ for (const [reconnect, code, message] of [
         result: { isError: true, content: [{ type: "text", text: message }] },
       })
     }
-    const artifact = await post("tools/call", 3, sessionId, "litellm_share_artifact")
+    const artifact = await post("tools/call", 3, sessionId, "litellm_publish_artifact")
     assert.deepEqual(await artifact.json(), { jsonrpc: "2.0", id: 3,
       result: { isError: true, content: [{ type: "text", text: "Moyai tool error: artifact." + code + "\n" + message }] },
     })
+    // A denial only a person can clear is a plain outcome for share_artifact,
+    // so the agent relays the next step instead of retrying.
+    const share = await post("tools/call", 4, sessionId, "litellm_share_artifact")
+    const shareOutcome = await share.json() as { result: { isError: boolean; content: [{ type: string; text: string }] } }
+    assert.equal(shareOutcome.result.isError, false)
+    assert.match(shareOutcome.result.content[0].text, new RegExp(`^\\[${code}\\] The artifact was not shared\\.`))
+    assert.ok(shareOutcome.result.content[0].text.includes(message))
+    assert.match(shareOutcome.result.content[0].text, /Do not retry/)
     assert.equal(rejected, 1)
   })
 }
@@ -295,9 +303,11 @@ it("binds script requests to the active turn and keeps them off the harness and 
   assert.equal(await call(), 403)
   start("first")
   assert.equal(await call("models", "pinned"), 401)
-  assert.equal(await call("mcp"), 404)
-  assert.equal(await call("responses"), 404)
   assert.equal(await call(), 200)
+  assert.equal(await call("videos/video_1/content?variant=thumbnail"), 200)
+  // The script credential never leaves the script relay, even through dot segments.
+  await call("../../v1/responses")
+  await call("%2e%2e/%2e%2e/v1/responses")
   await session.end()
   assert.equal(await call(), 403)
   start()
@@ -309,6 +319,9 @@ it("binds script requests to the active turn and keeps them off the harness and 
   assert.equal(await call(), 401)
   assert.deepEqual(calls, [
     ["/api/internal/gateway/scripts/v1/models", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/videos/video_1/content?variant=thumbnail", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/responses", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/responses", "Bearer first"],
     ["/api/internal/gateway/scripts/v1/models", "Bearer second"],
   ])
 })

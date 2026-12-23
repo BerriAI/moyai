@@ -326,6 +326,7 @@ describe("bot customization and delegation", () => {
     const automation = await add(alex, { parentSessionId: null, automationId: randomUUID() })
     const regular = await add(alex, { botId: null, taskKey: null, parentSessionId: null })
     const delegated = await add(alex, { parentSessionId: regular.id })
+    const spoof = await add(alex, { taskKey: null })
     const slack = await add(alex, { taskKey: null, parentSessionId: null })
     const foreign = await add(sam, { parentSessionId: alex.id, automationId: randomUUID() })
     const now = new Date().toISOString()
@@ -346,6 +347,7 @@ describe("bot customization and delegation", () => {
     const expired = await requestApproval(child)
     await store.updateRun(expired.run.id, { status: "failed", finishedAt: now })
     const slackAsk = (await requestApproval(slack)).approval
+    await requestApproval(spoof)
     await requestApproval(foreign)
     const activity = async (query = "") => {
       const response = await app.inject({ url: path + "/activity" + query, headers: headers("alex") })
@@ -370,7 +372,7 @@ describe("bot customization and delegation", () => {
     assert.ok(!(await app.inject({ url: "/api/bots?scope=all", headers: headers("alex") })).json().bots
       .some((bot: { id: string }) => bot.id === samBot.id))
     await store.deleteSession(foreign.id)
-    for (const session of [slack, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
+    for (const session of [spoof, slack, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
     await store.deleteBot(alexBot.id)
     await store.deleteBot(samBot.id)
   })
@@ -525,20 +527,13 @@ describe("bot customization and delegation", () => {
     assert.equal((await tool(internalMcpAccess(config, "delegation", binding).token)).statusCode, 403)
   })
 
-  it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
-    const endpoint = { url: "https://memory.example.org/mcp/reviewer/", token: "test-memory-token" }
+  it("keeps task reports out of bot prompts and history", async t => {
     const config = loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
     })
     const { app, store, orchestrator, close } = await createServer({ config })
     t.after(close)
-    const savedMemory = await app.inject({
-      method: "PUT",
-      url: "/api/admin/settings/hindsight",
-      payload: { userId: "alex", botId: "reviewer", url: endpoint.url, token: endpoint.token },
-    })
-    assert.equal(savedMemory.statusCode, 200)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })
     const bot = created.json().bot
     await store.upsertBot({ ...bot, ownerId: "alex" })
@@ -559,7 +554,7 @@ describe("bot customization and delegation", () => {
         assert.match(listed.body, /Delegate independent work or verification that advances the current task/)
         listedDelegation = true
       }
-      return new Response(JSON.stringify({ type: "complete", text: turn.hindsight?.token ?? "done" }) + "\n")
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
     })
     for (const options of [
       { userId: "alex", botId: "reviewer", isBotChat: true },
@@ -577,9 +572,8 @@ describe("bot customization and delegation", () => {
         await new Promise(resolve => setTimeout(resolve, 2))
       }
       const events = await store.listEvents(session.id)
-      assert.equal(events.at(-1)?.payload.text, turns.at(-1)?.hindsight ? "[REDACTED]" : "done")
+      assert.equal(events.at(-1)?.payload.text, "done")
     }
-    assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
     assert.equal(listedDelegation, true)
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
   })

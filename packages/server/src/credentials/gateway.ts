@@ -21,6 +21,10 @@ export class GatewayCredentials {
 
   async forTurn(run: Run, session: Session, traceparent: string, tools: boolean, revision?: string,
     skills?: Parameters<LiteLLMGateway["runnerAccess"]>[5], mcp?: Parameters<LiteLLMGateway["runnerAccess"]>[6]) {
+    if (run.initiatorSource === "connector") {
+      if (run.initiatorUserId !== session.userId || typeof mcp !== "object" || !mcp.connectorId) throw new SignInRequired()
+      return this.gateway.runnerAccess(session.userId, run.id, traceparent, false, revision, undefined, mcp, run.modelId)
+    }
     if (run.initiatorSource !== "automation") {
       return this.gateway.runnerAccess(humanRunPrincipal(run), run.id, traceparent, tools, revision, skills, mcp, run.modelId)
     }

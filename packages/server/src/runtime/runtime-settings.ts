@@ -238,10 +238,13 @@ export class RuntimeSettings {
   async view(): Promise<RuntimeSettingsView> {
     const readVersion = this.version
     const { stored, updatedAt } = await this.readRow(true)
+    const defaults = this.compute({})
     const effective = this.compute(stored)
     if (readVersion === this.version) this.apply(effective)
     const blueprints: BlueprintSettingsView[] = DEFAULT_BLUEPRINTS.map(base => {
       const override = stored.blueprints?.[base.id]
+      const baseDefault = defaults.blueprints.get(base.id)!
+      const defaultPrepare = defaults.blueprintPrepareCommands[base.id] ?? base.prepareCommands
       const resolved = effective.blueprints.get(base.id)!
       const effectivePrepare = effective.blueprintPrepareCommands[base.id] ?? base.prepareCommands
       return {
@@ -249,11 +252,11 @@ export class RuntimeSettings {
         name: base.name,
         description: base.description,
         defaults: {
-          cpu: base.cpuLimit,
-          cpuRequest: base.cpuRequest ?? null,
-          memory: base.memoryLimit,
-          idleTimeoutSeconds: base.idleTimeoutSeconds,
-          prepareCommands: [...base.prepareCommands],
+          cpu: baseDefault.cpuLimit,
+          cpuRequest: baseDefault.cpuRequest ?? null,
+          memory: baseDefault.memoryLimit,
+          idleTimeoutSeconds: baseDefault.idleTimeoutSeconds,
+          prepareCommands: [...defaultPrepare],
         },
         overrides: {
           cpu: override?.cpu ?? null,
@@ -280,6 +283,26 @@ export class RuntimeSettings {
       openSandboxWarmPoolOverflow: effective.openSandboxWarmPoolOverflow,
       openSandboxReadyTimeoutSeconds: effective.openSandboxReadyTimeoutSeconds,
       checkpointMaxBytes: effective.checkpointMaxBytes,
+      defaults: {
+        sandboxIdleTimeoutSeconds: defaults.sandboxIdleTimeoutSeconds,
+        releaseTaskSandboxesAfterTurn: defaults.releaseTaskSandboxesAfterTurn,
+        openSandboxWarmPoolMin: defaults.openSandboxWarmPoolMin,
+        openSandboxWarmPoolMax: defaults.openSandboxWarmPoolMax,
+        openSandboxWarmPoolMaxConcurrentCreates: defaults.openSandboxWarmPoolMaxConcurrentCreates,
+        openSandboxWarmPoolOverflow: defaults.openSandboxWarmPoolOverflow,
+        openSandboxReadyTimeoutSeconds: defaults.openSandboxReadyTimeoutSeconds,
+        checkpointMaxBytes: defaults.checkpointMaxBytes,
+      },
+      overrides: {
+        sandboxIdleTimeoutSeconds: stored.sandboxIdleTimeoutSeconds ?? null,
+        releaseTaskSandboxesAfterTurn: stored.releaseTaskSandboxesAfterTurn ?? null,
+        openSandboxWarmPoolMin: stored.openSandboxWarmPoolMin ?? null,
+        openSandboxWarmPoolMax: stored.openSandboxWarmPoolMax ?? null,
+        openSandboxWarmPoolMaxConcurrentCreates: stored.openSandboxWarmPoolMaxConcurrentCreates ?? null,
+        openSandboxWarmPoolOverflow: stored.openSandboxWarmPoolOverflow ?? null,
+        openSandboxReadyTimeoutSeconds: stored.openSandboxReadyTimeoutSeconds ?? null,
+        checkpointMaxBytes: stored.checkpointMaxBytes ?? null,
+      },
       blueprints,
       updatedAt,
     }

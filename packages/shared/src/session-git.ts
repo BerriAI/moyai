@@ -14,24 +14,79 @@ export const githubActionFailures = {
   merge_pr: [...githubActionErrorReasons, "not_mergeable"],
   close_pr: githubActionErrorReasons,
 } as const
-export type GitHubClassifiedAction = keyof typeof githubActionFailures
-export type GitHubActionErrorReason = typeof githubActionFailures[GitHubClassifiedAction][number]
+
+export const githubToolActions = [
+  "open_pull_request",
+  "list_repos", "repo_info", "branch_protection", "fetch_pr_template", "list_prs",
+  "view_pr", "pr_events", "update_pr", "mark_pr_ready", "convert_pr_to_draft",
+  "close_pr", "reopen_pr", "merge_pr", "add_labels", "remove_labels",
+  "request_reviewers", "add_assignees", "remove_assignees", "comment_on_pr", "edit_comment",
+  "delete_comment", "submit_pr_review", "pr_checks", "commit_checks", "ci_job_logs",
+  "workflow_runs", "list_issues", "view_issue", "create_issue", "update_issue",
+  "comment_on_issue", "list_labels", "create_label", "list_releases", "create_release",
+] as const
+export type GitHubToolAction = typeof githubToolActions[number]
+
+const githubToolActionsSet = new Set<string>(githubToolActions)
+const githubToolErrorReasons = new Set<string>([
+  ...githubActionErrorReasons, ...Object.values(githubActionFailures).flat(),
+  "unexpected_error", "repo_outside_grant", "credential_handoff_required", "request_rejected",
+  "github_timeout", "github_transport_error", "github_not_connected", "github_auth_expired", "github_access_denied",
+  "github_rate_limited", "github_api_error", "github_validation_failed", "invalid_github_response",
+  "app_permission_missing", "app_not_installed", "app_missing_contents_write", "repo_outside_org", "repo_not_found",
+  "repo_archived", "repo_write_denied", "user_lacks_push", "default_branch_head", "existing_pr_base_mismatch",
+  "no_commits", "pr_already_exists", "base_branch_not_found", "automation_initiator", "turn_inactive",
+  "workspace_inactive", "workspace_changed", "workspace_changed_before_push", "runner_unreachable",
+  "runner_unauthorized", "request_body_limit", "invalid_rebase_response", "legacy_handoff_grant",
+  "original_requester_unverified", "handoff_missing_base_branch", "handoff_invalid", "handoff_only_turn",
+  "github_repository_mismatch", "github_installation_token_failed", "installation_not_authorized", "github_oauth_failed", "api_transport_error",
+  "log_download_transport_error", "log_download_failed", "invalid_log_download_url",
+])
+
+export function isGitHubToolErrorReason(reason: string) {
+  return githubToolErrorReasons.has(reason) || RunnerGitPushConflictReason.safeParse(reason).success
+}
+
+export function matchesGitHubToolErrorClass(name: string, errorClass: string) {
+  const namespace = /^(?:mcp__moyai__|moyai: )/.exec(name)?.[0]
+  if (!namespace) return false
+  const tool = name.slice(namespace.length)
+  if (tool !== "open_pull_request" && !tool.startsWith("github_")) return false
+  const action = tool === "open_pull_request" ? tool : tool.slice("github_".length)
+  const prefix = `github.${action}_`
+  if (!githubToolActionsSet.has(action) || !errorClass.startsWith(prefix)) return false
+  return isGitHubToolErrorReason(errorClass.slice(prefix.length).replace(/^http_[1-5]\d{2}_/, ""))
+}
 
 const gitCommandMs = 5_000
 const scanMs = 7_000
+const pushPrefetchMs = 10_000
 const pushMs = 45_000
+const handoffMs = 45_000
 const requestMarginMs = 5_000
 export const SESSION_GIT_TIMEOUTS = {
   commandMs: gitCommandMs,
   scanMs,
+  pushPrefetchMs,
   pushMs,
+  handoffMs,
   statusRequestMs: scanMs + requestMarginMs,
-  pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
+  pushRequestMs: scanMs + 2 * gitCommandMs + pushPrefetchMs + pushMs + requestMarginMs,
   rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
+  handoffRequestMs: handoffMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+
+/**
+ * Repository key accepted from agents: bare "owner/name" for GitHub, or
+ * "host/group[/subgroup...]/project" for providers like GitLab. The host must
+ * contain a dot, which GitHub owners cannot, so the two forms never overlap.
+ */
+export const GitRepoName = z.string().max(512)
+  .regex(/^(?:[\w-]+\/[\w.-]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
+  .refine(name => name.split("/").every(part => part !== "." && part !== ".."), "Invalid repository name")
 
 export const githubChecksErrorClasses = [
   "github.checks_repo_outside_grant", "github.checks_access_denied", "github.checks_not_found",
@@ -42,7 +97,7 @@ export type GitHubChecksErrorClass = typeof githubChecksErrorClasses[number]
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const selection = z.object({
   path: z.string().min(1),
-  repository: GitHubRepoName,
+  repository: GitRepoName,
   branch: z.string().min(1),
   commit: commitId,
 })
@@ -80,12 +135,14 @@ export const SessionGitStatus = z.object({
 export type SessionGitStatus = z.infer<typeof SessionGitStatus>
 
 export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writerEpoch: z.number().int().positive() })
-export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
-  relay: z.object({ url: z.string().url(), capability: z.string().regex(/^[\w-]+$/) }),
+const gitRelayCapability = z.string().regex(/^[\w-]+$/)
+const RunnerGitWrite = SessionGitBinding.merge(selection).extend({
+  relay: z.object({ url: z.string().url(), capability: gitRelayCapability }),
   // When present, the push comes from an active run via the open_pull_request MCP tool.
   runId: z.string().optional(),
 })
-export const RunnerGitRebase = RunnerGitPush
+export const RunnerGitPush = RunnerGitWrite.extend({ readCapability: gitRelayCapability.optional() })
+export const RunnerGitRebase = RunnerGitWrite
 export const RunnerGitRebaseResult = z.object({
   ok: z.literal(true),
   commit: commitId,
@@ -108,12 +165,23 @@ export const SessionGitFilePatch = z.object({
 })
 export type SessionGitFilePatch = z.infer<typeof SessionGitFilePatch>
 
+export const LocalHandoffInput = selection.extend({
+  path: z.string().min(1).max(1024),
+  branch: z.string().min(1).max(1024),
+  base: commitId,
+})
+export type LocalHandoffInput = z.infer<typeof LocalHandoffInput>
+export const RunnerLocalHandoff = SessionGitBinding.merge(LocalHandoffInput)
+export type LocalHandoff = Omit<LocalHandoffInput, "path"> & { runId: string }
+
 const workspacePath = z.string().min(1).max(1024)
 
 export const SESSION_WORKSPACE_LIMITS = {
   entries: 500,
   changedFiles: 500,
   fileBytes: 256 * 1024,
+  /** A whole file a parent session shares with a child it starts. */
+  sharedFileBytes: 8 * 1024 * 1024,
 }
 
 export const SessionGitChange = z.object({
@@ -149,3 +217,7 @@ export const SessionWorkspaceFile = z.object({
   binary: z.boolean(),
 })
 export type SessionWorkspaceFile = z.infer<typeof SessionWorkspaceFile>
+
+export const SessionSharedFile = SessionWorkspaceFile.extend({
+  content: z.string().max(Math.ceil(SESSION_WORKSPACE_LIMITS.sharedFileBytes / 3) * 4 + 4).regex(/^(?:[A-Za-z0-9+/]+={0,2})?$/),
+})
