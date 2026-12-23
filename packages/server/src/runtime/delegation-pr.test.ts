@@ -598,7 +598,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
   const limited = await call()
   assert.equal(limited.isError, true)
   assert.equal(limited.content[0].text,
-    "Moyai tool error: github.open_pull_request_http_403_github_rate_limited\nGitHub HTTP 403: github_rate_limited.")
+    "Moyai tool error: github.open_pull_request_http_403_github_rate_limited\nGitHub HTTP 403: github_rate_limited. GitHub rate limit reached. Try again shortly.")
   assert.equal(pushBodies.length, 3)
 })
 
@@ -628,6 +628,10 @@ it("records safe failure reasons for invalid arguments, handoff-required, and pr
     payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: { ...prInput, commit: secretValue } } },
   })
   assert.equal(invalid.statusCode, 200)
+  assert.deepEqual(invalid.json().result, {
+    isError: true,
+    content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_invalid_arguments\nGitHub operation failed: invalid_arguments. Check the pull request arguments: commit." }],
+  })
   const validateSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.stage"] === "validate")
   assert.ok(validateSpan, "must emit a validate span on invalid MCP arguments")
   assert.equal(validateSpan.status.code, SpanStatusCode.ERROR)
@@ -850,8 +854,11 @@ it("preserves GitHub rate-limit statuses during PR listing, base lookup, creatio
       assert.equal(result.isError, true)
       const { status } = upstream
       const reason = test.reason ?? "github_rate_limited"
+      const guidance = reason === "github_access_denied"
+        ? "GitHub denied access. Check your repository write access and the GitHub App permissions."
+        : "GitHub rate limit reached. Try again shortly."
       assert.equal(result.content[0].text,
-        `Moyai tool error: github.open_pull_request_http_${status}_${reason}\nGitHub HTTP ${status}: ${reason}.`)
+        `Moyai tool error: github.open_pull_request_http_${status}_${reason}\nGitHub HTTP ${status}: ${reason}. ${guidance}`)
     })
   }
 })

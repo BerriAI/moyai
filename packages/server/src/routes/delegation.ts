@@ -37,11 +37,12 @@ const OpenPullRequestToolInput = z.object(openPullRequestInputSchema)
 const prInputFields = new Set(Object.keys(openPullRequestInputSchema))
 const knownDelegationTools = new Set(["open_pull_request", "update_bot_instructions", "delegate_task"])
 
-function delegationToolCall(body: unknown): { name: string; arguments: unknown } | undefined {
+function delegationToolCall(body: unknown): { id?: string | number; name: string; arguments: unknown } | undefined {
   if (!body || typeof body !== "object") return
-  const payload = body as { method?: unknown; params?: { name?: unknown; arguments?: unknown } }
+  const payload = body as { id?: unknown; method?: unknown; params?: { name?: unknown; arguments?: unknown } }
   if (payload.method !== "tools/call" || typeof payload.params?.name !== "string") return
-  return { name: payload.params.name, arguments: payload.params.arguments }
+  const id = typeof payload.id === "string" || typeof payload.id === "number" ? payload.id : undefined
+  return { id, name: payload.params.name, arguments: payload.params.arguments }
 }
 
 function recordDelegationRejection(reason: string, toolName?: string) {
@@ -100,6 +101,14 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         }, async span => {
           span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
         })
+        // The MCP SDK would reject these arguments with a bare protocol error before the tool
+        // handler runs; answer with the classified tool error instead so telemetry can read it.
+        if (toolCall.id !== undefined) {
+          const result = githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
+            `Check the pull request arguments${fields.length ? `: ${fields.join(", ")}` : ""}.`)
+          return reply.code(200).header("content-type", "application/json")
+            .send({ jsonrpc: "2.0", id: toolCall.id, result })
+        }
       }
     }
 
@@ -140,10 +149,22 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       },
     }, async (input) => withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {
-        const parsed = OpenSessionPullRequest.parse(input)
+        const parsed = OpenSessionPullRequest.safeParse(input)
+        if (!parsed.success) {
+          const fields = [...new Set(parsed.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
+          span.setAttributes({
+            "moyai.pull_request.failure_reason": "invalid_arguments",
+            "moyai.pull_request.error_class": "ValidationError",
+            "moyai.pull_request.status_code": 400,
+            ...(fields.length ? { "moyai.pull_request.invalid_fields": fields.join(",") } : {}),
+          })
+          span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
+          return githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
+            `Check the pull request arguments${fields.length ? `: ${fields.join(", ")}` : ""}.`)
+        }
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
-        const result = await sessions.openPullRequestFromRun(run, parsed, scope)
+        const result = await sessions.openPullRequestFromRun(run, parsed.data, scope)
         if ("code" in result) {
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
           span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")
