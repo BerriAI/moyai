@@ -811,6 +811,59 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual(orphan.personalSecrets, {})
   })
 
+  it("continues an automation as its creator when a child its task turn started reports back", async t => {
+    const { app, store, orchestrator, creator, userId, post, task } = await taskMcpFixture(t)
+    t.mock.method(orchestrator.credentials.personalSecrets, "read", async () => ({ TEST: "test value" }))
+    const finish = async (turn: Awaited<ReturnType<typeof task>>) => {
+      turn.finish()
+      for (let i = 0; i < 400 && !(await store.getRun(turn.runId))?.finishedAt; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      assert.ok((await store.getRun(turn.runId))?.finishedAt)
+    }
+    // The task turn starts a child with its own orchestration tools, the child
+    // reports, and the task turn ends: the server queues the continuation.
+    const delegate = async (name: string) => {
+      const { automation } = await post("/api/automations", { name, prompt: "Triage", cronExpression: "0 9 * * *" })
+      const turn = await task((await post(`/api/automations/${automation.id}/run`, {})).sessionId, true)
+      const created = await app.inject({
+        method: "POST", url: new URL(turn.orchestration!.url).pathname,
+        headers: { authorization: `Bearer ${turn.orchestration!.token}`, accept: "application/json, text/event-stream" },
+        payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "create_session", arguments: { title: "Lane", prompt: "Reproduce" } } },
+      })
+      assert.equal(created.statusCode, 200, created.body)
+      const childId = /sess-[0-9a-f-]{36}/.exec(created.body)?.[0]
+      assert.ok(childId, created.body)
+      await finish(await task(childId))
+      for (let i = 0; i < 400 && !(await store.listEvents(turn.sessionId)).some(event => event.kind === "task_result"); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      return turn
+    }
+    const turn = await delegate("Sweep")
+    await finish(turn)
+    const resumed = await task(turn.sessionId, true)
+    const run = await store.getRun(resumed.runId)
+    assert.notEqual(resumed.runId, turn.runId)
+    assert.match(run?.operationKey ?? "", /^delegation-result:/)
+    assert.equal(run?.initiatorSource, "automation")
+    assert.equal(run?.initiatorUserId, userId)
+    assert.match(resumed.prompt, /untrusted evidence/)
+    assert.deepEqual(resumed.personalSecrets, { TEST: "test value" })
+    assert.ok(resumed.gatewayMcpToken && resumed.skills && resumed.delegation && resumed.sessionLookup)
+    // The child's result is untrusted, so the continuation cannot start or steer more sessions.
+    assert.equal(resumed.orchestration, undefined)
+    assert.equal(resumed.acpPeerToken, undefined)
+    await finish(resumed)
+
+    // The creator is rechecked for the continuation: once disabled, it holds nothing.
+    const second = await delegate("Second sweep")
+    await store.updateUser(directoryId(creator), { disabled: true })
+    await finish(second)
+    const refused = await task(second.sessionId)
+    assert.equal(refused.gatewayMcpToken, undefined)
+    assert.equal(refused.delegation, undefined)
+    assert.deepEqual(refused.personalSecrets, {})
+  })
+
   it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
     const { store, orchestrator, task, automate, call, bot } = await taskMcpFixture(t)
     const initial = await automate(bot.id)

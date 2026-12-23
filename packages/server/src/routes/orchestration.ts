@@ -209,6 +209,8 @@ export function registerOrchestration(
     const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
+    // An automation's continuation after a child result never orchestrates.
+    if (run.initiatorSource === "automation" && run.operationKey.startsWith(taskFollowupPrefix)) return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
