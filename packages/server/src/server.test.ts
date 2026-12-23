@@ -29,6 +29,7 @@ import { createServer, type MoyaiServer } from "./index.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import {
   SessionOrchestrator,
+  acpSetupTimeoutAdapter,
   checkpointDispatcher,
   formatInlineHandoffTranscript,
   formatSwitchedSessionTitle,
@@ -42,6 +43,7 @@ import {
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
+import { getMoyaiMetrics } from "./telemetry.js"
 
 it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
@@ -787,6 +789,16 @@ it("proxies workspace browsing and changed files to the runner for the session o
   assert.equal(unavailable.statusCode, 409, unavailable.body)
 })
 
+// Without an SDK every counter is the same no-op instance, so swap the property rather than mock its add().
+function fakeCounter(t: TestContext, name: "checkpointsAbandoned" | "acpSetupTimeouts") {
+  const moyaiMetrics = getMoyaiMetrics()
+  const original = moyaiMetrics[name]
+  const counter = { add: t.mock.fn((_value: number, _attributes?: Record<string, string>) => {}) }
+  moyaiMetrics[name] = counter as unknown as typeof original
+  t.after(() => { moyaiMetrics[name] = original })
+  return counter.add
+}
+
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string, releaseTaskSandboxesAfterTurn?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
@@ -1220,6 +1232,70 @@ describe("@moyai/server end-to-end lifecycle", () => {
       warnings: [[`Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} host=${host} errorClass=Error`]],
       failures: [{ runId: null, payload: { sandboxId: session.sandboxId, host, errorClass: "Error" } }],
     })
+  })
+
+  it("recovers an abandoned checkpoint before a stalled idle sweep and counts it", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const stuckId = await createSource("Stuck checkpoint")
+    const stuck = (await server.store.getSession(stuckId))!
+    const orchestrator = server.orchestrator as unknown as {
+      storage: CheckpointStorage; sandboxes: SandboxProvider; sandboxRegistry: { refreshIfStale: () => Promise<void> }
+    }
+    const window = checkpointAbandonedAfterMs(orchestrator.storage, !!orchestrator.sandboxes.renew)
+    const startedAt = new Date(Date.now() - window - 1).toISOString()
+    await server.store.updateSession(stuckId, { status: "checkpointing", checkpointStartedAt: startedAt })
+    // Any sandbox call in the idle pass may hang; recovery must not wait behind it.
+    orchestrator.sandboxRegistry.refreshIfStale = () => new Promise<void>(() => {})
+    const abandoned = fakeCounter(t, "checkpointsAbandoned")
+    const warn = t.mock.method(console, "warn", () => {})
+
+    void server.orchestrator.reapIdleSessions()
+    for (let i = 0; i < 100 && (await server.store.getSession(stuckId))?.status === "checkpointing"; i++) await delay(10)
+    const current = await server.store.getSession(stuckId)
+    assert.equal(current?.status, "idle")
+    assert.equal(current?.checkpointStartedAt, null)
+    assert.equal(current?.sandboxId, stuck.sandboxId, "recovery keeps the sandbox for the next turn")
+    const events = await server.store.listEvents(stuckId)
+    assert.deepEqual(events.at(-1)?.payload, { status: "idle", code: "checkpoint_abandoned" })
+    assert.deepEqual(abandoned.mock.calls.map(call => call.arguments), [[1, { harness: stuck.harnessId, profile: stuck.runtimeProfile }]])
+    assert.equal(warn.mock.callCount(), 1)
+    assert.match(String(warn.mock.calls[0].arguments[0]), new RegExp(`^Recovered abandoned checkpoint: sessionId=${stuckId} `))
+  })
+
+  it("leaves a checkpoint inside its window alone", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Live checkpoint")
+    const checkpointStartedAt = new Date().toISOString()
+    await server.store.updateSession(sessionId, { status: "checkpointing", checkpointStartedAt })
+    const abandoned = fakeCounter(t, "checkpointsAbandoned")
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    const current = await server.store.getSession(sessionId)
+    assert.equal(current?.status, "checkpointing")
+    assert.equal(current?.checkpointStartedAt, checkpointStartedAt)
+    assert.equal(abandoned.mock.callCount(), 0)
+  })
+
+  it("counts ACP adapter setup timeouts by adapter and shows the error", async t => {
+    const { server, createSource, runnerStreams, send } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const message = "ACP adapter 'opencode' timed out during setup"
+    runnerStreams.set("Slow adapter", [{ type: "error", message }])
+    const timeouts = fakeCounter(t, "acpSetupTimeouts")
+    const warn = t.mock.method(console, "warn", () => {})
+    const run = await send(sessionId, "Slow adapter", "failed")
+    assert.equal(run.error, message)
+    const events = await server.store.listEvents(sessionId)
+    assert.ok(events.some(event => event.kind === "error" && event.payload.message === message))
+    const harness = (await server.store.getSession(sessionId))!.harnessId
+    assert.deepEqual(timeouts.mock.calls.map(call => call.arguments), [[1, { harness, adapter: "opencode" }]])
+    assert.ok(warn.mock.calls.some(call => String(call.arguments[0]).includes("adapter=opencode")))
+  })
+
+  it("recognizes ACP adapter setup timeouts only", () => {
+    assert.equal(acpSetupTimeoutAdapter("ACP adapter 'opencode' timed out during setup"), "opencode")
+    assert.equal(acpSetupTimeoutAdapter("Run failed: ACP adapter 'codex-acp' timed out during setup"), "codex-acp")
+    assert.equal(acpSetupTimeoutAdapter("ACP adapter 'opencode' timed out during prompt (no activity)"), undefined)
+    assert.equal(acpSetupTimeoutAdapter(null), undefined)
   })
 
   it("does not back off an idle checkpoint the runner refused before it started", async t => {
