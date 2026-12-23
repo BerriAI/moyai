@@ -1,6 +1,23 @@
 import { z } from "zod"
 import type { Session } from "./sessions.js"
 
+export const slackToolNames = {
+  listChannels: "list_channels",
+  findUser: "find_user",
+  readChannelHistory: "read_channel_history",
+  readThread: "read_thread",
+  sendMessage: "send_message",
+  startThread: "start_thread",
+  requestConnectorAuth: "request_connector_auth",
+  searchMessages: "search_messages",
+} as const
+
+export const slackToolErrorClasses = [
+  "slack.access_denied", "slack.request_rejected", "slack.missing_scope", "slack.rate_limited",
+  "slack.delivery_unconfirmed", "slack.delivery_rejected", "slack.unavailable",
+] as const
+export type SlackToolErrorClass = typeof slackToolErrorClasses[number]
+
 export const managerCallback = "/api/integrations/slack/bots/callback"
 export const slackManifestReadScope = "app_configurations:read"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
@@ -47,11 +64,13 @@ export function slackBotRedirectUrl(redirectUrl: string) {
 }
 const messageScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history"] as const
 const channelScopes = ["channels:read", "groups:read"] as const
+export const slackCustomizeScope = "chat:write.customize"
 export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
-export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write"]
-export const slackCustomizeScope = "chat:write.customize"
-export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join", slackCustomizeScope] as const
+export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write", slackCustomizeScope]
+export const slackManagedBotScopes = [
+  ...messageScopes, ...channelScopes, "channels:join", "files:read", "files:write", slackCustomizeScope,
+] as const
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
 export const slackManagedBotEvents = slackBotEvents
@@ -176,12 +195,31 @@ export const SlackUpload = z.object({
   filename: z.string().min(1).refine(name => !/[\\/\p{Cc}]/u.test(name) && !name.startsWith(".")),
   requestId: z.union([z.string(), z.number()]),
   text: z.string().trim().min(1).optional(),
+  topLevel: z.boolean().optional().describe("Set true only when the request asks for the file in the main channel. Posts it at the channel root instead of in this thread. Omit threadTs."),
+  requestTs: z.string().regex(/^\d+\.\d+$/).optional().describe("With topLevel, the message ts of the latest Slack request after any live follow-up."),
 }).strict()
+export const SlackUploadDenial = z.enum([
+  "invalid_grant", "turn_inactive", "access_denied", "destination_mismatch",
+  "channel_access_denied", "thread_paused", "upload_url_rejected",
+  "bot_not_in_channel", "bot_update_required",
+])
+export const SlackUploadInvalid = z.enum([
+  "invalid_framing", "invalid_metadata", "invalid_destination", "request_id_conflict", "slack_rejected",
+])
+
 export const SlackFileRef = z.object({ id: z.string().regex(/^F[A-Z0-9]+$/), name: z.string().optional() })
 export type SlackFileRef = z.infer<typeof SlackFileRef>
 
+/** A message share or link unfurl carried in a Slack message's attachments. */
+export interface SlackShareRef {
+  url?: string
+  author?: string
+  text?: string
+}
+
 export interface SlackThreadMessage {
   files?: SlackFileRef[]
+  shares?: SlackShareRef[]
   ts: string
   author: string
   senderId: string
@@ -193,9 +231,14 @@ export interface SlackThreadMessage {
 export interface SlackThreadPage {
   /** The session owner's new web messages are posted in this thread. */
   webMessages?: boolean
+  /** The answers to them are posted there too. */
+  webAnswers?: boolean
   channel: string
   threadTs?: string
+  /** The session owner. */
   senderId: string
+  /** The reader, when a channel member opened someone else's session. */
+  viewerId?: string
   botUserId: string
   messages: SlackThreadMessage[]
   nextCursor?: string
@@ -234,6 +277,10 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
   }
 }
 
+export function stripBotMention(text: string, botUserId: string): string {
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
+}
+
 export function slackVisibleText(text: string, botUserId?: string, users?: Record<string, string>) {
   return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
     .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")
@@ -242,19 +289,22 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal", "pin", "unpin"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding harness as a prompt: " +
+  "Slack commands work in a thread or a DM with Moyai, sent bare (`!model`) or tagged (`@Moyai !model`); every command also takes `/` when tagged (`@Moyai /model`), but Slack intercepts a bare `/model`, so use `!` there, and other `/`-prefixed text such as `/review` goes to the coding harness as a prompt: " +
   "`!model` (show current harness and model, with a dropdown plus Save button), " +
-  "`!model <model-id>` (switch model from the next turn), " +
+  "`!model <model-id>` (switch model from the next turn; the provider prefix is optional), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
   "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
+  "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
+  "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
   "`!goal <objective>` (work an objective persistently until it is met), with `!goal` or `!goal status`, `!goal pause`, `!goal resume`, and `!goal cancel` to inspect or control it, " +
-  "`!flag <what you expected>` (flag this session for admin review; alias `!feedback`), and " +
+  "`!pin` and `!unpin` (pin this session in the sender’s own Moyai sidebar), " +
+  "`!flag <what you expected>` (send feedback to PostHog; alias `!feedback`), and " +
   "`!help` (list commands; alias `!commands`). " +
   "Send `@Moyai sleep` to pause replies in this thread; the bot confirms with a 💤 reaction on that message. Mention the bot again to resume. " +
   "In a thread without a session yet, mentioning the bot with `!model`, `!harness <harness> [model-id]`, or `!profile <name>` (for example `@Moyai !model`) starts a session with that setup. " +

@@ -2,11 +2,33 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import { loadConfig } from "./config.js"
 
-it("uses the default for blank gateway request tagging settings", () => {
-  for (const value of ["", "   "]) {
-    assert.equal(loadConfig({ MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: value }).gatewayRequestTagsEnabled, true)
-  }
-  assert.equal(loadConfig({ MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).gatewayRequestTagsEnabled, false)
+it("ignores removed app-level env vars because the admin UI owns them", () => {
+  const defaults = loadConfig({})
+  const withAppEnvs = loadConfig({
+    MOYAI_DEFAULT_MODEL: "openai/gpt-5.4",
+    MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false",
+    MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "team:a,env:prod",
+    MOYAI_HINDSIGHT_MCP: '{"u1":{"b1":{"url":"https://h.example.com/mcp/b","token":"t"}}}',
+    MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "42",
+    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+    MOYAI_OPENSANDBOX_WARM_POOL_MIN: "5",
+    MOYAI_OPENSANDBOX_WARM_POOL_MAX: "25",
+    MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "9",
+    MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "create",
+    MOYAI_BLUEPRINT_RESOURCES: '{"portable-default":{"cpu":"8"}}',
+    MOYAI_BLUEPRINT_PREPARE_COMMANDS: '{"portable-default":["npm ci"]}',
+    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: '{"portable-default":0}',
+    MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN: "true",
+    MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS: "123",
+    MOYAI_CHECKPOINT_MAX_BYTES: "4096",
+  })
+  assert.deepEqual(withAppEnvs, defaults)
+  // Static LiteLLM login registration remains available as an optional bootstrap fallback
+  // for gateways that disable dynamic client registration before the first admin signs in.
+  assert.equal(
+    loadConfig({ MOYAI_GATEWAY_LOGIN_REGISTRATION: '{"gateway":"https://gw.example.com"}' }).gatewayLoginRegistration,
+    '{"gateway":"https://gw.example.com"}',
+  )
 })
 
 it("requires explicit blueprint and QA bot opt-ins and a dedicated database for sandbox test services", () => {
@@ -100,4 +122,12 @@ it("configures the main PostgreSQL connection limit per process", () => {
   for (const value of ["0", "1", "2.5", "Infinity", "invalid"]) {
     assert.throws(() => loadConfig({ MOYAI_DATABASE_POOL_MAX: value }), /databasePoolMax/)
   }
+})
+
+it("keeps the Teams home tenant when more tenants are allowed", () => {
+  const teams = { TEAMS_APP_ID: "app", TEAMS_APP_PASSWORD: "secret" }
+  assert.deepEqual(loadConfig({ ...teams, TEAMS_TENANT_ID: "home" }).teams?.allowedTenants, ["home"])
+  assert.deepEqual(loadConfig({ ...teams, TEAMS_TENANT_ID: "home", TEAMS_ALLOWED_TENANTS: "partner,home" }).teams?.allowedTenants, ["home", "partner"])
+  assert.deepEqual(loadConfig({ ...teams, TEAMS_ALLOWED_TENANTS: "partner" }).teams?.allowedTenants, ["partner"])
+  assert.deepEqual(loadConfig(teams).teams?.allowedTenants, [])
 })

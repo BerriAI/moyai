@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { describe, it } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig, type AppConfig } from "../config.js"
@@ -148,6 +149,36 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(await begin("openid profile"), "openid profile")
     supported = undefined
     assert.equal(await begin("openid profile"), "openid profile")
+  })
+
+  it("renews an expired token when a model request has a query string", async t => {
+    const key = makeKeyPair("ES256", "query-renewal")
+    let nonce = ""
+    let refreshes = 0
+    const sent: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const refresh = (init?.body as URLSearchParams).get("grant_type") === "refresh_token"
+        if (refresh) refreshes++
+        const claims = baseClaims(nonce, Math.floor(Date.now() / 1000), refresh ? { nonce: undefined } : {})
+        return Response.json({ id_token: signJwt(key, claims), refresh_token: "example-refresh" })
+      }
+      sent.push(url)
+      return refreshes ? Response.json({ id: "done" })
+        : Response.json({ error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
+    })
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const { url, flow } = await login.begin()
+    const params = new URL(url).searchParams
+    nonce = params.get("nonce")!
+    const user = await login.identify(await login.finish(flow, params.get("state"), "code"))
+    const path = "/v1/chat/completions?user=a"
+    const response = await login.request(user.id, path, { method: "POST", body: "{}" })
+    assert.equal(response.status, 200)
+    assert.equal(refreshes, 1)
+    assert.deepEqual(sent, [gatewayUrl + path, gatewayUrl + path])
   })
 
   it("warns with the requested scopes when a verified sign-in has no usable team claim", async (t) => {
@@ -522,6 +553,69 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
   })
 
+  it("caches service-account MCP discovery only while the SSO grant is valid", async t => {
+    const config = { ...accountsConfig, litellmApiUrl: undefined, litellmSeedBase: gatewayUrl, litellmApiKey: "<API_KEY>" }
+    const key = makeKeyPair("ES256", "service-discovery")
+    let nonce = ""
+    let discoveries = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
+      if (url === idpIssuer + "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+      if (url === idpIssuer + "/oauth2/token") {
+        return Response.json({ id_token: signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000))) })
+      }
+      assert.equal(String(url), gatewayUrl + "/mcp")
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + config.litellmApiKey)
+      discoveries++
+      const { id } = JSON.parse(String(init?.body))
+      return Response.json({ jsonrpc: "2.0", id, result: { tools: [] } })
+    })
+    const server = await serverWithSso(config)
+    t.after(() => server.close())
+    const { app, store } = server
+    const settings = new GatewaySettings(config, store)
+    const sso = new SsoConfiguration(config, store, settings)
+    const oidc = (await sso.login())!
+    const login = new AccountLogin(config, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: () => sso.login(),
+    }, settings)
+    const gateway = new LiteLLMGateway(config, login, settings)
+    const start = await oidc.begin()
+    const params = new URL(start.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
+    const { id: userId } = await oidc.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const sandboxId = "discovery-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "service-discovery", sessionId: session.id, operationKey: "discovery", status: "running", prompt: "list tools",
+      initiatorUserId: userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    const list = (id: number) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: "Bearer " + access.gatewayMcpToken },
+      payload: { jsonrpc: "2.0", id, method: "tools/list" },
+    })
+    for (const id of [1, 2]) {
+      const response = await list(id)
+      assert.equal(response.statusCode, 200, response.body)
+      assert.deepEqual(response.json(), { jsonrpc: "2.0", id, result: { tools: [] } })
+    }
+    assert.equal(discoveries, 1)
+    assert.equal(await oidc.freshRequestIdentity(userId, "stale-revision"), undefined)
+
+    const purpose = `oidc-grant:${userId}`
+    const grant = oidc.open<object>(purpose, await store.getGatewayGrant(userId))
+    assert.ok(grant)
+    await store.updateGatewayGrant(userId, async () => oidc.seal(purpose, { ...grant, awaitingSignIn: true }))
+    assert.equal((await list(3)).statusCode, 401)
+    assert.equal(discoveries, 1)
+  })
+
   it("binds management to the live SSO turn and rechecks the gateway role before writes", async t => {
     const key = makeKeyPair("RS256", "management")
     let nonce = ""
@@ -565,7 +659,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         selectors.push(selected)
         return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
       }
-      if (url === gatewayUrl + "/skill-hub/skills/scan") return scanResponse()
+      if (url === gatewayUrl + "/skill-hub/submissions/pending/scan") return scanResponse()
       writes.push(url.slice(gatewayUrl.length))
       if (url === gatewayUrl + "/v1/mcp/server/mail/user-credential") {
         assert.deepEqual(JSON.parse(String(init?.body)), { credential: "example-value", save: true })
@@ -662,7 +756,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.ok(selectors.every(value => !value.toLowerCase().includes("artifacts")))
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
-    const scan = { ...upload, operation: { ...upload.operation, action: "scan_archive" } }
+    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    assert.equal((await browser(remove)).statusCode, 403)
+    role = "proxy_admin"
+    const scan = { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } }
     const unavailable = await call(scan)
     assert.equal(unavailable.statusCode, 503)
     assert.deepEqual(unavailable.json(), { error: "Gateway rejected the action.", detail: "Security scanning is not configured" })
@@ -674,9 +771,6 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const oversized = await call(scan)
     assert.equal(oversized.statusCode, 504)
     assert.deepEqual(oversized.json(), { error: "Gateway rejected the action." })
-    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
-    assert.equal((await browser(remove)).statusCode, 403)
-    role = "proxy_admin"
     const admin = (await call(discovery)).json()
     assert.deepEqual((await browser(discovery)).json(), admin)
     assert.ok(admin.skills.includes("delete"))
@@ -1659,6 +1753,7 @@ describe("OIDC recovery during a running turn", () => {
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
     "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh", "gateway-outage", "gateway-reused-bearer",
     "gateway-outage-reused-bearer", "gateway-outage-invalid-grant",
+    "gateway-slow-refresh", "gateway-stalled-retry",
     "gateway-gemini-expired", "gateway-mcp-expired", "gateway-mcp-still-expired",
     "gateway-mcp-no-refresh", "gateway-mcp-invalid-grant", "gateway-mcp-outage",
     "gateway-mcp-connector-401", "gateway-mcp-replay-connector-401",
@@ -1677,11 +1772,20 @@ describe("OIDC recovery during a running turn", () => {
       const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
       const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
       const gatewayExpires = mode.startsWith("gateway-")
+      const slowRefresh = mode === "gateway-slow-refresh" || mode === "gateway-stalled-retry"
+      if (slowRefresh) {
+        const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+        process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "40"
+        t.after(() => {
+          if (previous === undefined) delete process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+          else process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = previous
+        })
+      }
       const gatewayOutage = mode === "gateway-outage" || mode === "gateway-mcp-outage"
       const outageThenRejection = mode === "gateway-outage-reused-bearer" || mode === "gateway-outage-invalid-grant"
       const gatewayReauthentication = mode === "gateway-reused-bearer" || outageThenRejection
       const renewable = (mcp && mode !== "gateway-mcp-no-refresh") || ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
-        "gateway-outage", "gateway-gemini-expired"].includes(mode) || gatewayReauthentication
+        "gateway-outage", "gateway-gemini-expired"].includes(mode) || gatewayReauthentication || slowRefresh
       let signIns = 0
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -1690,6 +1794,7 @@ describe("OIDC recovery during a running turn", () => {
         if (url === `${idpIssuer}/oauth2/token`) {
           if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
             refreshes++
+            if (slowRefresh) await delay(120)
             if (mode === "rejected" || mode === "gateway-mcp-invalid-grant") return Response.json({ error: "invalid_grant" }, { status: 400 })
             if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
             if ((gatewayOutage || outageThenRejection) && refreshes === 1) return new Response(null, { status: 503 })
@@ -1723,6 +1828,9 @@ describe("OIDC recovery during a running turn", () => {
         if (mcp) {
           assert.deepEqual(JSON.parse(init?.body as string), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "example" } })
           return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "done" }] } })
+        }
+        if (mode === "gateway-stalled-retry" && refreshes) {
+          await delay(250, undefined, { signal: init?.signal ?? undefined })
         }
         return new Response(sse + "\n\n", { headers: { "content-type": "text/event-stream" } })
       })
@@ -1870,6 +1978,17 @@ describe("OIDC recovery during a running turn", () => {
           return
         }
         const response = await post()
+        if (slowRefresh) {
+          assert.equal(response.statusCode, mode === "gateway-stalled-retry" ? 504 : 200, response.body)
+          if (mode === "gateway-stalled-retry") {
+            assert.match(response.json().error.message, /timed out waiting for data/)
+          } else {
+            assert.match(response.body, /data: done/)
+          }
+          assert.equal(refreshes, 1)
+          assert.equal(requests, 3)
+          return
+        }
         const recovered = mode === "gateway-expired" || mode === "gateway-outage" || mode === "gateway-gemini-expired"
         assert.equal(response.statusCode, recovered ? 200 : 401)
         if (recovered && gemini) assert.ok(response.body.endsWith(sse + "\n\n"))

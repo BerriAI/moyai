@@ -2,13 +2,12 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { profileLimit } from "@moyai/shared"
 import { ProfileStore } from "../profiles.js"
-import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, parseSlackSignInClick, profileListReply } from "./profiles.js"
+import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, parseSlackSignInClick, profileListReply, profileOptions } from "./profiles.js"
 
 const box = new SecretBox("test-only-session-secret-32-characters")
 
-test("profiles persist per account and respect the limit", async () => {
+test("profiles persist per account and can be overwritten or removed", async () => {
   const store = new MemoryStore()
   const profiles = new ProfileStore(store, box)
   assert.deepEqual(await profiles.all("user"), {})
@@ -16,12 +15,6 @@ test("profiles persist per account and respect the limit", async () => {
   assert.ok(await profiles.save("user", "fast", { harnessId: "codex", modelId: "m2" }))
   assert.deepEqual(await profiles.all("user"), { fast: { harnessId: "codex", modelId: "m2" } })
   assert.deepEqual(await profiles.all("other"), {})
-  for (let index = 1; index < profileLimit; index++) {
-    assert.ok(await profiles.save("user", `p${index}`, { harnessId: "codex", modelId: "m" }))
-  }
-  assert.equal(await profiles.save("user", "over", { harnessId: "codex", modelId: "m" }), undefined)
-  assert.equal(await profiles.save("user", "constructor", { harnessId: "codex", modelId: "m" }), undefined)
-  // Overwriting an existing name is allowed at the limit.
   assert.ok(await profiles.save("user", "fast", { harnessId: "hermes", modelId: "m3" }))
   assert.equal(await profiles.remove("user", "missing"), undefined)
   assert.ok(await profiles.remove("user", "fast"))
@@ -78,6 +71,25 @@ test("the profile list renders profile lines plus a dropdown and Save, active pr
   assert.equal(select.initial_option.value, "fast")
   assert.deepEqual([save.action_id, save.text.text, save.style], ["save", "Save", "primary"])
   assert.equal((profileListReply("1700.100", { harnessId: "codex", modelId: "m1" }, {}, id => id).blocks as unknown[]).length, 2)
+})
+
+test("large profile lists use a searchable Slack picker without exceeding the message block limit", () => {
+  const current = { harnessId: "codex", modelId: "current" }
+  const profiles = Object.fromEntries(Array.from({ length: 110 }, (_, i) => [
+    `saved-${i}`, { harnessId: "codex", modelId: `m${i}` },
+  ]))
+  profiles["z-last"] = current
+  const first47 = Object.fromEntries(Object.entries(profiles).slice(0, 47))
+  assert.equal(profileListReply("1700.100", current, first47, id => id).blocks?.length, 3)
+  const reply = profileListReply("1700.100", current, profiles, id => id)
+  const blocks = reply.blocks as Array<Record<string, any>>
+  assert.equal(blocks.length, 3)
+  assert.match(reply.text, /Search your 111 profiles/)
+  const [select, save] = blocks.find(block => block.type === "actions")!.elements
+  assert.equal(select.type, "external_select")
+  assert.equal(select.initial_option.value, "z-last")
+  assert.equal(save.action_id, "save")
+  assert.deepEqual(profileOptions(profiles, "z-last", id => id).options.map(option => option.value), ["z-last"])
 })
 
 test("the agent picker renders a dropdown plus Save with the active agent preselected", () => {

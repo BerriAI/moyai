@@ -1,5 +1,5 @@
 import React from "react"
-import { mcpOperation, type McpOperation, type GatewayMcpServer } from "@moyai/shared"
+import { catalogInstallServer, mcpOperation, type CatalogEntry, type McpOperation, type GatewayMcpServer } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { gatewayAction, useGatewayTask } from "./gatewayActions"
@@ -8,6 +8,18 @@ const manage = <T,>(operation: McpOperation, signal?: AbortSignal) => gatewayAct
 type Done = (status: string) => void
 type DialogProps = { done: Done; close: () => void }
 type Server = { server_id: string; server_name: string; description?: string; transport: string; approval_status: string; submitted_by: string; host?: string; auth_type?: string }
+
+/**
+ * Installs a catalog connector (admin) or submits it for review (member) with
+ * the details the gateway published. Nothing is typed, so no URL or secret can
+ * be entered here.
+ */
+export async function installCatalogConnector(entry: CatalogEntry, request: boolean) {
+  const server = catalogInstallServer(entry)
+  const operation = mcpOperation.safeParse({ action: request ? "request" : "create", server })
+  if (!operation.success) throw new Error(`${entry.name} can't be added automatically. Add it by hand with its endpoint.`)
+  await manage(operation.data)
+}
 
 export function ConnectorEditor({ server, request, done, close }: DialogProps & { server?: GatewayMcpServer; request: boolean }) {
   const [name, setName] = React.useState(server?.name ?? "")

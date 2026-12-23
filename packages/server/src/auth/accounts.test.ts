@@ -4,12 +4,15 @@ import { describe, it, type TestContext } from "node:test"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "./account-login.js"
+import { signSessionToken } from "./auth.js"
 import { GatewayLogin } from "../gateway/login.js"
 import { Accounts, SSO_SETTING_KEY, hashPassword } from "./accounts.js"
 import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
+import { desktopKeyPair, openSignIn } from "@moyai/shared/desktop-sign-in"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewaySettings } from "../gateway/settings.js"
+import { ProfileStore } from "../profiles.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 
@@ -93,8 +96,108 @@ async function moyai(t: TestContext, options = config, store = new MemoryStore()
 }
 
 describe("accounts, roles and settings", () => {
+  it("saves and clears a personal session default without changing other accounts or the last model", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const created = await call("POST", "/api/admin/users", admin,
+      { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    assert.equal(created.statusCode, 201)
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), cookie)
+    const adminId = (await call("GET", "/api/me", admin)).json().user.id
+    const accountId = created.json().user.id
+    const save = (choice: object | null, id = accountId) => call("PUT", "/api/me/session-preference", member, { accountId: id, choice })
+    const profile = { kind: "profile", id: "review" }
+    assert.equal((await save(profile)).statusCode, 400)
+    assert.equal((await call("PUT", "/api/profiles/review", member, { harnessId: "codex", modelId: "openai/gpt-5" })).statusCode, 200)
+    assert.equal((await save(profile, adminId)).statusCode, 409)
+    for (const choice of [{ kind: "harness", id: "codex" }, { kind: "model", id: "openai/gpt-5" }, profile]) {
+      assert.equal((await save(choice)).statusCode, 200)
+      assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
+      assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)
+    }
+    assert.equal((await save(null)).statusCode, 200)
+    const me = (await call("GET", "/api/me", member)).json()
+    assert.equal(me.sessionPreference, null)
+  })
+
+  it("saves personal preferences per account and lets only admins set organization instructions", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const created = await call("POST", "/api/admin/users", admin,
+      { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), cookie)
+    const adminId = (await call("GET", "/api/me", admin)).json().user.id
+    const accountId = created.json().user.id
+    const save = (text: string | null, id = accountId) => call("PUT", "/api/me/response-preference", member, { accountId: id, text })
+    assert.equal((await save("Short replies", adminId)).statusCode, 409)
+    assert.equal((await save("x".repeat(4001))).statusCode, 400)
+    assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
+    assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    assert.deepEqual((await save("  ")).json(), { responsePreference: null })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, null)
+
+    const path = "/api/admin/settings/organization-instructions"
+    assert.equal((await call("GET", path)).statusCode, 401)
+    assert.equal((await call("PUT", path, member, { text: "Cite sources" })).statusCode, 403)
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: null })
+    assert.deepEqual((await call("PUT", path, admin, { text: "Cite sources" })).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("PUT", path, admin, { text: null })).json(), { text: null })
+  })
+
+  it("hands a signed-in browser's session to the desktop app and nobody else", async t => {
+    const { app, call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const desktop = desktopKeyPair()
+    const request = { key: desktop.publicKey, port: 50123, state: "s".repeat(43) }
+    assert.equal((await call("POST", "/api/auth/desktop", {}, request)).statusCode, 401)
+    assert.equal((await call("POST", "/api/auth/desktop", admin, { ...request, port: 80 })).statusCode, 400)
+    // An all-zero X25519 key would make the encryption key predictable.
+    assert.equal((await call("POST", "/api/auth/desktop", admin, { ...request, key: "A".repeat(43) })).statusCode, 400)
+    assert.equal((await app.inject({
+      method: "POST", url: "/api/auth/desktop", cookies: admin, payload: request, headers: { origin: "https://evil.example.test" },
+    })).statusCode, 403)
+
+    const approved = await app.inject({
+      method: "POST", url: "/api/auth/desktop", cookies: { ...admin, unrelated: "private" }, payload: request,
+      headers: { "cf-access-jwt-assertion": "access-token" },
+    })
+    assert.equal(approved.statusCode, 200)
+    const url = new URL(approved.json().url)
+    assert.equal(url.origin, "http://127.0.0.1:50123")
+    assert.equal(url.searchParams.get("state"), request.state)
+    const cookies = openSignIn(url.searchParams.get("session")!, desktop, request.state)
+    assert.deepEqual(cookies, [{ name: cookie, value: admin[cookie] }, { name: "CF_Authorization", value: "access-token" }])
+    assert.equal((await call("GET", "/api/me", { [cookie]: cookies[0].value })).json().user.email, "ada@example.test")
+  })
+
   it("refuses to start without a database, so a restart cannot reopen first-run setup", async () => {
     await assert.rejects(createServer({ config }), /requires DATABASE_URL/)
+  })
+
+  it("keeps profiles under the sign-in ID when a session has no directory row", async t => {
+    const { call, store } = await moyai(t, { ...config, authMode: "dev" })
+    const user = {
+      id: "team-alice", subject: "alice", teamId: "team-default",
+      name: "Alice", email: "alice@example.test", role: "member" as const,
+    }
+    const cookies = { moyai_session: signSessionToken(user, config.sessionSecret) }
+    const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
+    const review = { harnessId: "codex", modelId: "openai/gpt-5" }
+    await profiles.save(user.id, "review", review)
+    assert.equal((await call("GET", "/api/me", cookies)).json().directoryId, null)
+    assert.deepEqual((await call("GET", "/api/profiles", cookies)).json().profiles, { review })
+    const choice = { kind: "profile", id: "review" }
+    assert.equal((await call("PUT", "/api/me/session-preference", cookies, { accountId: user.subject, choice })).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/me", cookies)).json().sessionPreference, choice)
+    assert.equal((await call("PUT", "/api/profiles/another", cookies, review)).statusCode, 200)
+    assert.deepEqual(await profiles.get(user.id, "another"), review)
+    assert.equal((await call("DELETE", "/api/profiles/review", cookies)).statusCode, 200)
+    assert.deepEqual(await profiles.all(user.id), { another: review })
   })
 
   it("finds a person for background work by directory ID or by a team-scoped sign-in ID", async () => {
@@ -112,10 +215,6 @@ describe("accounts, roles and settings", () => {
     const { call, cookieFrom, store } = await moyai(t)
     const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const adaId = (await call("GET", "/api/me", ada)).json().user.id
-    await call("PUT", "/api/me/model-preference", ada, { accountId: adaId, modelId: "openai/gpt-5" })
-    // A page loaded for someone else must not save its pick on this account.
-    assert.equal((await call("PUT", "/api/me/model-preference", ada, { accountId: "other", modelId: "x/y" })).statusCode, 409)
-    assert.equal((await call("GET", "/api/me", ada)).json().preferredModelId, "openai/gpt-5")
     await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
     const start = await call("POST", "/api/auth/oidc/start")
     const authorize = new URL(start.json().url)
@@ -213,7 +312,7 @@ describe("accounts, roles and settings", () => {
 
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
     for (const [method, url] of [["GET", "/api/admin/users"], ["POST", "/api/admin/users"], ["GET", "/api/admin/sso"],
-      ["PUT", "/api/admin/sso"], ["PATCH", `/api/admin/users/${grace.id}`], ["DELETE", `/api/admin/users/${grace.id}`],
+      ["PUT", "/api/admin/sso"], ["POST", "/api/admin/sso/entra/start"], ["POST", "/api/admin/sso/entra/finish"], ["PATCH", `/api/admin/users/${grace.id}`], ["DELETE", `/api/admin/users/${grace.id}`],
       ["GET", "/api/admin/integrations/slack"]] as const) {
       assert.equal((await call(method, url, member, method === "GET" || method === "DELETE" ? undefined : { role: "admin" })).statusCode, 403, `${method} ${url}`)
     }
@@ -304,21 +403,23 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(initial.json(), {
       disabledHarnessIds: [],
       harnesses: [
-        { id: "claude-code", name: "Claude Code", description: "Anthropic Claude Code via Zed ACP v1 stdio adapter", disabled: false },
-        { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false },
-        { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false },
-        { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false },
-        { id: "opencode", name: "OpenCode", description: "OpenCode coding agent via native ACP v1 stdio mode", disabled: false },
-        { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false },
+        { id: "claude-code", name: "Claude Code", description: "Anthropic Claude Code via Zed ACP v1 stdio adapter", disabled: false, settings: null, settingsFile: ".claude/settings.json" },
+        { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false, settings: null, settingsFile: null },
+        { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
+        { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
+        { id: "opencode", name: "OpenCode", description: "OpenCode coding agent via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
+        { id: "pi", name: "Pi", description: "Pi coding agent via the pi-acp ACP v1 stdio adapter", disabled: false, settings: null, settingsFile: null },
+        { id: "copilot", name: "GitHub Copilot", description: "GitHub Copilot CLI via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
+        { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false, settings: null, settingsFile: null },
       ],
     })
 
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["warp"] })).statusCode, 400)
-    const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom"] })
+    const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"] })
     assert.equal(everything.statusCode, 400)
     assert.match(everything.json().error, /At least one harness must stay enabled\./)
     const duplicated = await call("PUT", path, admin,
-      { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom", "claude-code"] })
+      { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom", "claude-code"] })
     assert.equal(duplicated.statusCode, 400)
     assert.equal(await store.getSetting("disabled_harnesses"), null)
 
@@ -328,11 +429,11 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await store.getSetting("disabled_harnesses"))?.value, { disabledHarnessIds: ["hermes", "codex"] })
     assert.deepEqual((await call("GET", path, admin)).json().disabledHarnessIds, ["codex", "hermes"])
     const catalog = await call("GET", "/api/harnesses", member)
-    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["claude-code", "antigravity", "opencode", "custom"])
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["claude-code", "antigravity", "opencode", "pi", "copilot", "custom"])
 
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: [] })).statusCode, 200)
     assert.equal(await store.getSetting("disabled_harnesses"), null)
-    assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 6)
+    assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 8)
   })
 
   it("applies harness restrictions only to the selected team's role and keeps global restrictions inherited", async t => {
@@ -362,12 +463,12 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(saved.json().disabledHarnessIds, ["claude-code"])
     assert.equal(saved.json().harnesses.find((harness: { id: string }) => harness.id === "codex").inherited, true)
     assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
-    assert.equal((await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code", "hermes", "antigravity", "opencode", "custom"] })).statusCode, 400)
-    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex", "hermes", "antigravity", "opencode", "custom"] })).statusCode, 400)
+    assert.equal((await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"] })).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"] })).statusCode, 400)
     assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
 
     const catalog = await call("GET", "/api/harnesses", member.cookies)
-    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["hermes", "antigravity", "opencode", "custom"])
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["hermes", "antigravity", "opencode", "pi", "copilot", "custom"])
     assert.equal(catalog.json().defaults.harnessId, "hermes")
     const defaults = await call("POST", "/api/sessions", member.cookies, {})
     assert.equal(defaults.statusCode, 201)
@@ -447,6 +548,38 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(await store.listSessions(), [])
   })
 
+  it("lets only admins save, replace and clear per-harness settings documents", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/admin/settings/harnesses/claude-code/settings"
+    const settings = { extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://git.example.test/plugins.git" } } } }
+    assert.equal((await call("PUT", path, {}, { settings })).statusCode, 401)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", path, member, { settings })).statusCode, 403)
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses/warp/settings", admin, { settings })).statusCode, 404)
+    assert.equal((await call("PUT", path, admin, { settings: ["not", "an", "object"] })).statusCode, 400)
+
+    const saved = await call("PUT", path, admin, { settings })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json().harnesses.find((harness: { id: string }) => harness.id === "claude-code").settings, settings)
+    assert.deepEqual((await store.getSetting("harness_settings"))?.value, { "claude-code": { settings } })
+    const listed = await call("GET", "/api/admin/settings/harnesses", admin)
+    assert.deepEqual(listed.json().harnesses.find((harness: { id: string }) => harness.id === "claude-code").settings, settings)
+
+    // A harness without a settings file rejects new documents but can always clear.
+    const unsupported = await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: { model: "gpt-5.4-codex" } })
+    assert.equal(unsupported.statusCode, 400)
+    assert.match(unsupported.json().error, /does not apply settings yet/)
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: null })).statusCode, 200)
+
+    assert.equal((await call("PUT", path, admin, { settings: null })).statusCode, 200)
+    assert.equal(await store.getSetting("harness_settings"), null)
+    assert.equal((await call("PUT", path, admin, { settings })).statusCode, 200)
+    assert.equal((await call("PUT", path, admin, { settings: {} })).statusCode, 200)
+    assert.equal(await store.getSetting("harness_settings"), null)
+  })
+
   it("infers the harness from the deployment or saved model unless an admin sets a harness", async t => {
     for (const [defaultModel, harnessId] of [
       ["openai/gpt-5.4", "codex"],
@@ -469,6 +602,21 @@ describe("accounts, roles and settings", () => {
       assert.equal((await call("PUT", path, admin, { harnessId })).statusCode, 200)
       await assertEffective({ modelId, harnessId })
     }
+  })
+
+  it("lets only admins turn YOLO mode off for every session", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/admin/settings/harness-permissions"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", path, member, { allowYolo: false })).statusCode, 403)
+    assert.deepEqual((await call("GET", path, admin)).json(), { allowYolo: true })
+    assert.equal((await call("PUT", path, admin, { allowYolo: "no" })).statusCode, 400)
+    assert.deepEqual((await call("PUT", path, admin, { allowYolo: false })).json(), { allowYolo: false })
+    assert.equal((await call("GET", "/api/harnesses", member)).json().yoloAllowed, false)
+    assert.deepEqual((await call("PUT", path, admin, { allowYolo: true })).json(), { allowYolo: true })
+    assert.equal(await store.getSetting("harness_permissions"), null)
   })
 
   it("keeps the effective default enabled after saving a configured or model-inferred disabled harness", async t => {
@@ -496,8 +644,10 @@ describe("accounts, roles and settings", () => {
     let restricted = false
     let beforeValidation: (() => Promise<void>) | undefined
     let last = ""
+    let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
       if (String(url).endsWith("/key/info")) return Response.json({ info: { user_id: "owner", team_id: team ? "team" : null, allowed_routes: restricted ? ["llm_api_routes"] : [] } })
@@ -543,6 +693,17 @@ describe("accounts, roles and settings", () => {
     await login.request(user.id, "/v1/models", {}, turn.revision)
     assert.ok(last === "Bearer " + first)
     current.mock.restore()
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    await assert.rejects(login.request(user.id, "//invalid path", {}, turn.revision, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(user.id, "/v1/models", {}, turn.revision, onUpstreamRequest)).status, 200)
+    assert.equal(lastSignal, signal)
+    assert.deepEqual(events, ["start", "finish"])
     const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
@@ -938,7 +1099,7 @@ describe("accounts, roles and settings", () => {
       const tagged = url === gatewayUrl
       assert.deepEqual(requests.splice(0), [
         { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
-        { url: url + "/v1/chat/completions", tags: tagged ? "moyai,moyai-harness:codex" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/chat/completions", tags: tagged ? "moyai,moyai-harness:codex,moyai-session:session" : null, agent: tagged ? "Moyai" : null },
         { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
       ])
     }
@@ -970,6 +1131,37 @@ describe("accounts, roles and settings", () => {
       assert.throws(() => settings.request(http, path, {}), { statusCode: 503 })
     }
     assert.equal(urls.length, 2)
+  })
+
+  it("starts the upstream hook only after validating the configured gateway request", async t => {
+    const store = new MemoryStore()
+    const { id } = await new Accounts(config, store).setup({
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    })
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    const networkError = new Error("network failure")
+    let fail = false
+    t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+      assert.equal(init.signal, signal)
+      events.push("fetch")
+      if (fail) throw networkError
+      return Response.json({})
+    })
+    await settings.save({ url: gatewayUrl, method: "service-account", token: randomUUID() })
+    await assert.rejects(login.request(id, "//invalid path", {}, undefined, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(id, "/v1/models", {}, undefined, onUpstreamRequest)).status, 200)
+    assert.deepEqual(events.splice(0), ["start", "fetch", "finish"])
+    fail = true
+    await assert.rejects(login.request(id, "/v1/models", {}, undefined, onUpstreamRequest), networkError)
+    assert.deepEqual(events, ["start", "fetch", "finish"])
   })
 
   it("configures SSO in Settings and adds identity provider users as members of their LiteLLM team", async (t) => {
@@ -1043,6 +1235,36 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, false)
     await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
     assert.equal((await call("GET", "/api/me", beforeReconnect)).statusCode, 401)
+  })
+
+  it("keeps Entra setup details, and drops a setup that was abandoned or overtaken", async (t) => {
+    identityProvider(t)
+    const sso = new SsoConfiguration(config, new MemoryStore())
+    const input = { issuer: idpIssuer, clientId: "entra-app", clientSecret: "first-value" }
+    const details = { assignUrl: "https://entra.example.test/assign", secretExpiresAt: "2028-12-22T00:00:00Z" }
+    const signal = new AbortController().signal
+
+    const revision = await sso.revision()
+    await assert.rejects(sso.save(input, { details, revision, signal: AbortSignal.abort() }), /cancelled/)
+    assert.equal((await sso.view()).configured, false)
+    await sso.save(input, { details, revision, signal })
+    assert.deepEqual((await sso.view()).entra, details)
+    await assert.rejects(sso.save({ ...input, clientId: "late-app" }, { details, revision, signal }), /changed while Entra was connecting/)
+    assert.equal((await sso.view()).clientId, "entra-app")
+
+    assert.equal((await sso.save({ issuer: idpIssuer, clientId: "entra-app" })).entra?.secretExpiresAt, details.secretExpiresAt)
+    const { entra } = await sso.save({ ...input, clientSecret: "second-value" })
+    assert.deepEqual([entra?.assignUrl, entra?.secretExpiresAt], [details.assignUrl, undefined])
+    assert.equal((await sso.save({ ...input, clientId: "by-hand" })).entra, undefined)
+
+    const store = new MemoryStore()
+    const other = new SsoConfiguration(config, store)
+    await new Accounts(config, store).setup({ name: "Ada", email: "ada@example.test", password: adminPassword })
+    const whileOff = await other.revision()
+    await other.save(input)
+    await other.clear()
+    await assert.rejects(other.save(input, { details, revision: whileOff, signal }), /changed while Entra was connecting/)
+    assert.equal((await other.view()).configured, false)
   })
 
   it("starts a deployment with SSO from Helm values, no setup screen, and the first sign-in as admin", async (t) => {
@@ -1122,6 +1344,38 @@ describe("accounts, roles and settings", () => {
     const stringImpostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", stringImpostor)).json().user.role, "member")
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 4)
+  })
+
+  it("shares a profile default and existing profiles across password and SSO sign-ins", async t => {
+    const idp = identityProvider(t)
+    const { call, cookieFrom, store } = await moyai(t)
+    const password = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Alice", email: idp.email, password: adminPassword,
+    }), "__Host-moyai_account")
+    const { directoryId: accountId } = (await call("GET", "/api/me", password)).json()
+    const profile = { harnessId: "codex", modelId: "openai/gpt-5" }
+    const choice = { kind: "profile", id: "review" }
+    assert.equal((await call("PUT", "/api/profiles/review", password, profile)).statusCode, 200)
+    assert.equal((await call("PUT", "/api/me/session-preference", password, { accountId, choice })).statusCode, 200)
+    await call("PUT", "/api/admin/sso", password, { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" })
+    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    const me = (await call("GET", "/api/me", sso)).json()
+    assert.notEqual(me.user.id, accountId)
+    assert.equal(me.directoryId, accountId)
+    assert.deepEqual(me.sessionPreference, choice)
+
+    const oldKey = `user:profiles:${me.user.id}`
+    const other = { harnessId: "claude-code", modelId: "anthropic/claude" }
+    const box = new SecretBox(config.sessionSecret)
+    await store.updateGatewayGrant(oldKey, async () => box.seal(oldKey, { review: other, imported: other }))
+    assert.deepEqual((await call("GET", "/api/profiles", sso)).json().profiles, { review: profile, imported: other })
+    const next = { kind: "profile", id: "imported" }
+    assert.equal((await call("PUT", "/api/me/session-preference", sso, { accountId, choice: next })).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/me", password)).json().sessionPreference, next)
+    assert.equal((await call("DELETE", "/api/profiles/imported", password)).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/profiles", sso)).json().profiles, { review: profile })
+    const profiles = new ProfileStore(store, box)
+    assert.deepEqual(await profiles.get(me.user.id, "review"), profile)
   })
 
   it("rejects an SSO sign-in for a disabled password account and revokes grants without adding a user", async (t) => {

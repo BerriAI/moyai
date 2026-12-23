@@ -45,8 +45,10 @@ async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
       return details
     },
   }
+  const merges: string[] = []
   const events = new PullRequestEvents(store, github, {
     retryDelaysMs: [1, 1],
+    onMerged: async pr => { merges.push(`${pr.repository}#${pr.prNumber}`) },
     notify: async event => {
       notifications.push(event)
       return new Set(state.watching ? [session.id] : [])
@@ -58,7 +60,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
   if (configured) await connections.saveWebhookSecret(webhookSecret)
   registerGitHubHook(app, config, store, events, connections)
   return {
-    app, store, session, events, notifications, state,
+    app, store, session, events, notifications, state, merges,
     tick: (now?: Date) => new SessionWakes(store, github, async () => assert.fail("Unexpected turn")).tick(now),
     setDetails: (patch: Partial<PullRequestDetails>) => { details = { ...details, ...patch } },
   }
@@ -227,12 +229,16 @@ describe("pull request events", () => {
   })
 
   it("keeps a merge final across queued closes, stale pushes and delayed publishes", async () => {
-    const { app, store, session, events, notifications, tick } = await fixture()
+    const { app, store, session, events, notifications, tick, merges } = await fixture()
     try {
       await events.trackPullRequest(session, input, prUrl)
       await deliver(app, "pull_request", prEvent("closed"))
       const merge = prEvent("closed", nextSha)
-      await deliver(app, "pull_request", { ...merge, pull_request: { ...merge.pull_request, merged: true } })
+      const mergedEvent = { ...merge, pull_request: { ...merge.pull_request, merged: true } }
+      await deliver(app, "pull_request", mergedEvent)
+      await deliver(app, "pull_request", mergedEvent)
+      // Redelivered merges announce once.
+      assert.deepEqual(merges, [`${storedRepository}#${prNumber}`])
       assert.equal(notifications.at(-1)?.event, "closed")
       const merged = await store.getSessionPullRequest(repository, prNumber)
       assert.equal(merged?.status, "merged")
@@ -243,6 +249,32 @@ describe("pull request events", () => {
       await tick()
       assert.deepEqual(await store.getSessionPullRequest(repository, prNumber), merged)
     } finally { await app.close() }
+  })
+
+  it("announces a merge once when overlapping deliveries read the same open row", async () => {
+    const { store, session, events, merges } = await fixture()
+    await events.trackPullRequest(session, input, prUrl)
+    // Hold both deliveries after their first read so each starts from the same unmerged row.
+    const read = store.getSessionPullRequest.bind(store)
+    let waiting: (() => void)[] | null = []
+    store.getSessionPullRequest = async (...args) => {
+      const row = await read(...args)
+      const queue = waiting
+      if (!queue) return row
+      await new Promise<void>(resolve => {
+        queue.push(resolve)
+        if (queue.length === 2) { waiting = null; queue.forEach(release => release()) }
+      })
+      return row
+    }
+    const merge = prEvent("closed", nextSha)
+    const payload = { ...merge, pull_request: { ...merge.pull_request, merged: true } }
+    await Promise.all([
+      events.handleWebhook("pull_request", payload, "overlap-1"),
+      events.handleWebhook("pull_request", payload, "overlap-2"),
+    ])
+    assert.deepEqual(merges, [`${storedRepository}#${prNumber}`])
+    assert.equal((await read(repository, prNumber))?.status, "merged")
   })
 
   it("asks watch owners to verify an untracked close", async () => {

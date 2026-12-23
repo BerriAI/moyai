@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { Markdown } from "../src/components/Markdown"
 import type { SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { slackHistory } from "../src/components/slackHistory"
@@ -196,4 +199,53 @@ test("a delayed Slack direction stays between its grant and revocation across lo
   ] }
   assert.deepEqual(slackTimeline(events, thread).map(e => e.payload.text),
     ["check", "allow", "running", "during", "revoke", "done"])
+})
+
+const forward = { ts: "12", senderId: "U2", author: "Sam", text: "", shares: [{ url: "https://example.com/a)b" }] }
+
+test("a forwarded Slack link keeps its full destination in Markdown", () => {
+  const [item] = slackTimeline([], { ...page, messages: [forward] })
+  const html = renderToStaticMarkup(createElement(Markdown, { text: String(item.payload.text) }))
+  assert.ok(html.includes('href="https://example.com/a)b"'))
+})
+
+test("share-only local turns replace generated placeholders and retain files", () => {
+  const files = [{ id: "F1", name: "notes.txt" }]
+  for (const text of ["Shared a message link", "Shared a file"]) {
+    const local = event(13, "user_message", { source, text })
+    const thread = { ...page, messages: [{ ...forward, files }] }
+    const [item] = slackTimeline([local], thread)
+    assert.match(String(item.payload.text), /\[Shared a message\]/)
+    assert.deepEqual((item.payload.slack as { files: unknown }).files, files)
+    const deleted = event(14, "conversation_changed", { ts: "12", deleted: true })
+    assert.equal(slackTimeline([local, deleted], thread)[0].payload.text, "Message deleted")
+    assert.equal(slackTimeline([local])[0].payload.text, text)
+  }
+})
+
+test("mention-only forwards show the link but authored comments stay intact", () => {
+  for (const text of ["<@U1>", "<@U1|Moyai> ", "<@U1> <@U1>"]) {
+    const thread = { ...page, messages: [{ ...forward, text }] }
+    assert.match(String(slackTimeline([], thread)[0].payload.text), /\[Shared a message\]/)
+    const local = event(13, "user_message", { source, text: "Shared a message link" })
+    assert.match(String(slackTimeline([local], thread)[0].payload.text), /\[Shared a message\]/)
+  }
+  for (const text of ["Shared a message link", "Shared a file", "please check", "<@U9>"]) {
+    const thread = { ...page, messages: [{ ...forward, text }] }
+    const local = event(13, "user_message", { source, text })
+    assert.equal(slackTimeline([local], thread)[0].payload.text, text === "<@U9>" ? "@U9" : text)
+  }
+})
+
+test("a channel member sees their own messages as theirs and everyone else by name", () => {
+  const shared: SlackThreadPage = { ...page, viewerId: "U4", messages: [
+    { ts: "12", senderId: "U2", author: "Sam", text: "check" },
+    { ts: "14", senderId: "U1", author: "Taylor", bot: true, text: "from the web" },
+  ] }
+  const events = [event(12, "user_message", { text: "check", source }),
+    event(14, "user_message", { text: "from the web", source: { ...source, ts: "14", senderId: "U4", ownerId: "U2" } })]
+  const authors = (data: SlackThreadPage) => slackTimeline(events, data).map(e => (e.payload.slack as { author: string }).author)
+  assert.deepEqual(authors(shared), ["Sam", "You"])
+  // The owner sees a web message, which the bot posted, under its author's name.
+  assert.deepEqual(authors({ ...shared, viewerId: undefined }), ["You", "Taylor"])
 })

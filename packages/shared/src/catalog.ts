@@ -1,4 +1,5 @@
 import { z } from "zod"
+import rawHarnesses from "./harnesses.json" with { type: "json" }
 
 export const RuntimeProfileSchema = z.enum(["portable", "fast-sandbox"])
 export type RuntimeProfile = z.infer<typeof RuntimeProfileSchema>
@@ -14,6 +15,17 @@ export const HarnessCapabilitiesSchema = z.object({
 })
 export type HarnessCapabilities = z.infer<typeof HarnessCapabilitiesSchema>
 
+// "yolo" auto-approves every harness permission request; "ask" surfaces them for a decision.
+export const PermissionModeSchema = z.enum(["yolo", "ask"])
+export type PermissionMode = z.infer<typeof PermissionModeSchema>
+
+// Per-harness launch defaults. Env values apply only when neither the turn nor the runner sets them.
+export const HarnessDefaultsSchema = z.object({
+  permissionMode: PermissionModeSchema.default("yolo"),
+  env: z.record(z.string()).default({}),
+})
+export type HarnessDefaults = z.infer<typeof HarnessDefaultsSchema>
+
 export const HarnessEntrySchema = z.object({
   id: z.string(),
   slug: z.string(),
@@ -23,9 +35,13 @@ export const HarnessEntrySchema = z.object({
   command: z.string(),
   args: z.array(z.string()).default([]),
   nativeStatePaths: z.array(z.string()).default([]),
+  // Workspace-relative file admin harness settings merge into before launch.
+  // Harnesses without one do not apply admin settings documents.
+  settingsFile: z.string().optional(),
   capabilities: HarnessCapabilitiesSchema,
   certified: z.boolean().default(true),
   description: z.string().default(""),
+  defaults: HarnessDefaultsSchema.optional(),
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
@@ -76,134 +92,19 @@ export const BlueprintSchema = z.object({
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
 
-export const DEFAULT_HARNESSES: HarnessEntry[] = [
-  {
-    id: "claude-code",
-    slug: "claude-code",
-    name: "Claude Code",
-    version: "0.118.0",
-    adapterType: "acp",
-    command: "claude-code-acp",
-    args: [],
-    nativeStatePaths: [".claude"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: true,
-    },
-    certified: true,
-    description: "Anthropic Claude Code via Zed ACP v1 stdio adapter",
-  },
-  {
-    id: "codex",
-    slug: "codex",
-    name: "Codex",
-    version: "2.16.0",
-    adapterType: "acp",
-    command: "codex-acp",
-    args: [],
-    nativeStatePaths: [".codex"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: true,
-    },
-    certified: true,
-    description: "OpenAI Codex via ACP v1 stdio adapter",
-  },
-  {
-    id: "hermes",
-    slug: "hermes",
-    name: "Hermes",
-    version: "1.0.0",
-    adapterType: "acp",
-    command: "hermes",
-    args: ["acp"],
-    nativeStatePaths: [".hermes"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: true,
-    description: "Hermes coding harness via native ACP v1 stdio mode",
-  },
-  {
-    id: "antigravity",
-    slug: "antigravity",
-    name: "Antigravity",
-    version: "1.5.32",
-    adapterType: "acp",
-    command: "agy",
-    args: ["acp"],
-    nativeStatePaths: [".antigravity"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: true,
-    description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode",
-  },
-  {
-    id: "opencode",
-    slug: "opencode",
-    name: "OpenCode",
-    version: "2.6.6",
-    adapterType: "acp",
-    command: "opencode",
-    args: ["acp"],
-    nativeStatePaths: [".local/share/opencode"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: true,
-    description: "OpenCode coding agent via native ACP v1 stdio mode",
-  },
-  {
-    id: "custom",
-    slug: "custom",
-    name: "Custom ACP Harness",
-    version: "1.0.0",
-    adapterType: "acp",
-    command: "moyai-custom-acp",
-    args: [],
-    nativeStatePaths: [".moyai-harness"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: false,
-    description: "Bring your own ACP v1 compliant coding harness",
-  },
-]
+// The single source of harness configuration: identity, launch command, capabilities and defaults.
+// Edit harnesses.json to change a harness's default permission mode or launch env. Current env defaults:
+// - claude-code MCP_TOOL_TIMEOUT=900000: a user sign-in can outlive the one-minute default tool timeout.
+// - claude-code CLAUDE_CODE_EFFORT_LEVEL=medium.
+// - codex CODEX_CONFIG enables network in workspace-write; OpenSandbox still constrains egress.
+export const DEFAULT_HARNESSES: HarnessEntry[] = z.array(HarnessEntrySchema).parse(rawHarnesses)
+
+const BUILTIN_DEFAULTS = HarnessDefaultsSchema.parse({})
+
+/** Defaults from the catalog this build ships, so an entry from an older control plane still gets them. */
+export function harnessDefaults(harnessId: string): HarnessDefaults {
+  return DEFAULT_HARNESSES.find(harness => harness.id === harnessId)?.defaults ?? BUILTIN_DEFAULTS
+}
 
 export const DEFAULT_BLUEPRINTS: Blueprint[] = [
   {

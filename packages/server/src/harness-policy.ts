@@ -6,6 +6,30 @@ import type { AppConfig } from "./config.js"
 import type { Store } from "./db/store.js"
 
 export const DISABLED_HARNESSES_KEY = "disabled_harnesses"
+export const HARNESS_SETTINGS_KEY = "harness_settings"
+export const HARNESS_PERMISSIONS_KEY = "harness_permissions"
+
+export const HarnessPermissionsInput = z.object({ allowYolo: z.boolean() }).strict()
+
+/**
+ * Whether harness permission requests may be auto-approved (YOLO). On unless an
+ * administrator turned it off, in which case every session asks before tools run.
+ */
+export async function readYoloAllowed(store: Pick<Store, "getSetting">): Promise<boolean> {
+  return (await store.getSetting(HARNESS_PERMISSIONS_KEY))?.value?.allowYolo !== false
+}
+
+export class YoloDisabledError extends Error {
+  readonly statusCode = 403
+
+  constructor() {
+    super("YOLO mode is disabled by an administrator. Approve each tool request instead.")
+  }
+}
+
+// Caps the admin-provided settings document so a single setting row can never
+// bloat every turn payload sent to runners.
+export const MAX_HARNESS_SETTINGS_BYTES = 64 * 1024
 
 const knownHarnessIds = new Set(DEFAULT_HARNESSES.map(harness => harness.id))
 
@@ -73,6 +97,40 @@ export async function readHarnessPolicy(store: Store, subject?: HarnessSubject, 
     }
   }
   return { global, disabled }
+}
+
+const SettingsDocument = z.record(z.unknown())
+  .refine(value => !Array.isArray(value), { message: "Harness settings must be a JSON object" })
+  .refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= MAX_HARNESS_SETTINGS_BYTES,
+    { message: `Harness settings must stay under ${MAX_HARNESS_SETTINGS_BYTES / 1024}KB` })
+
+export const HarnessSettingsInput = z.object({ settings: SettingsDocument.nullable() }).strict()
+
+function isSettingsDocument(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Admin-managed per-harness settings documents, keyed by harness id. Each
+ * document is merged into the harness's native config file in the sandbox
+ * workspace before the harness starts (for Claude Code, `.claude/settings.json`).
+ * Unknown harness ids and malformed documents are dropped.
+ */
+export async function readHarnessConfigs(store: Pick<Store, "getSetting">): Promise<Record<string, Record<string, unknown>>> {
+  const value = (await store.getSetting(HARNESS_SETTINGS_KEY))?.value
+  if (!isSettingsDocument(value)) return {}
+  const documents: Record<string, Record<string, unknown>> = {}
+  for (const [harnessId, entry] of Object.entries(value)) {
+    if (!knownHarnessIds.has(harnessId) || !isSettingsDocument(entry)) continue
+    const settings = (entry as { settings?: unknown }).settings
+    if (isSettingsDocument(settings) && Object.keys(settings).length > 0) documents[harnessId] = settings
+  }
+  return documents
+}
+
+/** The settings document a turn on this harness should apply, if any. */
+export async function harnessSettingsFor(store: Pick<Store, "getSetting">, harnessId: string): Promise<Record<string, unknown> | undefined> {
+  return (await readHarnessConfigs(store))[harnessId]
 }
 
 export function enabledHarnesses(harnesses: HarnessEntry[], disabled: ReadonlySet<string>): HarnessEntry[] {

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
+import { createRequire } from "node:module"
 import test from "node:test"
-import { createElement } from "react"
+import { act, createElement } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, goalSessions, historyRows, SessionHistory } from "../src/components/SessionHistory"
+import { filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -24,6 +26,18 @@ test("background activity cannot reorder history or take the place of a preview"
   assert.equal(rows[2].preview, "")
 })
 
+test("existing automatic titles drop Slack markup and raw links; renamed titles stay as typed", () => {
+  const slack = { ...first, id: "slack", title: "Slack · <https://moyai.internal.litellm.ai/sessions/sess", lastUserMessage: undefined }
+  const linear = { ...first, id: "linear", title: "https://linear.app/litellm-ai/issue/LIT-12169/unify-auth", lastUserMessage: undefined }
+  const renamed = { ...first, id: "renamed", title: ":thread: kept &amp; as typed", titleEdited: true, lastUserMessage: undefined }
+  const titles = Object.fromEntries(historyRows([slack, linear, renamed], new Set(["slack"])).map(r => [r.session.id, r.title]))
+  assert.deepEqual(titles, { slack: "moyai.internal.litellm.ai", linear: "LIT-12169 unify auth", renamed: ":thread: kept &amp; as typed" })
+  const greeting = { ...first, id: "greeting", title: "Slack · <@U1> hi", lastUserMessage: { at: original, text: "<@U1> look at &lt;https://github.com/BerriAI/moyai/pull/9&gt;" } }
+  const [row] = historyRows([greeting], new Set(["greeting"]))
+  assert.equal(row.title, "look at BerriAI/moyai#9")
+  assert.equal(row.preview, "")
+})
+
 test("nests child sessions under their parent; orphans stay top-level", () => {
   const parent = { ...first, id: "parent", title: "Build the dashboard" }
   const child = { ...first, id: "child", title: "Write the API layer", parentSessionId: "parent",
@@ -36,9 +50,8 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
   assert.match(markup, /aria-label="Child sessions of Build the dashboard"/)
   assert.match(markup, /session-children[^>]*>.*Write the API layer/s)
   assert.doesNotMatch(markup, /lucide-(message-square|git-branch)|(?:Commit|Child)</)
-  assert.match(markup, /class="session-title">Build the dashboard<\/span><time dateTime="2026-11-22T12:00:00Z"/i)
-  assert.match(markup, /class="session-title">Write the API layer<\/span><time dateTime="2026-11-24T12:00:00Z"/i)
-  assert.match(markup, /data-status="running">Running/)
+  assert.match(markup, /class="session-title">Build the dashboard<\/span>.*?<time[^>]*dateTime="2026-11-22T12:00:00Z"/is)
+  assert.match(markup, /session-spinner.*class="session-title">Write the API layer<\/span>.*?<time[^>]*data-tone="working"[^>]*>Working/is)
   // Only the parent and the orphan appear as top-level rows (child is newer but must not lead).
   const topLevel = markup.split('class="session-children"')[0]
   assert.match(topLevel, /Build the dashboard/)
@@ -83,9 +96,9 @@ test("keeps Slack formatting out of the title and avoids repeating an automatic 
     rows, selected: session.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.match(markup, /aria-current="page"/)
-  assert.match(markup, /lucide-slack.*<\/svg>Slack/)
-  assert.match(markup, /data-status="waiting_approval">Needs approval/)
-  assert.match(markup, /<time dateTime="2026-11-24T12:00:00Z"/i)
+  assert.match(markup, /aria-label="From Slack"/)
+  assert.match(markup, /data-tone="attention"[^>]*>Needs approval/)
+  assert.match(markup, /<time[^>]*dateTime="2026-11-24T12:00:00Z"/i)
   assert.doesNotMatch(markup, /class="session-preview"/)
 })
 
@@ -127,6 +140,38 @@ test("pinned sessions inside folders surface above folders instead of being hidd
   assert.doesNotMatch(markup, /Backlog item/)
 })
 
+test("an empty project in session history tells users to move sessions to a project", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  try {
+    act(() => root.render(createElement(SessionHistory, {
+      rows: [], folders: [{ id: "work", name: "Work" }],
+      selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    })))
+    const project = container.querySelector<HTMLButtonElement>("button[aria-expanded=false]")
+    assert.ok(project)
+    act(() => project.click())
+    assert.match(container.textContent ?? "", /Choose “Move to project” on a session/)
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
 test("the goals list keeps only sessions still working toward a goal, latest progress first", () => {
   const goal = {
     objective: "Keep main green", criteria: [{ text: "CI green", status: "pending" as const }], state: "active" as const, note: "",
@@ -138,4 +183,77 @@ test("the goals list keeps only sessions still working toward a goal, latest pro
   const done = { ...first, id: "done", goal: { ...goal, state: "done" as const } }
   const none = { ...first, id: "none" }
   assert.deepEqual(goalSessions([active, done, none, blocked, verifying]).map(s => s.id), ["verifying", "blocked", "active"])
+})
+
+test("large child families collapse behind a toggle and page when expanded", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kids = Array.from({ length: 200 }, (_, i) => ({ ...first, id: `kid-${i}`, title: `Kid ${i}`, parentSessionId: "parent" }))
+  const props = { rows: historyRows([parent, ...kids], new Set()), onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {} }
+  const collapsed = renderToStaticMarkup(createElement(SessionHistory, { ...props, selected: null }))
+  assert.match(collapsed, /aria-expanded="false"[^>]*>.*200 child sessions/s)
+  assert.doesNotMatch(collapsed, /Kid \d/)
+  // Opening a child auto-expands its family and keeps it visible even past the first page.
+  const active = renderToStaticMarkup(createElement(SessionHistory, { ...props, selected: "kid-150" }))
+  assert.match(active, /aria-expanded="true"/)
+  assert.match(active, /Show/)
+  assert.ok((active.match(/class="sidebar-session"/g) ?? []).length < 200)
+})
+
+test("rows say whether work is in progress, needs you, or just finished", () => {
+  const now = Date.parse("2026-11-25T13:00:00Z")
+  const sent = new Date(original)
+  const state = (patch: Partial<typeof first>) => rowState({ ...first, ...patch }, sent, now)
+  assert.deepEqual(state({ status: "running" }), { tone: "working", label: "Working" })
+  assert.deepEqual(state({ status: "waiting_approval" }), { tone: "attention", label: "Needs approval" })
+  assert.deepEqual(state({ status: "failed" }), { tone: "failed", label: "Failed" })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4 }), { tone: "finished", label: "Finished" })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastUserMessage: undefined }), { tone: "finished", label: "Finished" })
+  assert.deepEqual(state({ status: "archived" }), { tone: "quiet", label: "Archived" })
+  const goal = { objective: "Ship", criteria: [], state: "paused" as const, note: "", ticks: 1, maxTicks: null, expiresAt: null, updatedAt: original }
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, goal }), { tone: "quiet", label: "Goal paused" })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastActiveAt: "2026-11-24T12:00:00Z" }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 0 }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 1, linkedFromSessionId: "source", lastUserMessage: undefined }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 9, linkedFromSessionId: "source" }), { tone: "finished", label: "Finished" })
+  assert.equal(timeAgo(new Date(now - 3 * 60_000), now), "3 minutes ago")
+  assert.equal(timeAgo(new Date(now - 2 * 3600_000), now), "2 hours ago")
+})
+
+test("pull requests show as a count and history is one recent list", () => {
+  const withPrs = { ...first, pullRequests: [
+    { repository: "o/r", prNumber: 1, branch: "a", status: "open" },
+    { repository: "o/r", prNumber: 2, branch: "b", status: "merged" },
+  ] }
+  const older = { ...first, id: "older", createdAt: "2026-10-01T12:00:00Z", lastUserMessage: { at: "2026-10-01T12:00:00Z", text: "Old" } }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([withPrs, older], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /data-state="open" aria-label="2 pull requests, open"/)
+  assert.equal(markup.match(/<summary>/g)?.length, 1)
+  assert.match(markup, /<summary>Recent<small>2<\/small>/)
+})
+
+test("the pull request badge takes GitHub's state: open, then merged, then closed", () => {
+  const badge = (statuses: string[]) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: statuses.map((status, index) =>
+      ({ repository: "o/r", prNumber: index + 1, branch: `b${index}`, status })) }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  })).match(/class="session-prs" data-state="(\w+)"/)?.[1]
+  assert.equal(badge(["closed", "open"]), "open")
+  assert.equal(badge(["closed", "merged"]), "merged")
+  assert.equal(badge(["closed"]), "closed")
+  assert.equal(badge([]), undefined)
+})
+
+test("a teammate's session names who started it and offers no owner actions", () => {
+  const shared = { ...first, id: "shared", title: "Fix billing", sharedBy: "Olivia Owner" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Recent/)
+  assert.match(markup, /Started by Olivia Owner</)
+  assert.match(markup, /From Slack/)
+  // They can pin it for themselves, but not rename, move or delete it.
+  assert.match(markup, /Pin session: Fix billing/)
+  assert.doesNotMatch(markup, /Actions for/)
 })
