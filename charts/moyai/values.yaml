@@ -84,6 +84,11 @@ opensandbox:
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
+# One authenticated owner and their HTTPS LiteLLM Claude Code route for Slack DMs.
+# Requires OpenSandbox or runnerBind, the isolated runner image and the Computer panel.
+claudeGatewayUserId: ""
+claudeGatewayUrl: ""
+
 runnerBind:
   # Existing Secret in the release namespace containing an Ed25519 private PEM.
   existingSecret: ""

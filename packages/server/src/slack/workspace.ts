@@ -1203,9 +1203,9 @@ export class SlackWorkspace extends AgentChatSurface {
     return { token: identity.token, author: identity.author }
   }
 
-  async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
+  async prepareReply(installation: string, sessionId: string, managedBotId?: string, includeLink = true) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author, sessionId)
+    return (target: SlackTarget, text: string) => this.deliver(token, target, text, includeLink ? this.sessionLink(sessionId) : undefined, undefined, author, sessionId)
   }
 
   private async dmParentSession(settings: SlackSettings, request: SlackRequest, threadTs: string) {

@@ -3,7 +3,7 @@ import { accessSync, constants } from "node:fs"
 import { delimiter, isAbsolute, join } from "node:path"
 import { promisify } from "node:util"
 
-const control = "/usr/local/bin/moyai-agent-isolation"
+export const control = "/usr/local/bin/moyai-agent-isolation"
 const exec = promisify(execFile)
 export const agentIsolation = process.env.MOYAI_ISOLATE_HARNESS === "true"
 export const agentFileMode = agentIsolation ? 0o640 : 0o600

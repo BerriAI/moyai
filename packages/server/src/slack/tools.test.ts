@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { createHmac } from "node:crypto"
+import { createHmac, generateKeyPairSync, randomUUID, verify } from "node:crypto"
 import { request } from "node:http"
 import { Readable } from "node:stream"
 import { test, type TestContext } from "node:test"
@@ -9,7 +9,7 @@ import sharp from "sharp"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { AutomationSchema, BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { nativeClaudePayload, RunnerTurnRequestSchema, AutomationSchema, BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -38,13 +38,22 @@ const appCredentials = { clientId: "example-id", clientSecret: "example-secret",
 
 async function fixture(
   t: TestContext, attachment?: { id: string; name: string; url_private: string }, origin: "dm" | "channel" = "channel",
-  login?: SenderLogin, allowTools = false,
+  login?: SenderLogin, allowTools = false, claudeGatewayUserId?: string,
 ) {
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
   t.mock.method(sandboxes, "allocate", async () => ({
     endpoint: "https://runner.example", sandboxId: "sandbox", fromWarmPool: false, profile: "portable",
   }))
+  const keys = claudeGatewayUserId && generateKeyPairSync("ed25519")
+  const scope = randomUUID()
+  if (keys) {
+    await store.createUser({
+      id: actor.userId, email: "owner@example.org", emailVerified: true, name: "Owner", role: "member", teamId: actor.teamId,
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    t.mock.method(sandboxes, "checkActivity", async () => ({ supportsNativeClaude: true, turnAdmissionScope: scope }))
+  }
   const sends: Record<string, unknown>[] = []
   const controls = {
     authors: [] as Array<{ username?: string; icon_url?: string } | undefined>,
@@ -85,6 +94,14 @@ async function fixture(
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     assert.equal(url, "https://runner.example/turns")
     const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+    if (turn.nativeClaude) {
+      assert.ok(keys)
+      const { email, expiresAt, signature } = turn.nativeClaude
+      const proof = Buffer.from(signature, "base64url")
+      assert.ok(verify(null, nativeClaudePayload(turn, scope, email, expiresAt), keys.publicKey, proof))
+      const changed = { ...turn, gatewayBaseUrl: "https://other.example.org/anthropic/claude-code/personal" }
+      assert.ok(!verify(null, nativeClaudePayload(changed, scope, email, expiresAt), keys.publicKey, proof))
+    }
     turns.push(turn)
     if (controls.body) return new Response(controls.body)
     await done
@@ -93,7 +110,9 @@ async function fixture(
   })
   const gateway = new LiteLLMGateway(config)
   const sessions = new SessionOrchestrator(
-    config, store, sandboxes, createCheckpointStorage(config), gateway, undefined,
+    keys ? { ...config, claudeGatewayUserId, claudeGatewayUrl: "https://gateway.example.org/anthropic/claude-code/personal", authMode: "accounts",
+      runnerBindPrivateKey: keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString() } : config,
+    store, sandboxes, createCheckpointStorage(config), gateway, undefined,
     async (...args) => {
       if (controls.unavailable || controls.offlineTools) throw new Error("MCP unavailable")
       return tools.forTurn(...args)
@@ -107,7 +126,7 @@ async function fixture(
       notices.push(text)
       controls.nativeReplies.push({ target, text })
       controls.authors.push(author)
-      if (token === "example-managed") return deliverSlackReply(token, target, text, link, blocks, author)
+      if ((claudeGatewayUserId && turns.length) || token === "example-managed") return deliverSlackReply(token, target, text, link, blocks, author)
       return "1800.100"
     },
     async (_token, target, text, _link, _blocks, author) => {
@@ -825,6 +844,43 @@ test("a silent start posts nothing until the result, including after recovery", 
   await worker.recover()
   assert.deepEqual(sends.map(s => s.text), [`Done. ${link}`])
 })
+
+test("signed Slack DM binds the Claude Code gateway route to the owner and delivers only the verified reply", async t => {
+  const { start, complete, controls, workspace, gateway, sends } = await fixture(t, undefined, "dm", {
+    hasActiveGrant: async id => id === actor.userId,
+    account: async id => ({
+      user: { id, teamId: actor.teamId, email: "owner@example.org", name: "Owner", role: "member" }, revision: "test-sign-in",
+    }),
+  }, true, actor.userId)
+  const access = t.mock.method(gateway, "runnerAccess")
+  controls.question = "Reply with exactly pong"
+  controls.stream = [
+    { type: "status", code: "claude_gateway", message: "Verified native reply" },
+    { type: "message", text: "pong" }, { type: "complete", text: "pong" },
+  ]
+  const turn = RunnerTurnRequestSchema.parse(await start())
+  assert.equal(turn.nativeClaude?.email, "owner@example.org")
+  assert.equal(turn.initiatorUserId, actor.userId)
+  assert.ok(turn.computerKey)
+  assert.equal(access.mock.callCount(), 0)
+  assert.equal(turn.gatewayApiKey, "")
+  assert.equal(turn.gatewayBaseUrl, "https://gateway.example.org/anthropic/claude-code/personal")
+  assert.equal(turn.slackToken, undefined)
+  assert.equal(turn.nativeStateKey, undefined)
+  assert.deepEqual(turn.env, {})
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(sends.map(post => post.text), ["pong"])
+})
+
+for (const [origin, id] of [["channel", actor.userId], ["dm", "another"]] as const) {
+  test("native Claude Code stays off for " + (origin === "channel" ? "a shared Slack thread" : "another owner's DM"), async t => {
+    const { start, complete } = await fixture(t, undefined, origin, undefined, true, id)
+    const turn = await start()
+    assert.equal(turn.nativeClaude, undefined)
+    await complete()
+  })
+}
 
 test("a signed greeting gets just the model’s answer, including after recovery", async t => {
   const { start, complete, controls, workspace, notices } = await fixture(t)

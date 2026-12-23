@@ -9,7 +9,8 @@ import { promisify } from "node:util"
 import { chromium, type BrowserContext, type Page } from "playwright-core"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
-import { agentIsolation, isolatedHarness, signalIsolatedHarness } from "../agent-isolation.js"
+import { client, nativeEnv, stopNativeClaude } from "../native-claude.js"
+import { agentIsolation, control, isolatedHarness, signalIsolatedHarness } from "../agent-isolation.js"
 
 const exec = promisify(execFile)
 export const screen = { width: 1280, height: 800 }
@@ -44,6 +45,7 @@ export class Display {
   private browser?: BrowserContext
   private ocu?: Client
   private terminal?: ChildProcess
+  private nativeLogin = false
   private accessDir?: string
   readonly env: Record<string, string>
 
@@ -55,7 +57,7 @@ export class Display {
     }
   }
 
-  static async start(options: Set<number> | { command: "claude" | "codex"; workspace: string } = new Set<number>()) {
+  static async start(options: Set<number> | { command: "claude" | "codex"; workspace: string; login?: string } = new Set<number>()) {
     const subscription = options instanceof Set ? undefined : options
     const helpers = options instanceof Set ? options : new Set<number>()
     const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")), helpers, subscription ? ":98" : ":99")
@@ -74,7 +76,9 @@ export class Display {
       }
       await removeStaleDisplayLock(env.DISPLAY)
       const xvfb = await display.launch("Xvfb", [
-        env.DISPLAY, "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
+        // xhost is a short-lived client. Retain its local-user ACL until
+        // xterm connects, even if no other X client is open in between.
+        env.DISPLAY, ...(subscription?.login ? ["-noreset"] : []), "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
       ])
       await display.launch("dbus-daemon", ["--session", "--nofork", `--address=${env.DBUS_SESSION_BUS_ADDRESS}`])
       if (agentIsolation && !subscription) {
@@ -87,6 +91,21 @@ export class Display {
         await display.launch("dbus-daemon", ["--nofork", `--config-file=${config}`, `--address=${env.AT_SPI_BUS_ADDRESS}`])
       }
       await display.waitForXvfb(xvfb)
+      if (subscription?.login) {
+        // Let just the login UID access this private screen. Neither the
+        // agent nor the workspace gets the X cookie or the native home.
+        await display.run("xhost", "+si:localuser:moyai-claude")
+        display.nativeLogin = true
+        display.terminal = spawn(control, ["native", "exec", "/usr/bin/xterm",
+          "-geometry", "120x36", "-fa", "Liberation Mono", "-fs", "12",
+          "-xrm", "XTerm*VT100.translations: #override Ctrl <Key>v: insert-selection(CLIPBOARD)",
+          "-e", client, "auth", "login", "--claudeai", "--email", subscription.login], {
+          cwd: "/", detached: true, stdio: "ignore",
+          env: { ...nativeEnv, DISPLAY: env.DISPLAY, BROWSER: "/usr/bin/chromium" },
+        })
+        await once(display.terminal, "spawn")
+        return display
+      }
       await display.launch("openbox", ["--sm-disable"])
       if (subscription) {
         // Keep both native sign-in and browser state outside the workspace checkpoint.
@@ -229,7 +248,8 @@ export class Display {
 
   async close() {
     // Let the supervisor reap the CLI and its browser before removing HOME.
-    if (this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode) {
+    if (this.nativeLogin) await stopNativeClaude()
+    else if (this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode) {
       const stopped = once(this.terminal, "close")
       this.terminal.kill("SIGTERM")
       await stopped
