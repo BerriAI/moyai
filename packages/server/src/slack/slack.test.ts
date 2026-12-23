@@ -5959,6 +5959,29 @@ test("a slow channel label does not hide a shared session or persist a miss", as
   assert.equal((await guest("GET", null)).json().sessions[0].slackChannelName, "release")
 })
 
+test("channel names past the lookup limit wait their turn", async t => {
+  const { workspace, installation } = await sharedWeb(t)
+  let active = 0
+  let peak = 0
+  t.mock.method(workspace as unknown as { botClient(): Promise<unknown> }, "botClient", async () => ({
+    conversations: {
+      info: async ({ channel }: { channel: string }) => {
+        peak = Math.max(peak, ++active)
+        await new Promise(resolve => setTimeout(resolve, 5))
+        active--
+        if (channel === "C100") throw new Error("Slack is unavailable")
+        return { ok: true, channel: { id: channel, is_channel: true, is_member: true, name: `room-${channel}` } }
+      },
+    },
+    paginate: async function* () { yield { ok: true, members: ["U2"] } },
+  }))
+  const channels = Array.from({ length: 8 }, (_, index) => `C10${index}`)
+  const names = await Promise.all(channels.map(channel => workspace["channelName"](installation, channel, "U2")))
+  assert.deepEqual(names, [undefined, ...channels.slice(1).map(channel => `room-${channel}`)])
+  assert.equal(peak, 6)
+  assert.equal(workspace["roomLookups"], 0)
+})
+
 test("the session list includes a teammate's session once this person has messaged it, while they can still open it", async t => {
   const { id, guest, owner, slack, workspace, installation, send, reply, store } = await sharedWeb(t)
   const list = async (person: typeof guest) => (await person("GET", null)).json().sessions as Session[]

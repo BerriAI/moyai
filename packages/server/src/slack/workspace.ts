@@ -413,6 +413,20 @@ export class SlackWorkspace extends AgentChatSurface {
   // only for the same installation and Slack member, and bound cold-start work.
   private readonly rooms = new Map<string, { until: number; name: Promise<string | undefined> }>()
   private roomLookups = 0
+  private readonly roomQueue: (() => void)[] = []
+
+  // Past the bound a lookup waits its turn, so a busy sidebar still gets every name.
+  private async roomSlot<T>(run: () => Promise<T>) {
+    if (this.roomLookups < 6) this.roomLookups++
+    else await new Promise<void>(resolve => this.roomQueue.push(resolve))
+    try {
+      return await run()
+    } finally {
+      const next = this.roomQueue.shift()
+      if (next) next()
+      else this.roomLookups--
+    }
+  }
 
   private async channelName(installation: string, channel: string, senderId: string) {
     if (!/^[CG][A-Z0-9]+$/.test(channel)) return
@@ -420,15 +434,13 @@ export class SlackWorkspace extends AgentChatSurface {
     const now = Date.now()
     let cached = this.rooms.get(key)
     if (!cached || cached.until <= now) {
-      if (this.roomLookups >= 6) return
       for (const [id, entry] of this.rooms) if (entry.until <= now) this.rooms.delete(id)
-      this.roomLookups++
-      const name = this.botClient(installation).then(bot => memberRoom(bot, channel, [senderId]))
+      const name = this.roomSlot(async () => memberRoom(await this.botClient(installation), channel, [senderId]))
         .then(room => room.name).catch(() => {
           // Retry transient failures on a later refresh rather than keeping them for five minutes.
           if (this.rooms.get(key) === cached) this.rooms.delete(key)
           return undefined
-        }).finally(() => { this.roomLookups-- })
+        })
       cached = { name, until: now + 5 * 60_000 }
       this.rooms.set(key, cached)
     }
