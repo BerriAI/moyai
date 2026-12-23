@@ -31,11 +31,7 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
   // A turn delegated from an automation task turn is rechecked the same way:
   // losing the automation ends its inherited grants too. A delegated child
   // without the automation mark keeps its narrower grant untouched.
-  if (!creatorOptional && run.initiatorSource !== "automation" && session.parentSessionId
-    && !session.botId && !session.taskKey && !session.automationId) {
-    const origin = (await store.turnStart(run.sessionId, run.id))?.taskOrigin as { automationId?: string } | undefined
-    if (origin?.automationId && !await delegatedAutomationCreator(store, run, session)) return
-  }
+  if (!creatorOptional && await revokedDelegatedAutomation(store, run, session)) return
   return { run, session }
 }
 
@@ -92,6 +88,21 @@ export async function delegatedAutomationCreator(store: Store, run: Run, session
   if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
       !creator || creator.disabled || creator.teamId !== session.teamId) return
   return creator
+}
+
+/**
+ * True for a marked delegated child turn whose inherited automation grant no
+ * longer stands: the server-recorded task origin names an automation, but the
+ * per-use recheck (delegatedAutomationCreator) now fails. A turn without the
+ * mark holds no creator-backed authority and is never revoked here. Every
+ * path that honors the mark (credential grants, the gateway relay, workload
+ * identity tokens) must apply this recheck on each use.
+ */
+export async function revokedDelegatedAutomation(store: Store, run: Run, session: Session) {
+  if (run.initiatorSource === "automation" || run.sessionId !== session.id || !session.parentSessionId
+    || session.botId || session.taskKey || session.automationId) return false
+  const origin = (await store.turnStart(run.sessionId, run.id))?.taskOrigin as { automationId?: string } | undefined
+  return !!origin?.automationId && !await delegatedAutomationCreator(store, run, session)
 }
 
 /**

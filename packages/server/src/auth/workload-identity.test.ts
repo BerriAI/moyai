@@ -369,6 +369,49 @@ describe("workload identity issuer", () => {
     await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
   })
 
+  it("issues a delegated child's tokens only while its origin automation still stands", async () => {
+    const store = new MemoryStore()
+    const identity = new WorkloadIdentity(testConfig(), store)
+    const now = new Date().toISOString()
+    await activeTurnFixture(store)
+    await store.updateSession("sess-1", { teamId: "team-a", parentSessionId: "parent" })
+    await store.createUser({
+      id: "alex", email: "alex@example.test", name: "Alex", role: "member", teamId: "team-a", passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+    })
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-1", name: "Nightly", ownerId: "alex", triggerType: "cron", cronExpression: "0 9 * * *",
+      prompt: "p", createdAt: now, updatedAt: now,
+    }))
+    await store.createRun({
+      id: "run-deleg", sessionId: "sess-1", operationKey: "op-deleg", status: "running", prompt: "p", harnessId: "claude-code",
+      modelId: "m", sandboxId: "sb-1", writerEpoch: 2, traceId: null, error: null, startedAt: now, finishedAt: null,
+      initiatorUserId: "alex", initiatorSource: "web",
+    })
+    await store.appendEvent("sess-1", "run-deleg", "user_message", {
+      text: "p", background: true,
+      taskOrigin: { parentRunId: "run-auto", delegateMcp: true, agentStarted: true, automationId: "auto-1" },
+    })
+    const { capability } = identity.turnGrant({ ...binding, runId: "run-deleg" })
+    await identity.issueTurnToken(capability, "aud")
+    // Deleting the automation stops the marked child's very next token.
+    await store.deleteAutomation("auto-1")
+    await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-1", name: "Nightly", ownerId: "alex", triggerType: "cron", cronExpression: "0 9 * * *",
+      prompt: "p", createdAt: now, updatedAt: now,
+    }))
+    await identity.issueTurnToken(capability, "aud")
+    // Disabling the creator ends it the same way.
+    await store.updateUser("alex", { disabled: true })
+    await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+    await store.updateUser("alex", { disabled: false })
+    // A child turn without the automation mark is untouched by the recheck.
+    await store.deleteAutomation("auto-1")
+    const plain = identity.turnGrant(binding)
+    await identity.issueTurnToken(plain.capability, "aud")
+  })
+
   it("never claims an email the identity provider did not vouch for", async () => {
     const store = new MemoryStore()
     // Accounts mode: SSO rows carry the provider's email_verified state.

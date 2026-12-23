@@ -5,7 +5,7 @@ import { Readable } from "node:stream"
 import { after, before, describe, it, type TestContext } from "node:test"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
+import { AutomationSchema, GATEWAY_REQUEST_BYTES } from "@moyai/shared"
 import Fastify from "fastify"
 import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
@@ -181,6 +181,55 @@ it("denies inline MCP for all service turns and applies the service model policy
     assert.equal(stalled.statusCode, 504, stalled.body)
   }
   assert.equal(upstream.mock.calls.filter(call => call.arguments[0] === `${issuer}/model/info`).length, 1)
+})
+
+it("ends a delegated child's gateway access when its origin automation is deleted", async t => {
+  const { store, orchestrator, close } = await createServer({ config })
+  t.after(close)
+  const login = new GatewayLogin(config, store)
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/v1/messages`)
+    return Response.json(JSON.parse(String(init.body)))
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  await new Accounts(config, store).recordSignIn(user)
+  const now = new Date().toISOString()
+  const session = await orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  await store.updateSession(session.id, { sandboxId: "child-sandbox", parentSessionId: "parent" })
+  await store.upsertAutomation(AutomationSchema.parse({
+    id: "auto-relay", name: "Nightly", ownerId: user.id, triggerType: "cron", cronExpression: "0 9 * * *",
+    prompt: "p", createdAt: now, updatedAt: now,
+  }))
+  const run = await store.createRun({
+    id: "delegated-run", sessionId: session.id, operationKey: "delegated", status: "running", prompt: "work",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "child-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: now, finishedAt: null,
+  })
+  await store.appendEvent(session.id, run.id, "user_message", {
+    text: "work", background: true,
+    taskOrigin: { parentRunId: "run-auto", delegateMcp: true, agentStarted: true, automationId: "auto-relay" },
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+  const send = (key: string | undefined) => app.inject({
+    method: "POST", url: "/api/internal/gateway/v1/messages",
+    headers: { authorization: `Bearer ${key}` }, payload: { max_tokens: 16 },
+  })
+  assert.equal((await send(access.gatewayApiKey)).statusCode, 200)
+  // Deleting the automation ends the already-issued credential on the very next request.
+  await store.deleteAutomation("auto-relay")
+  const refused = await send(access.gatewayApiKey)
+  assert.equal(refused.statusCode, 403)
+  assert.deepEqual(refused.json(), { error: "This run is no longer active." })
 })
 
 it("preserves upstream media types, parameters and bytes for script transcriptions", async t => {

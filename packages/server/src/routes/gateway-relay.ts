@@ -23,7 +23,7 @@ import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type Lo
 import { earlyParentContext, extractTraceContext, getActiveRecordingSpan, getTracer, injectTraceHeaders, recordRunTiming, startEarlyParent, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { withUpstreamRequest } from "../gateway/upstream.js"
-import { activeCredentialGrant, automationCreator } from "../credentials/grants.js"
+import { activeCredentialGrant, automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
 
 interface RunAccess extends LoginRef {
@@ -279,6 +279,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const creator = await automationCreator(store, run, session)
           if (!creator || (mcp ? !access.task || access.teamId === undefined || creator.teamId !== access.teamId
             : access.teamId !== undefined && creator.teamId !== access.teamId)) return refuseInactive("automation_access")
+        }
+        // A marked delegated child holds creator-backed credentials the same
+        // way, and its grant passed with creatorOptional above, so the stored
+        // automation and creator are rechecked here on each request: deleting
+        // the automation ends the child's gateway access mid-run.
+        if (!automation && !access.service && await revokedDelegatedAutomation(store, run, session)) {
+          return refuseInactive("automation_access")
         }
         if (gemini && run.harnessId !== "antigravity") {
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { AutomationSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
-import { activeCredentialGrant, delegatedAutomationCreator, inheritedTaskScope } from "./grants.js"
+import { activeCredentialGrant, delegatedAutomationCreator, inheritedTaskScope, revokedDelegatedAutomation } from "./grants.js"
 
 const grantFor = (run: { id: string; sessionId: string }) => ({
   runId: run.id, sessionId: run.sessionId, userId: "alice", writerEpoch: 1, sandboxId: "sandbox", expires: Date.now() + 60_000,
@@ -74,6 +74,18 @@ test("the delegated automation grant is rechecked per use and ends with the auto
   assert.equal(await inheritedTaskScope(store, run), true)
   // Already-issued credential grants die with the automation too.
   assert.equal(await activeCredentialGrant(store, grantFor(run)), undefined)
+})
+
+test("revocation flags only marked children whose automation grant now fails", async () => {
+  const { store, automation, session, turn } = await fixture()
+  const unmarked = await turn("run-plain", { parentRunId: "run-parent", delegateMcp: true, agentStarted: true })
+  const marked = await turn("run-child", { parentRunId: "run-auto", delegateMcp: true, agentStarted: true, automationId: automation.id })
+  assert.equal(await revokedDelegatedAutomation(store, unmarked, session), false)
+  assert.equal(await revokedDelegatedAutomation(store, marked, session), false)
+  await store.deleteAutomation(automation.id)
+  assert.equal(await revokedDelegatedAutomation(store, marked, session), true)
+  // A child without the automation mark holds nothing of the creator's and is never revoked here.
+  assert.equal(await revokedDelegatedAutomation(store, unmarked, session), false)
 })
 
 test("the delegated automation grant stays off bot, task and automation sessions", async () => {
