@@ -95,9 +95,9 @@ export function PersonalSessionDefaults({
       {presets.map(([name, { harnessId, modelId }]) => {
         const selected = current?.kind === "profile" && current.id === name
         const harness = harnesses.find(({ id }) => id === harnessId)
-        // An empty catalog is still loading or failed to load, which says nothing about this preset.
+        // An empty catalog is loading or failed to load, which says nothing about this preset.
         const available = (!harnesses.length || harness) && (!models.length || models.some(({ id }) => id === modelId))
-        return <button key={name} type="button" className="preset-use" aria-pressed={selected} disabled={!available}
+        return <button key={name} type="button" className="preset-use" aria-pressed={selected} disabled={!available || defaultLoading}
           title={`${harness?.name ?? harnessId} · ${modelId}${available ? "" : " (unavailable)"}`}
           onClick={() => { if (!selected) void choose({ kind: "profile", id: name }) }}>
           <HarnessLogo harnessId={harnessId} size={15} />

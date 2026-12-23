@@ -431,6 +431,9 @@ test("Session preferences stay usable when the default's model or the model cata
   assert.deepEqual(JSON.parse(String(save.mock.calls[0].arguments[1]!.body)).choice, { kind: "pair", harnessId: "codex", modelId: "openai/gpt-5.4" })
 
   const preset = () => container.querySelector<HTMLButtonElement>(".preset-use")!
+  await renderPersonalDefault({ ...props, models: [], defaultLoading: true })
+  assert.equal(preset().disabled, true)
+  assert.doesNotMatch(preset().title, /unavailable/)
   await renderPersonalDefault({ ...props, models: [], modelLoadFailed: true })
   assert.equal(preset().disabled, false)
   await renderPersonalDefault({ ...props, models: [{ id: "anthropic/claude-fable-5", provider: "anthropic" }] })

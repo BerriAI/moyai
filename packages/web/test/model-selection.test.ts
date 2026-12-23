@@ -299,3 +299,13 @@ test("changing harness keeps a model that suits it and otherwise picks one that 
   assert.equal(modelAfterHarnessChange(models, "codex", "anthropic/claude-fable-5"), "openai/gpt-5.4")
   assert.equal(modelAfterHarnessChange(models, "opencode", "openai/gpt-5.4"), "openai/gpt-5.4")
 })
+
+test("automatic and suggested models skip image, audio and realtime models", () => {
+  const claude = "anthropic/claude-fable-5"
+  const nonChat = ["openai/gpt-image-1", "openai/gpt-4o-audio-preview", "openai/gpt-4o-realtime-preview"]
+  const catalog = (...ids: string[]) => sortModels([...nonChat, claude, ...ids].map(id => ({ id })))
+  assert.equal(modelAfterHarnessChange(catalog("auto_router/dev"), "codex", claude), "auto_router/dev")
+  assert.equal(modelAfterHarnessChange(catalog("openai/o3"), "codex", claude), "openai/o3")
+  assert.equal(modelAfterHarnessChange(catalog(), "codex", claude), claude)
+  assert.deepEqual(suggestedModels(catalog("openai/o3"), "codex").map(({ id }) => id), ["openai/o3"])
+})

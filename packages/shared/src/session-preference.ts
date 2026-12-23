@@ -12,7 +12,7 @@ export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
 export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
 
 const chatModelName = /(?:^|[/.])(?:claude-(?:\d[\d.-]*-)?(?:haiku|sonnet|opus|fable)|gpt-(?:3\.5|4o?|[5-9]\d*)|o[1-9]|codex|gemini-\d+(?:\.\d+)?-(?:flash|pro)|antigravity-default)(?:$|[-.:])/i
-const nonChatVariant = /(?:^|[/_.-])(?:audio|realtime|live|transcribe|tts|image|imagen|embeddings?|moderation|search|robotics)(?:$|[/_.:-])/i
+export const nonChatVariant = /(?:^|[/_.-])(?:audio|realtime|live|transcribe|tts|image|imagen|embeddings?|moderation|search|robotics)(?:$|[/_.:-])/i
 // A wildcard gateway catalog advertises every Bedrock route, but not all are invokable:
 // a geo-prefixed inference profile (us., eu., ca., …) only works from its own AWS
 // geography, and a bare foundation-model id fails for profile-only models. Rank routes

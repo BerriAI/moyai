@@ -1,4 +1,4 @@
-import { looksLikeAutoRouterModel, preferredHarness } from "@moyai/shared"
+import { looksLikeAutoRouterModel, nonChatVariant, preferredHarness } from "@moyai/shared"
 import type { SessionPreference, SessionProfiles } from "@moyai/shared"
 import type { SessionDefaults } from "./v2-api"
 
@@ -64,10 +64,14 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
 // Harnesses that preferredHarness ties to one model family. The rest run any model.
 const FAMILY_HARNESSES = new Set(["claude-code", "codex", "antigravity"])
 
+function isNonChat(id: string): boolean {
+  return rankModel(id) === 99 || (!looksLikeAutoRouterModel(id) && nonChatVariant.test(id))
+}
+
 /** Up to four models to offer first for a harness, from a catalog already in sortModels order. */
 export function suggestedModels<T extends { id: string; isAutoRouter?: boolean }>(models: readonly T[], harness: string): T[] {
   const fits = models.filter(({ id, isAutoRouter }) => !isAutoRouter && !looksLikeAutoRouterModel(id)
-    && rankModel(id) < 50 && (!FAMILY_HARNESSES.has(harness) || preferredHarness(id) === harness))
+    && !isNonChat(id) && rankModel(id) < 50 && (!FAMILY_HARNESSES.has(harness) || preferredHarness(id) === harness))
   const isLatest = (model: T) => /-latest$/i.test(model.id)
   return [...fits.filter(isLatest), ...fits.filter(model => !isLatest(model))].slice(0, 4)
 }
@@ -78,7 +82,8 @@ export function modelAfterHarnessChange(
 ): string {
   const offered = models.some(model => model.id === current)
   if (offered && (!FAMILY_HARNESSES.has(harness) || preferredHarness(current) === harness)) return current
-  return modelForHarness(models, harness) ?? suggestedModels(models, harness)[0]?.id ?? (offered ? current : models[0]?.id ?? current)
+  const chat = models.filter(({ id, isAutoRouter }) => isAutoRouter || !isNonChat(id))
+  return modelForHarness(chat, harness) ?? suggestedModels(chat, harness)[0]?.id ?? (offered ? current : chat[0]?.id ?? current)
 }
 
 /** A draft's choices, with a model the gateway offers: its own pick, else its chosen harness's model. */
