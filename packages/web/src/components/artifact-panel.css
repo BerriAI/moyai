@@ -29,6 +29,8 @@
 .artifact-content > * { max-width: 56ch; margin-inline: auto; }
 .artifact-content details { margin-block: 0.75em; }
 .artifact-content summary { cursor: pointer; }
+.artifact-page { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.artifact-page iframe { flex: 1; width: 100%; min-height: 0; background: white; border: 0; }
 .artifact-copy { position: relative; }
 .artifact-toast:not(:empty) { position: absolute; z-index: 2; inset-inline-end: 0; top: 100%; border: 1px solid var(--ui-border);
   border-radius: 5px; background: var(--ui-background); color: var(--ui-foreground); padding: 4px 8px; white-space: nowrap; }
