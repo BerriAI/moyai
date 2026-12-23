@@ -1,4 +1,5 @@
-import { buddyTitle } from "./buddyTitle"
+import { isDotSession } from "@moyai/shared"
+import { dotTitle } from "./dotTitle"
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
@@ -274,7 +275,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${buddyTitle(session, accountName)} · Moyai` : "New session · Moyai"
+    document.title = session ? `${dotTitle(session, accountName)} · Moyai` : "New session · Moyai"
   }, [session, accountName])
 
   React.useEffect(() => {
@@ -500,9 +501,9 @@ export function SessionView({
               onClick={() => onSelectSession(parent.id)}>{parent.title}</button>
             <ChevronRight size={13} className="crumb-separator" aria-hidden />
           </>}
-          <h1 title={buddyTitle(session, accountName)}>
+          <h1 title={dotTitle(session, accountName)}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : buddyTitle(session, accountName))}
+            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : dotTitle(session, accountName))}
           </h1>
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
@@ -554,6 +555,12 @@ export function SessionView({
         data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
         <div className="chat" {...(shared ? {} : uploads.dropZone)}>
+          {isDotSession(session) && <details className="dot-guide" key={session.id} open={!timeline.items.length}>
+            <summary>How your personal Dot works</summary>
+            <p>Dot always reopens this conversation. Other sessions can’t find it with session search.</p>
+            <p>Use <strong>New session</strong> for a fresh start or <strong>All Bots</strong> for a bot with its own instructions.</p>
+            <p>Gateway admins may be able to read messages and replies in logs. Avoid sensitive details.</p>
+          </details>}
           {session.goal && !shared && <SessionGoal goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>

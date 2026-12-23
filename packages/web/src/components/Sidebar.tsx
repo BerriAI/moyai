@@ -1,4 +1,4 @@
-import { buddyTitle } from "./buddyTitle"
+import { dotTitle } from "./dotTitle"
 import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
@@ -255,7 +255,7 @@ export function Sidebar({
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
-  const dotLabel = dot ? buddyTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-buddy` : "My Buddy")
+  const dotLabel = dot ? dotTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
   const dotActive = activeTab === "sessions" && !!activeSessionId?.startsWith(dotSessionPrefix)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
@@ -290,7 +290,7 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {dotError && <p role="alert">Couldn’t open your Buddy. Try again.</p>}
+    {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
     {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
       <BoardSidebarContent
         folders={folders}
