@@ -7,7 +7,7 @@ You need PostgreSQL, a persistent `MOYAI_SESSION_SECRET`, and a public HTTPS URL
 ## 1. Create the Linear app
 
 1. In Linear, open **Settings → API → OAuth applications** and create an application.
-2. Set the callback URL to `https://<moyai>/auth/linear/callback`.
+2. Set the callback URL to `https://<moyai>/api/integrations/linear/callback`.
 3. Turn on **Webhooks**. Set the webhook URL to `https://<moyai>/hooks/linear` and select **Agent session events**.
 4. Give the app the name and icon people should see when they assign issues to it.
 5. Copy the client ID, client secret and webhook signing secret.
@@ -28,11 +28,12 @@ The Linear integration stays off unless all three are set.
 
 ## 3. Install it in a workspace
 
-1. In Moyai, open **Integrations**, choose **Connect** next to Linear, then **Connect Linear**. You need to be a Moyai admin. If you own more than one bot, pick the one that does the work. It handles requests from people without a matching Moyai account.
-2. Approve the install in Linear. You need to be a Linear workspace admin.
-3. Optional: under **Linear tools**, add Linear to your AI gateway and sign in. Moyai can then search and update other issues as you.
+1. In Moyai, open **Settings → Connections** and choose **Install in Linear** on the Linear row. Only admins see this.
+2. Pick an enabled bot that you own. It handles requests from people without a matching Moyai account, with the bot's instructions, model and tools.
+3. Approve the install in Linear. You need to be a Linear workspace admin.
+4. Optional: under **Linear tools**, add Linear to your AI gateway and sign in. Moyai can then search and update other issues as you.
 
-Moyai now appears as an assignee and in @mentions. You can disconnect the workspace from the same place in **Integrations**.
+Moyai now appears as an assignee and in @mentions. You can change the bot or remove the workspace from the same row in **Settings → Connections**.
 
 ## How it behaves
 

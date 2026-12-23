@@ -5,7 +5,7 @@ import { BotSchema, SessionSchema, type SessionEvent } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
 import { SessionBusy } from "../runtime/lifecycle.js"
 import { LinearAgent, type LinearOrchestrator } from "./agent.js"
-import { LinearApi } from "./api.js"
+import { LinearApi, LinearApiError } from "./api.js"
 import { parseLinearAgentEvent, verifyLinearWebhook } from "./webhook.js"
 
 const app = { clientId: "client", clientSecret: "client-secret", webhookSecret: "hook-secret" }
@@ -127,6 +127,16 @@ async function until(check: () => boolean, label: string) {
   assert.ok(check(), `timed out waiting for ${label}`)
 }
 
+async function untilSaved(get: () => Promise<string | null>, label: string) {
+  for (let i = 0; i < 200 && !(await get()); i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.ok(await get(), `timed out waiting for ${label}`)
+}
+
+async function untilGone(get: () => Promise<string | null>, label: string) {
+  for (let i = 0; i < 200 && (await get()); i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(await get(), null, `timed out waiting for ${label}`)
+}
+
 async function setup() {
   const store = new MemoryStore()
   const bot = await store.upsertBot(BotSchema.parse({
@@ -150,7 +160,7 @@ describe("LinearAgent", () => {
     const url = new URL(agent.api.authorizeUrl(agent.redirectUri, state))
     assert.equal(url.searchParams.get("actor"), "app")
     assert.equal(url.searchParams.get("scope"), "read,write,app:assignable,app:mentionable")
-    assert.equal(url.searchParams.get("redirect_uri"), "https://moyai.example/auth/linear/callback")
+    assert.equal(url.searchParams.get("redirect_uri"), "https://moyai.example/api/integrations/linear/callback")
   })
 
   it("stores the installation encrypted", async () => {
@@ -258,5 +268,74 @@ describe("LinearAgent", () => {
     await agent.handle({ ...parseLinearAgentEvent(createdBody())!, organizationId: "org-2" })
     assert.equal(sessions.tasks.length, 0)
     assert.equal(linear.activities().length, 0)
+  })
+
+  it("treats a redelivered created event as already handled", async () => {
+    const { sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    assert.equal(sessions.tasks.length, 1)
+    assert.equal(sessions.turns.length, 0)
+  })
+
+  it("keeps a queued follow-up across a restart and replays it", async () => {
+    const { store, linear, sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    sessions.makeBusy(Number.MAX_SAFE_INTEGER)
+    const handled = agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue }, agentActivity: { id: "act-2", content: { body: "also add a test" } },
+    })!)
+    const pendingKey = "linear:pending:linear:as-1:act-2"
+    await untilSaved(() => store.getGatewayGrant(pendingKey), "pending prompt saved while busy")
+    agent.close()
+    await handled
+    assert.ok(await store.getGatewayGrant(pendingKey), "shutdown keeps the accepted prompt")
+
+    // A fresh process over the same store replays the queued follow-up.
+    const after = fakeOrchestrator(store)
+    const agent2 = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1 }, store, after.orchestrator)
+    agent2.start()
+    await until(() => after.turns.length === 1, "replayed follow-up turn")
+    assert.equal(after.turns[0].sessionId, "sess-1")
+    assert.match(after.turns[0].prompt, /also add a test/)
+    await untilGone(() => store.getGatewayGrant(pendingKey), "pending prompt forgotten after replay")
+    after.emit("sess-1", "turn-1", "assistant_message", { text: "Added." })
+    await until(() => linear.activities().some(item => item.content.type === "response"), "replayed final response")
+    agent2.close()
+  })
+
+  it("retries a final answer whose first delivery failed, then stops watching", async () => {
+    const { store, linear, sessions, agent } = await setup()
+    const real = linear.api.createActivity.bind(linear.api)
+    let failures = 1
+    linear.api.createActivity = async (token, agentSessionId, content, ephemeral) => {
+      if (content.type === "response" && failures-- > 0) throw new LinearApiError("Linear is down", 500)
+      return real(token, agentSessionId, content, ephemeral)
+    }
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    sessions.emit("sess-1", "run-1", "assistant_message", { text: "Fixed." })
+    await until(() => linear.activities().some(item => item.content.type === "response"), "retried final response")
+    assert.equal(linear.activities().filter(item => item.content.type === "response").length, 1)
+    await untilGone(() => store.getGatewayGrant("linear:watch:run-1"), "watch row removed after delivery")
+  })
+
+  it("keeps the watch when the final answer cannot be delivered, so a restart can replay it", async () => {
+    const { store, linear, sessions, agent } = await setup()
+    const real = linear.api.createActivity.bind(linear.api)
+    let attempts = 0
+    linear.api.createActivity = async (token, agentSessionId, content, ephemeral) => {
+      if (content.type === "response") {
+        attempts++
+        throw new LinearApiError("Linear is down", 500)
+      }
+      return real(token, agentSessionId, content, ephemeral)
+    }
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    sessions.emit("sess-1", "run-1", "assistant_message", { text: "Fixed." })
+    await until(() => attempts >= 4, "the first send and all three retries")
+    await until(() => !sessions.listeners.has("sess-1"), "watch to stop")
+    assert.ok(await store.getGatewayGrant("linear:watch:run-1"), "watch row kept for a restart to replay")
+    assert.equal(await store.getGatewayGrant("linear:posted:run-1:final"), null, "claim released so the replay can post")
   })
 })

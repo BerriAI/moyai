@@ -25,12 +25,18 @@ export type LinearOrchestrator = Pick<SessionOrchestrator, "startTask" | "startT
 
 interface IssueSession { sessionId: string; botId: string }
 interface PendingWatch { organizationId: string; agentSessionId: string; sessionId: string; runId: string }
+/** A follow-up accepted while the issue's turn was still running, kept until startTurn takes it. */
+/** Who a queued turn runs as; the startTurn fields the follow-up used. */
+interface FollowUpAs { userId: string; background?: boolean; initiator?: { source: "linear"; userId: string } }
+/** `botId` is set when the turn runs as the bot, so recovery can skip a bot disabled since. */
+interface PendingPrompt { organizationId: string; agentSessionId: string; sessionId: string; prompt: string; operationKey: string; as: FollowUpAs; botId: string }
 
 const INSTALL = "linear:installation:"
 const ISSUE = "linear:issue:"
 const AGENT_SESSION = "linear:agent-session:"
 const WATCH = "linear:watch:"
 const POSTED = "linear:posted:"
+const PENDING = "linear:pending:"
 /** Refresh tokens this long before they expire. */
 const REFRESH_EARLY_MS = 5 * 60_000
 const STATE_TTL_MS = 15 * 60_000
@@ -64,6 +70,8 @@ export class LinearAgent {
   private readonly publicUrl: string
   private readonly abort = new AbortController()
   private readonly busyPollMs: number
+  /** Serializes session lookup and creation per issue, so two delegations never race into two sessions. */
+  private readonly issueLocks = new Map<string, Promise<unknown>>()
 
   constructor(private readonly options: LinearAgentOptions, private readonly store: Store, private readonly sessions: LinearOrchestrator) {
     this.api = options.api ?? new LinearApi(options.app)
@@ -73,7 +81,8 @@ export class LinearAgent {
   }
 
   get webhookSecret() { return this.options.app.webhookSecret }
-  get redirectUri() { return `${this.publicUrl}/auth/linear/callback` }
+  // Under /api/ so every auth mode authenticates the returning admin; auth hooks skip other paths.
+  get redirectUri() { return `${this.publicUrl}/api/integrations/linear/callback` }
   get webhookUrl() { return `${this.publicUrl}/hooks/linear` }
 
   /** Resumes watching turns a previous process started, so their answers still reach Linear. */
@@ -206,10 +215,9 @@ export class LinearAgent {
     try {
       await this.activity(organizationId, agentSessionId, content)
     } catch (error) {
-      // Linear refused it outright, so nothing was posted: release the claim for a later retry.
-      if (error instanceof LinearApiError && error.status && error.status >= 400 && error.status < 500) {
-        await this.store.updateGatewayGrant(claim, async () => null)
-      }
+      // Nothing confirmed as posted: release the claim so a retry or a restart can deliver it.
+      // A send that timed out after Linear accepted it can repeat the message; losing it is worse.
+      await this.store.updateGatewayGrant(claim, async () => null)
       throw error
     }
   }
@@ -268,22 +276,23 @@ export class LinearAgent {
   /** Starts the issue's session, or continues it when the issue already has one. */
   private async run(installation: LinearInstallation, bot: Bot, event: LinearAgentEvent, prompt: string, operationKey: string) {
     const { organizationId, agentSessionId, issue } = event
+    // A redelivered `created` event would otherwise re-run through the follow-up
+    // path with a key startTask has already consumed in its hashed form.
+    if (event.kind === "created" && await this.mapped<{ sessionId: string }>(AGENT_SESSION + agentSessionId)) return
     // Someone with a Moyai account gets their own session and access. Everyone else gets the bot's, which has no GitHub access.
     const person = await this.person(organizationId, event.requesterId)
     const ownerId = person?.userId ?? bot.ownerId
     const initiator = person && { source: "linear" as const, userId: person.userId }
     const mappedBot = person ? "" : bot.id
     const issueKey = issue && this.issueKey(installation, issue.id) + (person ? `:${person.userId}` : "")
-    const existing = issueKey ? await this.mapped<IssueSession>(issueKey) : undefined
-    const session = existing?.botId === mappedBot ? await this.store.getSession(existing.sessionId) : null
-    let sessionId: string
-    let runId: string
-    if (session && session.status !== "archived" && session.userId === ownerId) {
-      const run = await this.followUp(organizationId, agentSessionId, session.id, prompt, operationKey, { userId: ownerId, ...(initiator ? { initiator } : { background: true }) })
-      if (!run) return
-      sessionId = session.id
-      runId = run
-    } else {
+    const started = await this.withIssueLock(issueKey ?? agentSessionId, async (): Promise<{ sessionId: string; runId: string } | undefined> => {
+      const existing = issueKey ? await this.mapped<IssueSession>(issueKey) : undefined
+      const session = existing?.botId === mappedBot ? await this.store.getSession(existing.sessionId) : null
+      if (session && session.status !== "archived" && session.userId === ownerId) {
+        const run = await this.followUp(organizationId, agentSessionId, session.id, prompt, operationKey,
+          { userId: ownerId, ...(initiator ? { initiator } : { background: true }) }, mappedBot)
+        return run ? { sessionId: session.id, runId: run } : undefined
+      }
       const task = await this.sessions.startTask({
         prompt, userAuthored: true, operationKey,
         ...(person ? { ...person, initiator } : { userId: bot.ownerId, bot, background: true }),
@@ -292,12 +301,13 @@ export class LinearAgent {
         await this.activity(organizationId, agentSessionId, {
           type: "error", body: `${bot.name} is at its limit of background tasks. Try again when one finishes.`,
         })
-        return
+        return undefined
       }
-      sessionId = task.session.id
-      runId = task.run.id
-      if (issueKey) await this.remember(issueKey, { sessionId, botId: mappedBot } satisfies IssueSession)
-    }
+      if (issueKey) await this.remember(issueKey, { sessionId: task.session.id, botId: mappedBot } satisfies IssueSession)
+      return { sessionId: task.session.id, runId: task.run.id }
+    })
+    if (!started) return
+    const { sessionId, runId } = started
     await this.remember(AGENT_SESSION + agentSessionId, { sessionId, organizationId })
     await this.withToken(organizationId, token => this.api.addExternalUrls(token, agentSessionId, [
       { label: "Moyai session", url: this.sessionUrl(sessionId) },
@@ -307,9 +317,27 @@ export class LinearAgent {
     void this.watch(watch)
   }
 
-  /** Queues a follow-up turn, waiting for the issue's current turn to finish first. */
+  /** Chains work per issue so concurrent delegations cannot both create a session. */
+  private withIssueLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.issueLocks.get(key) ?? Promise.resolve()
+    const next = previous.then(work, work)
+    this.issueLocks.set(key, next.catch(() => {}).finally(() => {
+      if (this.issueLocks.get(key) === next) this.issueLocks.delete(key)
+    }))
+    return next
+  }
+
+  /**
+   * Queues a follow-up turn, waiting for the issue's current turn to finish first.
+   * The accepted prompt is saved before the wait, so a restart replays it instead
+   * of silently dropping a reply the webhook already acknowledged.
+   */
   private async followUp(organizationId: string, agentSessionId: string, sessionId: string, prompt: string, operationKey: string,
-    as: { userId: string; background?: boolean; initiator?: { source: "linear"; userId: string } }) {
+    as: FollowUpAs, botId = "") {
+    const pendingKey = PENDING + operationKey
+    await this.remember(pendingKey, {
+      organizationId, agentSessionId, sessionId, prompt, operationKey, as, botId,
+    } satisfies PendingPrompt)
     const deadline = Date.now() + BUSY_WAIT_MS
     let told = false
     for (;;) {
@@ -317,10 +345,17 @@ export class LinearAgent {
         const { run } = await this.sessions.startTurn({
           sessionId, prompt, operationKey, userAuthored: true, ...as,
         })
+        await this.forget(pendingKey)
         return run.id
       } catch (error) {
-        if (!(error instanceof SessionBusy)) throw error
-        if (Date.now() >= deadline || this.abort.signal.aborted) {
+        if (!(error instanceof SessionBusy)) {
+          await this.forget(pendingKey)
+          throw error
+        }
+        // A shutdown keeps the saved prompt, so recovery retries it; running out the clock gives up for good.
+        if (this.abort.signal.aborted) return undefined
+        if (Date.now() >= deadline) {
+          await this.forget(pendingKey)
           await this.activity(organizationId, agentSessionId, {
             type: "error", body: "The issue's Moyai session is still busy. Try again when the current work finishes.",
           })
@@ -346,6 +381,22 @@ export class LinearAgent {
       const watch = this.box.open<PendingWatch>(row.key, row.encrypted)
       if (watch) void this.watch(watch)
     }
+    // Replay follow-ups that were accepted but still waiting for a busy turn when the process stopped.
+    for (const row of await this.store.listGatewayGrants(PENDING)) {
+      const saved = this.box.open<PendingPrompt>(row.key, row.encrypted)
+      if (!saved) continue
+      void (async () => {
+        if (saved.botId) {
+          const bot = await this.store.getBot(saved.botId)
+          if (!bot?.enabled) return this.forget(PENDING + saved.operationKey)
+        }
+        const runId = await this.followUp(saved.organizationId, saved.agentSessionId, saved.sessionId, saved.prompt, saved.operationKey, saved.as, saved.botId)
+        if (!runId) return
+        const watch: PendingWatch = { organizationId: saved.organizationId, agentSessionId: saved.agentSessionId, sessionId: saved.sessionId, runId }
+        await this.remember(WATCH + runId, watch)
+        void this.watch(watch)
+      })().catch(error => console.warn("Linear pending follow-up recovery failed", { key: row.key, error: errorText(error) }))
+    }
   }
 
   /** Mirrors one turn into the Linear agent session until it finishes. */
@@ -356,11 +407,16 @@ export class LinearAgent {
     let finish!: () => void
     const finished = new Promise<void>(resolve => { finish = resolve })
     let pending = Promise.resolve()
+    // The final answer or error must reach Linear: remember it so a failed send can be retried below.
+    let final: LinearActivityContent | undefined
+    let finalDelivered = false
     const post = (key: string | undefined, content: LinearActivityContent, ephemeral = false) => {
-      pending = pending.then(() => key
-        ? this.activityOnce(`${runId}:${key}`, organizationId, agentSessionId, content)
-        : this.activity(organizationId, agentSessionId, content, ephemeral))
-        .catch(error => console.warn("Linear activity failed", { agentSessionId, error: errorText(error) }))
+      if (key === "final") final = content
+      pending = pending.then(async () => {
+        if (key) await this.activityOnce(`${runId}:${key}`, organizationId, agentSessionId, content)
+        else await this.activity(organizationId, agentSessionId, content, ephemeral)
+        if (key === "final") finalDelivered = true
+      }).catch(error => console.warn("Linear activity failed", { agentSessionId, error: errorText(error) }))
     }
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId) return
@@ -403,7 +459,18 @@ export class LinearAgent {
       unsubscribe()
       signal.removeEventListener("abort", stop)
     }
-    if (!this.abort.signal.aborted) await done()
+    // Retry a final answer whose delivery failed; activityOnce released its claim.
+    for (let attempt = 0; final && !finalDelivered && attempt < 3 && !this.abort.signal.aborted; attempt++) {
+      if (attempt > 0) await delay(this.busyPollMs, undefined, { signal: this.abort.signal }).catch(() => {})
+      try {
+        await this.activityOnce(`${runId}:final`, organizationId, agentSessionId, final)
+        finalDelivered = true
+      } catch (error) {
+        console.warn("Linear final delivery retry failed", { agentSessionId, error: errorText(error) })
+      }
+    }
+    // An undelivered final answer keeps the watch, so a restart replays the turn's events and posts it.
+    if (!this.abort.signal.aborted && (finalDelivered || !final)) await done()
   }
 
   // ---------------------------------------------------------------------------
@@ -421,7 +488,7 @@ export class LinearAgent {
 
   private async bot(installation: LinearInstallation): Promise<Bot> {
     const bot = await this.store.getBot(installation.botId)
-    if (!bot?.enabled) throw new Error("its Linear bot is unavailable. Ask a Moyai admin to choose an enabled bot in Integrations.")
+    if (!bot?.enabled) throw new Error("its Linear bot is unavailable. Ask a Moyai admin to choose an enabled bot in Settings → Connections.")
     return bot
   }
 
@@ -439,6 +506,10 @@ export class LinearAgent {
 
   private remember(key: string, value: object) {
     return this.store.updateGatewayGrant(key, async () => this.box.seal(key, value))
+  }
+
+  private forget(key: string) {
+    return this.store.updateGatewayGrant(key, async () => null).catch(() => {})
   }
 
   private sign(payload: string) {
