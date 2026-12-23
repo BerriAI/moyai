@@ -1,22 +1,24 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { CalendarClock, CheckCircle2, ClipboardList, Pencil, Plus, Settings, Slack, Wrench } from "lucide-react"
+import { BookOpenText, CalendarClock, CheckCircle2, ClipboardList, Pencil, Plus, Settings, Slack, Wrench } from "lucide-react"
 import { canEditBot, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
 import { BotSchedules } from "./BotSchedules"
 import { BotSharing } from "./BotSharing"
+import { BotGitHubIdentity } from "./BotGitHubIdentity"
 import { BotTools } from "./BotTools"
 import { BotDetails, BotEditor, BotTaskDialog } from "./BotsPanel"
 import { BotSlack } from "./BotSlack"
+import { KnowledgePanel } from "./KnowledgeSettings"
 import { EmptyState, ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
-const settingsTabs = ["General", "Tools", "Slack", "Triggers"] as const
-const settingsIcons = { General: Settings, Tools: Wrench, Slack, Triggers: CalendarClock }
+const settingsTabs = ["General", "Knowledge", "Tools", "Slack", "Triggers"] as const
+const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrench, Slack, Triggers: CalendarClock }
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
   return query.has("bot_slack") || query.has("bot_slack_error")
@@ -128,15 +130,17 @@ export function BotChatControls({ model, panelObscured, onSelect }: {
   </div>
 }
 
-export function BotChatSurface({ model, session, sessions, onOpenSession, onReview }: {
+export function BotChatSurface({ model, session, sessions, onOpenSession, onReview, isAdmin, onOpenGatewaySettings }: {
   model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
   onReview: (sessionId: string, approvalId: string) => void
+  isAdmin?: boolean; onOpenGatewaySettings?: () => void
 }) {
   const { activity, bot, error, view, select, refresh } = model
   const [filter, setFilter] = React.useState<WorkFilter>("all")
   const [task, setTask] = React.useState(false)
   if (!view) return null
-  if (view === "settings") return <BotSettings model={model} session={session} sessions={sessions} onOpenSession={onOpenSession} />
+  if (view === "settings") return <BotSettings model={model} session={session} sessions={sessions} onOpenSession={onOpenSession}
+    isAdmin={isAdmin} onOpenGatewaySettings={onOpenGatewaySettings} />
   const work = filterBotWork(activity?.work ?? [], filter)
   const needsYou = view === "needs-you"
   const title = needsYou ? "Needs you" : "Work"
@@ -168,8 +172,9 @@ export function BotChatSurface({ model, session, sessions, onOpenSession, onRevi
   </aside>
 }
 
-function BotSettings({ model, session, sessions, onOpenSession }: {
+function BotSettings({ model, session, sessions, onOpenSession, isAdmin, onOpenGatewaySettings }: {
   model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
+  isAdmin?: boolean; onOpenGatewaySettings?: () => void
 }) {
   const { search } = useLocation()
   const [tab, setTab] = React.useState<typeof settingsTabs[number]>(() => returningFromSlack(search) ? "Slack" : "General")
@@ -182,7 +187,13 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
   const owner = bot?.ownerId === session.userId
   const editable = bot && canEditBot(bot, session.userId)
   const theirs = owner && bot?.workspaceEdit
-  const activeTab = owner ? tab : "General"
+  const visibleTabs = settingsTabs.filter(label => {
+    if (label === "General") return true
+    if (label === "Knowledge") return Boolean(bot?.enabled)
+    if (!owner) return false
+    return label !== "Tools" || model.toolsEnabled
+  })
+  const activeTab = visibleTabs.includes(tab) ? tab : "General"
   function saved(next: Bot) {
     setBot(next)
     window.dispatchEvent(new Event("moyai:bots-updated"))
@@ -209,10 +220,10 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
           onClick={() => void update({ mcpAccess: toolDraft })}>{busy ? "Saving…" : "Save tools"}</Button>}
       </>}>
-      {owner && <div className="management-filters bot-settings-tabs" role="group" aria-label="Bot settings">
-        {settingsTabs.filter(label => label !== "Tools" || model.toolsEnabled).map(label => {
+      {visibleTabs.length > 1 && <div className="management-filters bot-settings-tabs" role="group" aria-label="Bot settings">
+        {visibleTabs.map(label => {
           const Icon = settingsIcons[label]
-          return <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}><Icon size={16} />{label}</button>
+          return <button key={label} aria-pressed={activeTab === label} onClick={() => setTab(label)}><Icon size={16} />{label}</button>
         })}
       </div>}
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
@@ -234,19 +245,23 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
             refresh={async () => { setBusy(true); await model.loadBot(); setBusy(false) }} />
             : <p className="management-muted">{editable ? "Everyone in this workspace can edit this public bot’s general settings."
               : "You have chat access. Only the owner can edit this bot."}</p>}
+          {owner && <BotGitHubIdentity bot={bot} busy={busy} update={update} />}
           {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}
           {editable && <div className="bot-empty-actions">
             <Button disabled={busy || !!theirs} onClick={() => setEdit(true)}>Edit general settings</Button>
             {owner && bot.enabled && <Button variant="outline" disabled={busy} onClick={() => setConfirm(true)}>Archive bot</Button>}
           </div>}
           {!bot.enabled && <p className="management-muted">This bot is archived. Restore it from All Bots.</p>}
-        </div> : activeTab === "Tools" ? <div className="bot-general">
+        </div> : activeTab === "Knowledge" ? <KnowledgePanel key={bot.id} scopedBot={{ id: bot.id, name: bot.name }}
+          isAdmin={isAdmin}
+          onOpenGatewaySettings={onOpenGatewaySettings ? () => { select(null); onOpenGatewaySettings() } : undefined} />
+        : activeTab === "Tools" ? <div className="bot-general">
           <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
           {error && <ErrorNotice>{error}</ErrorNotice>}
         </div> : activeTab === "Slack" ? <BotSlack key={bot.id} bot={bot} sessionId={session.id} />
         : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>
-    {edit && bot && editable && <BotEditor open bot={bot} owner={owner} onClose={() => setEdit(false)} onSaved={saved} />}
+    {edit && bot && editable && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}
     {confirm && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setConfirm(false) }}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void update({ enabled: false })}>{busy ? "Archiving…" : "Archive bot"}</Button></>}>

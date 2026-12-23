@@ -5,6 +5,7 @@ import { access, constants, lstat, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util"
 import { context, SpanKind, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api"
@@ -15,7 +16,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -28,6 +29,7 @@ import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -307,13 +309,18 @@ function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | 
 }
 
 function isSkillsManagementCall(update: ToolCall | ToolCallUpdate) {
-  const isCanonicalName = (name: unknown) => name === "mcp__skills__manage_skills" || name === "mcp__skills__manage_mcp"
+  const isCanonicalName = (name: unknown) => typeof name === "string" &&
+    /^(?:mcp__skills__|skills(?:: | · ))manage_(?:skills|mcp)$/i.test(name)
   if (isCanonicalName(update.name) || isCanonicalName(update.title) ||
       isCanonicalName(textField(update._meta?.claudeCode, "toolName"))) return true
   const input = update.rawInput
   const tool = textField(input, "tool")
   return update._meta?.is_mcp_tool_call === true && textField(input, "server") === "skills" &&
     (tool === "manage_skills" || tool === "manage_mcp")
+}
+
+function isBrowserCall(name: string) {
+  return name === "Computer · browser" || name === "mcp__computer__browser"
 }
 
 function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
@@ -360,21 +367,30 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
 
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
-}, permissionDenial?: string): { reason: string; type?: string } {
+}, permissionDenial?: string): { reason: string; type?: string; httpStatus?: number } {
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
-  if (tool.skillsManagement) {
+  if (tool.skillsManagement || isBrowserCall(tool.name)) {
     const resultContent = field(field(raw, "result"), "content")
     if (Array.isArray(resultContent)) {
       for (const block of resultContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
         if (field(block, "type") === "text") signals.push(textField(block, "text"))
       }
     }
-    for (const signal of signals) {
-      const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
-      const detail = safeManagementErrorDetail(match?.[2])
-      if (match && detail) return { reason: `HTTP ${match[1]}: ${redactRunnerText(detail)}` }
+    if (tool.skillsManagement) {
+      const type = "skills.management_network_error"
+      for (const signal of signals) {
+        const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
+        const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(text)
+        const status = Number(match?.[1])
+        const detail = safeManagementErrorDetail(match?.[2])
+        const reason = detail ? `HTTP ${status}: ${redactRunnerText(detail)}` : `HTTP ${status}`
+        if (isNetworkStatus(status)) return { reason, type, httpStatus: status }
+        if (match && detail) return { reason }
+        if (text.startsWith("Could not verify the outcome due to a network error.") ||
+          isNetworkError(new Error(text))) return { reason: "network error", type }
+      }
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
@@ -382,7 +398,25 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
-  if (errorClass) return { reason: errorClass, type: errorClass }
+  if (errorClass) {
+    if (errorClass === "computer.browser_navigation_network_error") {
+      for (const text of boundedSignals) {
+        const status = Number(/^Browser network error \(HTTP (\d{3})\)\.$/m.exec(text)?.[1])
+        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status }
+      }
+    }
+    const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
+    if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
+    return { reason: errorClass, type: errorClass }
+  }
+  if (isBrowserCall(tool.name)) {
+    const type = "computer.browser_network_error"
+    for (const text of boundedSignals) {
+      const status = Number(/^(?:Error: )?HTTP (\d{3})\b/.exec(text)?.[1])
+      if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type, httpStatus: status }
+      if (isNetworkError(new Error(text))) return { reason: type, type }
+    }
+  }
   if (tool.shell) {
     const failure = shellToolFailure(update, tool.details?.exitCode, boundedSignals)
     if (failure) return failure
@@ -613,6 +647,7 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "agy": return { executable: "agy", args: ["acp"] }
     case "opencode": return { executable: "opencode", args: ["acp"] }
     case "pi-acp": return { executable: "pi-acp", args: [] }
+    case "copilot": return { executable: "copilot", args: ["--acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
@@ -660,6 +695,10 @@ function spawnEnvironment(
     // Asking for approval still applies to a caller's config.
     ...(harness.command === "opencode" && (ask || !suppliedOpenCodeConfig)
       ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask, suppliedOpenCodeConfig) } : {}),
+    // Copilot CLI's bring-your-own-provider mode replaces GitHub's model routing with the
+    // gateway, so it needs no Copilot subscription or GitHub sign-in to run a model.
+    ...(harness.command === "copilot"
+      ? { COPILOT_PROVIDER_BASE_URL: gateway, COPILOT_PROVIDER_BEARER_TOKEN: gatewayKey, COPILOT_MODEL: model } : {}),
   }
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
@@ -681,6 +720,32 @@ const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 const OPENCODE_PROVIDER = "moyai"
 function openCodeModelId(model: string) {
   return `${OPENCODE_PROVIDER}/${model}`
+}
+
+// A supplied config replaces ours and may not define the selected model.
+function usesOpenCodeConfig(command: string, overrides: NodeJS.ProcessEnv) {
+  return command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+}
+
+// On a busy CPU OpenCode can answer session setup before it loads our config, listing only its
+// built-in models. Those can include the bare model ID, so only the full ID is safe to select.
+async function selectOpenCodeModel(
+  agent: LiveProcess["connection"]["agent"], sessionId: string, model: string, limitMs: number, signal: AbortSignal,
+) {
+  const value = openCodeModelId(model)
+  const deadline = Date.now() + limitMs
+  let cause: unknown
+  do {
+    try {
+      const { configOptions } = await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: "model", value })
+      const selected = configOptions.find(option => option.category === "model")
+      if (selected?.type === "select" && selected.currentValue === value) return
+    } catch (error) {
+      cause = error
+    }
+    await delay(250, undefined, { signal })
+  } while (Date.now() < deadline)
+  throw new Error(`OpenCode started without loading the selected model '${model}'. Try again.`, { cause })
 }
 
 // OpenCode allows shell commands and edits by default, so ask mode has to require approval.
@@ -853,7 +918,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -910,12 +975,6 @@ export function turnMcpServers(
     mcpServers.push({
       name: "orchestration", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.orchestration.token}` }, ...extraTraceHeaders],
-    })
-  }
-  if (req.hindsight) {
-    mcpServers.push({
-      name: "hindsight", type: "http", url: assertHttpUrl(req.hindsight.url).href,
-      headers: [{ name: "Authorization", value: `Bearer ${req.hindsight.token}` }, ...extraTraceHeaders],
     })
   }
   return mcpServers
@@ -2073,7 +2132,8 @@ export class AcpBridge {
               )
               let tool = activeTools.get(callId)
               if (update.sessionUpdate === "tool_call" && !tool) {
-                if (!seenToolCalls.has(callId)) {
+                const firstAnnouncement = !seenToolCalls.has(callId)
+                if (firstAnnouncement) {
                   seenToolCalls.add(callId)
                   finishSegment()
                 }
@@ -2092,18 +2152,17 @@ export class AcpBridge {
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
                 const shell = !computerName && (isShellTool(update) || details?.kind === "execute")
-                const toolSpan = getRunnerTracer().startSpan(
-                  "moyai.runner.tool_call",
-                  {
-                    attributes: {
-                      "moyai.session_id": req.sessionId,
-                      "moyai.run_id": req.runId,
-                      "moyai.tool.call_id": callId,
-                      "moyai.tool.name": shell ? "Bash" : name,
-                    },
-                  },
-                  promptContext,
-                )
+                const tracer = getRunnerTracer()
+                const attributes = {
+                  "moyai.session_id": req.sessionId,
+                  "moyai.run_id": req.runId,
+                  "moyai.tool.call_id": callId,
+                  "moyai.tool.name": shell ? "Bash" : name,
+                }
+                const toolSpan = tracer.startSpan("moyai.runner.tool_call", { attributes }, promptContext)
+                if (firstAnnouncement) {
+                  tracer.startSpan("moyai.runner.tool_call.start", { attributes }, promptContext).end()
+                }
                 const serialized = details ? JSON.stringify(details) : undefined
                 tool = {
                   span: toolSpan,
@@ -2170,7 +2229,7 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed" || (tool?.skillsManagement === true &&
+              const isError = update.status === "failed" || (!!tool && (tool.skillsManagement || isBrowserCall(tool.name)) &&
                 update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
@@ -2181,8 +2240,9 @@ export class AcpBridge {
                 }
                 activeTools.delete(callId)
                 if (isError) {
-                  const { reason, type } = toolCallFailure(update, tool, denial)
+                  const { reason, type, httpStatus } = toolCallFailure(update, tool, denial)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
+                  if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                 } else {
@@ -2216,18 +2276,15 @@ export class AcpBridge {
                 expired: false } : undefined
               if (tracked) hermesApprovals.set(callId, tracked)
               pausePromptTimeout()
-              const approvalSpan = getRunnerTracer().startSpan(
-                "moyai.runner.approval",
-                {
-                  attributes: {
-                    "moyai.session_id": req.sessionId,
-                    "moyai.run_id": req.runId,
-                    "moyai.approval_id": approvalId,
-                    "moyai.tool.name": redactRunnerText(toolName),
-                  },
-                },
-                promptContext,
-              )
+              const tracer = getRunnerTracer()
+              const attributes = {
+                "moyai.session_id": req.sessionId,
+                "moyai.run_id": req.runId,
+                "moyai.approval_id": approvalId,
+                "moyai.tool.name": redactRunnerText(toolName),
+              }
+              const approvalSpan = tracer.startSpan("moyai.runner.approval", { attributes }, promptContext)
+              tracer.startSpan("moyai.runner.approval.start", { attributes }, promptContext).end()
               activeApprovalSpans.set(approvalId, approvalSpan)
               try {
                 const decision = new Promise<{ approved: boolean; always?: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
@@ -2447,18 +2504,22 @@ export class AcpBridge {
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
+                const openCodeConfigured = usesOpenCodeConfig(req.harness.command, req.env)
                 const modelAlreadySelected =
                   !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
-                    : model.currentValue === req.modelId ||
+                    : (model.currentValue === req.modelId && !openCodeConfigured) ||
                       (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
                       (req.harness.command === "pi-acp" && model.currentValue === piModelId(req.modelId)) ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
-                      if (useCodexCatalog) {
+                      if (openCodeConfigured) {
+                        await selectOpenCodeModel(agent, sessionId!, req.modelId, this.setupTimeoutMs / 4,
+                          AbortSignal.any([signal, entry.connection.signal]))
+                      } else if (useCodexCatalog) {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: "model", value: req.modelId,
                         })
@@ -2660,6 +2721,9 @@ export class AcpBridge {
                     cancelPermissions()
                     for (const { span: toolSpan, progressTimer } of activeTools.values()) {
                       if (progressTimer) clearTimeout(progressTimer)
+                      if (timedOutReason) {
+                        toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "ACP prompt timed out with tool pending" })
+                      }
                       toolSpan.end()
                     }
                     activeTools.clear()
@@ -2773,25 +2837,36 @@ export class AcpBridge {
           if (!trimmed.startsWith("data:")) continue
           const payload = trimmed.slice(5).trim()
           if (payload === "[DONE]") continue
+          let chunk: {
+            type?: string
+            error?: { message?: unknown }
+            choices?: Array<{ delta?: { content?: string } }>
+          } | null
           try {
-            const chunk = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>
-            }
-            const delta = chunk.choices?.[0]?.delta?.content
-            if (delta) {
-              if (!firstTokenRecorded) {
-                firstTokenRecorded = true
-                span?.addEvent("first_token")
-              }
-              fullText += delta
-              emit({ type: "delta", text: delta })
-            }
+            chunk = JSON.parse(payload)
           } catch {
-            // ignore malformed SSE keepalives
+            continue
+          }
+          if (chunk?.type === "error" || chunk?.error) {
+            const message = chunk.error?.message
+            const detail = typeof message === "string" && plainActivityText(message).trim().slice(0, 300)
+            throw new Error(detail ? `AI gateway error: ${detail}` : "AI gateway stream failed.")
+          }
+          const delta = chunk?.choices?.[0]?.delta?.content
+          if (typeof delta === "string" && delta) {
+            if (!firstTokenRecorded) {
+              firstTokenRecorded = true
+              span?.addEvent("first_token")
+            }
+            fullText += delta
+            emit({ type: "delta", text: delta })
           }
         }
       }
       signal.throwIfAborted()
+    } catch (err) {
+      void reader.cancel(err).catch(() => {})
+      throw err
     } finally {
       signal.removeEventListener("abort", cancel)
       reader.releaseLock()

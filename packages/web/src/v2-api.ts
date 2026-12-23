@@ -4,7 +4,6 @@ import type {
   Outcome,
   OutcomeDetail,
   OutcomeSummary,
-  Blueprint,
   Bot,
   BotActivity,
   BotChatAccessChange,
@@ -16,6 +15,7 @@ import type {
   Connection,
   ComputerAction,
   ComputerState,
+  DesktopSignInRequest,
   CatalogConnector,
   GatewayMcpServer,
   GatewayOptionsInput,
@@ -26,8 +26,6 @@ import type {
   GitHubStatus,
   HarnessEntry,
   KnowledgeResult,
-  HindsightEntryInput,
-  HindsightSettingsView,
   LiveSessionWake,
   ManualBoardStage,
   ReasoningEffort,
@@ -47,6 +45,9 @@ import type {
   SessionProfiles,
   SessionFolder,
   OpenSessionPullRequest,
+  PullRequestAction,
+  PullRequestDetails,
+  PullRequestRef,
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
@@ -64,9 +65,7 @@ import type {
   TeamsStatus,
   TeamsSetupView,
   AuthOptions,
-  FeedbackStatus,
   MoyaiUser,
-  SessionFeedbackSummary,
   EntraConnectResult,
   EntraConnectStart,
   SsoSettingsView,
@@ -88,6 +87,20 @@ export type GitProviderId = "gitlab"
 export type GitProviderStatus = { configured: false } | {
   configured: true; host: string; url: string; oauth: boolean; bot: boolean; webhook: boolean; connected: boolean; username: string | null
 }
+export interface GitProviderAdminSettings {
+  configured: boolean
+  url: string | null
+  clientId: string | null
+  hasClientSecret: boolean
+  hasBotToken: boolean
+  oauthCallbackUrl: string
+}
+export interface GitProviderAdminInput {
+  url: string
+  clientId?: string | null
+  clientSecret?: string | null
+  botToken?: string | null
+}
 
 export interface ModelItem {
   id: string
@@ -100,6 +113,12 @@ export interface TelemetrySettingsView {
   enabled: boolean
   /** False when this server can't run the daily heartbeat (no DATABASE_URL). */
   available: boolean
+}
+
+export interface PostHogSettingsView {
+  enabled: boolean
+  host: string
+  hasProjectKey: boolean
 }
 
 export interface SessionDefaults {
@@ -135,17 +154,6 @@ export interface PoolStatus {
   warmAvailable: number
   boundActive: number
   totalCapacity: number
-}
-
-export interface TriggerStatus {
-  verificationRequired: boolean
-  triggers: Array<{
-    provider: "slack" | "webhook"
-    configured: boolean
-    verification: "slack-signature" | "bearer-token"
-    endpoint: string
-    accepting: boolean
-  }>
 }
 
 let signingOut = false
@@ -205,14 +213,16 @@ export const api = {
   claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
   passwordSignIn: (email: string, password: string) =>
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+  desktopSignIn: (request: DesktopSignInRequest) =>
+    req<{ url: string }>("/api/auth/desktop", { method: "POST", body: JSON.stringify(request) }),
   personalGateway: () => req<{ enabled: boolean; connected: boolean; revision: string; url: string }>("/api/settings/gateway-key"),
   changeGatewayKey: (accountId: string, revision: string, token?: string) =>
     req<{ connected: boolean; modelCount?: number }>("/api/settings/gateway-key", {
       method: "PUT", body: JSON.stringify({ action: token ? "save" : "remove", accountId, token, revision }),
     }),
   team: () => req<TeamView>("/api/settings/team"),
-  saveModelPreference: (accountId: string, modelId: string, reasoningEffort?: ReasoningEffort | null) =>
-    req<{ ok: true }>("/api/me/model-preference", { method: "PUT", body: JSON.stringify({ accountId, modelId, reasoningEffort }), keepalive: true }),
+  saveResponsePreference: (accountId: string, text: string | null) =>
+    req<{ responsePreference: string | null }>("/api/me/response-preference", { method: "PUT", body: JSON.stringify({ accountId, text }) }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
@@ -228,6 +238,9 @@ export const api = {
   saveTeamAlias: (teamId: string, alias: string | null) =>
     req<{ team: { id: string; alias: string | null } }>("/api/admin/teams/alias",
       { method: "PUT", body: JSON.stringify({ teamId, alias }) }),
+  saveTeamInstructions: (teamId: string, text: string | null) =>
+    req<{ team: { id: string; instructions: string | null } }>("/api/admin/teams/instructions",
+      { method: "PUT", body: JSON.stringify({ teamId, text }) }),
   createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
     req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
   updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
@@ -258,6 +271,12 @@ export const api = {
   telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
   saveTelemetrySettings: (enabled: boolean) =>
     req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  postHogSettings: () => req<PostHogSettingsView>("/api/admin/settings/posthog"),
+  savePostHogSettings: (body: { enabled: boolean; host: string; projectKey?: string | null }) =>
+    req<PostHogSettingsView>("/api/admin/settings/posthog", { method: "PUT", body: JSON.stringify(body) }),
+  organizationInstructions: () => req<{ text: string | null }>("/api/admin/settings/organization-instructions"),
+  saveOrganizationInstructions: (text: string | null) =>
+    req<{ text: string | null }>("/api/admin/settings/organization-instructions", { method: "PUT", body: JSON.stringify({ text }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
@@ -269,11 +288,6 @@ export const api = {
   saveGatewayOptions: (body: GatewayOptionsInput) =>
     req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
   resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
-  hindsightSettings: () => req<HindsightSettingsView>("/api/admin/settings/hindsight"),
-  saveHindsightEntry: (body: HindsightEntryInput) =>
-    req<HindsightSettingsView>("/api/admin/settings/hindsight", { method: "PUT", body: JSON.stringify(body) }),
-  deleteHindsightEntry: (userId: string, botId: string) =>
-    req<HindsightSettingsView>(`/api/admin/settings/hindsight/${encodeURIComponent(userId)}/${encodeURIComponent(botId)}`, { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {
@@ -301,9 +315,20 @@ export const api = {
   gitProviderStatus: (id: GitProviderId) => req<GitProviderStatus>(`/api/${id}/status`),
   gitProviderRepositories: (id: GitProviderId) => req<{ repositories: GitHubRepository[]; organization: string | null }>(`/api/${id}/repositories`),
   disconnectGitProvider: (id: GitProviderId) => req<{ ok: true }>(`/api/${id}/disconnect`, { method: "POST" }),
+  gitProviderAdminSettings: (id: GitProviderId) => req<GitProviderAdminSettings>(`/api/admin/integrations/${id}`),
+  saveGitProviderAdminSettings: (id: GitProviderId, input: GitProviderAdminInput) => req<GitProviderAdminSettings>(`/api/admin/integrations/${id}`, {
+    method: "PUT", body: JSON.stringify(input),
+  }),
+  clearGitProviderAdminSettings: (id: GitProviderId) => req<{ ok: true }>(`/api/admin/integrations/${id}`, { method: "DELETE" }),
+  gitProviderWebhookSettings: (id: GitProviderId) => req<{ configured: boolean; url: string }>(`/api/admin/integrations/${id}/webhook`),
+  generateGitProviderWebhookSecret: (id: GitProviderId) => req<{ configured: true; url: string; secret: string }>(`/api/admin/integrations/${id}/webhook`, {
+    method: "POST",
+  }),
+  saveGitProviderWebhookSecret: (id: GitProviderId, secret: string | null) => req<{ configured: boolean; url: string }>(`/api/admin/integrations/${id}/webhook`, {
+    method: "PUT", body: JSON.stringify({ secret }),
+  }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
-  blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
@@ -324,7 +349,7 @@ export const api = {
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
+  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
@@ -358,6 +383,10 @@ export const api = {
   previewAccess: (id: string, previewId: string, query: URLSearchParams, signal?: AbortSignal) =>
     req<{ stopped: true } | { stopped: false; origin: string; url: string }>(
       `/api/sessions/${encodeURIComponent(id)}/previews/${encodeURIComponent(previewId)}/access?${query}`, { method: "POST", signal }),
+  pullRequest: (id: string, { repository, number }: PullRequestRef, signal?: AbortSignal) =>
+    req<PullRequestDetails>(`/api/sessions/${id}/pull-request?${new URLSearchParams({ repository, number: String(number) })}`, { signal }),
+  changePullRequest: (id: string, input: PullRequestAction) =>
+    req<{ ok: true }>(`/api/sessions/${id}/pull-request`, { method: "POST", body: JSON.stringify(input) }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -387,17 +416,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, modelId, reasoningEffort, mentions, operationKey, ...uploads }),
     }),
-  sendSessionFeedback: (sessionId: string, expectations: string) =>
-    req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
+  sendSessionFeedback: async (sessionId: string, expectations: string): Promise<{ outcome: "sent" | "disabled" | "failed" }> => {
+    const { outcome } = await req<{ outcome: "sent" | "disabled" | "failed" }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
       method: "POST",
       body: JSON.stringify({ expectations }),
-    }),
-  listFeedback: () => req<{ feedback: SessionFeedbackSummary[] }>("/api/admin/feedback"),
-  updateFeedback: (id: string, status: FeedbackStatus) =>
-    req<{ feedback: SessionFeedbackSummary }>(`/api/admin/feedback/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status }),
-    }),
+    })
+    if (outcome === "disabled") throw new Error("PostHog feedback is not enabled.")
+    if (outcome === "failed") throw new Error("Couldn’t send feedback to PostHog. Try again.")
+    return { outcome }
+  },
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
@@ -546,6 +573,8 @@ export const api = {
   /** AgentChat surfaces with the shared linking routes, such as Microsoft Teams. 404 when the surface is off. */
   chatSurfaceStatus: (surface: string) =>
     req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+  chatSurfaceSharing: (surface: string, sessionId: string) =>
+    req<{ shared: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sessions/${encodeURIComponent(sessionId)}`),
   linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
     req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
@@ -565,7 +594,6 @@ export const api = {
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
-  triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),

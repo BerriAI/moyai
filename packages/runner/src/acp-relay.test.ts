@@ -264,10 +264,18 @@ for (const [reconnect, code, message] of [
         result: { isError: true, content: [{ type: "text", text: message }] },
       })
     }
-    const artifact = await post("tools/call", 3, sessionId, "litellm_share_artifact")
+    const artifact = await post("tools/call", 3, sessionId, "litellm_publish_artifact")
     assert.deepEqual(await artifact.json(), { jsonrpc: "2.0", id: 3,
       result: { isError: true, content: [{ type: "text", text: "Moyai tool error: artifact." + code + "\n" + message }] },
     })
+    // A denial only a person can clear is a plain outcome for share_artifact,
+    // so the agent relays the next step instead of retrying.
+    const share = await post("tools/call", 4, sessionId, "litellm_share_artifact")
+    const shareOutcome = await share.json() as { result: { isError: boolean; content: [{ type: string; text: string }] } }
+    assert.equal(shareOutcome.result.isError, false)
+    assert.match(shareOutcome.result.content[0].text, new RegExp(`^\\[${code}\\] The artifact was not shared\\.`))
+    assert.ok(shareOutcome.result.content[0].text.includes(message))
+    assert.match(shareOutcome.result.content[0].text, /Do not retry/)
     assert.equal(rejected, 1)
   })
 }

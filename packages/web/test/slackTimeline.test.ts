@@ -236,3 +236,16 @@ test("mention-only forwards show the link but authored comments stay intact", ()
     assert.equal(slackTimeline([local], thread)[0].payload.text, text === "<@U9>" ? "@U9" : text)
   }
 })
+
+test("a channel member sees their own messages as theirs and everyone else by name", () => {
+  const shared: SlackThreadPage = { ...page, viewerId: "U4", messages: [
+    { ts: "12", senderId: "U2", author: "Sam", text: "check" },
+    { ts: "14", senderId: "U1", author: "Taylor", bot: true, text: "from the web" },
+  ] }
+  const events = [event(12, "user_message", { text: "check", source }),
+    event(14, "user_message", { text: "from the web", source: { ...source, ts: "14", senderId: "U4", ownerId: "U2" } })]
+  const authors = (data: SlackThreadPage) => slackTimeline(events, data).map(e => (e.payload.slack as { author: string }).author)
+  assert.deepEqual(authors(shared), ["Sam", "You"])
+  // The owner sees a web message, which the bot posted, under its author's name.
+  assert.deepEqual(authors({ ...shared, viewerId: undefined }), ["You", "Taylor"])
+})

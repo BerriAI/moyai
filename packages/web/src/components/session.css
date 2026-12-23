@@ -61,6 +61,7 @@
 .slack-message > a:hover { color: var(--ui-accent); }
 .slack-message > a strong { font-weight: 550; }
 .slack-message > a svg { flex: none; }
+.shared-message > strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--ui-muted); }
 .user-message {
   position: relative;
   align-self: flex-end; max-width: 80%; white-space: pre-wrap; padding: 10px 14px;
@@ -122,11 +123,11 @@
 .session-media-body h2 { margin: 0 0 12px; font-size: 15px; font-weight: 550; letter-spacing: -.01em; }
 .session-media-body section > ul { margin: 0; padding: 0; list-style: none; }
 .session-media-prs { display: grid; grid-auto-rows: max-content; gap: 2px; }
-.session-media-prs a {
-  display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 8px; margin: 0 -8px;
+.session-media-prs :is(a, button) {
+  display: flex; align-items: center; gap: 8px; width: calc(100% + 16px); min-height: 34px; text-align: left; padding: 0 8px; margin: 0 -8px;
   border-radius: 8px; font-size: 14px; color: var(--ui-foreground);
 }
-.session-media-prs a:hover { background: var(--ui-hover); }
+.session-media-prs :is(a, button):hover { background: var(--ui-hover); }
 .session-media-prs svg { flex: none; color: var(--ui-muted); }
 .session-media-pr-name { font-weight: 500; white-space: nowrap; }
 .session-media-prs small { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: var(--ui-font-mono); font-size: 12px; color: var(--ui-muted); }

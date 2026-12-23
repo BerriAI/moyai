@@ -1,9 +1,7 @@
 .artifact-panel-slot { min-width: 0; min-height: 0; display: grid; }
-.artifact-panel-slot[hidden], .artifact-body[hidden], .artifact-back-label, .artifact-splitter { display: none; }
+.artifact-panel-slot[hidden], .artifact-body[hidden], .artifact-back-label { display: none; }
 @container conversation (width >= 740px) {
-  .workspace.artifact-split:not(.files-expanded) { grid-template-columns: minmax(18rem, var(--artifact-chat-width)) 6px minmax(0, 1fr); }
-  .artifact-splitter { display: block; cursor: col-resize; touch-action: none; background: var(--ui-border); }
-  .artifact-splitter:hover, .artifact-splitter:focus-visible { background: var(--ui-ring); }
+  .workspace.artifact-split:not(.files-expanded) { grid-template-columns: minmax(18rem, 1fr) minmax(0, var(--side-width, 62%)); }
 }
 @container conversation (width < 740px) {
   .artifact-expand { display: none; }

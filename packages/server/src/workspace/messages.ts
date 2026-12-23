@@ -6,7 +6,7 @@ import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
-import { preferredModel, readSessionPreference, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { readSessionPreference, resolveSessionDefaults } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
 import { readHarnessPolicy, type HarnessPolicyConfig } from "../harness-policy.js"
 import { signInNotice } from "./sign-in-notice.js"
@@ -397,7 +397,7 @@ export class WorkspaceMessages {
       match = {
         senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision,
         allowTools: link.allowTools === true, allowChannelTools: link.allowChannelTools === true,
-        allowOrganization: link.allowOrganization !== false,
+        allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
       }
     }
     return match
@@ -835,7 +835,7 @@ export class WorkspaceMessages {
         const current = this.sender(key, raw)
         return this.box.seal(key, { ...current, code, expires: Date.now() + 300_000 })
       })
-      return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
+      return `Open ${this.publicUrl} → Settings → Connections → Your accounts → ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
     const signIn = () => this.signInNotice(installation, sender.id, context)
@@ -980,15 +980,12 @@ export class WorkspaceMessages {
         context.progress?.("starting")
         const { disabled } = await readHarnessPolicy(this.store, { userId, teamId }, this.config)
         const person = owner.account.directoryId ?? userId
-        const [base, last, preference] = await Promise.all([
+        const [base, preference] = await Promise.all([
           resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled),
-          preferredModel(this.store, person),
           readSessionPreference(this.store, person),
         ])
-        const picked = last?.modelId
-        const offered = (picked || preference) ? await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => []) : undefined
-        const defaults = picked && (!offered || offered.some(model => model.id === picked)) ? { ...base, modelId: picked } : base
-        const selection = await route.openingSettings?.(defaults.modelId)
+        const offered = preference ? await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => []) : undefined
+        const selection = await route.openingSettings?.(base.modelId)
         if (route.openingSettings) {
           if (signal.aborted) return
           if (!await canDeliver() || !await linkUnchanged()) return linkChanged()
@@ -999,15 +996,11 @@ export class WorkspaceMessages {
           ? resolveSessionPreference(preference, base, id => !disabled.has(id) && DEFAULT_HARNESSES.some(harness => harness.id === id),
             offered ?? [], preference.kind === "profile" ? await this.profiles.all(userId) : undefined)
           : undefined
-        // Opening with only a model named is the person's own pick; saved first so a retry completes both.
-        if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48) || "New session"}`,
-          ...defaults,
+          ...base,
           ...personal,
           ...selection,
-          // The effort saved with the person's model starts a session on that model, unless the opening message chose the model.
-          reasoningEffort: !selection?.modelId && (personal?.modelId ?? defaults.modelId) === picked ? last?.reasoningEffort : undefined,
           conversation: {
             key: conversationKey,
             loginRevision: revision,
@@ -1175,6 +1168,13 @@ export class WorkspaceMessages {
       await releaseAdmission()
       await release()
     }
+  }
+
+  /** Reports a turn that did not come from this channel, until it ends or an hour passes. */
+  async followTurn(sessionId: string, runId: string, cursor: number, signal: AbortSignal, notifyTurn: NonNullable<WorkspaceContext["notifyTurn"]>) {
+    await notifyTurn(runId, "started").catch(() => {})
+    const notice = await this.watchRun({ signal, notifyTurn }, sessionId, runId, cursor)
+    if (notice && !signal.aborted) await notifyTurn(runId, notice)
   }
 
   private async watchRun(

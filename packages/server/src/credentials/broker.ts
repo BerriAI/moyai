@@ -37,7 +37,7 @@ export class CredentialBroker {
     gateway: Awaited<ReturnType<GatewayCredentials["forTurn"]>>, slack: Awaited<ReturnType<SlackCredentials["forTurn"]>>,
     gatewayMcpToken: typeof gateway.gatewayMcpToken) {
     const userId = humanRunPrincipal(run)
-    const { env, redactions } = this.github.workspaceEnv(session, run, repositories)
+    const { env, redactions } = await this.github.workspaceEnv(session, run, repositories)
     const personalSecrets = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
     const { sessionSecret } = this.config
     const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32

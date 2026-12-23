@@ -2,7 +2,7 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, ReasoningEffort, SessionPreference, UserRole } from "@moyai/shared"
+import type { AuthOptions, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
@@ -10,6 +10,7 @@ import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
+import { desktop } from "../desktop"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
 export interface GatewayAccount {
@@ -19,11 +20,8 @@ export interface GatewayAccount {
   teamId: string | null
   /** Admin-set display name for the team; show it instead of the raw team id when present. */
   teamAlias?: string | null
-  /** The model this person last picked; it starts their new sessions. */
-  preferredModelId?: string
-  /** The reasoning effort they last picked for that model; it applies only to a session on that model. */
-  preferredReasoningEffort?: ReasoningEffort | null
   sessionPreference?: SessionPreference | null
+  responsePreference?: string | null
   role: UserRole
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
@@ -70,6 +68,7 @@ export function GatewaySignIn({ children }: {
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
+  const [inBrowser, setInBrowser] = React.useState(false)
   const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
   const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
@@ -99,10 +98,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, preferredModelId, preferredReasoningEffort, sessionPreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, responsePreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, preferredReasoningEffort, sessionPreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })
@@ -187,6 +186,11 @@ export function GatewaySignIn({ children }: {
     setBusy(true)
     setError("")
     try {
+      if (desktop) {
+        await desktop.signIn()
+        setInBrowser(true)
+        return setBusy(false)
+      }
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
       const isRetry = new URLSearchParams(location.search).has("signin")
       if (!isRetry || location.pathname !== "/") saveCurrentRoute()
@@ -253,6 +257,7 @@ export function GatewaySignIn({ children }: {
           {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
           <ArrowRight aria-hidden />
         </Button>
+        {inBrowser && <p className="muted" role="status">Finish signing in in your browser. Nothing opened? Try again.</p>}
         {password && <Button variant="outline" onClick={() => { setError(""); setEmailLogin(true) }} disabled={busy}>Sign in with email</Button>}
       </div>}
       {showPassword && <div className="sign-in-actions">

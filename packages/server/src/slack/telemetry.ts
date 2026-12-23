@@ -7,7 +7,7 @@ type Disposition = "rejected" | "filtered" | "deduped" | "stored" | "cancelled" 
 
 export type SlackReason = "not_configured" | "invalid_signature" | "url_verification" | "unsupported_event_type"
   | "not_mention_or_dm" | "bot_author" | "unsupported_subtype" | "installation_changed" | "wrong_team"
-  | "invalid_event" | "managed_app_mismatch" | "mention_copy" | "aside" | "sender_unlinked" | "needs_sign_in"
+  | "invalid_event" | "managed_app_mismatch" | "mention_copy" | "aside" | "addressed_to_other" | "sender_unlinked" | "needs_sign_in"
   | "unowned_thread" | "edit_or_delete" | "withdrawn" | "duplicate_message" | "waiting_for_mention"
   | "received" | "recovered" | "lease_lost" | "thread_muted" | "dispatch_error" | "recovery_error"
   | "webhook_error" | "managed_app_unavailable" | "not_allowed_to_steer" | "turn_queued"

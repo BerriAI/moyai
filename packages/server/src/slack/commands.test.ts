@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { SLACK_COMMAND_KEYWORDS } from "@moyai/shared"
-import { parseSlackCommand } from "./commands.js"
+import { parseSlackCommand, slackCommandHelp } from "./commands.js"
 
 const bot = "U1"
 
@@ -49,6 +49,16 @@ test("an explicit command can touch the bot mention", () => {
   assert.deepEqual(parseSlackCommand("<@U1>!harness", bot), { action: "agent", harnessId: undefined, modelId: undefined })
   assert.equal(parseSlackCommand("<@U3>!harness", bot), undefined)
   assert.equal(parseSlackCommand("<@U1>harness", bot), undefined)
+})
+
+test("Slack advertises !harness and still accepts !agent with the same arguments", () => {
+  assert.match(slackCommandHelp, /`!harness <harness> \[model-id\]`/)
+  assert.doesNotMatch(slackCommandHelp, /`!agent/)
+  for (const command of ["!harness", "!agent"]) {
+    assert.deepEqual(parseSlackCommand(`${command} codex test/model`, bot), {
+      action: "agent", harnessId: "codex", modelId: "test/model",
+    })
+  }
 })
 
 test("!flag keeps the raw expectation text, minus one layer of quotes", () => {
@@ -162,4 +172,14 @@ test("prompts, other bots and unknown slash text never become commands", () => {
   assert.equal(parseSlackCommand("model gpt-6", bot), undefined)
   assert.equal(parseSlackCommand("allow <@U3>", bot), undefined)
   assert.equal(parseSlackCommand("/deploy the fix", bot), undefined)
+})
+
+test("pin commands take either prefix, and a sentence after them stays a prompt", () => {
+  for (const [keyword, pinned] of [["pin", true], ["unpin", false]] as const) {
+    assert.deepEqual(parseSlackCommand(`!${keyword}`, bot), { action: "pin", pinned })
+    assert.deepEqual(parseSlackCommand(`/${keyword}`, bot), { action: "pin", pinned })
+    assert.deepEqual(parseSlackCommand(`<@U1> /${keyword}`, bot), { action: "pin", pinned })
+    assert.equal(parseSlackCommand(keyword, bot), undefined)
+    assert.equal(parseSlackCommand(`<@U1> /${keyword} the lodash version`, bot), undefined)
+  }
 })

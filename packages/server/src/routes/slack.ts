@@ -59,10 +59,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         return reply.header("cache-control", "no-store").type("image/png").send(png)
       },
     )
-    hooks.post(events, { bodyLimit: 131_072 }, receive)
-    hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, receive)
+    hooks.post(events, { bodyLimit: 131_072, config: { earlyTraceParent: true } }, receive)
+    hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072, config: { earlyTraceParent: true } }, receive)
     // Actions echo the entire picker, including all dropdown options.
-    hooks.post(interactive, { bodyLimit: slackInteractionBodyLimit }, receive)
+    hooks.post(interactive, { bodyLimit: slackInteractionBodyLimit, config: { earlyTraceParent: true } }, receive)
 
     async function receive(request: FastifyRequest<{ Params: { id?: string }; Querystring: { bot?: unknown } }>, reply: FastifyReply) {
       const isInteraction = request.routeOptions.url === interactive
