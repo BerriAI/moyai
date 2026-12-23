@@ -155,8 +155,8 @@ export function registerPublications(app: FastifyInstance, config: AppConfig, st
   app.get<{ Params: { id: string; artifactId: string }; Querystring: { download?: string } }>(
     "/api/sessions/:id/artifacts/:artifactId", async (request, reply) => {
       const { id, artifactId } = request.params
-      const user = getRequestUser(request, config)
-      if (!user || (await store.getSession(id))?.userId !== user.id) return reply.code(404).send()
+      // The session routes' preHandler has already checked who may open this session.
+      if (!getRequestUser(request, config)) return reply.code(404).send()
       if (!ArtifactPublication.shape.id.safeParse(artifactId).success) return reply.code(404).send()
       const data = ArtifactPublication.safeParse(await store.lastPublication(id, "artifact_published", artifactId))
       if (!data.success) return reply.code(404).send()

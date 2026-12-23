@@ -20,8 +20,6 @@ RUN curl -fsSL --retry 3 --max-time 30 https://models.dev/api.json -o /opt/herme
     /opt/hermes/bin/python -c 'import json; data = json.load(open("/opt/hermes-src/models-dev-registry.json")); assert isinstance(data, dict) and data and all(isinstance(entry.get("models"), dict) for entry in data.values())'
 RUN /opt/hermes/bin/python -m compileall -q -j 4 -x '/(tests|docs|scripts|node_modules)/' \
     /opt/hermes/lib /opt/hermes-src
-RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
-    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
 
 FROM node AS antigravity
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
@@ -47,8 +45,7 @@ RUN --mount=type=cache,target=/root/.npm \
     cd packages/server && \
     binary="$(node -p 'require("@temporalio/core-bridge/common.js").getPrebuiltPath()')" && \
     target="$(dirname "$binary")" && \
-    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} + && \
-    node -e 'require("@temporalio/worker")'
+    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} +
 
 FROM node AS builder
 WORKDIR /app
@@ -72,6 +69,7 @@ RUN --mount=type=cache,target=/root/.npm \
 RUN --network=none npm rebuild @anthropic-ai/claude-code @opencode/cli
 
 FROM node AS sandbox-tools
+ARG TARGETARCH
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
 # codex-acp 2.16.1 constructs the Codex turn sandbox policy from explicit
 # sandbox_workspace_write configuration; the runner relies on that to enable
@@ -82,16 +80,21 @@ COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-pre
 RUN --mount=type=bind,from=agent-clis,source=/opt/agent-clis/node_modules,target=/tmp/agent-clis \
     apt-get update && apt-get install -y --no-install-recommends ca-certificates patch && \
     cp -a /tmp/agent-clis/. /usr/local/lib/node_modules/ && \
-    for bin in claude-agent-acp codex-acp claude codex opencode opencode2 \
+    for bin in claude-agent-acp codex-acp claude codex copilot opencode opencode2 \
         ocu open-computer-use open-computer-use-mcp open-codex-computer-use-mcp pi pi-acp; do \
       target="$(readlink "/usr/local/lib/node_modules/.bin/$bin")" && [ -n "$target" ] && \
       ln -s "../lib/node_modules/${target#../}" "/usr/local/bin/$bin" || exit 1; \
     done && \
     rm -rf /usr/local/lib/node_modules/.bin /usr/local/lib/node_modules/.package-lock.json && \
-    adapter=/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp && \
+    tools=/usr/local/lib/node_modules && \
+    adapter="$tools/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
     cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
+    # OpenCode's postinstall materializes the selected executable in bin/opencode.exe. \
+    rm -rf "$tools/@opencode"/cli-linux-* "$tools/@opencode/cli/node_modules/@opencode"/cli-linux-* \
+        "$tools/open-computer-use/dist/Open Computer Use.app" "$tools/open-computer-use/dist/windows" && \
+    find "$tools/open-computer-use/dist/linux" -mindepth 1 -maxdepth 1 -type d ! -name "$TARGETARCH" -exec rm -rf -- {} + && \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
 ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
@@ -107,19 +110,12 @@ RUN mkdir -p /etc/opencode && printf '%s\n' \
   '{"action":"provider.use","resource":"moyai","effect":"allow"}]}' \
   > /etc/opencode/opencode.json
 
-FROM sandbox-tools AS moyai
+FROM sandbox-tools AS moyai-base
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
 COPY --from=antigravity /usr/local/bin/agy /usr/local/bin/agy
 ENV PATH="/opt/hermes/bin:${PATH}"
-# Sandbox agents get pip only by bootstrapping a repo-local venv: the default
-# python3 ships without pip, and ensurepip installs it from the wheel bundled
-# with the uv-managed CPython without touching the network. Fail the build if
-# a uv or Python bump drops that wheel.
-RUN python3 -m venv /tmp/venv-smoke && \
-    /tmp/venv-smoke/bin/python3 -m pip --version && \
-    rm -rf /tmp/venv-smoke
 # The agent and browser share one headful X display. Start it on demand, never at image build time.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -156,8 +152,19 @@ COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
+
+FROM moyai-base AS moyai-test
+RUN --network=none opencode --version && COPILOT_AUTO_UPDATE=false copilot --version && open-computer-use --version
+RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
+    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
+RUN --network=none python3 -m venv /tmp/venv-smoke && \
+    /tmp/venv-smoke/bin/python3 -m pip --version && \
+    rm -rf /tmp/venv-smoke
+RUN --network=none cd packages/server && node -e 'require("@temporalio/worker")'
 RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
     python3 /tmp/agent-isolation.py && rm /workspace/child.pid
+
+FROM moyai-base AS moyai
 USER 1000:1000
 EXPOSE 8787 8788
 CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]

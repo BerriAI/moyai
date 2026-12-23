@@ -1,6 +1,22 @@
 @container conversation (width >= 740px) {
-  .workspace:not(.files-expanded):has(> .workspace-panel) { grid-template-columns: minmax(360px, 1fr) clamp(380px, 42%, 600px); }
+  .workspace:not(.files-expanded):has(> .workspace-panel) { grid-template-columns: minmax(360px, 1fr) minmax(0, var(--side-width, clamp(380px, 42%, 600px))); }
+  .workspace[data-split="files"] > .side-splitter { display: block; }
 }
+@container conversation (width >= 780px) {
+  .workspace[data-split="computer"] > .side-splitter { display: block; }
+}
+@media (min-width: 1001px) {
+  .workspace[data-split="viewer"] > .side-splitter { display: block; }
+}
+/* Absolutely positioned in the panel's grid column, so it straddles the panel's left edge without taking a cell.
+   It only shows where its panel sits beside the chat. */
+.workspace[data-split] { position: relative; }
+.side-splitter {
+  display: none; position: absolute; z-index: 2; grid-area: 1 / 2; top: 0; bottom: 0; left: -3px; width: 6px;
+  cursor: col-resize; touch-action: none; transition: background .15s ease .1s;
+}
+.side-splitter:hover, .side-splitter:focus-visible, .side-splitter[data-dragging] { background: var(--ui-accent); }
+.side-splitter:focus-visible { outline: none; }
 .workspace.files-expanded .chat { display: none; }
 
 .workspace-panel {

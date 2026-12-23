@@ -113,8 +113,12 @@ describe("session lookup MCP", () => {
     // Another user's session reads as missing, exactly like a nonexistent one.
     for (const sessionId of [foreign.id, "sess-missing"]) {
       const denied = await call("run-mine", undefined, "read_session", { sessionId })
-      assert.equal(denied.result!.isError, true)
-      assert.match(denied.result!.content[0].text, /not found/i)
+      assert.notEqual(denied.result!.isError, true)
+      assert.deepEqual(JSON.parse(denied.result!.content[0].text), {
+        code: "not_found_or_inaccessible",
+        retryable: false,
+        message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+      })
     }
 
     // Finished runs and bots configured by another user cannot use private lookup.
@@ -129,7 +133,8 @@ describe("session lookup MCP", () => {
     const own = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
     await activeRun(store, own.id, "run-private")
     assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 200)
-    assert.equal((await call("run-private", undefined, "read_session", { sessionId: chat.id })).result?.isError, true)
+    const denied = await call("run-private", undefined, "read_session", { sessionId: chat.id })
+    assert.equal(JSON.parse(denied.result!.content[0].text).retryable, false)
     await store.upsertBot({ ...bot, enabled: false })
     assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 403)
   })

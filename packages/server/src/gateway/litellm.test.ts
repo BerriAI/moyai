@@ -4,6 +4,7 @@ import { setImmediate } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
+import { AccountError } from "../auth/accounts.js"
 import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -324,6 +325,16 @@ describe("gateway model metadata", () => {
 })
 
 describe("gateway model catalog cache", () => {
+  it("reports a failed discovery instead of default models when the caller needs the real list", async t => {
+    const gateway = new LiteLLMGateway(loadConfig({ LITELLM_API_BASE: "https://gateway.example.test/v1", LITELLM_API_KEY: "sk-test" }))
+    let models: Array<{ id: string }> | undefined
+    t.mock.method(globalThis, "fetch", async () => models ? Response.json({ data: models }) : new Response(null, { status: 500 }))
+    assert.ok((await gateway.listModels()).length)
+    await assert.rejects(gateway.listModels(undefined, undefined, undefined, { fallback: false }), /Unable to load models/)
+    models = []
+    assert.deepEqual(await gateway.listModels(undefined, undefined, undefined, { fallback: false }), [])
+  })
+
   it("does not cache a catalog fallback when its metadata waiter times out", { timeout: 5000 }, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] })
     let resolveMetadata!: (response: Response) => void
@@ -490,6 +501,28 @@ describe("auto router discovery", () => {
 })
 
 describe("gateway MCP registry", () => {
+  it("reads the remote connector catalog and degrades to undefined without one", async (t) => {
+    const paths: string[] = []
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      paths.push(String(input))
+      return Response.json({ servers: [{ name: "GitHub", category: "Developer tools", icon: "github", url: "https://api.example/mcp", auth_type: "oauth2" }] })
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listMcpCatalog(), [
+      { name: "GitHub", category: "Developer tools", icon: "github", url: "https://api.example/mcp", authType: "oauth2" },
+    ])
+    assert.deepEqual(paths, ["https://gateway.example/v1/mcp/discover?deployment_mode=remote"])
+    fetch.mock.mockImplementation(async () => new Response("Not found", { status: 404 }))
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new Error("gateway down") })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => Response.json({ detail: "unexpected" }))
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new AccountError("Sign in with your password.", 403) })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new SignInRequired() })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+  })
+
   it("distinguishes an empty registry from a failed request", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json([]))
     assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [])
@@ -742,5 +775,96 @@ describe("gateway MCP connector OAuth endpoints", () => {
     assert.deepEqual(JSON.parse(String(stored.init.body)), {
       access_token: "token-1", refresh_token: "refresh-1", expires_in: 3600, scopes: ["read", "write"],
     })
+  })
+})
+
+describe("gateway MCP metadata cache", () => {
+  it("coalesces only concurrent connector visibility lookups per user, revision and selection", async () => {
+    let fail = false
+    let connected = false
+    const requests: string[] = []
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        requests.push(path)
+        if (fail) return new Response("gateway down", { status: 503 })
+        if (path === "/v1/mcp/server") return Response.json([
+          { server_id: "docs", alias: "docs" },
+          { server_id: "linear", alias: "linear", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+        ])
+        if (path === "/v1/mcp/user-credentials") return Response.json(connected ? [{ server_id: "linear", has_credential: true }] : [])
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const discoveries = () => requests.filter(path => path === "/v1/mcp/server").length
+
+    const first = gateway.connectedMcpScope("user-1", "rev-1", "docs,linear")
+    const duplicate = gateway.connectedMcpScope("user-1", "rev-1", "docs,linear")
+    assert.equal(discoveries(), 1, "identical concurrent requests must share a lookup")
+    const otherUser = gateway.connectedMcpScope("user-2", "rev-1", "docs,linear")
+    assert.equal(discoveries(), 2, "another user must resolve its own scope")
+    const otherRevision = gateway.connectedMcpScope("user-1", "rev-2", "docs,linear")
+    assert.equal(discoveries(), 3, "another credential revision must resolve its own scope")
+    const otherSelection = gateway.connectedMcpScope("user-1", "rev-1", "docs")
+    assert.equal(discoveries(), 4, "a different requested selection must resolve its own scope")
+    assert.deepEqual(await Promise.all([first, duplicate, otherUser, otherRevision, otherSelection]),
+      ["docs", "docs", "docs", "docs", "docs"])
+
+    connected = true
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs,linear")
+    connected = false
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs")
+    assert.equal(discoveries(), 6, "each later request must see connector changes without a credential rotation")
+
+    fail = true
+    await assert.rejects(gateway.connectedMcpScope("user-3", "rev-1", "docs"), /MCP registry unavailable/)
+    fail = false
+    assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
+    assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
+  })
+
+  it("refreshes listed MCP tools after a connector change without a login revision change", async () => {
+    let connected = false
+    const discovered: string[] = []
+    const terminated: Array<string | null> = []
+    const mcpServer = async (_userId: string, path: string, init: RequestInit) => {
+      assert.equal(path, "/mcp")
+      if (init.method === "DELETE") {
+        terminated.push(new Headers(init.headers).get("mcp-session-id"))
+        return new Response(null, { status: 200 })
+      }
+      const body = JSON.parse(String(init.body)) as { id?: number; method: string }
+      if (body.method === "initialize") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {
+          protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "gateway", version: "1" },
+        } }, { headers: { "mcp-session-id": `discovery-${discovered.length}` } })
+      }
+      if (body.id === undefined) return new Response(null, { status: 202 })
+      assert.equal(body.method, "tools/list")
+      const server = new Headers(init.headers).get("x-mcp-servers")!
+      discovered.push(server)
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: {
+        tools: connected ? [{ name: `${server}_search`, description: "Search", inputSchema: { type: "object" } }] : [],
+      } })
+    }
+    const login = {
+      publicUrl: "https://moyai.example.test",
+      account: async (userId: string) => catalogAccount(userId, "rev-1"),
+      request: mcpServer,
+      connectorRequest: mcpServer,
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+
+    for (const boundRevision of [undefined, "rev-1"]) {
+      connected = false
+      assert.deepEqual(await gateway.listMcpTools("user-1", "docs", boundRevision), [])
+      connected = true
+      assert.deepEqual(await gateway.listMcpTools("user-1", "docs", boundRevision), [{ name: "docs_search", description: "Search" }])
+      connected = false
+      assert.deepEqual(await gateway.listMcpTools("user-1", "docs", boundRevision), [])
+    }
+    assert.deepEqual(discovered, Array(6).fill("docs"))
+    assert.deepEqual(terminated, discovered.map((_, index) => `discovery-${index}`))
   })
 })

@@ -1,7 +1,8 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { Check, Pencil, Slack } from "lucide-react"
-import { slackManagerScopes, type Bot, type BotSlackAccess, type BotSlackSetup } from "@moyai/shared"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { slackManagerScopes, type Bot, type BotSlackAccess, type BotSlackSetup, type BotSlackStatus } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { appRouteUrl } from "../appRoute"
 import { api } from "../v2-api"
@@ -31,10 +32,24 @@ function SlackRow({ step, done, title, description, children }: {
 export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { data: status, setData, error: loadError, refresh } = useLoad(React.useCallback(() => api.botSlack(bot.id), [bot.id]))
+  const queryClient = useQueryClient()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState(() => new URLSearchParams(location.search).get("bot_slack_error") || "")
   const [picker, setPicker] = React.useState<Picker>()
+  const queryKey = ["bot-slack", bot.id]
+  const running = React.useRef(false)
+  const query = useQuery({
+    queryKey,
+    // Opening the tab lets the server start a due app update. Once this visit has seen one running, fetches only check on it.
+    queryFn: async ({ signal }) => {
+      const status = await api.botSlack(bot.id, running.current, signal)
+      running.current = !!status.migrating
+      return status
+    },
+    refetchInterval: ({ state }) => state.data?.migrating && !busy && !picker ? 1000 : false,
+  })
+  const status = query.data
+  const refresh = () => queryClient.invalidateQueries({ queryKey })
   const [rename, setRename] = React.useState(false)
   React.useEffect(() => {
     const params = new URLSearchParams(location.search)
@@ -42,20 +57,6 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
     const back = appRouteUrl({ tab: "sessions", sessionId }, location, ["bot_slack", "bot_slack_error"])
     navigate(back, { replace: true })
   }, [location, navigate, sessionId])
-  React.useEffect(() => {
-    if (!status?.migrating || busy || picker) return
-    let active = true
-    let timer: ReturnType<typeof setTimeout>
-    function poll() {
-      void api.botSlack(bot.id, true).then(next => {
-        if (active) setData(next)
-      }).catch(() => {
-        if (active) timer = setTimeout(poll, 1000)
-      })
-    }
-    timer = setTimeout(poll, 1000)
-    return () => { active = false; clearTimeout(timer) }
-  }, [status, busy, picker, bot.id, setData])
 
   const access = status?.access
   const name = status?.name || bot.name
@@ -77,18 +78,21 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
     await refresh()
   }
   async function save(next: BotSlackAccess) {
-    const saved = await api.saveBotSlackAccess(bot.id, next)
-    setData(current => current && { ...current, access: saved })
+    const access = await api.saveBotSlackAccess(bot.id, next)
+    queryClient.setQueryData<BotSlackStatus>(queryKey, current => current && { ...current, access })
+    // A status read that started before the save would put the old access back, so it is replaced.
+    if (queryClient.isFetching({ queryKey })) void refresh()
   }
-  const failure = error || loadError
+  // While an app update runs, the check repeats every second, so one failed check is not worth showing.
+  const failure = error || (query.error && !status?.migrating ? errorMessage(query.error) : "")
   const review = <button className="bot-slack-link" onClick={() => setPicker("members")} disabled={!access || busy}>Review access</button>
   const authorization = !status?.available ? status?.workspaceId ? "Ask an admin to enable HTTPS for Moyai." : "Ask an admin to connect Slack in Settings."
     : !status.linked ? "Link your Slack account to continue." : "Allow Moyai to create and install Slack apps."
   return <section className="bot-slack" aria-label="Slack settings">
-    <header><h3>Slack</h3><p>{status?.needsUpdate ? `Update @${name} to enable DMs, thread replies and channel selection.`
+    <header><h3>Slack</h3><p>{status?.needsUpdate ? `Update @${name} to enable file sharing, DMs, thread replies and channel selection.`
       : `Message @${name} directly or mention it in a channel.`}</p></header>
     {failure && !rename && <ErrorNotice>{failure}<Button variant="ghost" size="sm" onClick={() => { setError(""); void refresh() }}>Refresh</Button></ErrorNotice>}
-    {!status && !failure && <p role="status">Checking Slack connection…</p>}
+    {!status && !failure && <p className="loading-hint" role="status">Checking Slack connection…</p>}
     {status && <>
       <div className="bot-slack-card">
         <SlackRow step={1} done={status.authorized} title="Add authorization" description={authorization}>
