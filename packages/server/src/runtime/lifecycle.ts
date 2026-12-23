@@ -2316,7 +2316,7 @@ export class SessionOrchestrator {
       workspacePreparation,
       delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
-      workspaceInstructions: canExportLocalHandoff && delegationPayload && !repositories.promptPrefix && !handoffOnly
+      workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
         ? workspaceInstructions + "\n" + localHandoffInstructions : workspaceInstructions,
       prompt: [
         repositories.promptPrefix, bot?.systemPrompt, preferences,
