@@ -847,7 +847,10 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    const owned = new Set((await store.listSessions(user.id)).map((session) => session.id))
+    // Other sessions acting as the owner must not read a Dot's approvals.
+    const acting = actingUser(request)
+    const owned = new Set((await store.listSessions(user.id))
+      .filter((session) => !acting || !isDotSession(session)).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

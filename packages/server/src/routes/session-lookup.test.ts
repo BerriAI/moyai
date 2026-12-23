@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
+import { injectAsUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
@@ -71,6 +72,21 @@ describe("session lookup MCP", () => {
     await store.updateSession(id, { title: "Atlas" })
     assert.equal(await open(), id)
     assert.equal((await store.getSession(id))?.title, "Atlas")
+    // Another session acting as the owner cannot list the Dot's approvals.
+    const dot = (await store.getSession(id))!
+    const run = await store.createRun({
+      id: "run-dot", sessionId: id, operationKey: "op-run-dot", status: "running", prompt: "edit", harnessId: dot.harnessId,
+      modelId: dot.modelId, sandboxId: null, writerEpoch: 0, traceId: null, error: null,
+      initiatorUserId: dot.userId, initiatorSource: "web", startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    await store.createApproval({
+      id: "ap-dot", sessionId: id, runId: run.id, toolName: "write_file", summary: "private", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    const list = (headers: Record<string, string> = {}) => app.inject({ method: "GET", url: "/api/approvals", headers })
+    assert.deepEqual((await list()).json().approvals.map((a: { id: string }) => a.id), ["ap-dot"])
+    const acting = await injectAsUser({ id: dot.userId, email: "", name: "", role: "admin", teamId: dot.teamId ?? null }, list)
+    assert.deepEqual(acting.json().approvals, [])
   })
 
   it("requires the active run credential without a browser session in proxy mode", async t => {

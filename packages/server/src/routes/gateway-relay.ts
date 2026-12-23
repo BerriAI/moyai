@@ -569,7 +569,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const input = ImageRequestSchema.parse(request.body)
             const image = await context.with(relayCtx, () =>
-              generateImage(login, access, run.modelId, input, headers, abort.signal))
+              generateImage(login, access, run.modelId, input, headers, abort.signal, isDotSession(session)))
             // Generation can take minutes. Check revocation and sandbox ownership
             // again before a late result can enter the session or workspace.
             const live = await store.getRun(run.id)

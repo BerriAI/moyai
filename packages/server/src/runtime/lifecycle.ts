@@ -3921,7 +3921,7 @@ export class SessionOrchestrator {
     run: Run,
     before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
-    const previousBotHarness = session.isBotChat
+    const previousBotHarness = session.isBotChat || isDotSession(session)
       ? await this.store.pendingBotChatHandoff(session.id, before)
       : undefined
     const source = previousBotHarness ? { id: session.id, harnessId: previousBotHarness }
