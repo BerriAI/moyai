@@ -3,6 +3,7 @@ import { ArrowDown, ArrowUpRight, Check, Copy, Download, FileText, Globe, Loader
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
+import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
@@ -65,9 +66,9 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
   return <figure className="generated-image">
     {kind === "video"
       ? <video src={url} controls preload="metadata" playsInline aria-label={label} onError={() => setFailed(true)} />
-      : <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
+      : <ImagePreview src={url} name={filename}>
         <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
-      </a>}
+      </ImagePreview>}
     {text && <figcaption>{text}</figcaption>}
     <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
   </figure>
