@@ -109,7 +109,7 @@ export function SlackMessage({ message, sessionId }: { message: SlackMessageView
   const url = slackMessageUrl(channel, ts, message.threadTs)
   return <article className={`message slack-message${mine ? " user-message" : ""}`} aria-label={`${author} on Slack`}>
     <a href={url} target="_blank" rel="noreferrer" title="Open in Slack">
-      {mine ? <Slack size={13} aria-label="Slack" /> : <SlackAvatar url={avatar} />}<strong>{author}</strong>
+      {mine !== false ? <Slack size={13} aria-label="Slack" /> : <SlackAvatar url={avatar} />}<strong>{author}</strong>
       {Number.isFinite(date.valueOf()) && <time dateTime={date.toISOString()} title={date.toLocaleString()}>
         {date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
       </time>}

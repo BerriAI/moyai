@@ -1,4 +1,5 @@
 import { eventTurn, type SessionTimeline } from "./sessionTimeline"
+import type { SlackMessageView } from "./slackTimeline"
 
 type Item = SessionTimeline["items"][number]
 /** A finished turn's steps, or the running turn's clock. */
@@ -18,8 +19,10 @@ function itemTurn(item: Item) {
 
 /** True once anyone but the reader has spoken, so speakers need telling apart. */
 export function hasOtherSpeakers(items: Item[]) {
-  return items.some(item => item.kind === "message" && item.event.kind === "user_message"
-    && (item.event.payload.slack as { mine?: boolean } | undefined)?.mine === false)
+  const messages = items.flatMap(item => item.kind === "message" && item.event.kind === "user_message" && item.event.payload.slack
+    ? [item.event.payload.slack as SlackMessageView] : [])
+  // Before the thread loads, nobody is known to be the reader, but two senders are still two people.
+  return messages.some(({ mine }) => mine === false) || new Set(messages.map(({ senderId }) => senderId)).size > 1
 }
 
 /**

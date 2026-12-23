@@ -2,7 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
-import { transcriptRows } from "../src/components/transcriptRows"
+import { slackTimeline } from "../src/components/slackTimeline"
+import { hasOtherSpeakers, transcriptRows } from "../src/components/transcriptRows"
 
 let seq = 0
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], at: number, runId: string | null = "run"): SessionEvent {
@@ -64,4 +65,11 @@ test("shared threads name Moyai once each time it starts speaking", () => {
   const list = rows([prompt(0, "a"), running(1, "a"), tool(2, "a"), answer(3, "a"), prompt(4, "b"), answer(5, "b")], { shared: true })
   assert.deepEqual(shape(list), ["user_message", { work: ["activity"] }, "assistant_message", "user_message", "byline", "assistant_message"])
   assert.equal(list.find(row => row.kind === "work")?.byline, true)
+})
+
+test("a Slack thread that has not loaded is shared only when two people wrote in it", () => {
+  const from = (senderId: string, ts: string) => event("user_message", { text: "hi", source: { kind: "slack", channel: "C1", ts, senderId } }, Number(ts))
+  const shared = (events: SessionEvent[]) => hasOtherSpeakers(createSessionTimeline(slackTimeline(events)).snapshot().items)
+  assert.equal(shared([from("U2", "1"), from("U2", "2")]), false)
+  assert.equal(shared([from("U2", "1"), from("U3", "2")]), true)
 })

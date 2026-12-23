@@ -58,12 +58,12 @@ export function MarkdownLink({ node: _, href, ...rest }: React.ComponentProps<"a
 }
 
 // Slack often sends a channel as a bare <#C123>. Resolve its name for this reader.
-function SlackChannel({ id }: { id: string }) {
+function SlackChannel({ id, name }: { id: string; name?: string }) {
   const { data } = useQuery({
-    queryKey: ["slack-channel", id], queryFn: ({ signal }) => api.slackChannel(id, signal), staleTime: 5 * 60_000,
+    queryKey: ["slack-channel", id], queryFn: ({ signal }) => api.slackChannel(id, signal), staleTime: 5 * 60_000, enabled: !name,
   })
   return <a className="slack-channel" href={slackChannelUrl(id)} target="_blank" rel="noreferrer" title="Open in Slack">
-    {data?.name ? `#${data.name}` : "Slack channel"}
+    {name || data?.name ? `#${name || data?.name}` : "Slack channel"}
   </a>
 }
 
@@ -78,8 +78,8 @@ function slackChannels() {
           return [child]
         }
         return child.value.split(/(<#[CG][A-Z0-9]+(?:\|[^<>]*)?>)/).filter(Boolean).map((value): TextNode => {
-          const id = /^<#([CG][A-Z0-9]+)/.exec(value)?.[1]
-          return id ? { type: "slackChannel", data: { hName: "slack-channel", hProperties: { id } } } : { type: "text", value }
+          const [, id, name] = /^<#([CG][A-Z0-9]+)(?:\|([^<>]*))?>$/.exec(value) ?? []
+          return id ? { type: "slackChannel", data: { hName: "slack-channel", hProperties: { id, name } } } : { type: "text", value }
         })
       })
     }

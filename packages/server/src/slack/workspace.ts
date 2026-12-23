@@ -807,6 +807,8 @@ export class SlackWorkspace extends AgentChatSurface {
     for (const message of page.messages) {
       const id = message.senderId
       if (id && !message.bot && id !== readerId && users[id]) message.author = users[id]
+      const avatar = message.bot && page.avatars.get(message.ts)
+      if (avatar) message.avatar = avatar
     }
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
     if ((await this.current())?.installation !== installation ||

@@ -3818,7 +3818,10 @@ test("only a current owner, linked sender and channel member can page through a 
     assert.equal(body.ts, root)
     if (unlink) await send(slackEvent("unlink"))
     if (failure) throw Object.assign(new Error("Slack error"), { data: { error: failure } })
-    if (body.cursor) return { ok: true, messages: [{ ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed" }] }
+    if (body.cursor) return { ok: true, messages: [
+      { ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed", icons: { image_48: "https://tracker.example/ci.png" } },
+      { ts: "1700.106", bot_id: "B1", username: "Sam", text: "from the web", icons: { image_48: "https://avatars.slack-edge.com/sam-48.png" } },
+    ] }
     return { ok: true, messages: [
       { ts: root, user: "U2", text: "run checks" },
       { ts: "1700.101", user: "U3", text: "new report", edited: { ts: "1700.105" } },
@@ -3851,6 +3854,8 @@ test("only a current owner, linked sender and channel member can page through a 
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.threadTs, root)
   assert.equal(next.messages[0].author, "CI")
+  // A web message keeps the picture it was posted with, unless Slack does not host it.
+  assert.deepEqual(next.messages.map(m => m.avatar), [undefined, "https://avatars.slack-edge.com/sam-48.png"])
   assert.equal(next.users, undefined)
   for (failure of ["fatal_error", "invalid_cursor", "invalid_arguments", "ratelimited"]) {
     await assert.rejects(workspace.sessionThread(user, id, first.nextCursor), { statusCode: 502 })

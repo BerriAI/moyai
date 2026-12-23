@@ -226,6 +226,8 @@ export interface SlackThreadMessage {
   text: string
   edited?: boolean
   bot?: boolean
+  /** The picture this message was posted with, such as a teammate's when they wrote it in Moyai. */
+  avatar?: string
 }
 
 export interface SlackThreadPage {

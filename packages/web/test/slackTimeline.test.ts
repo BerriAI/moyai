@@ -274,7 +274,9 @@ test("a mentioned channel links to Slack by name, and code keeps the raw text", 
   assert.match(render("in <#C999>"), />Slack channel<\/a>/)
   assert.match(render("`<#C123>`"), /<code>&lt;#C123&gt;<\/code>/)
   const named = slackTimeline([], { ...page, messages: [{ ts: "10", senderId: "U3", author: "Jo", text: "see <#C123|release>" }] })
-  assert.equal(named[0].payload.text, "see [#release](https://slack.com/archives/C123)")
+  assert.match(render(String(named[0].payload.text)), /see <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#release<\/a>/)
+  assert.match(render("`<#C123|release>`"), /<code>&lt;#C123\|release&gt;<\/code>/)
+  assert.match(render("see <#C123 not finished"), /see &lt;#C123 not finished/)
 })
 
 test("other people's messages carry their picture, and the reader's and bots' do not", () => {
@@ -285,4 +287,10 @@ test("other people's messages carry their picture, and the reader's and bots' do
     return [author, avatar]
   })
   assert.deepEqual(pictures.slice(0, 3), [["Jo", avatars.U3], ["CI", undefined], ["You", undefined]])
+  // A teammate's web message is posted by the bot with their picture, whether or not it started a turn here.
+  const web = { ts: "13", senderId: "B1", author: "Riley", bot: true, avatar: "https://a.example/r.png", text: "from the web" }
+  for (const events of [[], [event(13, "user_message", { text: "from the web", source: { ...source, ts: "13", senderId: "U9" } })]]) {
+    const [{ payload }] = slackTimeline(events, { ...page, messages: [web] })
+    assert.equal((payload.slack as { avatar?: string }).avatar, web.avatar)
+  }
 })
