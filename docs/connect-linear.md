@@ -31,6 +31,7 @@ The Linear integration stays off unless all three are set.
 1. In Moyai, open **Settings → Connections** and choose **Install in Linear** on the Linear row. Only admins see this.
 2. Pick an enabled bot that you own. Issues run with that bot's instructions, model and tools, as you.
 3. Approve the install in Linear. You need to be a Linear workspace admin.
+4. Optional: under **Linear tools**, add Linear to your AI gateway and sign in. Moyai can then search and update other issues as you.
 
 Moyai now appears as an assignee and in @mentions. You can change the bot or remove the workspace from the same row in **Settings → Connections**.
 
