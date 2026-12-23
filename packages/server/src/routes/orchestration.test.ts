@@ -1619,6 +1619,28 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(parseJson((await call("run-alice", undefined, "list_automations")).result).automations.length, 0)
   })
 
+  it("classifies moyai_api calls that throw before any HTTP response with a failed terminal", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const alice = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await activeRun(store, alice.id, "run-alice")
+    await store.appendEvent(alice.id, "run-alice", "user_message", { text: "check bots" })
+    const call = toolCaller(app, config, store)
+
+    const getUser = store.getUser.bind(store)
+    store.getUser = async () => { throw new Error("database connection lost (user-id-alice)") }
+    t.after(() => { store.getUser = getUser })
+    const failed = (await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots" })).result
+    assert.equal(failed?.isError, true)
+    assert.match(failed.content[0].text,
+      /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.failed\nGET \/api\/unknown failed without an HTTP response: /)
+    assert.equal(parseJson(failed).route, "/api/unknown")
+
+    store.getUser = getUser
+    const recovered = parseJson((await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots" })).result)
+    assert.equal(recovered.status, 200)
+  })
+
   it("lets the owner's own turn call the web API as the owner, and nobody else", async (t) => {
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)
