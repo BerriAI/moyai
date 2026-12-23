@@ -2385,7 +2385,8 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
 test("clicking the current People & access sidebar item leaves the tab open", async t => {
   const { renderSettings, container } = await sessionView(t)
   const onSelectSection = t.mock.fn()
-  await renderSettings({ section: "people-and-access", peopleTab: "roles", onSelectSection })
+  const account = { id: "ada", name: "Ada", email: "ada@example.test", teamId: null, role: "admin", mode: "accounts", signIn: "password" } as const
+  await renderSettings({ account, section: "people-and-access", peopleTab: "roles", onSelectSection })
   assert.equal(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent, "Roles & permissions")
   await clickButton(container, "People & access")
   assert.equal(onSelectSection.mock.callCount(), 0)

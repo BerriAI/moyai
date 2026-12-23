@@ -26,18 +26,22 @@ const groups = [
   { title: "Secrets managers", providers: ["onepassword"] },
 ] as const
 
-export function ConnectionOverview({ statuses, onePassword, onSelect, TeamsIcon, action = "Configure", nested = false }: {
+export function ConnectionOverview({ statuses, onePassword, onSelect, TeamsIcon, visible, action = "Configure", nested = false }: {
   statuses: Record<Exclude<ConnectionProvider, "onepassword">, ConnectionStatus>
   onePassword?: { status: ConnectionStatus; vaultCount?: number }
   onSelect: (provider: ConnectionProvider) => void
   TeamsIcon: React.ComponentType<{ size: number }>
+  /** Limits the rows to these providers; every provider shows when omitted. */
+  visible?: (provider: ConnectionProvider) => boolean
   action?: string
   nested?: boolean
 }) {
   const id = React.useId()
   const icons = { github: Github, gitlab: Gitlab, slack: Slack, "microsoft-teams": TeamsIcon, onepassword: OnePasswordLogo }
   const Heading = nested ? "h3" : "h2"
-  return groups.filter(({ title }) => title !== "Secrets managers" || onePassword).map(({ title, providers }) => <section key={title} className="connection-group" aria-label={title}>
+  return groups.filter(({ title }) => title !== "Secrets managers" || onePassword).map(({ title, providers }) => ({
+    title, providers: providers.filter(provider => !visible || visible(provider)),
+  })).filter(({ providers }) => providers.length > 0).map(({ title, providers }) => <section key={title} className="connection-group" aria-label={title}>
     <Heading className="settings-subheading">{title}</Heading>
     <div className="connection-list">
       {providers.map(provider => {

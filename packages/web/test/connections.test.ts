@@ -227,7 +227,7 @@ test("1Password is available only in the supported admin workspace view", async 
   const emptyReturn = { result: null, error: null }
   const noop = () => {}
   const defaults = {
-    admin: true, allowOnePassword: true, onSelect: noop, githubReturn: emptyReturn, onGitHubReturnHandled: noop,
+    workspaceApps: true as boolean | ReadonlySet<"github" | "gitlab" | "slack" | "microsoft-teams" | "onepassword">, allowOnePassword: true, onSelect: noop, githubReturn: emptyReturn, onGitHubReturnHandled: noop,
     gitLabReturn: emptyReturn, slackError: null, onSlackReturnHandled: noop,
   }
   function document(props: Partial<React.ComponentProps<typeof Connections>> = {}) {
@@ -243,14 +243,24 @@ test("1Password is available only in the supported admin workspace view", async 
   assert.equal(detail.querySelector("h1")?.textContent, "1Password")
   assert.equal(detail.querySelector(".onepassword-mark svg")?.getAttribute("fill"), "currentColor")
   const unavailable: Array<Partial<React.ComponentProps<typeof Connections>>> = [
-    { ...provider, admin: false }, { ...provider, allowOnePassword: false }, { provider: provider.provider },
+    { ...provider, workspaceApps: false }, { ...provider, allowOnePassword: false }, { provider: provider.provider },
   ]
   for (const props of unavailable) {
     const hidden = document(props)
     assert.equal(hidden.querySelector("h1")?.textContent, "Connections")
     assert.equal(hidden.querySelector(".onepassword-connection"), null)
-    if (props.admin === false || props.allowOnePassword === false) {
+    if (props.workspaceApps === false || props.allowOnePassword === false) {
       assert.equal(hidden.querySelector('[aria-label="Configure 1Password"]'), null)
     }
   }
+
+  // A custom role with only github.manage sees the GitHub workspace app and nothing else.
+  const scoped = document({ workspaceApps: new Set(["github"] as const) })
+  const workspaceApps = scoped.querySelector('[aria-label="Workspace apps"]')
+  assert.ok(workspaceApps?.querySelector('[aria-label="Configure GitHub"]'))
+  for (const name of ["GitLab", "Slack", "Microsoft Teams", "1Password"]) {
+    assert.equal(workspaceApps?.querySelector(`[aria-label="Configure ${name}"]`), null, name)
+  }
+  assert.equal(document({ workspaceApps: new Set(["github"] as const), provider: "onepassword", workspace: true })
+    .querySelector(".onepassword-connection"), null)
 })

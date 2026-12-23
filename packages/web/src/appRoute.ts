@@ -38,6 +38,15 @@ export function defaultRoute(tab: NavTab): AppRoute {
   }
 }
 
+/** Workspace apps the caller may configure: `true` for every app (Admin), `false` for none, or a granted subset. */
+export type WorkspaceApps = boolean | ReadonlySet<ConnectionProvider>
+
+/** Whether `apps` covers `provider`, or any workspace app when no provider is given. */
+export function canManageWorkspaceApp(apps: WorkspaceApps, provider?: ConnectionProvider): boolean {
+  if (typeof apps === "boolean") return apps
+  return provider ? apps.has(provider) : apps.size > 0
+}
+
 export function resolveSettingsSection(section: SettingsSection, visible: readonly SettingsSection[]): SettingsSection {
   return visible.includes(section) ? section : "profile"
 }
@@ -190,13 +199,13 @@ export function appRouteUrl(
   return path + (search ? "?" + search : "") + (movedOnePassword ? "" : current?.hash ?? "")
 }
 
-export function readAppRoute(location: Pick<Location, "pathname" | "search"> & Partial<Pick<Location, "hash">>, isAdmin: boolean) {
+export function readAppRoute(location: Pick<Location, "pathname" | "search"> & Partial<Pick<Location, "hash">>, workspaceApps: WorkspaceApps) {
   const params = new URLSearchParams(location.search)
   const github = { result: params.get("github"), error: params.get("github_error") }
   const gitlab = { result: params.get("gitlab"), error: params.get("gitlab_error") }
   const hasGitHubReturn = params.has("github") || params.has("github_error")
   const hasGitLabReturn = params.has("gitlab") || params.has("gitlab_error")
-  const slack = isAdmin && (params.has("slack") || params.has("slack_error"))
+  const slack = canManageWorkspaceApp(workspaceApps, "slack") && (params.has("slack") || params.has("slack_error"))
   const slackError = slack && !hasGitHubReturn && !hasGitLabReturn ? params.get("slack_error") || null : null
   const consumed: ReturnParam[] = ["github", "github_error", "gitlab", "gitlab_error"]
   if (slack) {
@@ -207,7 +216,8 @@ export function readAppRoute(location: Pick<Location, "pathname" | "search"> & P
   const requested = provider ? connectionsRoute(provider, provider === "slack" || (provider === "github" &&
     (github.result === "installed" || (params.has("github_error") && params.get("view") === "workspace"))))
     : parseAppRoute(location.pathname, location.search, location.hash)
-  const route = requested.tab === "settings" && requested.section === "connections" && requested.workspace && !isAdmin
+  const route = requested.tab === "settings" && requested.section === "connections" && requested.workspace &&
+    !canManageWorkspaceApp(workspaceApps, requested.provider)
     ? connectionsRoute(requested.provider === "onepassword" ? undefined : requested.provider) : requested
   return { route, github, gitlab, slackError, consumed }
 }
