@@ -90,8 +90,8 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   const project = React.useCallback((events: SessionEvent[]) =>
     current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
   [current?.page])
-  const destination = current?.page?.webMessages
-    ? current.page.channel.startsWith("D") ? "your Slack DM" : "the Slack thread" : undefined
+  const destination = current?.page?.webMessages && current.page.channel.startsWith("D")
+    ? "your Slack DM" : undefined
   return { project, changed, channelName: current?.page?.channelName, failed: current?.failed, retry, destination, repliesShared: !!current?.page?.webAnswers }
 }
 
