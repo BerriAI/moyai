@@ -1142,7 +1142,7 @@ function App({ account, onAccountChange }: {
                   personalGateway: settings.method === "personal-key" && !account?.subject,
                   skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
                   skillsHubUrl: settings.url + "/ui/skills",
-                  usageUrl: gatewayUsageUrl(settings.url),
+                  usageUrl: gatewayUsageUrl(settings.url) ?? undefined,
                 })
               }}
               collapsed={settingsCollapsed} />

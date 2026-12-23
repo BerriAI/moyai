@@ -12,6 +12,7 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
 import { readResponsePreference, ResponsePreferenceText, writeResponsePreference } from "../response-preferences.js"
 import type { ProfileStore } from "../profiles.js"
@@ -72,8 +73,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
       usageUrl: (() => {
-        const root = gatewaySettings ? gateway?.url : login?.gatewayUiRoot
-        return root ? gatewayUsageUrl(root) : undefined
+        // Without admin gateway settings or a gateway login (dev, local, proxy modes), the configured API base still names the gateway.
+        const fallback = config.litellmApiBase ? stripTrailingSlashes(config.litellmApiBase).replace(/\/v1$/, "") : undefined
+        const root = gatewaySettings ? gateway?.url : login?.gatewayUiRoot ?? fallback
+        return (root && gatewayUsageUrl(root)) || undefined
       })(),
     }
   })

@@ -134,6 +134,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const login = new GatewayLogin(config, store, gatewayOptions)
     sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+      gatewayUiRoot: () => login.gatewayUiRoot,
     })
   } else if (sso) {
     const settings = sso
