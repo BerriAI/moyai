@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync, spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { createServer } from "node:http"
 import { once } from "node:events"
 import type { AddressInfo } from "node:net"
@@ -8,9 +9,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { promisify } from "node:util"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
-import { parseGitStatus, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { parseGitStatus, pushDeniedMessage, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
   assert.deepEqual(parseGitStatus([
@@ -19,6 +22,19 @@ it("reads porcelain branch and worktree status, including detached HEAD", () => 
   ].join("\0")), { branch: "feature/docs", upstream: "origin/feature/docs", ahead: 2, dirty: true })
   assert.deepEqual(parseGitStatus("# branch.head (detached)\0"),
     { branch: null, upstream: null, ahead: null, dirty: false })
+})
+
+it("explains push denials with the cause and sanitized GitHub remote lines", () => {
+  assert.equal(pushDeniedMessage("remote: Permission to BerriAI/litellm.git denied to octo.\nfatal: unable to access 'https://x-access-token:ghs_secret@relay/api/internal/git/BerriAI/litellm.git/': The requested URL returned error: 403"),
+    "GitHub denied the push: the credential lacks Contents write (push) access to this repository. GitHub said: Permission to BerriAI/litellm.git denied to octo.")
+  assert.equal(pushDeniedMessage("fatal: unable to access 'http://relay/': The requested URL returned error: 403"),
+    "GitHub denied the push: the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired).")
+  const protectedBranch = pushDeniedMessage("remote: error: GH006: Protected branch update failed for refs/heads/feature.\r\nremote: - Changes must be made through a pull request. See https://docs.github.com/x\n! refs/heads/feature [remote rejected] (protected branch hook declined)")
+  assert.match(protectedBranch, /^GitHub denied the push: the branch is protected\. GitHub said: error: GH006: Protected branch update failed for refs\/heads\/feature\. - Changes must be made through a pull request\. See <url>$/)
+  const rule = pushDeniedMessage(`remote: error: GH013: Repository rule violations found for refs/heads/feature.\nremote: token ghp_abcdef123 Bearer xyz x-access-token:abc\nremote: ${"a".repeat(400)}`)
+  assert.match(rule, /^GitHub denied the push: a repository rule blocked the push\. GitHub said: error: GH013/)
+  assert.doesNotMatch(rule, /ghp_|xyz|abc\b/)
+  assert.ok(rule.endsWith("...") && rule.length < 400)
 })
 
 it("pushes a new commit from a shallow checkout through the isolated object store", async t => {
@@ -71,20 +87,46 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
     commit: git("rev-parse", "HEAD~"), relay,
   }), /The checkout changed/)
+  await assert.rejects(pushWorkspaceBranch(root, {
+    sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
+    commit: git("rev-parse", "HEAD~"), relay,
+  }), { reason: "checkout_changed", checkoutMismatch: "head" })
   const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
     commit: expected.lastCommit.id, relay }
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: "missing" }), { checkoutMismatch: "path" })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, branch: "feature/other" }), { checkoutMismatch: "branch" })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, repository: "example/other" }), { checkoutMismatch: "repository" })
   await symlink(tmpdir(), join(root, "outside"))
   for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
     "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
     assert.deepEqual(await workspaceRepositories(root, invalidPath), { repositories: [], truncated: false })
-    await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }), /The checkout changed/)
+    await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }),
+      { message: /The checkout changed/, reason: "checkout_changed", checkoutMismatch: "path" })
   }
+  git("remote", "set-url", "origin", "https://GITHUB.COM/Example/Project")
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, relay: { ...relay, url: "https://moyai.example" } }),
+    { message: "Invalid Git relay.", statusCode: 409 })
+  git("remote", "set-url", "origin", "https://github.com/example/project.git")
   await mkdir(join(root, "repositories/aaa"), { recursive: true })
   await Promise.all(Array.from({ length: 160 }, (_, i) => mkdir(join(root, "repositories/aaa", String(i)))))
   assert.deepEqual(await workspaceRepositories(root), { repositories: [], truncated: true })
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [expected], truncated: false })
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path }), { reason: "checkout_changed", checkoutMismatch: "unresolved" })
+  // Another Git host counts once the server lists the repository in the workspace catalog.
+  await mkdir(join(root, ".moyai"), { recursive: true })
+  await writeFile(join(root, ".moyai/repositories.json"), JSON.stringify({
+    repositories: [{ fullName: "example.com/group/sub/project", defaultBranch: "main" }],
+  }))
+  for (const remote of ["https://example.com/group/sub/project.git", "git@example.com:group/sub/project.git", "ssh://git@example.com/group/sub/project"]) {
+    git("remote", "set-url", "origin", remote)
+    assert.equal((await workspaceRepositories(root, path)).repositories[0]?.repository, "example.com/group/sub/project", remote)
+  }
+  for (const remote of ["https://example.com/group/sub/other.git", "https://other.example.com/group/sub/project.git"]) {
+    git("remote", "set-url", "origin", remote)
+    assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false }, remote)
+  }
 })
 
 it("reports a non-fast-forward git push as a distinct conflict", async t => {
@@ -116,6 +158,173 @@ exec "$(dirname "$0")/real-git" "$@"
     }
   `, root, git("rev-parse", "HEAD")], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
   assert.deepEqual(JSON.parse(stdout), { statusCode: 409, reason: "non_fast_forward" })
+})
+
+it("correlates a rejected Git HTTP push without recording response content", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-relay-failure-"))
+  let traceparent: string | undefined
+  let rejectDiscovery = true
+  const methods: string[] = []
+  const relay = createServer((request, response) => {
+    methods.push(request.method!)
+    traceparent = request.headers.traceparent as string | undefined
+    if (!rejectDiscovery && request.method === "GET") {
+      const packet = (line: string) => (Buffer.byteLength(line) + 4).toString(16).padStart(4, "0") + line
+      response.writeHead(200, { "content-type": "application/x-git-receive-pack-advertisement" })
+        .end(packet("# service=git-receive-pack\n") + "0000"
+          + packet(`${"0".repeat(40)} capabilities^{}\0report-status\n`) + "0000")
+      return
+    }
+    request.resume()
+    response.writeHead(413).end("private response body")
+  })
+  t.after(async () => {
+    await new Promise<void>(resolve => relay.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+    await provider.shutdown()
+    trace.disable()
+  })
+  await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+  const { port } = relay.address() as { port: number }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" }).toString().trim()
+  git("init", "-b", "feature")
+  git("remote", "add", "origin", "https://github.com/example/project403.git")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  const push = () => trace.getTracer("test").startActiveSpan("POST /git/push", async span => {
+    try {
+      await assert.rejects(pushWorkspaceBranch(root, {
+        sessionId: "session", writerEpoch: 1, path: ".", repository: "example/project403",
+        branch: "feature", commit: git("rev-parse", "HEAD"),
+        relay: { url: `http://127.0.0.1:${port}/api/internal/git/example/project403.git`, capability: "<TEST_CAPABILITY>" },
+      }), { statusCode: 413, reason: "request_body_limit", message: /too large.*64 MiB.*rebase.*patch/ })
+      const { traceId, spanId } = span.spanContext()
+      assert.equal(traceparent, `00-${traceId}-${spanId}-01`)
+    } finally {
+      span.end()
+    }
+  })
+  await push()
+  rejectDiscovery = false
+  await push()
+  // The second push also makes one failed negotiation request, which must not replace the push's own error.
+  assert.deepEqual(methods, ["GET", "GET", "GET", "POST"])
+  for (const span of exporter.getFinishedSpans()) {
+    assert.deepEqual(span.attributes, {
+      "moyai.git.push.relay_status": 413,
+      "moyai.git.push.error_class": "request_body_limit",
+    })
+    assert.deepEqual(span.events, [])
+  }
+})
+
+it("pushes only new objects after the remote moves past a shallow checkout's base", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-negotiate-"))
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", [
+    "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", ...args,
+  ], { cwd, stdio: "pipe" }).toString().trim()
+  const origin = join(root, "example/project.git")
+  await mkdir(origin, { recursive: true })
+  git(origin, "init", "--bare", "-b", "main")
+  git(origin, "config", "http.receivepack", "true")
+  git(root, "clone", origin, "seed")
+  const seed = join(root, "seed")
+  const treeBytes = 2 * 1024 * 1024
+  await writeFile(join(seed, "large.bin"), randomBytes(treeBytes))
+  git(seed, "add", ".")
+  git(seed, "commit", "-m", "Base")
+  git(seed, "push", "origin", "HEAD:main")
+  git(root, "clone", "--depth", "1", `file://${origin}`, "checkout")
+  const checkout = join(root, "checkout")
+  git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+  git(seed, "commit", "--allow-empty", "-m", "Main moved")
+  git(seed, "push", "origin", "HEAD:main")
+
+  let pushedBytes = 0
+  let denyReads = false
+  const prefix = "/api/internal/git"
+  const relay = createServer((request, response) => {
+    const url = new URL(request.url!, "http://relay")
+    if (denyReads && (url.pathname.endsWith("/git-upload-pack") || url.search.includes("git-upload-pack"))) {
+      response.writeHead(403).end()
+      return
+    }
+    const chunks: Buffer[] = []
+    request.on("data", chunk => chunks.push(chunk)).on("end", () => {
+      const body = Buffer.concat(chunks)
+      if (url.pathname.endsWith("/git-receive-pack")) {
+        pushedBytes += body.length
+        if (body.length > treeBytes / 2) {
+          response.writeHead(413).end()
+          return
+        }
+      }
+      const backend = spawn("git", ["http-backend"], { env: {
+        PATH: process.env.PATH, GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: "1", REQUEST_METHOD: request.method,
+        PATH_INFO: url.pathname.slice(prefix.length), QUERY_STRING: url.search.slice(1),
+        CONTENT_TYPE: request.headers["content-type"] ?? "", CONTENT_LENGTH: String(body.length),
+        HTTP_CONTENT_ENCODING: request.headers["content-encoding"] ?? "", GIT_PROTOCOL: String(request.headers["git-protocol"] ?? ""),
+      }, stdio: ["pipe", "pipe", "ignore"] })
+      const output: Buffer[] = []
+      backend.stdout.on("data", chunk => output.push(chunk))
+      backend.on("close", () => {
+        const result = Buffer.concat(output)
+        const split = result.indexOf("\r\n\r\n")
+        const type = /^content-type: (.+)$/im.exec(result.toString("latin1", 0, split))?.[1]?.trim()
+        response.writeHead(200, { "content-type": type }).end(result.subarray(split + 4))
+      })
+      backend.stdin.on("error", () => {}).end(body)
+    })
+  })
+  t.after(async () => {
+    await new Promise<void>(resolve => relay.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  })
+  await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+  const { port } = relay.address() as AddressInfo
+  const push = async (branch: string) => {
+    git(checkout, "switch", "-c", branch)
+    await writeFile(join(checkout, "one-line.txt"), `${branch}\n`)
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "One line")
+    const commit = git(checkout, "rev-parse", "HEAD")
+    pushedBytes = 0
+    await pushWorkspaceBranch(root, {
+      sessionId: "session", writerEpoch: 1, path: "checkout", repository: "example/project", branch, commit,
+      relay: { url: `http://127.0.0.1:${port}${prefix}/example/project.git`, capability: "<TEST_CAPABILITY>" },
+    })
+    assert.equal(git(origin, "rev-parse", `refs/heads/${branch}`), commit)
+  }
+  await push("feature")
+  assert.ok(pushedBytes < 10_000, `pushed ${pushedBytes} bytes`)
+
+  // Without negotiation the push still runs, and its own 413 is reported rather than the negotiation's 403.
+  git(origin, "update-ref", "-d", "refs/heads/feature")
+  denyReads = true
+  await assert.rejects(push("fallback"), { statusCode: 413, reason: "request_body_limit" })
+  assert.ok(pushedBytes > treeBytes)
+  denyReads = false
+
+  // The remote's own reason reaches the caller, without the relay's address or credential.
+  const refuse = (message: string) => writeFile(join(origin, "hooks/pre-receive"),
+    `#!/bin/sh\nprintf '\\033[31m%s\\033[0m\\n' '${message}' >&2\nexit 1\n`, { mode: 0o755 })
+  const rejection = async (branch: string) => {
+    const error = await push(branch).then(() => assert.fail("expected a rejected push"), (error: Error & { statusCode: number }) => error)
+    assert.doesNotMatch(error.message, /127\.0\.0\.1|TEST_CAPABILITY|\u001b/)
+    return error
+  }
+  await mkdir(join(origin, "hooks"), { recursive: true })
+  await refuse("GH001: Large files detected.")
+  const large = await rejection("large-file")
+  assert.equal(large.statusCode, 502)
+  assert.match(large.message, /^Could not push the branch to GitHub\. Git said:\nremote: GH001: Large files detected\./)
+  assert.match(large.message, /pre-receive hook declined/)
+  await refuse("GH013: Repository rule violations found: <TEST_CAPABILITY>")
+  const denied = await rejection("rule")
+  assert.equal(denied.statusCode, 403)
+  assert.match(denied.message, /GH013: Repository rule violations found: \[redacted\]/)
 })
 
 it("labels checkouts with default branches from the workspace repository catalog", async t => {
@@ -511,6 +720,61 @@ esac
   assert.equal(stdout.trim(), "503")
 })
 
+it("distinguishes a missing HEAD from a transient HEAD lookup failure during handoff export", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-handoff-head-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "pipe" })
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd })
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(cwd, "real-git"))
+  await writeFile(join(cwd, "git"), `#!/bin/sh
+case " $* " in
+  *" rev-parse "*" HEAD^{commit} "*) exit "$(cat "$(dirname "$0")/head-exit")" ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  for (const [exit, status] of [["1", "409"], ["128", "503"]]) {
+    await writeFile(join(cwd, "head-exit"), exit)
+    const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      const { exportLocalHandoff } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+      const sha = "a".repeat(40)
+      await exportLocalHandoff(process.argv[1], { path: ".", repository: "example/project", branch: "main", base: sha, commit: sha })
+        .catch(error => console.log(error.statusCode))
+    `, cwd], { env: { ...process.env, PATH: `${cwd}:${process.env.PATH}` } })
+    assert.equal(stdout.trim(), status)
+  }
+})
+
+it("exports a committed diff that outlasts the workspace scan budget", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-handoff-slow-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  const commit = (message: string) => git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", message)
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "base\n")
+  git("add", "notes.txt")
+  commit("Base")
+  const base = git("rev-parse", "HEAD")
+  await writeFile(join(cwd, "notes.txt"), "handoff\n")
+  git("add", "notes.txt")
+  commit("Change")
+  const head = git("rev-parse", "HEAD")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(cwd, "real-git"))
+  await writeFile(join(cwd, "git"), `#!/bin/sh
+case " $* " in
+  *" diff "*" --full-index "*) sleep ${SESSION_GIT_TIMEOUTS.scanMs / 1000 + 0.1} ;;
+esac
+exec "${cwd}/real-git" "$@"
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { exportLocalHandoff } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    const [root, base, commit] = process.argv.slice(1)
+    const patch = await exportLocalHandoff(root, { path: ".", repository: "example/project", branch: "main", base, commit })
+    console.log(patch.toString())
+  `, cwd, base, head], { env: { ...process.env, PATH: `${cwd}:${process.env.PATH}` } })
+  assert.match(stdout, /^\+handoff$/m)
+})
+
 async function startGitHttpRelay(repoRoot: string, repository: string, capability: string) {
   const backend = join(execFileSync("git", ["--exec-path"]).toString().trim(), "git-http-backend")
   const prefix = `/api/internal/git/${repository}.git`
@@ -679,6 +943,10 @@ it("rejects rebase on dirty tracked worktree and cleanly aborts on merge conflic
     repository: "example/project", branch: "feature/conflict", commit: localCommit,
     relay: { url: relay.url, capability },
   }
+
+  await assert.rejects(rebaseWorkspaceBranch(workspace, { ...baseInput, branch: "feature/stale" }), {
+    statusCode: 409, reason: "checkout_changed",
+  })
 
   // Dirty tracked file blocks rebase before touching git history.
   await writeFile(join(checkout, "conflict.txt"), "uncommitted\n")

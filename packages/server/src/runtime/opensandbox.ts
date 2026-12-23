@@ -15,7 +15,7 @@ import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type 
 import type { AppConfig } from "../config.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import { emptySandboxPoolsConfig, resolveSandboxBlueprint } from "./sandbox-pools.js"
-import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { getMoyaiMetrics, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
@@ -311,7 +311,7 @@ export class WarmPoolExhausted extends Error {
 
 export interface SandboxProvider {
   warmup?(blueprint: Blueprint): void
-  ready?(): Promise<boolean>
+  controllerReady?(): Promise<boolean>
   allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox>
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
@@ -323,19 +323,13 @@ export interface SandboxProvider {
   close(): Promise<void>
 }
 
-/**
- * Polls the provider's ready reserve until it is verified or the signal
- * aborts. Returns true when the gate opened, false when aborted. Providers
- * without a ready gate are immediately ready, and ready() latches, so a
- * later burst never takes a serving replica out of rotation.
- */
-export async function waitForReadyReserve(provider: SandboxProvider, signal: AbortSignal, pollMs = 1000): Promise<boolean> {
+export async function waitForSandboxController(provider: SandboxProvider, signal: AbortSignal, pollMs = 1000): Promise<boolean> {
   while (!signal.aborted) {
     try {
-      const ready = await abortable(provider.ready?.() ?? Promise.resolve(true), signal)
+      const ready = await abortable(provider.controllerReady?.() ?? Promise.resolve(true), signal)
       if (ready) return !signal.aborted
     } catch {
-      // The reserve store is unreachable; stay gated and poll again.
+      // The controller is unavailable; stay gated and poll again.
     }
     await delay(pollMs, undefined, { signal, ref: false }).catch(() => {})
   }
@@ -361,7 +355,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private retryAt = 0
   private failures = 0
   private failureGeneration = 0
-  private reserveReady = false
+  private controllerReconciled = false
   private lastRefillError?: ReturnType<typeof refillError>
   private closed = false
   private readonly shutdown = new AbortController()
@@ -456,23 +450,17 @@ export class OpenSandboxProvider implements SandboxProvider {
     this.refill()
   }
 
-  async ready(): Promise<boolean> {
-    const reserve = this.config.openSandboxReadyReserve
-    if (!reserve) return true
-    if (this.reserveReady) return true
-    if (!this.blueprint || this.closed) return false
-    const compatibility = warmCompatibility(await this.creationSpec(this.blueprint))
-    const generation = this.warmGeneration
-    if (generation?.compatibility === compatibility &&
-      await generation.slots.count(reserve, compatibility) >= reserve) this.reserveReady = true
-    return this.reserveReady
+  async controllerReady(): Promise<boolean> {
+    return !this.config.openSandboxReadyReserve || (!this.closed && this.controllerReconciled)
   }
 
   private refill(): void {
     const blueprint = this.blueprint
     if (!blueprint || this.closed || this.refillTask || Date.now() < this.retryAt) return
     this.refillRequested = false
-    this.refillTask = this.fill(blueprint).catch(error => this.backoffRefill(error)).finally(() => {
+    this.refillTask = this.fill(blueprint).then(() => {
+      this.controllerReconciled = true
+    }, error => this.backoffRefill(error)).finally(() => {
       this.refillTask = undefined
       if (this.refillRequested) this.refill()
     })
@@ -800,11 +788,6 @@ export class OpenSandboxProvider implements SandboxProvider {
               void slots.recordAllocation(max - runtime.openSandboxWarmPoolMin)
                 .catch(() => {}).finally(() => this.requestRefill())
             }
-            if (waitForWarm && !await this.ready()) {
-              await waitForRefill()
-              spec = await this.creationSpec(blueprint)
-              continue
-            }
             const deadline = AbortSignal.any([waitSignal, AbortSignal.timeout(
               Math.min(WARM_ATTACH_TIMEOUT_MS, runtime.openSandboxReadyTimeoutSeconds * 1000),
             )])
@@ -853,7 +836,7 @@ export class OpenSandboxProvider implements SandboxProvider {
                 }
                 break warm
               }
-              moyaiMetrics.warmPoolHits.add(1, metric)
+              getMoyaiMetrics().warmPoolHits.add(1, metric)
               span.setAttribute("moyai.sandbox.id", entry.sandboxId)
               span.setAttribute("moyai.sandbox.from_warm_pool", true)
               return {
@@ -869,7 +852,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         waitSignal.throwIfAborted()
         span.setAttribute("moyai.sandbox.from_warm_pool", false)
         span.setAttribute("moyai.sandbox.warm_pool_miss_reason", reason)
-        moyaiMetrics.warmPoolMisses.add(1, metric)
+        getMoyaiMetrics().warmPoolMisses.add(1, metric)
         // An enabled, started pool that warms this blueprint keeps overflow off
         // the cold-create path when the caller can queue the turn durably. A
         // ready reserve never creates per turn, so there every miss parks; a
@@ -1082,12 +1065,12 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
           if (!response?.ok) continue
           const sandboxId = `sbx-${sessionId}-${Date.now().toString(36)}`
           if (!this.countBound) this.bound.set(sandboxId, endpoint)
-          moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
+          getMoyaiMetrics().warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
           span.setAttribute("moyai.sandbox.id", sandboxId)
           span.setAttribute("moyai.sandbox.from_warm_pool", true)
           return { sandboxId, endpoint, fromWarmPool: true, profile: this.profile }
         }
-        moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
+        getMoyaiMetrics().warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
         throw new Error("No free warm sandbox endpoints. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.")
       },
     )

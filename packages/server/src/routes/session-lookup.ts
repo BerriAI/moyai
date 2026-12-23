@@ -8,6 +8,7 @@ import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
+import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const SNIPPET_CHARS = 200
 const MESSAGE_CHARS = 2000
@@ -74,7 +75,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     })
 
     server.registerTool("read_session", {
-      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages.",
+      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1),
         limit: z.number().int().min(1).max(200).optional(),
@@ -84,7 +85,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       try {
         const target = await store.getSession(sessionId)
         if (!target || target.userId !== principal) {
-          return { isError: true, content: [{ type: "text", text: "Session not found." }] }
+          return terminalSessionLookup()
         }
         // One extra row and character tell us if there is another page or a truncated message.
         const page = await store.conversationPage(target.id, beforeSeq, limit + 1, MESSAGE_CHARS + 1)

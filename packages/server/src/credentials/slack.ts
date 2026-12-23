@@ -20,7 +20,9 @@ export class SlackCredentials {
   constructor(private readonly tools?: WorkspaceTools) {}
 
   async forTurn(session: Session, run: Run, actor: TurnActor, source: unknown) {
-    if (run.initiatorSource === "automation") return
+    // An automation's task turn gets its creator's Slack tools as a private chat
+    // would: no originating thread, so whatever started it selects no destination.
+    if (run.initiatorSource === "automation") return this.tools?.(session, run, actor, undefined).catch(() => undefined)
     const turn = this.tools?.(session, run, actor, source).catch(error => {
       if (error instanceof WorkspaceAccessRevoked || (source && run.operationKey.startsWith(wakePrefix))) throw error
       return undefined
