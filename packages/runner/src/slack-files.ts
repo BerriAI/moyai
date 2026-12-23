@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload, SlackUploadDenial, SlackUploadInvalid } from "@moyai/shared"
-import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
+import { attachmentErrorMessage, openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 import { failedTool, type SlackFileErrorClass } from "./tool-errors.js"
 import type { ShareMedia } from "./publications.js"
 
@@ -41,6 +41,32 @@ const userActionableDenials: ReadonlySet<z.infer<typeof SlackUploadDenial>> = ne
   "thread_paused", "bot_not_in_channel", "bot_update_required",
 ] as const)
 
+const uploadInvalidClass: Record<z.infer<typeof SlackUploadInvalid>, SlackFileErrorClass> = {
+  invalid_framing: "slack.file_invalid_framing",
+  invalid_metadata: "slack.file_invalid_metadata",
+  invalid_destination: "slack.file_invalid_destination",
+  request_id_conflict: "slack.file_request_id_conflict",
+  slack_rejected: "slack.file_slack_rejected",
+}
+
+function describeMetadataError(error: z.ZodError) {
+  const field = error.issues[0]?.path[0]
+  switch (field) {
+    case "channel":
+      return "channel must be a Slack channel ID starting with C, G, or D (use list_channels to find one), or omit it. No file was sent."
+    case "threadTs":
+      return "threadTs must be a Slack message timestamp like 1700000000.000000, or omit it. No file was sent."
+    case "requestTs":
+      return "requestTs must be a Slack message timestamp like 1700000000.000000, or omit it. No file was sent."
+    case "filename":
+      return "path must point to a non-hidden file with a valid filename (no leading dot or control characters). No file was sent."
+    case "text":
+      return "text must be non-empty when provided, or omit it. No file was sent."
+    default:
+      return "Check the filename, destination, and file comment. No file was sent."
+  }
+}
+
 async function failure(response: Response, upload = false) {
   if (upload && (response.status === 400 || response.status === 403)) {
     const { data } = (response.status === 400 ? uploadInvalid : uploadDenial).safeParse(await response.json().catch(() => undefined))
@@ -49,10 +75,13 @@ async function failure(response: Response, upload = false) {
       if (response.status === 403 && userActionableDenials.has(data.reason as z.infer<typeof SlackUploadDenial>)) {
         return result(message)
       }
-      return failedTool(response.status === 400 ? "slack.file_invalid_metadata" : "slack.file_access_denied", message)
+      const errorClass = response.status === 400
+        ? uploadInvalidClass[data.reason as z.infer<typeof SlackUploadInvalid>]
+        : "slack.file_access_denied"
+      return failedTool(errorClass, message)
     }
     if (response.status === 400) {
-      return failedTool("slack.file_invalid_metadata",
+      return failedTool("slack.file_invalid_framing",
         "Moyai rejected the upload before it reached Slack. No file was shared. If the file was still being written, wait for it to finish and try once more.")
     }
   }
@@ -118,7 +147,8 @@ export function slackInputs(slack: { url: string; token: string }): ReadInput {
 }
 
 function fileMcp(
-  endpoint: string, token: string, workspace: string, signal: AbortSignal, capture?: ReadCapture, shareMedia?: ShareMedia,
+  endpoint: string, token: string, workspace: string, signal: AbortSignal,
+  capture?: ReadCapture, shareMedia?: ShareMedia, hasOrigin?: () => boolean | undefined,
 ) {
   const server = new McpServer({ name: "slack_files", version: "1.0.0" })
   const authorization = "Bearer " + token
@@ -158,18 +188,49 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) in Slack, or show an image or video inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit channel and threadTs to reply in the originating Slack thread, or to show an image or video inline in a private Moyai web chat without posting to Slack. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
     inputSchema: {
-      ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text,
-      topLevel: SlackUpload.shape.topLevel, requestTs: SlackUpload.shape.requestTs,
+      channel: z.string().optional().describe(SlackDestination.channel.description ?? "Channel ID. Omit for the originating conversation."),
+      threadTs: z.string().optional().describe(SlackDestination.threadTs.description ?? "Thread root timestamp. Omit to reply here."),
+      path: z.string().min(1),
+      text: z.string().optional(),
+      topLevel: SlackUpload.shape.topLevel,
+      requestTs: z.string().optional().describe(SlackUpload.shape.requestTs.description ?? "With topLevel, the message ts of the latest Slack request after any live follow-up."),
     },
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
     const meta = SlackUpload.safeParse({ ...target, filename: basename(path), requestId: extra.requestId })
-    if (!meta.success) return failedTool("slack.file_invalid_metadata", "Check the filename, destination and file comment. No file was sent.")
+    if (!meta.success) return failedTool("slack.file_invalid_metadata", describeMetadataError(meta.error))
+    const hasDestination = Boolean(target.channel || target.threadTs || target.topLevel || target.requestTs)
+    const shareInline = async () => {
+      if (!shareMedia) return
+      const shown = await shareMedia(path, "file:" + extra.requestId, target.text, active)
+      if (shown.ok) return result(`Shown inline in the Moyai chat as ${shown.kind === "image" ? "an image" : "a video"}.`)
+      switch (shown.reason) {
+        case "unreadable":
+          return failedTool("slack.file_unreadable", shown.message)
+        case "unsupported_type":
+          return failedTool("slack.file_invalid_destination",
+            `${shown.message} To share a file in Slack from a private Moyai chat, pick a channel with list_channels and pass it as channel.`)
+        case "too_large":
+        case "invalid_metadata":
+          return failedTool("slack.file_invalid_metadata", shown.message)
+        case "delivery_unconfirmed":
+          return failedTool("slack.file_delivery_unconfirmed", shown.message)
+        default:
+          return failedTool("slack.file_transfer_failed", shown.message)
+      }
+    }
+    if (hasOrigin?.() === false && !hasDestination && shareMedia) {
+      return (await shareInline())!
+    }
     const metadata = Buffer.from(JSON.stringify(meta.data))
-    const file = await openAttachment(workspace, path, capture).catch(() => undefined)
-    if (!file) return failedTool("slack.file_unreadable", "Choose a regular, non-secret workspace file or a saved desktop capture.")
+    let file
+    try {
+      file = await openAttachment(workspace, path, capture)
+    } catch (error) {
+      return failedTool("slack.file_unreadable", attachmentErrorMessage(error))
+    }
     const body = uploadBody(metadata, file)
     try {
       const init = {
@@ -181,7 +242,16 @@ function fileMcp(
         body,
       } as const
       const response = await fetch(endpoint + "/upload", init)
-      if (!response.ok) return failure(response, true)
+      if (!response.ok) {
+        if (response.status === 400 && !hasDestination && shareMedia) {
+          const parsed = uploadInvalid.safeParse(await response.clone().json().catch(() => undefined))
+          if (parsed.success && parsed.data.reason === "invalid_destination") {
+            await response.body?.cancel().catch(() => {})
+            return (await shareInline())!
+          }
+        }
+        return failure(response, true)
+      }
       const { channel, fileId } = await response.json() as { channel: string; fileId: string }
       // Slack delivery stands on its own. Only supported images and videos join the web chat; the same request
       // key makes a retried call show them once.
@@ -203,11 +273,19 @@ function fileMcp(
 
 export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture, shareMedia?: ShareMedia) {
   const mcp = registerTurnMcp(app, "/slack-files/mcp")
+  let origin: boolean | undefined
   return {
     begin(slack: { url: string; token: string } | undefined, abort: AbortSignal) {
       if (!slack) return
-      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture, shareMedia))
+      origin = undefined
+      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture, shareMedia, () => origin))
     },
-    end: mcp.end,
+    setOrigin(hasOrigin: boolean | undefined) {
+      origin = hasOrigin
+    },
+    end() {
+      origin = undefined
+      return mcp.end()
+    },
   }
 }

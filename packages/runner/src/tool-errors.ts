@@ -1,6 +1,6 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
-import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
+import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -9,7 +9,9 @@ const imageLocalReasons = [
 
 type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
 const slackFileErrorClasses = [
-  "slack.file_invalid_metadata", "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
+  "slack.file_invalid_metadata", "slack.file_invalid_destination", "slack.file_invalid_framing",
+  "slack.file_request_id_conflict", "slack.file_slack_rejected",
+  "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
   "slack.file_missing_scope", "slack.file_rate_limited", "slack.file_delivery_unconfirmed", "slack.file_transfer_timeout",
   "slack.file_transfer_failed", "slack.file_permission_check_failed",
 ] as const

@@ -232,6 +232,9 @@ export const api = {
   saveProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
     method: "PUT", body: JSON.stringify(profile),
   }),
+  createProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
+    method: "POST", body: JSON.stringify(profile),
+  }),
   deleteProfile: (name: string) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
@@ -568,6 +571,8 @@ export const api = {
   syncToSlack: (id: string, body: SlackSyncRequest) =>
     req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`,
       { method: "POST", body: JSON.stringify(body) }).then(slackChanged),
+  slackChannel: (id: string, signal: AbortSignal) =>
+    req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
@@ -600,6 +605,8 @@ export const api = {
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
     req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
+  saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
+    req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),

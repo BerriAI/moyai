@@ -70,15 +70,18 @@ for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-re
   })
   await server.store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId })
   const input = { path: ".", repository: "example/project", branch, base, commit: head }
-  const call = async (changes: Partial<typeof input> = {}, runId = run.id, userId = ownerId) => {
+  const request = (changes: Partial<typeof input> = {}, runId = run.id, userId = ownerId) => {
     const { token, url } = internalMcpAccess(config, "delegation", {
       runId, sessionId: session.id, userId, sandboxId: "sandbox", writerEpoch: 1, localHandoffOnly: true,
     })
-    const response = await server.app.inject({
+    return server.app.inject({
       method: "POST", url: new URL(url).pathname,
       headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
       payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "export_local_handoff", arguments: { ...input, ...changes } } },
     })
+  }
+  const call = async (...args: Parameters<typeof request>) => {
+    const response = await request(...args)
     assert.equal(response.statusCode, 200, response.body)
     return response.json().result
   }
@@ -122,6 +125,12 @@ for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-re
     await server.store.appendEvent(session.id, wake.id, "user_message", {
       text: run.prompt, automatic: true, background: true, interactive,
     })
+    // A run marked as an automation's with no stored automation has no creator, so its grant is refused outright.
+    if (initiatorSource === "automation") {
+      assert.equal((await request({}, wake.id, initiatorUserId)).statusCode, 403)
+      await server.store.updateRun(wake.id, { status: "completed", finishedAt: new Date().toISOString() })
+      continue
+    }
     const result = await call({}, wake.id, initiatorUserId)
     if (allowed) {
       assert.notEqual(result.isError, true, JSON.stringify(result))

@@ -8,7 +8,7 @@ import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -23,8 +23,7 @@ import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type Lo
 import { earlyParentContext, extractTraceContext, getActiveRecordingSpan, getTracer, injectTraceHeaders, recordRunTiming, startEarlyParent, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { withUpstreamRequest } from "../gateway/upstream.js"
-import { automationMcpCreator } from "../credentials/gateway.js"
-import { activeCredentialGrant } from "../credentials/grants.js"
+import { activeCredentialGrant, automationCreator } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
 
 interface RunAccess extends LoginRef {
@@ -47,6 +46,26 @@ interface RunAccess extends LoginRef {
 // and every request is fully authorized before the cache is consulted.
 const MCP_TOOL_LIST_FRESH_MS = 60_000
 const MCP_TOOL_LIST_CACHE_LIMIT = 256
+
+function mcpHttpErrorCode(status: number) {
+  if (status === 504 || status === 408) return "upstream_timeout"
+  if (status === 401 || status === 403) return "upstream_auth"
+  if (status >= 500) return "upstream_error"
+}
+
+function mcpConnectionErrorCode(error: unknown) {
+  const timeout = /^(?:ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)$/
+  const connection = /^(?:ECONN(?:RESET|REFUSED|ABORTED)|EHOSTUNREACH|ENET(?:UNREACH|DOWN|RESET)|ENOTFOUND|EAI_AGAIN|EPIPE|UND_ERR_SOCKET)$/
+  for (let depth = 0; depth < 5 && error instanceof Error; depth++, error = error.cause) {
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      return "upstream_timeout"
+    }
+    if ("code" in error && typeof error.code === "string") {
+      if (timeout.test(error.code)) return "upstream_timeout"
+      if (connection.test(error.code)) return "upstream_connection_error"
+    }
+  }
+}
 
 // LiteLLM's /mcp rejects date-based protocol versions newer than the revision
 // it implements with HTTP 400, which harnesses then retry. Clamp newer
@@ -271,12 +290,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if ((access.service && (script || mcp || path === managementPath || path === skillsPath || path === imagesPath)) ||
           !await activeCredentialGrant(store, {
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
-          })) return refuseInactive("grant_inactive")
+          }, { creatorOptional: true })) return refuseInactive("grant_inactive")
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
-        if (automation && !access.service &&
-          (!mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
-          return refuseInactive("automation_access")
+        // Every creator credential an automation holds is rechecked against the
+        // stored automation, creator and team on each request.
+        if (automation && !access.service) {
+          const creator = await automationCreator(store, run, session)
+          if (!creator || (mcp ? !access.task || access.teamId === undefined || creator.teamId !== access.teamId
+            : access.teamId !== undefined && creator.teamId !== access.teamId)) return refuseInactive("automation_access")
         }
         if (gemini && run.harnessId !== "antigravity") {
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
@@ -490,6 +512,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
         const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
           .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
+        const mcpToolCallId = rpc?.method === "tools/call" && !isArtifactTool(rpc.params?.name) ? rpc.id : undefined
+        const mcpToolFailure = (code: string, status?: number) => {
+          relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: "mcp." + code })
+          endSpan()
+          return reply.code(200).header("cache-control", "no-store").send({
+            jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
+              type: "text", text: JSON.stringify({ error: { code, status } }),
+            }] },
+          })
+        }
         try {
           const propagated = injectTraceHeaders({}, relayCtx)
           const headers = new Headers(gateway.buildAttributionHeaders({
@@ -697,12 +729,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const sendMcp = access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            response = await context.with(relayCtx, async () =>
-              sendMcp(access.userId, path, {
-                method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
-                // Give MCP DELETE a bounded chance to finish even after disconnect.
-                signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-              }, revision))
+            try {
+              response = await context.with(relayCtx, async () =>
+                sendMcp(access.userId, path, {
+                  method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
+                  // Give MCP DELETE a bounded chance to finish even after disconnect.
+                  signal: closing ? AbortSignal.timeout(4000) : abort.signal,
+                }, revision))
+            } catch (err) {
+              const code = mcpToolCallId !== undefined && !abort.signal.aborted ? mcpConnectionErrorCode(err) : undefined
+              if (code) return mcpToolFailure(code)
+              throw err
+            }
             const newSessionId = response.headers.get("mcp-session-id")
             if (rpc?.method === "tools/list" && mcpSession === undefined && newSessionId) {
               closeNewSession = () => {
@@ -724,6 +762,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             response = await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive, sendModel)
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
+          const mcpErrorCode = mcpToolCallId !== undefined ? mcpHttpErrorCode(response.status) : undefined
+          if (mcpErrorCode) {
+            void response.body?.cancel().catch(() => {})
+            return mcpToolFailure(mcpErrorCode, response.status)
+          }
           if (!response.ok || (!mcp && !script && !response.body)) {
             stopKeepAlive()
             endFirstToken(SpanStatusCode.ERROR)

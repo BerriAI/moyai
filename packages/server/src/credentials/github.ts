@@ -11,7 +11,7 @@ import { GitHubProvider } from "../git-providers/github.js"
 import { GitProviderRegistry, type RepoRoute } from "../git-providers/registry.js"
 import { emptyWorkspace, repositoryWorkspace } from "../git-providers/workspace.js"
 import { relayGraphql } from "./github-graphql.js"
-import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, type CredentialGrant } from "./grants.js"
+import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, runPrincipal, type CredentialGrant } from "./grants.js"
 
 const receivePackProbe = Buffer.from("0000")
 
@@ -31,7 +31,7 @@ export class GitHubCredentials {
     private readonly providers = new GitProviderRegistry([new GitHubProvider(github)])) {}
 
   async context(run: Run): Promise<RepositoryWorkspaceContext> {
-    const userId = humanRunPrincipal(run)
+    const userId = await runPrincipal(this.store, run)
     if (userId && !await inheritedTaskScope(this.store, run)) {
       const others = this.providers.all().filter(provider => provider.id !== "github")
       return repositoryWorkspace(this.github.workspaceContext(userId), others, userId)
@@ -47,7 +47,7 @@ export class GitHubCredentials {
 
   async workspaceEnv(session: Session, run: Run, context: RepositoryWorkspaceContext) {
     const relay = await this.gitRelay(session, run, context.repositories ?? [])
-    const apiRelay = this.apiRelay(session, run, context.repositories ?? [])
+    const apiRelay = await this.apiRelay(session, run, context.repositories ?? [])
     const committer = context.env.MOYAI_GIT_COMMITTER
     return {
       env: {
@@ -64,13 +64,13 @@ export class GitHubCredentials {
 
   async openPullRequest(run: Run, input: OpenSessionPullRequest, push: () => Promise<void>, assertActive: () => Promise<void>,
     mode: GitHubWriteMode = "user-or-app") {
-    const userId = humanRunPrincipal(run)
+    const userId = await runPrincipal(this.store, run)
     if (!userId) throw new Error("Pull requests require a linked user.")
     return (await this.providers.route(input.repository)).provider.changes.open(userId, input, () => push(), assertActive, mode)
   }
 
-  apiRelay(session: Session, run: Run, repositories: string[]) {
-    const userId = humanRunPrincipal(run)
+  async apiRelay(session: Session, run: Run, repositories: string[]) {
+    const userId = await runPrincipal(this.store, run)
     if (!userId || !session.sandboxId) return
     const allowed = [...new Set(repositories.flatMap(repository => parseRepository(repository)?.key ?? []))]
     if (!allowed.length) return
@@ -135,7 +135,7 @@ export class GitHubCredentials {
   }
 
   async gitRelay(session: Session, run: Run, repositories: string[]) {
-    const userId = humanRunPrincipal(run)
+    const userId = await runPrincipal(this.store, run)
     if (!userId || !session.sandboxId) return
     const resolved = await this.providers.resolveMany(repositories)
     const parsed = repositories.flatMap((repository, index) => {
@@ -158,7 +158,7 @@ export class GitHubCredentials {
   }
 
   async gitReadRelay(session: Session, repository: string, run?: Run) {
-    if (run && !humanRunPrincipal(run)) throw new Error("A Git read requires a human principal.")
+    if (run && !await runPrincipal(this.store, run)) throw new Error("A Git read requires a human principal.")
     const parsed = await this.providers.resolve(repository)
     if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitReadGrant = {
@@ -208,7 +208,7 @@ export class GitHubCredentials {
   }
 
   async gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run, mode: GitHubWriteMode = "user-or-app") {
-    if (run && !humanRunPrincipal(run)) throw new Error("A Git write requires a human principal.")
+    if (run && !await runPrincipal(this.store, run)) throw new Error("A Git write requires a human principal.")
     const parsed = await this.providers.resolve(input.repository)
     if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitPushGrant = {
@@ -291,7 +291,7 @@ export class GitHubCredentials {
   }
 
   async pendingPullRequests(run: Run) {
-    if (!humanRunPrincipal(run)) return []
+    if (!await runPrincipal(this.store, run)) return []
     const id = await this.approvalId(this.store, run)
     if (!id) return []
     const key = `pr-handoff:${run.sessionId}:${id}`
@@ -303,7 +303,7 @@ export class GitHubCredentials {
   }
 
   async consumePullRequest(run: Run, id: string, input: OpenSessionPullRequest) {
-    if (!humanRunPrincipal(run)) return
+    if (!await runPrincipal(this.store, run)) return
     const key = `pr-handoff:${run.sessionId}:${id}`
     let consumed: OpenSessionPullRequest | undefined
     await this.store.updateGatewayGrant(key, async (raw, tx) => {

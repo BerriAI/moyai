@@ -143,7 +143,7 @@ async function serveFile(
   }
 }
 
-const avatarOrigins = new Set([
+export const avatarOrigins = new Set([
   "https://avatars.slack-edge.com", "https://a.slack-edge.com", "https://secure.gravatar.com",
 ])
 const avatarLimit = 16 * 1024 * 1024

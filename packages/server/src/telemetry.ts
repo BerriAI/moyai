@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { IncomingHttpHeaders } from "node:http"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
@@ -32,6 +35,23 @@ import type { Store } from "./db/store.js"
 const w3cPropagator = new W3CTraceContextPropagator()
 const serviceInstanceId = randomUUID()
 
+let serviceVersion: string | undefined
+
+export function getServiceVersion(): string {
+  const release = process.env.MOYAI_RELEASE?.trim()
+  if (release) return release
+  if (!serviceVersion) {
+    try {
+      serviceVersion = String(JSON.parse(
+        readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"),
+      ).version)
+    } catch {
+      serviceVersion = "unknown"
+    }
+  }
+  return serviceVersion
+}
+
 let sdk: NodeSDK | null = null
 
 export function initTelemetry(config: AppConfig): void {
@@ -42,7 +62,7 @@ export function initTelemetry(config: AppConfig): void {
     resource: new Resource({
       [ATTR_SERVICE_INSTANCE_ID]: serviceInstanceId,
       [ATTR_SERVICE_NAME]: config.otelServiceName,
-      [ATTR_SERVICE_VERSION]: "2.0.0",
+      [ATTR_SERVICE_VERSION]: getServiceVersion(),
     }),
     textMapPropagator: w3cPropagator,
     traceExporter: new OTLPTraceExporter({ url: `${base}/v1/traces` }),
@@ -115,13 +135,7 @@ export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
 ): () => void {
-  const poolMeter = metrics.getMeter("moyai-server", "2.0.0")
-  const connections = poolMeter.createObservableGauge("moyai.postgres.pool.connections", {
-    description: "PostgreSQL connections currently in the pool",
-  })
-  const waiting = poolMeter.createObservableGauge("moyai.postgres.pool.waiting", {
-    description: "Requests currently queued for a PostgreSQL connection",
-  })
+  const { meter: poolMeter, connections, waiting } = getMoyaiMetrics().postgresPool
   const collect: Parameters<typeof poolMeter.addBatchObservableCallback>[0] = result => {
     result.observe(connections, pool.totalCount - pool.idleCount, { pool: name, state: "in_use" })
     result.observe(connections, pool.idleCount, { pool: name, state: "idle" })
@@ -137,6 +151,15 @@ function createMoyaiMetrics(meter: Meter) {
     explicitBucketBoundaries: [100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10_000, 12_000, 15_000, 20_000, 30_000, 60_000, 120_000, 300_000],
   } }
   return {
+    postgresPool: {
+      meter,
+      connections: meter.createObservableGauge("moyai.postgres.pool.connections", {
+        description: "PostgreSQL connections currently in the pool",
+      }),
+      waiting: meter.createObservableGauge("moyai.postgres.pool.waiting", {
+        description: "Requests currently queued for a PostgreSQL connection",
+      }),
+    },
     warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
       description: "Number of sandbox allocations served from warm pool",
     }),
@@ -225,6 +248,7 @@ export interface WithSpanOptions {
   kind?: SpanKind
   parentContext?: Context
   earlyParent?: boolean
+  recordSandboxTransportError?: boolean
 }
 
 export function startEarlyParent(name: string, attributes: Attributes, parent: Context): Context {
@@ -234,6 +258,8 @@ export function startEarlyParent(name: string, attributes: Attributes, parent: C
 }
 
 const recordingSpans = new WeakMap<Span, Span>()
+const sandboxTransportSpans = new WeakSet<Span>()
+const pendingSandboxTransportErrorCodes = new WeakMap<Span, string>()
 
 export function earlyParentContext(parent: Context, recording: Span): Context {
   const marker = trace.getSpan(parent)
@@ -246,6 +272,36 @@ export function getActiveRecordingSpan(): Span | undefined {
   return active && (recordingSpans.get(active) ?? active)
 }
 
+const sandboxTransportErrorCodes = new Set([
+  "ABORT_ERR", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH",
+  "ENOTFOUND", "EPIPE", "ERR_TLS_CERT_ALTNAME_INVALID", "ETIMEDOUT",
+  "UND_ERR_ABORTED", "UND_ERR_BODY_TIMEOUT", "UND_ERR_CLOSED", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+])
+
+function sandboxTransportErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof TypeError) || (error.message !== "fetch failed" && error.message !== "terminated")) return
+
+  let cause: unknown = error.cause
+  for (let depth = 0; depth < 8 && cause !== null && typeof cause === "object"; depth++) {
+    const code = "code" in cause ? cause.code : undefined
+    if (typeof code === "string" && sandboxTransportErrorCodes.has(code)) return code
+    cause = "cause" in cause ? cause.cause : undefined
+  }
+}
+
+export function recordSandboxTransportError(error: unknown): void {
+  const span = getActiveRecordingSpan()
+  if (!span || !sandboxTransportSpans.has(span)) return
+  const code = sandboxTransportErrorCode(error)
+  if (code) pendingSandboxTransportErrorCodes.set(span, code)
+}
+
+export function clearSandboxTransportError(): void {
+  const span = getActiveRecordingSpan()
+  if (span) pendingSandboxTransportErrorCodes.delete(span)
+}
+
 export async function withSpan<T>(
   name: string,
   attributes: Attributes,
@@ -256,6 +312,7 @@ export async function withSpan<T>(
   const incoming = options.parentContext ?? context.active()
   const parent = options.earlyParent ? startEarlyParent(name, attributes, incoming) : incoming
   const span = tracer.startSpan(name, { kind: options.kind ?? SpanKind.INTERNAL, attributes }, parent)
+  if (options.recordSandboxTransportError) sandboxTransportSpans.add(span)
   return context.with(
     options.earlyParent ? earlyParentContext(parent, span) : trace.setSpan(parent, span),
     async () => {
@@ -273,6 +330,10 @@ export async function withSpan<T>(
         }
         return result
       } catch (err) {
+        if (options.recordSandboxTransportError) {
+          const code = sandboxTransportErrorCode(err) ?? pendingSandboxTransportErrorCodes.get(span)
+          if (code) span.setAttribute("moyai.sandbox.transport_error_code", code)
+        }
         span.recordException(err instanceof Error ? err : new Error(String(err)))
         originalSetStatus({
           code: SpanStatusCode.ERROR,
@@ -280,6 +341,7 @@ export async function withSpan<T>(
         })
         throw err
       } finally {
+        pendingSandboxTransportErrorCodes.delete(span)
         span.end()
       }
     },

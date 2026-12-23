@@ -123,7 +123,9 @@ describe("@moyai/runner", () => {
       "/busy": [503, '{"error":"Checkpoint not found"}'],
       "/denied": [401, '{"error":"Unauthorized"}'],
     }
+    const requests: string[] = []
     const server = createServer((req, res) => {
+      requests.push(req.url!)
       const [status, body] = responses[req.url!]!
       res.writeHead(status).end(body)
     })
@@ -131,16 +133,118 @@ describe("@moyai/runner", () => {
     t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
     const allowed = checkpointOrigins([url])
-    const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
+    const retry = { attempts: 3, baseDelayMs: 1, maxDelayMs: 2 }
+    const download = (path: string) => downloadBundle(url + path, allowed, async () => {}, undefined, retry)
     await assert.rejects(download("/relay"), CheckpointObjectMissing)
     await assert.rejects(download("/s3"), CheckpointObjectMissing)
-    const stream = (path: string) => streamBundle(url + path, allowed, async () => assert.fail("must not start restore"))
+    const stream = (path: string) => streamBundle(url + path, allowed, async () => assert.fail("must not start restore"), undefined, retry)
     await assert.rejects(stream("/relay"), CheckpointObjectMissing)
     await assert.rejects(stream("/s3"), CheckpointObjectMissing)
     for (const path of ["/unrouted", "/busy", "/denied"]) {
       await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
       await assert.rejects(stream(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
     }
+    // Missing objects and client errors fail on the first response; only transient
+    // statuses (the 503) are retried, and the retry is bounded by the policy.
+    assert.equal(requests.filter(path => path === "/relay").length, 2)
+    assert.equal(requests.filter(path => path === "/unrouted").length, 2)
+    assert.equal(requests.filter(path => path === "/denied").length, 2)
+    assert.equal(requests.filter(path => path === "/busy").length, 2 * retry.attempts)
+  })
+
+  it("retries a transient checkpoint download failure without re-acquiring the sandbox, bounded by the policy", async t => {
+    // The production failure from trace 394fcbfa27573acef2de21d9354afbc1: the relay's
+    // database connection timed out and the GET answered 500 once, failing the run.
+    const transientBody = '{"error":"Connection terminated due to connection timeout"}'
+    const root = await mkdtemp(join(tmpdir(), "moyai-retry-restore-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    const workspace = join(root, "workspace")
+    await mkdir(source)
+    await mkdir(workspace)
+    await writeFile(join(source, "work.txt"), "restored work")
+    execFileSync("tar", ["-czf", join(root, "checkpoint.tar.gz"), "-C", source, "work.txt"])
+    const checkpoint = await readFile(join(root, "checkpoint.tar.gz"))
+    let failures = 2
+    let served = 0
+    const server = createServer((_req, res) => {
+      if (failures-- > 0) {
+        res.writeHead(500).end(transientBody)
+        return
+      }
+      served++
+      res.writeHead(200, { "content-length": checkpoint.length }).end(checkpoint)
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const retry = { attempts: 4, baseDelayMs: 1, maxDelayMs: 2 }
+    const restored = await streamBundle(origin, checkpointOrigins([origin]),
+      body => extractWorkspaceStream(workspace, body), undefined, retry)
+    assert.equal(restored.bytes, checkpoint.length)
+    assert.equal(served, 1)
+    assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+
+    // A persistent failure still fails the download after the bounded attempts run out.
+    failures = Infinity
+    served = 0
+    await assert.rejects(
+      streamBundle(origin, checkpointOrigins([origin]), async () => assert.fail("must not start restore"), undefined, retry),
+      new RegExp("Checkpoint download failed \\(500\\): .*connection timeout"))
+    assert.equal(served, 0)
+  })
+
+  it("retries dropped connections and interrupted error bodies, and stops retrying on abort", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-network-retry-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    await mkdir(source)
+    await writeFile(join(source, "work.txt"), "restored work")
+    execFileSync("tar", ["-czf", join(root, "checkpoint.tar.gz"), "-C", source, "work.txt"])
+    const checkpoint = await readFile(join(root, "checkpoint.tar.gz"))
+    const modes = ["drop", "truncated-500", "ok"]
+    let requests = 0
+    const server = createServer((req, res) => {
+      const mode = modes[requests++] ?? "500"
+      if (mode === "drop") {
+        req.socket.destroy()
+      } else if (mode === "truncated-500") {
+        // The relay answered 500 but the connection dropped mid error body.
+        res.writeHead(500, { "content-length": 60 })
+        res.write('{"error":')
+        setTimeout(() => res.destroy(), 10)
+      } else if (mode === "ok") {
+        res.writeHead(200, { "content-length": checkpoint.length }).end(checkpoint)
+      } else {
+        res.writeHead(500).end('{"error":"persistent"}')
+      }
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    }))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([origin])
+    const retry = { attempts: 4, baseDelayMs: 1, maxDelayMs: 2 }
+    const workspace = join(root, "workspace")
+    await mkdir(workspace)
+    const restored = await streamBundle(origin, allowed, body => extractWorkspaceStream(workspace, body), undefined, retry)
+    assert.equal(restored.bytes, checkpoint.length)
+    assert.equal(requests, 3)
+    assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+
+    // An abort during the backoff between attempts stops the retry loop immediately.
+    const controller = new AbortController()
+    const slow = { attempts: 4, baseDelayMs: 60_000, maxDelayMs: 60_000 }
+    const pending = assert.rejects(
+      streamBundle(origin, allowed, async () => assert.fail("must not start restore"), controller.signal, slow),
+      { name: "AbortError" })
+    await delay(50)
+    const requestsBeforeAbort = requests
+    controller.abort()
+    await pending
+    assert.equal(requests, requestsBeforeAbort)
   })
 
   describe("streaming workspace restore", () => {

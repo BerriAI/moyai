@@ -829,7 +829,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
   it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async () => {
     const { app, broker, store, session, run, installToken, requests } = await createLiveFixture()
     try {
-      const relay = broker.github.apiRelay(session, run, ["Example/repo-1"])!
+      const relay = (await broker.github.apiRelay(session, run, ["Example/repo-1"]))!
       assert.ok(!relay.token.includes(installToken))
 
       // Authorized repo works via /api/v3 prefix (as gh CLI sends it)

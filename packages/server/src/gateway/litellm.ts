@@ -669,6 +669,7 @@ export class LiteLLMGateway {
                 ...(logoUrl ? { logoUrl } : {}),
                 ...(this.login?.connectorRequest && requiresUserOAuth(rec) && !rec.is_byok ? { authType: "oauth2" } : {}),
                 ...(userConnection ? { userConnection } : {}),
+                ...(typeof rec.needs_oauth_client === "string" && rec.needs_oauth_client ? { needsOAuthClient: rec.needs_oauth_client } : {}),
               } satisfies GatewayMcpServer
             })
           } catch (error) {

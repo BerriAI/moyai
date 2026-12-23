@@ -16,7 +16,7 @@ import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { SidebarLogo } from "./brand"
-import { ArtifactLibrary } from "./components/Artifacts"
+import { ArtifactLibrary } from "./components/ArtifactLibrary"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
@@ -40,7 +40,7 @@ import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRou
 import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
-import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
+import { desktop, readDesktopRequest, UnopenedSessions, UnseenSessions, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
@@ -184,7 +184,7 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
+  const { project, changed, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
       || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
   )
@@ -840,7 +840,7 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
-  useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
+  const { unseen, unopened } = useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
     newSession: () => navigateSession(null),
     showSessions: () => {
       setSessionsCollapsed(false)
@@ -853,7 +853,7 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><UnopenedSessions.Provider value={unopened}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
@@ -938,6 +938,7 @@ function App({ account, onAccountChange }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
+            slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}
             session={activeSession && listed ? {
@@ -957,7 +958,12 @@ function App({ account, onAccountChange }: {
             profiles={profiles}
             appliedProfileName={appliedProfile?.accountId === accountId && appliedProfile?.sessionId === activeSessionId
               ? appliedProfile.name : undefined}
+            defaultProfileName={account?.sessionPreference?.kind === "profile" ? account.sessionPreference.id : undefined}
             onApplyProfile={applyProfile}
+            onSaveProfile={async (name, profile) => {
+              onProfilesChange((await api.createProfile(name, profile)).profiles)
+              if (activeSessionIdRef.current === activeSessionId) setAppliedProfile({ accountId, sessionId: activeSessionId, name })
+            }}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
@@ -1069,9 +1075,7 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
-        {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
-          open={artifactId => navigate({ ...route, artifactId })}
-          search={q => navigate({ ...route, q }, { replace: true })} />}
+        {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
@@ -1148,7 +1152,7 @@ function App({ account, onAccountChange }: {
           </React.Suspense>
         )}
       </main>
-    </div></SlackSessions.Provider>
+    </div></UnopenedSessions.Provider></UnseenSessions.Provider></SlackSessions.Provider>
   )
 }
 
@@ -1199,7 +1203,8 @@ if (desktop) document.documentElement.dataset.desktop = desktop.platform
 
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
-    <BrowserRouter>
+    {/* Search fields live in the URL. A deferred route update would drop letters typed before it renders. */}
+    <BrowserRouter useTransitions={false}>
       <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
     </BrowserRouter>
   </ErrorBoundary>,

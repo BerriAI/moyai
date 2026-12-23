@@ -67,6 +67,25 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-day summary::-webkit-details-marker { display: none; }
 .session-day:not([open]) summary svg { transform: rotate(-90deg); }
 .session-day summary:hover { color: var(--ui-foreground); }
+/* The filter sits beside search because both narrow the whole list. */
+.sidebar-search-row { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.sidebar-search-row .sidebar-search { flex: 1; width: auto; }
+.session-filter-label { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-accent); font-size: 11px; font-weight: 500; }
+.session-filter { display: grid; place-items: center; flex: none; width: 26px; height: 26px; margin-inline: 2px; border-radius: 6px; color: var(--ui-muted); }
+.session-filter:hover, .session-filter[data-state="open"] { background: var(--ui-hover); color: var(--ui-foreground); }
+.session-filter[data-active] { color: var(--ui-accent); }
+.session-filter-clear { color: var(--ui-accent); }
+.session-filter-clear:hover { text-decoration: underline; }
+/* A long team scrolls inside the menu instead of running off a short screen. */
+.filter-menu { min-width: 200px; max-width: min(280px, calc(100vw - 16px)); max-height: var(--radix-dropdown-menu-content-available-height); overflow-y: auto; }
+.filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 34px; padding-block: 6px; }
+.filter-menu [role=menuitemradio] > span:not([class]) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter-menu-label { padding: 7px 10px 3px; color: var(--ui-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em; }
+.filter-menu-check { display: inline-flex; margin-left: auto; padding-left: 8px; color: var(--ui-accent); }
+.filter-menu-sub small { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-muted); font-size: 12px; }
+.filter-menu-sub svg { flex: none; margin-left: -4px; color: var(--ui-muted); }
+.filter-menu-separator { height: 1px; margin: 5px -5px; background: var(--ui-border); }
+.filter-menu .initials { width: 18px; height: 18px; font-size: 9px; }
 .sidebar-session + .sidebar-session { margin-top: 2px; }
 .session-children { position: relative; display: grid; gap: 2px; margin: 2px 0 4px 15px; padding-left: 7px; }
 .session-children::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; border-left: 1.5px solid var(--ui-border); border-radius: 1px; }
@@ -86,6 +105,10 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   color: var(--ui-muted); gap: 6px; position: relative; white-space: nowrap;
   font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
 }
+.session-unseen {
+  display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--ui-accent); opacity: .75;
+}
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
 .session-byline > * + *::before { content: "·"; margin-right: 6px; color: var(--ui-muted); }
 .session-source { display: inline-flex; align-items: center; }
@@ -96,7 +119,7 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 /* The owner's name gives way before the state does. */
 .session-byline > .session-owner { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-byline > .session-state { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.session-state[data-tone="working"] { color: var(--ui-accent); }
+.session-state:is([data-tone="working"], [data-tone="waiting"]) { color: var(--ui-accent); }
 .session-state[data-tone="attention"] { color: var(--ui-warning); }
 .session-state[data-tone="failed"] { color: var(--ui-danger); }
 .session-state[data-tone="finished"] { color: var(--ui-success); }
@@ -148,5 +171,7 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
   .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
+  .session-filter { width: 44px; height: 44px; margin-inline: 0; }
+  .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }

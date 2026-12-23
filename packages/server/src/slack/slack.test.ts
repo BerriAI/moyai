@@ -274,8 +274,11 @@ test("Slack never posts a reply whose only content is invisible characters", asy
   // deliver as an empty message holding only the session link.
   await deliverSlackReply("bot-oauth-token", target, "​", link)
   await deliverSlackReply("bot-oauth-token", target, " ​‍⁠﻿­ \n", link)
+  // A blank written as an HTML entity would deliver as the literal text.
+  await deliverSlackReply("bot-oauth-token", target, "&nbsp;", link)
   assert.equal(calls.mock.callCount(), 0)
   assert.equal(formatSlackReply("​", link), link)
+  assert.equal(formatSlackReply("&nbsp;", link), link)
 })
 
 test("Slack delivery logs the formatted body shape without logging the reply or credentials", async t => {
@@ -947,6 +950,8 @@ test("new Slack threads use the linked person's profile unless it is unavailable
   await writeSessionPreference(store, ownerId, { kind: "harness", id: "codex" })
   offered = ["openai/text-embedding-3-small", modelId]
   assert.deepEqual(await opened(), ["codex", modelId])
+  await writeSessionPreference(store, ownerId, { kind: "pair", harnessId: "claude-code", modelId })
+  assert.deepEqual(await opened(), ["claude-code", modelId])
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
@@ -3793,7 +3798,7 @@ test("only a current owner, linked sender and channel member can page through a 
     }
     if (method === "users.info") {
       const profiles: Record<string, unknown> = {
-        U3: { profile: { real_name: "Sam" } },
+        U3: { profile: { real_name: "Sam", image_192: "https://avatars.slack-edge.com/sam.png" } },
         U9: { profile: { real_name: "Riley" } },
       }
       const user = profiles[String(body.user)]
@@ -3804,7 +3809,10 @@ test("only a current owner, linked sender and channel member can page through a 
     assert.equal(body.ts, root)
     if (unlink) await send(slackEvent("unlink"))
     if (failure) throw Object.assign(new Error("Slack error"), { data: { error: failure } })
-    if (body.cursor) return { ok: true, messages: [{ ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed" }] }
+    if (body.cursor) return { ok: true, messages: [
+      { ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed", icons: { image_48: "https://tracker.example/ci.png" } },
+      { ts: "1700.106", bot_id: "B1", username: "Sam", text: "from the web", icons: { image_48: "https://avatars.slack-edge.com/sam-48.png" } },
+    ] }
     return { ok: true, messages: [
       { ts: root, user: "U2", text: "run checks" },
       { ts: "1700.101", user: "U3", text: "new report", edited: { ts: "1700.105" } },
@@ -3822,9 +3830,10 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.deepEqual(first.messages.map(m => m.author), ["U2", "Sam", "Sam"])
   assert.equal(first.messages[1].edited, true)
   assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
+  assert.deepEqual(first.avatars, { U3: "https://avatars.slack-edge.com/sam.png" })
   assert.equal(first.webMessages, true)
-  // The room check adds conversations.info and both members pages.
-  assert.equal(calls.mock.callCount(), 9)
+  // The room check adds conversations.info and both members pages. The channel name adds another info.
+  assert.equal(calls.mock.callCount(), 10)
   shared = true
   assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
   assert.ok(await workspace.webMessage((await store.getSession(id))!))
@@ -3833,6 +3842,8 @@ test("only a current owner, linked sender and channel member can page through a 
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.threadTs, root)
   assert.equal(next.messages[0].author, "CI")
+  // A web message keeps the picture it was posted with, unless Slack does not host it.
+  assert.deepEqual(next.messages.map(m => m.avatar), [undefined, "https://avatars.slack-edge.com/sam-48.png"])
   assert.equal(next.users, undefined)
   for (failure of ["fatal_error", "invalid_cursor", "invalid_arguments", "ratelimited"]) {
     await assert.rejects(workspace.sessionThread(user, id, first.nextCursor), { statusCode: 502 })
@@ -3971,6 +3982,7 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
       reactions.push(args)
       return { ok: true }
     }
+    if (method === "conversations.info") return { ok: true, channel: { id: "C1", is_channel: true, is_member: true, name: "release" } }
     assert.equal(method, "conversations.members")
     return { ok: true, members: controls.member ? ["U1", "U2", "U3"] : ["U1", "U2"] }
   })
@@ -5594,10 +5606,11 @@ async function sharedWeb(t: import("node:test").TestContext) {
   const ctx = await sharedThread(t)
   const { store, sessions, workspace, login, starts, teammate, root } = ctx
   const posts: Record<string, unknown>[] = []
-  const slack = { down: false }
+  const slack = { down: false, label: Promise.resolve() }
   const base = WebClient.prototype.apiCall as (this: WebClient, method: string, args: Record<string, unknown>) => Promise<unknown>
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (slack.down) throw new Error("Slack is unavailable")
+    if (method === "conversations.info") await slack.label
     if (method === "conversations.replies") return { ok: true, messages: [
       { ts: root, user: "U2", text: "start" }, { ts: "1700.150", user: "U3", text: "from Slack" },
     ] }
@@ -5639,6 +5652,9 @@ test("a channel member opens a teammate's session but cannot change it", async t
   const page = await workspace.sessionThread(teammate, id)
   assert.equal(page.senderId, "U2")
   assert.equal(page.viewerId, "U3")
+  assert.equal(page.channelName, "release")
+  assert.equal((await workspace.sessionThread(teammate, id, "next")).channelName, undefined)
+  assert.equal((await workspace.sessionThread(teammate, id, undefined, "1700.150")).channelName, undefined)
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
@@ -5913,6 +5929,22 @@ test("a refusal names the session the thread moved to while the catalog loaded",
     /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
 })
 
+test("a slow or failed channel name leaves the thread readable", { timeout: 10_000 }, async t => {
+  const { workspace, id, slack } = await sharedWeb(t)
+  // The room check for syncing uses the same Slack method. Leave only the name lookup.
+  t.mock.method(workspace as unknown as { webSync(): Promise<undefined> }, "webSync", async () => undefined)
+  assert.equal((await workspace.sessionThread(user, id)).channelName, "release")
+  slack.label = new Promise(() => {})
+  const slow = await workspace.sessionThread(user, id)
+  assert.equal(slow.channelName, undefined)
+  assert.equal(slow.messages.length, 2)
+  slack.label = Promise.reject(new Error("Slack is unavailable"))
+  slack.label.catch(() => {})
+  const failed = await workspace.sessionThread(user, id)
+  assert.equal(failed.channelName, undefined)
+  assert.equal(failed.messages.length, 2)
+})
+
 test("the session list includes a teammate's session once this person has messaged it, while they can still open it", async t => {
   const { id, guest, owner, slack, workspace, installation, send, reply, store } = await sharedWeb(t)
   const list = async (person: typeof guest) => (await person("GET", null)).json().sessions as Session[]
@@ -6021,4 +6053,30 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)
+})
+
+test("a mentioned channel is named for linked viewers, and a private one only for its members", async t => {
+  const { send, signIn, link, workspace } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const rooms: Record<string, object> = {
+    CPUBLIC: { name: "team-eng", is_channel: true, is_private: false },
+    CMEMBER: { name: "launch", is_channel: true, is_private: true },
+    CSECRET: { name: "layoffs", is_channel: true, is_private: true },
+    CGROUPDM: { name: "mpdm-a--b-1", is_mpim: true, is_private: true },
+  }
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    const channel = String(body.channel)
+    if (method === "conversations.members") return { ok: true, members: channel === "CMEMBER" ? ["U2"] : ["U4"] }
+    assert.equal(method, "conversations.info")
+    return { ok: true, channel: { id: channel, ...rooms[channel] } }
+  })
+  const name = (channel: string, viewer = user) => workspace.mentionedChannelName(viewer, channel)
+  assert.equal(await name("CPUBLIC"), "team-eng")
+  assert.equal(await name("CMEMBER"), "launch")
+  assert.equal(await name("CSECRET"), undefined)
+  assert.equal(await name("CGROUPDM"), undefined)
+  assert.equal(await name("../users"), undefined)
+  assert.equal(await name("CPUBLIC", { ...user, id: "unlinked" }), undefined)
 })

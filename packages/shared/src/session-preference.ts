@@ -1,17 +1,18 @@
 import { z } from "zod"
 import { looksLikeAutoRouterModel, preferredHarness } from "./catalog.js"
-import { profileHarnessPattern, profileModelPattern, profileNamePattern, type SessionProfiles } from "./profiles.js"
+import { profileHarnessPattern, profileModelPattern, profileNamePattern, SessionProfileSchema, type SessionProfiles } from "./profiles.js"
 
 export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("harness"), id: z.string().regex(profileHarnessPattern) }).strict(),
   z.object({ kind: z.literal("model"), id: z.string().regex(profileModelPattern) }).strict(),
   z.object({ kind: z.literal("profile"), id: z.string().regex(profileNamePattern) }).strict(),
+  SessionProfileSchema.extend({ kind: z.literal("pair") }).strict(),
 ])
 
 export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
 
 const chatModelName = /(?:^|[/.])(?:claude-(?:\d[\d.-]*-)?(?:haiku|sonnet|opus|fable)|gpt-(?:3\.5|4o?|[5-9]\d*)|o[1-9]|codex|gemini-\d+(?:\.\d+)?-(?:flash|pro)|antigravity-default)(?:$|[-.:])/i
-const nonChatVariant = /(?:^|[/_.-])(?:audio|realtime|live|transcribe|tts|image|imagen|embeddings?|moderation|search|robotics)(?:$|[/_.:-])/i
+export const nonChatVariant = /(?:^|[/_.-])(?:audio|realtime|live|transcribe|tts|image|imagen|embeddings?|moderation|search|robotics)(?:$|[/_.:-])/i
 // A wildcard gateway catalog advertises every Bedrock route, but not all are invokable:
 // a geo-prefixed inference profile (us., eu., ca., …) only works from its own AWS
 // geography, and a bare foundation-model id fails for profile-only models. Rank routes
@@ -37,6 +38,9 @@ export function resolveSessionPreference(
       const profile = profiles && Object.hasOwn(profiles, choice.id) ? profiles[choice.id] : undefined
       return profile && harnessAvailable(profile.harnessId) && offered(profile.modelId) ? profile : undefined
     }
+    case "pair":
+      return harnessAvailable(choice.harnessId) && offered(choice.modelId)
+        ? { harnessId: choice.harnessId, modelId: choice.modelId } : undefined
     case "model":
       return offered(choice.id) ? { ...defaults, modelId: choice.id } : undefined
     case "harness": {

@@ -10,7 +10,9 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { filterableRows, filterHistoryRows, historyRows, SessionHistory, useMinuteClock, type OrganizationAction } from "./SessionHistory"
+import { useSessionFilter } from "./SessionFilter"
+import { UnopenedSessions } from "../desktop"
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
@@ -203,6 +205,11 @@ export function Sidebar({
   const term = search.trim().toLowerCase()
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
+  const unopened = React.useContext(UnopenedSessions)
+  // The minute is a dependency because a result ages out of Active, and out of the filter, as time passes.
+  const minute = useMinuteClock()
+  const filterable = React.useMemo(() => filterableRows(rows, folders, unopened), [rows, folders, unopened, minute])
+  const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias })
   const boardSummary = React.useMemo(
     () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
     [sessions, folders, slack],
@@ -288,7 +295,7 @@ export function Sidebar({
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
       </button></div>}>
-      <label className="sidebar-link sidebar-search">
+      <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
         <Search size={14} />
         <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
           onChange={event => setSearch(event.target.value)}
@@ -297,9 +304,14 @@ export function Sidebar({
             if (event.key === "Enter" && results.length) open(results[0].session.id)
           }} />
       </label>
+      {/* Search looks through everything, so the filter steps aside while it is in use. */}
+      {!term && filter?.label && <span className="session-filter-label">{filter.label}</span>}
+      {!term && filter?.menu}</div>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+        {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Active or Recent matches this filter.{" "}
+          <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
+        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)} matches={filter?.matches}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
           onTogglePin={session => void onTogglePinSession(session)} />
       </div>

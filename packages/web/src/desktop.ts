@@ -54,6 +54,28 @@ export function sessionAlerts(previous: ReadonlyMap<string, Session["status"]>, 
   })
 }
 
+export const UnseenSessions = React.createContext<ReadonlySet<string>>(new Set())
+/** Sessions that finished or failed and have not been opened since. The sidebar keeps them in Active until they are. */
+export const UnopenedSessions = React.createContext<ReadonlySet<string>>(new Set())
+
+const finished = new Set<Session["status"]>(["idle", "checkpointing", "paused"])
+const stopped = new Set<Session["status"]>([...finished, "failed"])
+
+export function updateUnseen(
+  previous: ReadonlySet<string>, current: ReadonlyMap<string, Session["status"]>,
+  alerts: { id: string }[], viewed: string | null, counts: ReadonlySet<Session["status"]> = finished,
+): ReadonlySet<string> {
+  const next = new Set(previous)
+  for (const { id } of alerts) next.add(id)
+  for (const id of next) {
+    const status = current.get(id)
+    // Only finishes count, including ones first seen while the sandbox suspends.
+    // Failures and approval requests still get native alerts, not completion dots.
+    if (id === viewed || !status || !counts.has(status)) next.delete(id)
+  }
+  return next.size === previous.size && [...next].every(id => previous.has(id)) ? previous : next
+}
+
 export function useDesktopApp(sessions: Session[], activeSessionId: string | null, actions: {
   newSession(): void
   showSessions(): void
@@ -62,31 +84,29 @@ export function useDesktopApp(sessions: Session[], activeSessionId: string | nul
   const latest = React.useRef(actions)
   latest.current = actions
   const statuses = React.useRef(new Map<string, Session["status"]>())
-  const unseen = React.useRef(new Set<string>())
-
-  const markSeen = React.useCallback(() => {
-    if (!desktop) return
-    if (activeSessionId && document.hasFocus()) unseen.current.delete(activeSessionId)
-    desktop.setBadge(unseen.current.size)
-  }, [activeSessionId])
+  const [unseen, setUnseen] = React.useState<ReadonlySet<string>>(() => new Set())
+  const [unopened, setUnopened] = React.useState<ReadonlySet<string>>(() => new Set())
 
   React.useEffect(() => {
-    if (!desktop) return
-    for (const { id, title, body } of sessionAlerts(statuses.current, sessions)) {
-      if (id === activeSessionId && document.hasFocus()) continue
-      unseen.current.add(id)
-      desktop.notify({ title, body, path: `/sessions/${encodeURIComponent(id)}` })
+    const viewed = document.hasFocus() ? activeSessionId : null
+    const alerts = sessionAlerts(statuses.current, sessions).filter(alert => alert.id !== viewed)
+    const current = new Map(sessions.map(session => [session.id, session.status]))
+    statuses.current = current
+    for (const { id, title, body } of alerts) {
+      desktop?.notify({ title, body, path: `/sessions/${encodeURIComponent(id)}` })
     }
-    statuses.current = new Map(sessions.map(session => [session.id, session.status]))
-    for (const id of unseen.current) if (!statuses.current.has(id)) unseen.current.delete(id)
-    markSeen()
-  }, [sessions, activeSessionId, markSeen])
+    setUnseen(previous => updateUnseen(previous, current, alerts, viewed))
+    setUnopened(previous => updateUnseen(previous, current, alerts, viewed, stopped))
 
-  React.useEffect(() => {
-    if (!desktop) return
+    const markSeen = () => {
+      setUnseen(previous => updateUnseen(previous, current, [], activeSessionId))
+      setUnopened(previous => updateUnseen(previous, current, [], activeSessionId, stopped))
+    }
     window.addEventListener("focus", markSeen)
     return () => window.removeEventListener("focus", markSeen)
-  }, [markSeen])
+  }, [sessions, activeSessionId])
+
+  React.useEffect(() => { desktop?.setBadge(unseen.size) }, [unseen.size])
 
   // Signing out unmounts the workspace without leaving the page.
   React.useEffect(() => () => desktop?.setBadge(0), [])
@@ -104,4 +124,6 @@ export function useDesktopApp(sessions: Session[], activeSessionId: string | nul
       case "open": return void navigate(command.path)
     }
   }), [navigate])
+
+  return { unseen, unopened }
 }

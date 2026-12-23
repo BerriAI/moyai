@@ -3,12 +3,12 @@ import { once } from "node:events"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, isArtifactTool, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
 import { createParser, type EventSourceParser } from "eventsource-parser"
 import { Agent } from "undici"
 import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
-import { artifactHttpErrorClass, isArtifactTool, isShareArtifactTool, shareArtifactDenial, shareArtifactOutcome } from "./artifact-tool-errors.js"
+import { artifactHttpErrorClass, isShareArtifactTool, shareArtifactDenial, shareArtifactOutcome } from "./artifact-tool-errors.js"
 import { failedTool } from "./tool-errors.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
@@ -38,8 +38,18 @@ type ActiveTurn = {
   discoveryOnly?: boolean
   blockedMcp?: Map<string, GatewayMcpAuthFailure>
   lastGatewayError?: GatewayError
+  modelDenied?: GatewayError
   modelGate?: { holds: number; ready: AbortController }
 }
+
+// A 401 or 403 on a model invocation means the gateway credential cannot call
+// the model at all (for example a Bedrock bedrock:InvokeModel denial). Nothing
+// within the turn can change that, but harnesses treat these statuses as
+// transient and retry, hammering the provider with requests that can only be
+// denied again. After the first denial the relay answers later model calls
+// itself with HTTP 400, which every harness treats as permanent. Catalog reads
+// are exempt: a credential can be refused GET /models yet invoke its model.
+const isPermanentModelDenial = (status: number) => status === 401 || status === 403
 
 async function* tapStream(
   body: ReadableStream<Uint8Array>,
@@ -231,7 +241,9 @@ export class AcpRelaySession {
   }
 
   lastGatewayError(): GatewayError | undefined {
-    return this.active?.lastGatewayError
+    // A permanent denial stays the turn's failure cause even when a later
+    // catalog read succeeds and clears the ordinary last-error slot.
+    return this.active?.modelDenied ?? this.active?.lastGatewayError
   }
 
   end(): Promise<void> | undefined {
@@ -424,6 +436,16 @@ export class AcpRelaySession {
       await once(turn.modelGate.ready.signal, "abort", { signal })
     }
     signal.throwIfAborted()
+    const denied = model && method === "POST" ? turn.modelDenied : undefined
+    if (denied) {
+      const error = {
+        type: "model_permission_denied",
+        message: `Model request already failed with a permanent permission denial (HTTP ${denied.status}): ${denied.message}`,
+      }
+      reply.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" })
+        .end(JSON.stringify(model === "messages" ? { type: "error", error } : { error }))
+      return
+    }
     const upstream = geminiModel
       ? endpoint.url.replace(/\/v1\/?$/, "") + `/v1beta/models/${encodeURIComponent(geminiModel)}:streamGenerateContent?alt=sse`
       : model ? endpoint.url + "/" + model : endpoint.url
@@ -528,6 +550,7 @@ export class AcpRelaySession {
       }
       const message = extractErrorMessage(Buffer.concat(captured).toString("utf8"))
       turn.lastGatewayError = { status: response.status, message: message || `HTTP ${response.status}` }
+      if (method === "POST" && isPermanentModelDenial(response.status)) turn.modelDenied = turn.lastGatewayError
     } else if (body) {
       await pipeline(
         turn.onActivity ? Readable.from(tapStream(body, turn.onActivity)) : Readable.fromWeb(body),
@@ -536,6 +559,7 @@ export class AcpRelaySession {
     } else {
       if (model && !response.ok) {
         turn.lastGatewayError = { status: response.status, message: `HTTP ${response.status}` }
+        if (method === "POST" && isPermanentModelDenial(response.status)) turn.modelDenied = turn.lastGatewayError
       }
       reply.end()
     }

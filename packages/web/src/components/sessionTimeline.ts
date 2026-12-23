@@ -26,7 +26,7 @@ interface Activity {
   finished: boolean
 }
 
-type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
+type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number; taskStartedAt?: string }
 type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
   | { kind: "media"; id: string; sessionId: string; file: SharedFile }
   | { kind: "artifact"; id: string; artifact: ArtifactPublication }
@@ -77,7 +77,7 @@ const activityKey = (id: string) => `activity:${id}`
 const pageKey = (id: string) => `page:${id}`
 
 // Copied transcripts have no run of their own and keep the original one in the payload.
-function eventTurn({ runId, payload }: SessionEvent) {
+export function eventTurn({ runId, payload }: SessionEvent) {
   return runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
 }
 
@@ -189,6 +189,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let completedTurn: string | undefined
   let tail: string | undefined
   const compactions = new Map<string, { callId: string; startedAt: string; sessionId: string }>()
+  const runTimes = new Map<string, { startedAt: string; endedAt?: string }>()
   const runQueueStates = new Map<string, { sessionId: string; state: "queued" | "started" | "finished" }>()
 
   function insert(key: string, entry: Entry) {
@@ -208,7 +209,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const id = turn.activities.at(-1)
     if (id && tail === activityKey(id)) return block(id)
     turn.activities.push(event.id)
-    return { kind: "activity", id: event.id, runId: event.runId, tools: [], omitted: 0, finished: event.runId === null }
+    return { kind: "activity", id: event.id, runId: eventTurn(event), tools: [], omitted: 0, finished: event.runId === null }
   }
 
   function setActivity(entry: Activity) {
@@ -269,6 +270,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
+    let taskStartedAt: string | undefined
     if (kind === "user_message" && payload.automatic === true) return false
     if (kind === "artifact_published") {
       const artifact = ArtifactPublication.safeParse(payload)
@@ -285,7 +287,11 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (kind === "task_result") {
       finishedTasks.add(payload.taskId)
       const pending = pendingTasks.get(payload.taskId)
-      if (pending) items.delete(messageKey(pending))
+      if (pending) {
+        const started = items.get(messageKey(pending))
+        if (started && !Array.isArray(started) && started.kind === "message") taskStartedAt = started.event.createdAt
+        items.delete(messageKey(pending))
+      }
       pendingTasks.delete(payload.taskId)
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
@@ -302,6 +308,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (runId && queueState && runQueueStates.get(runId)?.state !== "finished") {
       runQueueStates.set(runId, { sessionId: event.sessionId, state: queueState })
     }
+    if (runId && queueState === "started" && !runTimes.has(runId)) runTimes.set(runId, { startedAt: event.createdAt })
+    const times = runId && terminal ? runTimes.get(runId) : undefined
+    if (times) times.endedAt ??= event.createdAt
     const clearedCompaction = turnId !== null && terminal && compactions.delete(turnId)
     // Older copied transcripts only have prompt boundaries.
     let turn = turns.get(turnId)
@@ -463,7 +472,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)
     }
     if (kind === "user_message" && !payload.source && !payload.slack) lastUserMessageId = event.id
-    insert(messageKey(event.id), { kind: "message", event, text })
+    insert(messageKey(event.id), { kind: "message", event, text, ...(taskStartedAt && { taskStartedAt }) })
     return true
   }
 
@@ -491,7 +500,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       })]
     })
     return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
-      compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
+      compactions: new Map(compactions), runTimes: new Map(runTimes), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }
 }

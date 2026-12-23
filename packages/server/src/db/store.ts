@@ -808,7 +808,7 @@ export class PostgresStore implements Store {
   }
 
   async recoverAbandonedRuns(sessionId?: string, onRecovered?: (
-    store: PostgresStore, session: Session, runs: Pick<Run, "id" | "harnessId">[],
+    store: PostgresStore, session: Session, runs: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">[],
   ) => Promise<void>) {
     const sessionIds = sessionId ? [sessionId] : (await this.db.execute<{ id: string }>(sql`
       SELECT DISTINCT s.id FROM sessions s JOIN runs r ON r.session_id = s.id
@@ -821,11 +821,11 @@ export class PostgresStore implements Store {
           SELECT id FROM sessions WHERE id = ${id} AND updated_at < now() - interval '2 minutes' FOR UPDATE
         `)
         if (!locked.rows.length) return
-        const { rows } = await tx.execute<Pick<Run, "id" | "harnessId">>(sql`
+        const { rows } = await tx.execute<Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">>(sql`
           UPDATE runs r
           SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
           WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
-          RETURNING r.id, r.harness_id AS "harnessId"
+          RETURNING r.id, r.session_id AS "sessionId", r.harness_id AS "harnessId", r.model_id AS "modelId", r.trace_id AS "traceId"
         `)
         if (!rows.length) return
         for (const { id: runId } of rows) {
