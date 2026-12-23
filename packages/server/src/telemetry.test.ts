@@ -445,6 +445,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       assert.equal(span?.attributes["moyai.runner.disconnect.cause_code"], "UND_ERR_SOCKET")
       assert.ok(!span?.events.some(event => event.name === "first_token"))
       assert.equal((await store.getRun(run.id))?.status, "failed")
+      assert.ok(!spans.some(span => span.name === "moyai.run.terminal_failure"))
     } finally {
       await app.close()
       runner.closeAllConnections()
