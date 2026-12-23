@@ -1380,6 +1380,19 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(attempts, 1)
     assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+
+    // The session is used again, goes idle, and is used once more while the next attempt is still asking
+    // the runner. That attempt's failure is not held against the newer activity.
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(2).toISOString() })
+    t.mock.method(sandboxes, "checkActivity", async () => {
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(3).toISOString() })
+      throw new Error("The runner did not answer")
+    }, { times: 1 })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
   })
 
   for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
@@ -1443,6 +1456,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(current?.status, "idle")
     assert.equal(current?.checkpointStartedAt, null)
     assert.equal(current?.sandboxId, stuck.sandboxId, "recovery keeps the sandbox for the next turn")
+    // The abandoned attempt counts as a failure, so the idle sweep waits before it tries again.
+    assert.equal(current?.idleCheckpointRetry?.failures, 1)
+    assert.equal(current?.idleCheckpointRetry?.sandboxId, stuck.sandboxId)
+    assert.equal(current?.idleCheckpointRetry?.lastActiveAt, current?.lastActiveAt)
     const events = await server.store.listEvents(stuckId)
     assert.deepEqual(events.at(-1)?.payload, { status: "idle", code: "checkpoint_abandoned" })
     assert.deepEqual(abandoned.mock.calls.map(call => call.arguments), [[1, { harness: stuck.harnessId, profile: stuck.runtimeProfile }]])

@@ -4192,7 +4192,12 @@ export class SessionOrchestrator {
       const recovery = await this.store.withSession(s.id, async (tx, current) => {
         if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
         const startedAt = current.checkpointStartedAt
-        const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
+        // The attempt died without saving its delay, so it counts as a failure here. Otherwise the next
+        // sweep would retry at once, whatever stopped the checkpoint.
+        const idleCheckpointRetry = nextIdleCheckpointRetry(current, new Error("Checkpoint abandoned"))
+        const updated = await tx.updateSession(s.id, {
+          status: "idle", checkpointStartedAt: null, ...(idleCheckpointRetry && { idleCheckpointRetry }),
+        })
         if (!updated) return
         const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
         return { event, startedAt, followup: await this.enqueueTaskFollowup(tx, updated) }
@@ -4224,8 +4229,12 @@ export class SessionOrchestrator {
     // The backoff lives on the session so every replica shares it and a restart keeps it. The sweep's
     // snapshot may predate a failure another sweep just recorded, so read again before retrying. The
     // checkpoint checks once more under the session lock.
+    let attempted = s
     let retry = idleCheckpointBackoff(s)
-    if (!retry || now >= Date.parse(retry.retryAt)) retry = idleCheckpointBackoff(await this.store.getSession(s.id) ?? s)
+    if (!retry || now >= Date.parse(retry.retryAt)) {
+      attempted = await this.store.getSession(s.id) ?? s
+      retry = idleCheckpointBackoff(attempted)
+    }
     if (retry && now < Date.parse(retry.retryAt)) {
       // No checkpoint renews the lease while a retry waits, however long the delay, so renew every quarter
       // lease. A failed renewal is tried again on the next tick.
@@ -4246,10 +4255,12 @@ export class SessionOrchestrator {
         // A workspace that cannot be archived fails the same way every time. Retrying each tick keeps the
         // session in "checkpointing" almost continuously, which also blocks deletion. A checkpoint that
         // started saved its delay when it returned the session to idle. One that failed before it started
-        // is recorded here, for the session as it is now, without replacing a delay that is still waiting.
+        // is recorded here, without replacing a delay that is still waiting. A session that was used or
+        // got another sandbox since the attempt starts over, so the failure is not recorded against it.
         // The sandbox outlives the delay because the lease is renewed while the retry waits.
         await this.store.withSession(s.id, async (tx, current) => {
-          if (current.sandboxId !== s.sandboxId || !["idle", "failed"].includes(current.status)) return
+          if (current.sandboxId !== attempted.sandboxId || current.lastActiveAt !== attempted.lastActiveAt ||
+              !["idle", "failed"].includes(current.status)) return
           const waiting = idleCheckpointBackoff(current)
           if (waiting && Date.now() < Date.parse(waiting.retryAt)) return
           await tx.updateSession(s.id, { idleCheckpointRetry: nextIdleCheckpointRetry(current, error) })
