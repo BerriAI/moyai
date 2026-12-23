@@ -71,6 +71,9 @@ function fakeLinear() {
     const body = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, unknown> }
     const token = String((init?.headers as Record<string, string>).authorization).replace("Bearer ", "")
     calls.push({ ...body, token })
+    if (body.query.includes("MoyaiRequester")) {
+      return Response.json({ data: { user: { email: `${body.variables.id}@acme.test`, active: true, app: false } } })
+    }
     if (body.query.includes("MoyaiViewer")) {
       return Response.json({ data: { viewer: { id: "app-user" }, organization: { id: "org-1", name: "Acme" } } })
     }
@@ -84,14 +87,14 @@ function fakeLinear() {
 /** A minimal orchestrator: tasks create a session, and tests push session events by hand. */
 function fakeOrchestrator(store: MemoryStore) {
   const listeners = new Map<string, (event: SessionEvent) => void>()
-  const tasks: { prompt: string; operationKey?: string; userId: string }[] = []
-  const turns: { sessionId: string; prompt: string }[] = []
+  const tasks: any[] = []
+  const turns: any[] = []
   const interrupted: string[] = []
   let busy = 0
   let seq = 0
   const orchestrator: LinearOrchestrator = {
     async startTask(input) {
-      tasks.push({ prompt: input.prompt, operationKey: input.operationKey, userId: input.userId })
+      tasks.push(input)
       const session = await store.createSession(SessionSchema.parse({
         id: `sess-${tasks.length}`, title: "Linear", userId: input.userId, botId: input.bot?.id ?? null,
         harnessId: "claude-code", blueprintId: "portable-default", modelId: "model", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastActiveAt: new Date().toISOString(),
@@ -103,7 +106,7 @@ function fakeOrchestrator(store: MemoryStore) {
         busy--
         throw new SessionBusy()
       }
-      turns.push({ sessionId: input.sessionId, prompt: input.prompt })
+      turns.push(input)
       return { run: { id: `turn-${turns.length}` } } as never
     },
     watchEvents(sessionId, _after, receive) {
@@ -142,7 +145,8 @@ async function setup() {
   }))
   const linear = fakeLinear()
   const sessions = fakeOrchestrator(store)
-  const agent = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1 }, store, sessions.orchestrator)
+  const agent = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1,
+    findRequester: async email => email === "dana@acme.test" ? { userId: "dana", teamId: "t1" } : undefined }, store, sessions.orchestrator)
   await agent.completeInstall("code-1", "admin-1", bot.id)
   return { store, bot, linear, sessions, agent }
 }
@@ -222,6 +226,25 @@ describe("LinearAgent", () => {
     assert.equal(sessions.turns.length, 2)
   })
 
+  it("gives someone with a Moyai account their own session and access, and everyone else the bot's", async () => {
+    const { sessions, agent } = await setup()
+    const body = createdBody()
+    await agent.handle(parseLinearAgentEvent({ ...body, agentSession: { ...body.agentSession, creator: { id: "dana", name: "Dana" } } })!)
+    assert.deepEqual([sessions.tasks[0].userId, sessions.tasks[0].initiator, sessions.tasks[0].bot, sessions.tasks[0].background, sessions.tasks[0].interactive],
+      ["dana", { source: "linear", userId: "dana" }, undefined, undefined, true])
+    const reply = (id: string, user: object) => agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue, creator: { id: "dana" } }, agentActivity: { id, content: { body: "more" }, ...user },
+    })!)
+    await reply("act-2", { user: { id: "dana", name: "Dana" } })
+    assert.deepEqual([sessions.turns[0].sessionId, sessions.turns[0].userId, sessions.turns[0].initiator, sessions.turns[0].interactive], ["sess-1", "dana", { source: "linear", userId: "dana" }, true])
+    // Someone else, or an unknown writer, never runs with Dana's access.
+    await reply("act-3", { user: { id: "lee", name: "Lee" } })
+    await reply("act-4", {})
+    assert.deepEqual([sessions.tasks[1].userId, sessions.tasks[1].bot.id, sessions.tasks[1].initiator], ["owner-1", "bot-1", undefined])
+    assert.deepEqual([sessions.turns[1].sessionId, sessions.turns[1].userId, sessions.turns[1].background, sessions.turns[1].interactive], ["sess-2", "owner-1", true, undefined])
+  })
+
   it("stops the running turn", async () => {
     const { linear, sessions, agent } = await setup()
     await agent.handle(parseLinearAgentEvent(createdBody())!)
@@ -231,6 +254,46 @@ describe("LinearAgent", () => {
     })!)
     assert.deepEqual(sessions.interrupted, ["sess-1"])
     assert.match(String(linear.activities().at(-1)?.content.body), /^Stopped\./)
+  })
+
+  it("stops every session the agent session started, not only the latest", async () => {
+    const { sessions, agent } = await setup()
+    const body = createdBody()
+    // Dana's delegation runs with her access; Lee's reply runs as the bot: two live sessions.
+    await agent.handle(parseLinearAgentEvent({ ...body, agentSession: { ...body.agentSession, creator: { id: "dana", name: "Dana" } } })!)
+    await agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue }, agentActivity: { id: "act-2", content: { body: "more" }, user: { id: "lee", name: "Lee" } },
+    })!)
+    assert.equal(sessions.tasks.length, 2)
+    await agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1" }, agentActivity: { id: "act-3", signal: "stop" },
+    })!)
+    assert.deepEqual(sessions.interrupted.toSorted(), ["sess-1", "sess-2"])
+  })
+
+  it("fails a transient requester lookup instead of silently running as the bot", async () => {
+    const { linear, sessions, agent } = await setup()
+    const real = linear.api.userEmail.bind(linear.api)
+    linear.api.userEmail = async () => { throw new LinearApiError("Linear is down", 500) }
+    const body = createdBody()
+    const event = parseLinearAgentEvent({ ...body, agentSession: { ...body.agentSession, creator: { id: "dana", name: "Dana" } } })!
+    await agent.handle(event)
+    // A retry could match Dana and dedup under a different key, so nothing may start now.
+    assert.equal(sessions.tasks.length, 0)
+    assert.match(String(linear.activities().at(-1)?.content.body), /couldn't start this work/)
+    // The redelivery matches deterministically and starts exactly one session, as Dana.
+    linear.api.userEmail = real
+    await agent.handle(event)
+    assert.equal(sessions.tasks.length, 1)
+    assert.equal(sessions.tasks[0].userId, "dana")
+    // A deterministic rejection (Linear hides the person) still falls back to the bot.
+    linear.api.userEmail = async () => { throw new LinearApiError("Forbidden", 403) }
+    const other = createdBody("as-2")
+    await agent.handle(parseLinearAgentEvent({ ...other, agentSession: { ...other.agentSession, issue: { ...issue, id: "issue-2" }, creator: { id: "dana", name: "Dana" } } })!)
+    assert.equal(sessions.tasks.length, 2)
+    assert.equal(sessions.tasks[1].userId, "owner-1")
   })
 
   it("reports an unavailable bot in Linear instead of failing silently", async () => {
@@ -310,6 +373,27 @@ describe("LinearAgent", () => {
     await untilGone(() => store.getGatewayGrant(pendingKey), "pending prompt forgotten after replay")
     after.emit("sess-1", "turn-1", "assistant_message", { text: "Added." })
     await until(() => linear.activities().some(item => item.content.type === "response"), "replayed final response")
+    agent2.close()
+  })
+
+  it("replays a queued follow-up saved before requester access as the bot", async () => {
+    const { store, linear, sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    assert.equal(sessions.tasks.length, 1)
+    agent.close()
+    // A row written by the pre-requester-access code: botId only, no `as`.
+    const box = new SecretBox(SECRET, "moyai-linear-v1")
+    const legacyKey = "linear:pending:linear:as-1:act-9"
+    await store.updateGatewayGrant(legacyKey, async () => box.seal(legacyKey, {
+      organizationId: "org-1", agentSessionId: "as-1", sessionId: "sess-1", botId: "bot-1",
+      prompt: "legacy follow-up", operationKey: "linear:as-1:act-9",
+    }))
+    const after = fakeOrchestrator(store)
+    const agent2 = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1 }, store, after.orchestrator)
+    agent2.start()
+    await until(() => after.turns.length === 1, "legacy follow-up replayed")
+    assert.deepEqual([after.turns[0].userId, after.turns[0].background, after.turns[0].prompt], ["owner-1", true, "legacy follow-up"])
+    await untilGone(() => store.getGatewayGrant(legacyKey), "legacy pending row cleared")
     agent2.close()
   })
 

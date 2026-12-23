@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import type { Bot, SessionEvent } from "@moyai/shared"
+import type { Requester } from "../auth/requester.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -23,9 +24,14 @@ export interface LinearInstallation extends LinearTokens {
 export type LinearOrchestrator = Pick<SessionOrchestrator, "startTask" | "startTurn" | "watchEvents" | "interruptSession">
 
 interface IssueSession { sessionId: string; botId: string }
+/** Every Moyai session a Linear agent session started: requesters with their own access run beside the bot's. */
+interface AgentSessionRecord { sessionId: string; organizationId: string; sessionIds?: string[] }
 interface PendingWatch { organizationId: string; agentSessionId: string; sessionId: string; runId: string }
 /** A follow-up accepted while the issue's turn was still running, kept until startTurn takes it. */
-interface PendingPrompt { organizationId: string; agentSessionId: string; sessionId: string; botId: string; prompt: string; operationKey: string }
+/** Who a queued turn runs as; the startTurn fields the follow-up used. */
+interface FollowUpAs { userId: string; background?: boolean; interactive?: boolean; initiator?: { source: "linear"; userId: string } }
+/** `botId` is set when the turn runs as the bot, so recovery can skip a bot disabled since. */
+interface PendingPrompt { organizationId: string; agentSessionId: string; sessionId: string; prompt: string; operationKey: string; as: FollowUpAs; botId: string }
 
 const INSTALL = "linear:installation:"
 const ISSUE = "linear:issue:"
@@ -51,6 +57,8 @@ export interface LinearAgentOptions {
   sessionSecret: string
   api?: LinearApi
   busyPollMs?: number
+  /** Finds the Moyai user with this verified email. Without it, everything runs as the bot. */
+  findRequester?: (email: string | undefined) => Promise<Requester | undefined>
 }
 
 /**
@@ -278,11 +286,14 @@ export class LinearAgent {
   }
 
   private async onStop(installation: LinearInstallation, event: Extract<LinearAgentEvent, { kind: "stop" }>) {
-    const sessionId = (await this.mapped<{ sessionId: string }>(AGENT_SESSION + event.agentSessionId))?.sessionId
-      ?? (event.issue && (await this.mapped<IssueSession>(this.issueKey(installation, event.issue.id)))?.sessionId)
-    const stopped = sessionId ? await this.sessions.interruptSession(sessionId) : false
-    // The watcher may also post a final "Stopped." for the interrupted run. The
-    // duplicate is accepted: sharing the watcher's final-answer claim here could
+    // Replies from different people can each run their own session; Stop ends all of them.
+    const record = await this.mapped<AgentSessionRecord>(AGENT_SESSION + event.agentSessionId)
+    const sessionIds = record ? record.sessionIds ?? [record.sessionId]
+      : [event.issue && (await this.mapped<IssueSession>(this.issueKey(installation, event.issue.id)))?.sessionId].filter((id): id is string => !!id)
+    let stopped = false
+    for (const sessionId of sessionIds) stopped = (await this.sessions.interruptSession(sessionId)) || stopped
+    // The watchers may also post a final "Stopped." for the interrupted runs. The
+    // duplicate is accepted: sharing a watcher's final-answer claim here could
     // claim a stale run's key and permanently replace a finished answer.
     await this.activity(event.organizationId, event.agentSessionId, {
       type: "response", body: stopped ? "Stopped. The Moyai session keeps what was done so far." : "Nothing was running.",
@@ -292,20 +303,27 @@ export class LinearAgent {
   /** Starts the issue's session, or continues it when the issue already has one. */
   private async run(installation: LinearInstallation, bot: Bot, event: LinearAgentEvent, prompt: string, operationKey: string) {
     const { organizationId, agentSessionId, issue } = event
-    const issueKey = issue && this.issueKey(installation, issue.id)
+    // Someone with a Moyai account gets their own session and access. Everyone else gets the bot's, which has no GitHub access.
+    const person = await this.person(organizationId, event.requesterId)
+    const ownerId = person?.userId ?? bot.ownerId
+    const initiator = person && { source: "linear" as const, userId: person.userId }
+    const mappedBot = person ? "" : bot.id
+    const issueKey = issue && this.issueKey(installation, issue.id) + (person ? `:${person.userId}` : "")
     const started = await this.withIssueLock(issueKey ?? agentSessionId, async (): Promise<{ sessionId: string; runId: string } | undefined> => {
       // A redelivered `created` event would otherwise re-run through the follow-up
       // path with a key startTask has already consumed in its hashed form. Checked
       // under the lock so a concurrent copy sees the mapping the first one wrote.
       if (event.kind === "created" && await this.mapped<{ sessionId: string }>(AGENT_SESSION + agentSessionId)) return undefined
       const existing = issueKey ? await this.mapped<IssueSession>(issueKey) : undefined
-      const session = existing?.botId === bot.id ? await this.store.getSession(existing.sessionId) : null
-      if (session && session.status !== "archived" && session.userId === bot.ownerId) {
-        const run = await this.followUp(organizationId, agentSessionId, session.id, bot, prompt, operationKey)
+      const session = existing?.botId === mappedBot ? await this.store.getSession(existing.sessionId) : null
+      if (session && session.status !== "archived" && session.userId === ownerId) {
+        const run = await this.followUp(organizationId, agentSessionId, session.id, prompt, operationKey,
+          { userId: ownerId, ...(initiator ? { initiator, interactive: true } : { background: true }) }, mappedBot)
         return run ? { sessionId: session.id, runId: run } : undefined
       }
       const task = await this.sessions.startTask({
-        userId: bot.ownerId, bot, prompt, userAuthored: true, background: true, operationKey,
+        prompt, userAuthored: true, operationKey,
+        ...(person ? { ...person, initiator, interactive: true } : { userId: bot.ownerId, bot, background: true }),
       })
       if (!task) {
         await this.activity(organizationId, agentSessionId, {
@@ -317,13 +335,13 @@ export class LinearAgent {
       await this.remember(WATCH + task.run.id, {
         organizationId, agentSessionId, sessionId: task.session.id, runId: task.run.id,
       } satisfies PendingWatch)
-      if (issueKey) await this.remember(issueKey, { sessionId: task.session.id, botId: bot.id } satisfies IssueSession)
-      await this.remember(AGENT_SESSION + agentSessionId, { sessionId: task.session.id, organizationId })
+      if (issueKey) await this.remember(issueKey, { sessionId: task.session.id, botId: mappedBot } satisfies IssueSession)
+      await this.trackAgentSession(agentSessionId, organizationId, task.session.id)
       return { sessionId: task.session.id, runId: task.run.id }
     })
     if (!started) return
     const { sessionId, runId } = started
-    await this.remember(AGENT_SESSION + agentSessionId, { sessionId, organizationId })
+    await this.trackAgentSession(agentSessionId, organizationId, sessionId)
     await this.withToken(organizationId, token => this.api.addExternalUrls(token, agentSessionId, [
       { label: "Moyai session", url: this.sessionUrl(sessionId) },
     ])).catch(error => console.warn("Linear session link failed", { agentSessionId, error: errorText(error) }))
@@ -346,10 +364,11 @@ export class LinearAgent {
    * The accepted prompt is saved before the wait, so a restart replays it instead
    * of silently dropping a reply the webhook already acknowledged.
    */
-  private async followUp(organizationId: string, agentSessionId: string, sessionId: string, bot: Bot, prompt: string, operationKey: string) {
+  private async followUp(organizationId: string, agentSessionId: string, sessionId: string, prompt: string, operationKey: string,
+    as: FollowUpAs, botId = "") {
     const pendingKey = PENDING + operationKey
     await this.remember(pendingKey, {
-      organizationId, agentSessionId, sessionId, botId: bot.id, prompt, operationKey,
+      organizationId, agentSessionId, sessionId, prompt, operationKey, as, botId,
     } satisfies PendingPrompt)
     const deadline = Date.now() + BUSY_WAIT_MS
     let told = false
@@ -363,7 +382,7 @@ export class LinearAgent {
       }
       try {
         const { run } = await this.sessions.startTurn({
-          sessionId, prompt, operationKey, userId: bot.ownerId, userAuthored: true, background: true,
+          sessionId, prompt, operationKey, userAuthored: true, ...as,
         })
         // Save the watch before dropping the pending prompt: at every moment the
         // started turn has a durable record, so a restart cannot lose its answer.
@@ -412,15 +431,20 @@ export class LinearAgent {
         // The workspace uninstalled before the replay: drop the follow-up silently
         // (the token is revoked, so no notice can reach Linear anyway).
         if (!(await this.getInstallation(saved.organizationId))) return this.forget(PENDING + saved.operationKey)
-        const bot = await this.store.getBot(saved.botId)
-        if (!bot?.enabled) {
-          // The person saw "Queued."; tell them the reply is not coming instead of going silent.
-          await this.activity(saved.organizationId, saved.agentSessionId, {
-            type: "error", body: "The queued follow-up was dropped: the workspace's Moyai bot is no longer available.",
-          }).catch(() => {})
-          return this.forget(PENDING + saved.operationKey)
+        if (saved.botId) {
+          const bot = await this.store.getBot(saved.botId)
+          if (!bot?.enabled) {
+            // The person saw "Queued."; tell them the reply is not coming instead of going silent.
+            await this.activity(saved.organizationId, saved.agentSessionId, {
+              type: "error", body: "The queued follow-up was dropped: the workspace's Moyai bot is no longer available.",
+            }).catch(() => {})
+            return this.forget(PENDING + saved.operationKey)
+          }
+          // A row saved before requester access has no `as`; it always ran as the bot.
+          saved.as ??= { userId: bot.ownerId, background: true }
         }
-        const runId = await this.followUp(saved.organizationId, saved.agentSessionId, saved.sessionId, bot, saved.prompt, saved.operationKey)
+        if (!saved.as) return this.forget(PENDING + saved.operationKey)
+        const runId = await this.followUp(saved.organizationId, saved.agentSessionId, saved.sessionId, saved.prompt, saved.operationKey, saved.as, saved.botId)
         if (!runId) return
         // followUp already saved the watch row before it dropped the pending prompt.
         void this.watch({ organizationId: saved.organizationId, agentSessionId: saved.agentSessionId, sessionId: saved.sessionId, runId })
@@ -470,7 +494,8 @@ export class LinearAgent {
       if (event.kind === "approval_request" && typeof payload.approvalId === "string") {
         post(`approval:${payload.approvalId}`, {
           type: "elicitation",
-          body: `An action needs the bot owner's approval in Moyai: [review it](${this.sessionUrl(sessionId)}).`,
+          // The session's owner approves: the matched requester, or the bot's owner when nobody matched.
+          body: `An action needs approval in Moyai: [review it](${this.sessionUrl(sessionId)}).`,
         })
       }
       if (event.kind === "assistant_message") {
@@ -519,6 +544,21 @@ export class LinearAgent {
   // Helpers
   // ---------------------------------------------------------------------------
 
+  private async person(organizationId: string, requesterId: string | undefined) {
+    if (!requesterId || !this.options.findRequester) return undefined
+    const email = await this.withToken(organizationId, token => this.api.userEmail(token, requesterId)).catch(error => {
+      // Only a deterministic rejection falls back to the bot. A transient failure must
+      // fail the event instead: a redelivery that then matches the person would dedup
+      // under a different key and start a second session for the same request.
+      if (error instanceof LinearApiError && error.status !== undefined && error.status < 500 && error.status !== 429) {
+        console.warn("Linear requester lookup failed", { error: errorText(error) })
+        return undefined
+      }
+      throw error
+    })
+    return this.options.findRequester(email)
+  }
+
   private async bot(installation: LinearInstallation): Promise<Bot> {
     const bot = await this.store.getBot(installation.botId)
     if (!bot?.enabled) throw new Error("its Linear bot is unavailable. Ask a Moyai admin to choose an enabled bot in Settings → Connections.")
@@ -531,6 +571,16 @@ export class LinearAgent {
 
   private sessionUrl(sessionId: string) {
     return `${this.publicUrl}/sessions/${encodeURIComponent(sessionId)}`
+  }
+
+  /** Adds the session to the agent session's record, keeping every session Stop must end. */
+  private trackAgentSession(agentSessionId: string, organizationId: string, sessionId: string) {
+    const key = AGENT_SESSION + agentSessionId
+    return this.store.updateGatewayGrant(key, async raw => {
+      const current = this.box.open<AgentSessionRecord>(key, raw)
+      const sessionIds = [...new Set([...(current?.sessionIds ?? (current ? [current.sessionId] : [])), sessionId])]
+      return this.box.seal(key, { sessionId, organizationId, sessionIds } satisfies AgentSessionRecord)
+    })
   }
 
   private async mapped<T>(key: string) {
