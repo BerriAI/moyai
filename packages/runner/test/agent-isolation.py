@@ -106,22 +106,26 @@ const workspace = process.argv[1]
 const exec = promisify(execFile)
 const agent = (command, ...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", command, ...args])
 const sessionFile = "/home/moyai-agent/.codex/sessions/conversation.jsonl"
+const copilotSession = "/home/moyai-agent/.copilot/session-state/conversation/state.json"
+const copilotConfig = "/home/moyai-agent/.copilot/config.json"
 const alice = randomBytes(32).toString("base64url")
 const bob = randomBytes(32).toString("base64url")
-await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions")
-await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json")
+await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
+await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
 await writeFile(join(workspace, "shared.txt"), "shared work")
 await resetAgent({ preserveHome: true })
 await agent("/usr/bin/test", "-f", sessionFile)
-await createWorkspaceBundle(workspace, [".codex"], async bundle => {
+await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
   const { stdout } = await exec("tar", ["-tzf", bundle.path])
-  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json/)
+  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json|state.json|config.json/)
   await resetAgent()
   assert.equal(await restoreNativeState(bundle, bob), false)
   await assert.rejects(agent("/usr/bin/test", "-e", sessionFile))
   assert.equal(await restoreNativeState(bundle, alice), true)
   await agent("/usr/bin/test", "-f", sessionFile)
+  await agent("/usr/bin/test", "-f", copilotSession)
   await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
+  await assert.rejects(agent("/usr/bin/test", "-e", copilotConfig))
   const restored = process.argv[2]
   await extractWorkspaceBundle(restored, bundle, true)
   await access(join(restored, "shared.txt"))
