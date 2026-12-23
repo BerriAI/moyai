@@ -60,7 +60,7 @@ import type { AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, getMoyaiMetrics, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
@@ -150,12 +150,19 @@ interface TurnInput {
 
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
 const terminalRunOutcomes = { completed: "success", failed: "failure", interrupted: "cancelled" } as const
+/** Typed reasons for terminal run failures, attributable even when the turn's trace was never exported. */
+export type TerminalFailureReason =
+  | "sandbox_oom" | "sandbox_reclaimed" | "sandbox_restarted" | "sandbox_allocation_failed"
+  | "admission_unavailable" | "runner_lost" | "turn_timeout" | "workflow_closed" | "server_restart"
+  | "harness_disabled" | "acp_setup_timeout" | "harness_error" | "internal_error" | "unknown"
 type RunFinalization = [
   run: Run, status: keyof typeof terminalRunOutcomes, text: string,
   options?: {
     preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
     /** The turn ended on an intentionally blank (invisible-only) reply, so no stored segment is the answer. */
     blankFinal?: boolean
+    /** Why a failed run failed. Classified from the failure text when the caller does not know better. */
+    failureReason?: TerminalFailureReason
   },
 ]
 
@@ -218,6 +225,17 @@ const unavailable = "Runner result unavailable. Review the workspace and any ext
 const sandboxReclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
 const admissionUnavailable = "The sandbox could not accept the turn. No prompt was submitted. Please retry."
 const maxAdmissionAttempts = 4
+
+/** Fallback typing for failure paths whose text is one of this module's known messages. */
+function classifyTerminalFailure(text: string): TerminalFailureReason {
+  if (text === unavailable) return "runner_lost"
+  if (text === sandboxReclaimed) return "sandbox_reclaimed"
+  if (text === admissionUnavailable) return "admission_unavailable"
+  if (text.startsWith("Sandbox ran out of memory")) return "sandbox_oom"
+  if (text.startsWith("The sandbox restarted")) return "sandbox_restarted"
+  if (acpSetupTimeoutAdapter(text)) return "acp_setup_timeout"
+  return "unknown"
+}
 
 function isDeletedSandbox(error: unknown): boolean {
   return error instanceof SandboxApiException && error.statusCode === 404 &&
@@ -1481,7 +1499,7 @@ export class SessionOrchestrator {
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
       await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`,
-        { submitted })
+        { submitted, ...(timedOut && { failureReason: "turn_timeout" as const }) })
     })
   }
 
@@ -1498,8 +1516,10 @@ export class SessionOrchestrator {
     for (const followup of await this.store.abandonedQueuedTaskFollowups()) this.dispatchTaskFollowup(followup)
   }
 
-  private async reportRecoveredTask(store: PostgresStore, task: Session, runs: Pick<Run, "id" | "harnessId">[]) {
-    for (const run of runs) this.recordRunOutcome(store, run, "failed")
+  private async reportRecoveredTask(
+    store: PostgresStore, task: Session, runs: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId">[],
+  ) {
+    for (const run of runs) this.recordRunOutcome(store, run, "failed", "server_restart")
     if (!task.taskKey) {
       // A plain child reports each turn its parent started, including one a restart abandoned.
       if (!task.parentSessionId) return
@@ -1534,7 +1554,7 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       await finish(run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
-        preserveSessionStatus: true, submitted: true,
+        preserveSessionStatus: true, submitted: true, failureReason: "workflow_closed",
       })
       await tx.reconcileSessionStatusFromNewestRun(session.id)
       if (run.status !== "queued") return session
@@ -2419,19 +2439,37 @@ export class SessionOrchestrator {
     return result
   }
 
-  private recordRunOutcome(store: Store, run: Pick<Run, "harnessId">, status: RunFinalization[1]) {
+  private recordRunOutcome(
+    store: Store, run: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId">, status: RunFinalization[1],
+    failureReason?: TerminalFailureReason,
+  ) {
     const record = () => {
       const harness = run.harnessId
+      const outcome = terminalRunOutcomes[status]
+      const reason = status === "failed" ? failureReason ?? "unknown" : undefined
       const moyaiMetrics = getMoyaiMetrics()
-      moyaiMetrics.runOutcomes.add(1, { harness, outcome: terminalRunOutcomes[status] })
-      if (status === "failed") moyaiMetrics.runFailures.add(1, { harness })
+      moyaiMetrics.runOutcomes.add(1, { harness, outcome })
+      if (status === "failed") moyaiMetrics.runFailures.add(1, { harness, reason })
+      // Always-on terminal-outcome log: metrics carry no run ID and the turn's trace
+      // can be lost (e.g. a deploy interrupts the activity before its span exports),
+      // so every terminal run must stay attributable from logs alone.
+      console.log(JSON.stringify({
+        message: "Run reached terminal state",
+        "moyai.run_id": run.id,
+        "moyai.session_id": run.sessionId,
+        "moyai.harness_id": harness,
+        "moyai.model_id": run.modelId,
+        "moyai.run.outcome": outcome,
+        ...(reason ? { "moyai.run.failure_reason": reason } : {}),
+        "moyai.release": getServiceVersion(),
+      }))
     }
     if (store instanceof PostgresStore) store.afterCommit(record)
     else record()
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
-    preserveSessionStatus, usage, submitted, segments, blankFinal,
+    preserveSessionStatus, usage, submitted, segments, blankFinal, failureReason,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
@@ -2485,7 +2523,10 @@ export class SessionOrchestrator {
       if (report) this.bus.emit(`session:${report.sessionId}`, report)
     }
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
-    this.recordRunOutcome(store, run, status)
+    // A recognized failure message is more specific than the caller's generic tag,
+    // e.g. an ACP setup timeout surfaced through a runner error event.
+    const classified = failed ? classifyTerminalFailure(text) : undefined
+    this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined)
     return queued
   }
 
@@ -2570,7 +2611,10 @@ export class SessionOrchestrator {
       let reapAfterTurn = false
       const finish = async (
         status: "completed" | "interrupted" | "failed", text: string,
-        completion?: { usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean; retireScopeMismatch?: boolean },
+        completion?: {
+          usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean; retireScopeMismatch?: boolean
+          failureReason?: TerminalFailureReason
+        },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
         releaseReclaimed = true,
@@ -2841,7 +2885,7 @@ export class SessionOrchestrator {
                 } catch (error) {
                   if (!(error instanceof HarnessDisabledError)) throw error
                   const reclaimed = await this.fenceRunner(session, run.id)
-                  await finish("failed", error.message, undefined, reclaimed ? session : undefined)
+                  await finish("failed", error.message, { failureReason: "harness_disabled" }, reclaimed ? session : undefined)
                   return
                 }
                 hasPersonalSecrets = request.hasPersonalSecrets
@@ -2975,7 +3019,7 @@ export class SessionOrchestrator {
               if (event.type === "error") {
                 if (cancelPreparedMcp && !await cancelPreparedMcp()) throw new Error("Could not discard prepared MCP session.")
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: event.message })
-                await finish("failed", event.message)
+                await finish("failed", event.message, { failureReason: "harness_error" })
                 return
               }
               if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
@@ -3060,7 +3104,7 @@ export class SessionOrchestrator {
         if (handoff) throw handoff.error
       } catch (error) {
         if (error instanceof SandboxAllocationFailed && !workerShuttingDown()) {
-          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
+          await finish("failed", redactTokens(error.message, ...secrets), { failureReason: "sandbox_allocation_failed" }, undefined, true).catch(cause => {
             if (!(cause instanceof LostOwnership)) throw cause
           })
           return
@@ -3084,11 +3128,12 @@ export class SessionOrchestrator {
           if (!disposed) {
             if (await finishOom()) return
             await finish("failed", error instanceof HarnessDisabledError ? error.message : "Could not discard prepared MCP session.",
-              undefined, boundSession)
+              { failureReason: error instanceof HarnessDisabledError ? "harness_disabled" : "internal_error" }, boundSession)
             return
           }
           if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
-            await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets))
+            await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets),
+              { failureReason: error instanceof HarnessDisabledError ? "harness_disabled" : "internal_error" })
             return
           }
         }
@@ -3138,7 +3183,7 @@ export class SessionOrchestrator {
           if (recovery) throw new RunnerDisconnected(recovery.workerId)
         }
         if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets),
-          undefined, unrestoredBinding()) && submitted && boundSession) {
+          { failureReason: error instanceof HarnessDisabledError ? "harness_disabled" : "internal_error" }, unrestoredBinding()) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {
