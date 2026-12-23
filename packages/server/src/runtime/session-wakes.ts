@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import type { OrchestrationToolErrorClass, Run, Session } from "@moyai/shared"
+import type { OrchestrationToolErrorClass, Run, Session, SessionCheckIn } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
@@ -60,6 +60,15 @@ function nextTime(expression: string, timezone: string, now: Date) {
 
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
   return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
+}
+
+/** What the session list says about a quiet session that will resume by itself. Goal ticks have their own label. */
+export function sessionCheckIn(wakes: SessionWake[]): SessionCheckIn | undefined {
+  const own = wakes.filter(wake => !wake.goalId)
+  const timers = own.filter(wake => wake.dueAt).sort((a, b) => a.dueAt!.localeCompare(b.dueAt!))
+  if (timers.length) return { at: timers[0].dueAt, ...(timers.every(wake => wake.cron) && !own.some(wake => wake.watch) && { recurring: true }) }
+  const watch = own.find(wake => wake.watch)?.watch
+  return watch && { at: null, waitingOn: watch.event === "ci_completed" ? "ci" : "review" }
 }
 
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>

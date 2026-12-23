@@ -67,11 +67,11 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-day summary::-webkit-details-marker { display: none; }
 .session-day:not([open]) summary svg { transform: rotate(-90deg); }
 .session-day summary:hover { color: var(--ui-foreground); }
-/* The Recent filter sits on its group's header, outside the summary so it does not collapse the group. */
-.session-day { position: relative; }
-.session-day summary:has(+ .session-filter) { padding-right: 34px; }
-.session-filter-label { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-accent); }
-.session-filter { position: absolute; top: 2px; right: 2px; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; color: var(--ui-muted); }
+/* The filter sits beside search because both narrow the whole list. */
+.sidebar-search-row { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.sidebar-search-row .sidebar-search { flex: 1; width: auto; }
+.session-filter-label { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-accent); font-size: 11px; font-weight: 500; }
+.session-filter { display: grid; place-items: center; flex: none; width: 26px; height: 26px; margin-inline: 2px; border-radius: 6px; color: var(--ui-muted); }
 .session-filter:hover, .session-filter[data-state="open"] { background: var(--ui-hover); color: var(--ui-foreground); }
 .session-filter[data-active] { color: var(--ui-accent); }
 .session-filter-clear { color: var(--ui-accent); }
@@ -118,7 +118,7 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 /* The owner's name gives way before the state does. */
 .session-byline > .session-owner { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-byline > .session-state { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.session-state[data-tone="working"] { color: var(--ui-accent); }
+.session-state:is([data-tone="working"], [data-tone="waiting"]) { color: var(--ui-accent); }
 .session-state[data-tone="attention"] { color: var(--ui-warning); }
 .session-state[data-tone="failed"] { color: var(--ui-danger); }
 .session-state[data-tone="finished"] { color: var(--ui-success); }
@@ -170,8 +170,7 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
   .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
-  .session-filter { top: 0; right: 0; width: 44px; height: 44px; }
-  .session-day summary:has(+ .session-filter) { padding-right: 48px; }
+  .session-filter { width: 44px; height: 44px; margin-inline: 0; }
   .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }

@@ -3,12 +3,12 @@ import { DropdownMenu } from "radix-ui"
 import { Check, ChevronRight, ListFilter, Monitor, Slack, Users } from "lucide-react"
 import { Initials } from "../brand"
 import {
-  availableRecentFilter, matchesRecentFilter, noRecentFilter, recentFilterLabel, recentFilterOptions,
-  type FilterRow, type RecentFilter, type RecentFilterOptions,
-} from "./recentFilterState"
+  availableSessionFilter, matchesSessionFilter, noSessionFilter, sessionFilterLabel, sessionFilterOptions,
+  type FilterRow, type SessionFilter, type SessionFilterOptions,
+} from "./sessionFilterState"
 
-/** What SessionHistory needs to filter its Recent group and draw the control on its header. */
-export interface RecentFilterControl {
+/** What the sidebar needs to narrow its Active and Recent groups and draw the control beside search. */
+export interface SessionFilterControl {
   matches(row: FilterRow): boolean
   /** Names the active filter, such as "Mine · Slack". Empty when nothing is filtered. */
   label: string
@@ -22,15 +22,15 @@ function Choice({ value, children }: { value: string; children: React.ReactNode 
   </DropdownMenu.RadioItem>
 }
 
-export function RecentFilterMenu({ filter, options, teamName, onChange }: {
-  filter: RecentFilter; options: RecentFilterOptions; teamName?: string | null; onChange(filter: RecentFilter): void
+export function SessionFilterMenu({ filter, options, teamName, onChange }: {
+  filter: SessionFilter; options: SessionFilterOptions; teamName?: string | null; onChange(filter: SessionFilter): void
 }) {
-  const label = recentFilterLabel(filter, options)
-  const setBy = (by: string) => onChange({ ...filter, by: by as RecentFilter["by"] })
+  const label = sessionFilterLabel(filter, options)
+  const setBy = (by: string) => onChange({ ...filter, by: by as SessionFilter["by"] })
   const teamChoice = filter.by === "team" ? "Everyone" : filter.by.startsWith("user:") ? label.split(" · ")[0] : ""
   return <DropdownMenu.Root>
-    <DropdownMenu.Trigger className="session-filter" data-active={label ? "" : undefined} title="Filter recent sessions"
-      aria-label={label ? `Filter recent sessions, showing ${label}` : "Filter recent sessions"}>
+    <DropdownMenu.Trigger className="session-filter" data-active={label ? "" : undefined} title="Filter sessions"
+      aria-label={label ? `Filter sessions, showing ${label}` : "Filter sessions"}>
       <ListFilter size={14} aria-hidden />
     </DropdownMenu.Trigger>
     <DropdownMenu.Portal>
@@ -60,7 +60,7 @@ export function RecentFilterMenu({ filter, options, teamName, onChange }: {
         {options.shared && options.sources && <DropdownMenu.Separator className="filter-menu-separator" />}
         {options.sources && <>
           <DropdownMenu.Label className="filter-menu-label">Where</DropdownMenu.Label>
-          <DropdownMenu.RadioGroup value={filter.source} onValueChange={source => onChange({ ...filter, source: source as RecentFilter["source"] })}>
+          <DropdownMenu.RadioGroup value={filter.source} onValueChange={source => onChange({ ...filter, source: source as SessionFilter["source"] })}>
             <Choice value="anywhere">Anywhere</Choice>
             <Choice value="slack"><Slack size={15} aria-hidden />Slack</Choice>
             <Choice value="web"><Monitor size={15} aria-hidden />Web app</Choice>
@@ -71,21 +71,19 @@ export function RecentFilterMenu({ filter, options, teamName, onChange }: {
   </DropdownMenu.Root>
 }
 
-/** Builds the control from the rows Recent is about to filter, so the menu offers exactly what they can separate. */
-export type RecentFilterFor = (rows: FilterRow[]) => RecentFilterControl | undefined
-
-/** The Recent filter for a session list. It yields nothing when the rows give it nothing to separate. */
-export function useRecentFilter(team: { id: string | null; name?: string | null }): RecentFilterFor {
-  const [chosen, setChosen] = React.useState(noRecentFilter)
-  return rows => {
-    const options = recentFilterOptions(rows, team.id)
-    if (!options.shared && !options.sources) return undefined
-    const filter = availableRecentFilter(chosen, options)
-    return {
-      matches: row => matchesRecentFilter(row, filter, team.id),
-      label: recentFilterLabel(filter, options),
-      menu: <RecentFilterMenu filter={filter} options={options} teamName={team.name} onChange={setChosen} />,
-      onClear: () => setChosen(noRecentFilter),
-    }
+/**
+ * The sidebar filter, built from the rows it is about to narrow so the menu offers exactly what they can separate.
+ * It yields nothing when those rows give it nothing to separate.
+ */
+export function useSessionFilter(rows: FilterRow[], team: { id: string | null; name?: string | null }): SessionFilterControl | undefined {
+  const [chosen, setChosen] = React.useState(noSessionFilter)
+  const options = React.useMemo(() => sessionFilterOptions(rows, team.id), [rows, team.id])
+  if (!options.shared && !options.sources) return undefined
+  const filter = availableSessionFilter(chosen, options)
+  return {
+    matches: row => matchesSessionFilter(row, filter, team.id),
+    label: sessionFilterLabel(filter, options),
+    menu: <SessionFilterMenu filter={filter} options={options} teamName={team.name} onChange={setChosen} />,
+    onClear: () => setChosen(noSessionFilter),
   }
 }
