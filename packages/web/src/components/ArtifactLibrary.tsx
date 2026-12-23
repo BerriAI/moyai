@@ -64,6 +64,16 @@ function useLibrary(view: ArtifactView, owner: string | null, search: string) {
   })
 }
 
+/** The query once typing pauses. Clearing it takes effect at once. */
+function useSettled(query: string) {
+  const [settled, setSettled] = React.useState(query)
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setSettled(query), query ? 180 : 0)
+    return () => clearTimeout(timer)
+  }, [query])
+  return query && settled
+}
+
 function useWide() {
   const [query] = React.useState(() => window.matchMedia("(min-width: 901px)"))
   return React.useSyncExternalStore(changed => {
@@ -76,7 +86,8 @@ export function ArtifactLibrary({ route, navigate }: {
   route: ArtifactRoute; navigate: (route: ArtifactRoute, options?: { replace?: boolean }) => void
 }) {
   const queries = useQueryClient()
-  const library = useLibrary(route.view, route.owner, route.q)
+  const search = useSettled(route.q)
+  const library = useLibrary(route.view, route.owner, search)
   const rows = library.data?.rows ?? []
   const people = usePeople(route.owner)
   const wide = useWide()
@@ -124,7 +135,7 @@ export function ArtifactLibrary({ route, navigate }: {
         aria-current={route.owner === person.id ? "page" : undefined}><Initials name={person.name} /><span>{person.name}</span></Link>)}
     </SidebarPane>
     <section className="artifact-list" aria-label={owner ? `Artifacts from ${owner.name}` : section[1]} onKeyDown={step}>
-      <LibrarySearch key={route.view + ":" + route.owner} input={input} label={label} query={route.q}
+      <LibrarySearch input={input} label={label}
         search={q => navigate({ ...route, artifactId: null, q }, { replace: true })} />
       <div className="artifact-rows" ref={list}>
         {rows.map(item => {
@@ -139,7 +150,7 @@ export function ArtifactLibrary({ route, navigate }: {
         {library.error ? <ErrorNotice>{errorMessage(library.error)} <Button variant="ghost"
           onClick={() => void (library.isFetchNextPageError ? library.fetchNextPage() : library.refetch())}>Retry</Button></ErrorNotice>
           : library.isFetching && !library.isPlaceholderData && (!rows.length || library.isFetchingNextPage) ? <p role="status">Loading artifacts…</p>
-          : library.hasNextPage ? <LoadMore key={library.data?.pages} load={() => void library.fetchNextPage()} />
+          : library.hasNextPage && !library.isPlaceholderData ? <LoadMore key={search + ":" + library.data?.pages} load={() => void library.fetchNextPage()} />
           : !rows.length && <p>{route.q ? "No matching artifacts." : route.owner ? "No artifacts from this person." : section[3]}</p>}
       </div>
     </section>
@@ -152,31 +163,25 @@ export function ArtifactLibrary({ route, navigate }: {
   </div>
 }
 
-/** Typing stays local until it pauses, so a slow URL update never drops a letter. */
-function LibrarySearch({ input, label, query, search }: {
-  input: React.RefObject<HTMLInputElement | null>; label: string; query: string; search: (query: string) => void
+/**
+ * Keeps its own text because the route renders a moment after the URL changes, which would drop letters typed
+ * in between. The URL is always current, so any other change to its query replaces the text.
+ */
+function LibrarySearch({ input, label, search }: {
+  input: React.RefObject<HTMLInputElement | null>; label: string; search: (query: string) => void
 }) {
-  const [text, setText] = React.useState(query)
-  const sent = React.useRef(query)
-  const latest = React.useRef(search)
-  React.useEffect(() => { latest.current = search })
+  const inUrl = () => new URLSearchParams(window.location.search).get("q") ?? ""
+  const [text, setText] = React.useState(inUrl)
+  const sent = React.useRef(text)
   React.useEffect(() => {
-    if (text === sent.current) return
-    const timer = window.setTimeout(() => {
-      sent.current = text
-      latest.current(text)
-    }, 180)
-    return () => clearTimeout(timer)
-  }, [text])
-  // Back and forward change the query without typing.
-  React.useEffect(() => {
-    if (query === sent.current) return
-    sent.current = query
-    setText(query)
-  }, [query])
+    if (inUrl() !== sent.current) setText(sent.current = inUrl())
+  })
   return <label className="management-search"><Search size={16} aria-hidden="true" />
     <input ref={input} type="search" autoComplete="off" aria-label={label} placeholder={label} value={text}
-      onChange={event => setText(event.target.value)} /></label>
+      onChange={event => {
+        setText(sent.current = event.target.value)
+        search(event.target.value)
+      }} /></label>
 }
 
 /** People who own the newest pages this person can open, plus the one being filtered on. */
@@ -207,7 +212,7 @@ function Row({ item, covers, time, selected, byline, to }: {
   </Link>
 }
 
-/** Loads the next page when it scrolls into view. Keyed by page count, so a page with no matches moves on by itself. */
+/** Loads the next page when it scrolls into view. Keyed by search and page count, so a page with no matches moves on by itself. */
 function LoadMore({ load }: { load: () => void }) {
   const button = React.useRef<HTMLButtonElement>(null)
   const latest = React.useRef(load)

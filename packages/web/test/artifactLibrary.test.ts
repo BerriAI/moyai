@@ -65,13 +65,18 @@ async function mountLibrary(t: TestContext, { wide = true, list }: { wide?: bool
   }
   const rows = () => [...container.querySelectorAll<HTMLElement>("[data-artifact]")]
   const link = (name: string) => [...container.querySelectorAll<HTMLElement>(".artifact-nav a")].find(node => node.textContent!.endsWith(name))!
-  return { window, container, settle, rows, link }
+  const search = () => container.querySelector<HTMLInputElement>("input[type=search]")!
+  const type = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search(), value)
+    search().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  return { window, container, settle, rows, link, search, type }
 }
 
 test("the library previews a page beside the list and narrows it by section, person and arrow keys", async t => {
   const all = [item("a", "ana", { shared_via: { kind: "direct" } }), item("b", "me", { shared_with: [{ user_id: "bo" }, { user_id: "cy" }] }),
     item("c", "bo", { visibility: "team", shared_via: { kind: "team", team_alias: "Core" } })]
-  const { window, container, settle, rows, link } = await mountLibrary(t, { list: params => ({
+  const { window, container, settle, rows, link, search, type } = await mountLibrary(t, { list: params => ({
     artifacts: params.get("owner") ? all.filter(row => row.owner_user_id === params.get("owner")) : params.get("view") === "mine" ? [all[1]] : all,
     next_offset: null,
   }) })
@@ -86,19 +91,21 @@ test("the library previews a page beside the list and narrows it by section, per
   assert.equal(window.document.activeElement, rows()[1])
   await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body b")
 
-  const search = container.querySelector<HTMLInputElement>("input[type=search]")!
-  const type = (value: string) => act(async () => {
-    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, value)
-    search.dispatchEvent(new window.Event("input", { bubbles: true }))
-  })
   await type("p")
   await type("pa")
-  assert.equal(search.value, "pa", "typing does not wait for the URL")
-  await settle(() => window.location.search === "?q=pa")
+  assert.equal(search().value, "pa")
+  await act(async () => rows()[2].click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+  assert.equal(window.location.pathname + window.location.search, "/artifacts/c?q=pa", "a page opened right after typing stays open")
+  await type("pag")
+  await act(async () => window.history.back())
+  await settle(() => search().value === "pa")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+  assert.equal(window.location.search, "?q=pa", "going back drops the unfinished search")
 
   await act(async () => link("bo").click())
   await settle(() => rows().length === 1 && rows()[0].dataset.artifact === "c")
-  assert.equal(container.querySelector<HTMLInputElement>("input[type=search]")!.value, "")
+  assert.equal(search().value, "")
   assert.equal(window.location.search, "?owner=bo")
   assert.equal(link("bo").getAttribute("aria-current"), "page")
   assert.ok(link("ana"), "other people stay in reach")
@@ -110,9 +117,10 @@ test("the library previews a page beside the list and narrows it by section, per
 
 test("a page without matches moves on to the next one, and a narrow screen opens on the list", async t => {
   const offsets: string[] = []
-  const { container, settle, rows, link } = await mountLibrary(t, { wide: false, list: params => {
+  const { container, settle, rows, link, type } = await mountLibrary(t, { wide: false, list: params => {
     if (params.get("view") !== "everyone") return { artifacts: [], next_offset: null }
-    offsets.push(params.get("offset")!)
+    offsets.push(params.get("search") + params.get("offset")!)
+    if (params.get("search")) return params.get("offset") === "0" ? { artifacts: [], next_offset: 100 } : { artifacts: [item("y", "ana")], next_offset: null }
     return offsets.length < 3 ? { artifacts: [], next_offset: offsets.length * 100 } : { artifacts: [item("z", "ana")], next_offset: null }
   } })
   await settle(() => /Pages you publish or have access to/.test(container.textContent!))
@@ -120,4 +128,7 @@ test("a page without matches moves on to the next one, and a narrow screen opens
   await settle(() => rows().length === 1)
   assert.deepEqual(offsets, ["0", "100", "200"])
   assert.equal(container.querySelector("aside.artifact-viewer"), null)
+  await type("y")
+  await settle(() => rows()[0]?.dataset.artifact === "y")
+  assert.deepEqual(offsets.slice(3), ["y0", "y100"], "a search continues past an empty page too")
 })
