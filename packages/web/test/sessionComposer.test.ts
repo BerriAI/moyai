@@ -176,7 +176,7 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "Board", "All Bots"])
+    ["Sessions", "Board", "All Bots", "MCPs"])
   const theme = container.querySelector('footer button[aria-label="Light mode"]')
   assert.ok(theme)
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
@@ -186,6 +186,37 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
   await renderSidebar({ account, activeTab: "customizations", onSelectTab })
   assert.equal(entry.getAttribute("aria-current"), "page")
+})
+
+test("the desktop MCP menu loads account servers on demand and links to the filtered MCP page", async t => {
+  const { window, container, renderSidebar } = await sessionView(t)
+  const list = t.mock.method(globalThis, "fetch", async () => Response.json({
+    mcps: [{ id: "files", name: "Files & Docs" }, { id: "mail", name: "Mail", userConnection: "needed" }],
+    catalog: [{ name: "Uninstalled" }],
+  }))
+  await renderSidebar({ activeTab: "sessions", onSelectTab() {} })
+  const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="MCPs"]')!
+  assert.equal(list.mock.callCount(), 0)
+  await act(() => trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
+  assert.equal(list.mock.calls[0].arguments[0], "/api/integrations/mcps")
+  const menu = window.document.querySelector('[role="menu"]')!
+  assert.deepEqual([...menu.querySelectorAll("a")].map(link => link.getAttribute("href")),
+    ["/customizations/mcp?q=Files+%26+Docs", "/customizations/mcp?q=Mail", "/customizations/mcp"])
+  assert.equal(menu.querySelector("small")?.textContent, "Connect")
+  assert.doesNotMatch(menu.textContent ?? "", /Uninstalled/)
+})
+
+test("the desktop MCP menu retries a failed load and distinguishes an empty account", async t => {
+  const { window, container, renderSidebar } = await sessionView(t)
+  const list = t.mock.method(globalThis, "fetch", async () => Response.json({}, { status: 502 }))
+  await renderSidebar({ activeTab: "sessions", onSelectTab() {}, collapsed: false })
+  const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="MCPs"]')!
+  await act(() => trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
+  const menu = window.document.querySelector('[role="menu"]')!
+  assert.ok(menu.querySelector('[role="alert"]'))
+  list.mock.mockImplementation(async () => Response.json({ mcps: [] }))
+  await act(() => menu.querySelector<HTMLElement>('[role="menuitem"]')!.click())
+  assert.match(menu.querySelector('[role="status"]')?.textContent ?? "", /No MCPs available/)
 })
 
 test("the avatar menu opens Settings through the sidebar navigation", async t => {
@@ -229,6 +260,7 @@ test("the mobile drawer's logo includes its visible brand in the accessible name
   const { window, renderSidebar } = await sessionView(t)
   await renderSidebar({ activeTab: "sessions", onSelectTab() {}, mobileOpen: true })
 
+  assert.equal(window.document.querySelector('.mobile-sidebar button[aria-label="MCPs"]'), null)
   const logo = window.document.querySelector('.mobile-sidebar button[aria-label="Moyai: Collapse sidebar"]')
   assert.ok(logo)
   assert.equal(logo.textContent, "Moyai")

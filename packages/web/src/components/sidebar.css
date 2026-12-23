@@ -16,8 +16,12 @@
 }
 .rail-button span, .mobile-menu { display: none; }
 .rail-button:hover, .account-menu:hover, .sidebar-rail .moyai-brand:hover { background: var(--ui-hover); color: var(--ui-foreground); }
-.rail-button[aria-current] { color: var(--ui-accent); background: var(--ui-selection); }
+.rail-button[aria-current], .rail-button[aria-expanded="true"] { color: var(--ui-accent); background: var(--ui-selection); }
 .rail-tooltip { z-index: 1020; color: var(--ui-primary-foreground); background: var(--ui-primary); border-radius: 7px; padding: 5px 9px; font-size: 12px; font-weight: 500; }
+.mcp-menu { width: 266px; max-height: min(420px, var(--radix-dropdown-menu-content-available-height)); overflow-y: auto; }
+.mcp-menu p { padding: 8px 10px; font-size: 13px; color: var(--ui-muted); }
+.mcp-menu a > [aria-hidden] { display: flex; flex: none; }
+.mcp-menu small { flex: none; color: var(--ui-muted); font-size: 12px; }
 .account-menu .initials { background: var(--ui-selection); color: var(--ui-foreground); }
 .account-actions { min-width: 184px; max-width: min(280px, calc(100vw - 24px)); }
 .account-name { padding: 10px; font-weight: 540; overflow-wrap: anywhere; }
@@ -136,7 +140,7 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 .session-spinner { color: var(--ui-accent) !important; animation: session-spin 1s linear infinite; }
 @keyframes session-spin { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }
-.session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-name, .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-actions, .sidebar-session-pin { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
 .sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin) { width: 30px; }
 .session-actions:hover, .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
