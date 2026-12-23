@@ -27,7 +27,7 @@
 .setup-panes { display: flex; flex: 0 1 296px; min-height: 150px; margin-inline: -5px; border-block: 1px solid var(--ui-border); }
 .setup-panes:first-child { border-top: 0; margin-top: -5px; }
 .setup-panes:last-child { border-bottom: 0; margin-bottom: -5px; }
-.setup-harnesses, .setup-models { padding: 5px; min-width: 0; }
+.setup-harnesses, .setup-models { padding: 5px; min-width: 0; min-height: 0; }
 .setup-harnesses { flex: 0 0 37%; overflow-y: auto; scrollbar-width: thin; border-right: 1px solid var(--ui-border); }
 .setup-harnesses button {
   display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--ui-control-height);

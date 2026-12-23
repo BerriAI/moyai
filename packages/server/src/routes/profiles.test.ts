@@ -40,6 +40,12 @@ test("profile routes authenticate, validate, and isolate profile CRUD by user", 
   assert.deepEqual(listed.p11, profile)
   const updated = { ...profile, modelId: "provider/two" }
   assert.deepEqual((await request("PUT", "fast", "alice", updated)).json().profiles.fast, updated)
+  const taken = await request("PUT", "fast?create=true", "alice", profile)
+  assert.equal(taken.statusCode, 409)
+  assert.match(taken.json().error, /name is taken/)
+  assert.deepEqual((await request("GET", "", "alice")).json().profiles.fast, updated)
+  const created = await Promise.all([1, 2].map(() => request("PUT", "new?create=true", "alice", profile)))
+  assert.deepEqual(created.map(response => response.statusCode).sort(), [200, 409])
   assert.equal((await request("DELETE", "fast", "alice")).statusCode, 200)
   assert.equal((await request("GET", "", "alice")).json().profiles.fast, undefined)
 })

@@ -960,13 +960,7 @@ function App({ account, onAccountChange }: {
             defaultProfileName={account?.sessionPreference?.kind === "profile" ? account.sessionPreference.id : undefined}
             onApplyProfile={applyProfile}
             onSaveProfile={async (name, profile) => {
-              // Saving replaces by name, so check for one added elsewhere since the last refresh.
-              const { profiles: latest } = await api.profiles()
-              if (Object.hasOwn(latest, name)) {
-                onProfilesChange(latest)
-                throw new Error("That name is taken. Edit the existing profile in Settings.")
-              }
-              onProfilesChange((await api.saveProfile(name, profile)).profiles)
+              onProfilesChange((await api.createProfile(name, profile)).profiles)
               if (activeSessionIdRef.current === activeSessionId) setAppliedProfile({ accountId, sessionId: activeSessionId, name })
             }}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}

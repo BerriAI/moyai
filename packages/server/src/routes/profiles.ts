@@ -28,7 +28,9 @@ export function registerProfileRoutes(
     if (!listHarnesses().some(harness => harness.id === profile.data.harnessId)) {
       return reply.code(400).send({ error: "Choose a known harness." })
     }
-    const saved = await profiles.save(user.id, name.data.name, profile.data)
+    const create = (request.query as { create?: string }).create === "true"
+    const saved = await profiles[create ? "create" : "save"](user.id, name.data.name, profile.data)
+    if (!saved) return reply.code(409).send({ error: "That name is taken. Edit the existing profile in Settings." })
     return { profiles: saved }
   })
 
