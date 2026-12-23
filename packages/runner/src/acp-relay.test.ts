@@ -325,3 +325,78 @@ it("binds script requests to the active turn and keeps them off the harness and 
     ["/api/internal/gateway/scripts/v1/models", "Bearer second"],
   ])
 })
+
+for (const status of [401, 403]) {
+  it(`answers model retries itself after a permanent HTTP ${status} denial`, async t => {
+    let upstreamCalls = 0
+    const upstream = createServer((_request, reply) => {
+      upstreamCalls++
+      reply.writeHead(status, { "content-type": "application/json" })
+      reply.end(JSON.stringify({ error: {
+        type: "auth_error",
+        message: "User: arn:aws:sts::1:assumed-role/gw is not authorized to perform: bedrock:InvokeModel",
+      } }))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const gateway = { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, headers: {} }
+    const relay = new AcpRelay()
+    t.after(() => relay.close())
+    const session = relay.open(await relay.listen())
+    session.begin(gateway, [], {}, AbortSignal.timeout(3000))
+    const post = (path: string) => fetch(session.gatewayUrl + "/" + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"m"}',
+      signal: AbortSignal.timeout(3000),
+    })
+    // The first denial reaches the harness unchanged and is captured for the turn error.
+    const first = await post("chat/completions")
+    assert.equal(first.status, status)
+    await first.body?.cancel()
+    assert.equal(session.lastGatewayError()?.status, status)
+    assert.match(session.lastGatewayError()?.message ?? "", /bedrock:InvokeModel/)
+    // Retries of any model route in the same turn fail fast without reaching the provider.
+    const retry = await post("chat/completions")
+    assert.equal(retry.status, 400)
+    const retryBody = await retry.json() as { error: { type: string; message: string } }
+    assert.equal(retryBody.error.type, "model_permission_denied")
+    assert.match(retryBody.error.message, new RegExp(`HTTP ${status}`))
+    const anthropic = await post("messages")
+    assert.equal(anthropic.status, 400)
+    const anthropicBody = await anthropic.json() as { type: string; error: { type: string } }
+    assert.equal(anthropicBody.type, "error")
+    assert.equal(anthropicBody.error.type, "model_permission_denied")
+    assert.equal(upstreamCalls, 1)
+    // A new turn starts clean: a changed grant deserves a fresh attempt.
+    session.end()
+    session.begin(gateway, [], {}, AbortSignal.timeout(3000))
+    const nextTurn = await post("chat/completions")
+    assert.equal(nextTurn.status, status)
+    await nextTurn.body?.cancel()
+    assert.equal(upstreamCalls, 2)
+  })
+}
+
+it("keeps retrying model requests after a transient HTTP 503", async t => {
+  let upstreamCalls = 0
+  const upstream = createServer((_request, reply) => {
+    upstreamCalls++
+    reply.writeHead(503, { "content-type": "application/json" })
+    reply.end(JSON.stringify({ error: { message: "upstream unavailable" } }))
+  })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  session.begin({ url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, headers: {} }, [], {}, AbortSignal.timeout(3000))
+  const post = () => fetch(session.gatewayUrl + "/chat/completions", {
+    method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"m"}',
+    signal: AbortSignal.timeout(3000),
+  })
+  for (const expected of [1, 2]) {
+    const response = await post()
+    assert.equal(response.status, 503)
+    await response.body?.cancel()
+    assert.equal(upstreamCalls, expected)
+  }
+})

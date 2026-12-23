@@ -1136,6 +1136,10 @@ function extractRpcDetail(error: unknown): string {
   return ""
 }
 
+export class ModelPermissionDeniedError extends Error {
+  readonly code = "model_permission_denied"
+}
+
 function formatAcpError(
   error: unknown,
   modelId: string,
@@ -1143,6 +1147,12 @@ function formatAcpError(
 ): Error {
   const baseMessage = error instanceof Error ? error.message : String(error)
   const isGeneric = /^(internal error|unknown error|request failed)$/i.test(baseMessage.trim())
+  if (gatewayError && (gatewayError.status === 401 || gatewayError.status === 403)) {
+    const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
+    return new ModelPermissionDeniedError(
+      `Model '${modelId}' was refused by the AI gateway (HTTP ${gatewayError.status}): ${detail}. This permission denial is permanent for the turn, so the request was not retried.`,
+    )
+  }
   if (gatewayError && isGeneric) {
     const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
     return new Error(`Model '${modelId}' request failed (HTTP ${gatewayError.status}): ${detail}`)
