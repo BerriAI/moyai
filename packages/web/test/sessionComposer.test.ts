@@ -168,7 +168,7 @@ test("Customizations explains why Knowledge is unavailable without an account an
   assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)
 })
 
-test("Customizations opens from directly below the sidebar theme toggle, not the main navigation", async t => {
+test("Customizations opens from the sidebar footer, not the main navigation", async t => {
   const { container, renderSidebar } = await sessionView(t)
   const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
   const onSelectTab = t.mock.fn()
@@ -177,11 +177,10 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
     ["Sessions", "Board", "All Bots"])
-  const theme = container.querySelector('footer button[aria-label="Light mode"]')
-  assert.ok(theme)
+  assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
+    ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
   assert.ok(entry)
-  assert.equal(theme.nextElementSibling, entry)
   await act(async () => entry.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
   await renderSidebar({ account, activeTab: "customizations", onSelectTab })

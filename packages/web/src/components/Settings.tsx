@@ -23,6 +23,7 @@ import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
+import { currentAppearance, setAppearance, subscribeAppearance, type Appearance } from "../appearance"
 import "./settings.css"
 
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
@@ -164,6 +165,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           Settings <span aria-hidden="true">/</span> <span aria-current="page">{activeLabel}</span>
         </header>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && <AppearanceSettings />}
         {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
@@ -353,6 +355,19 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
       </footer>}
     </form>
     {passwordOpen && <PasswordDialog onClose={() => setPasswordOpen(false)} />}
+  </section>
+}
+
+function AppearanceSettings() {
+  const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
+  return <section className="settings-section">
+    <PanelHeader as="h2" title="Appearance" />
+    <Field label="Theme">
+      <Select aria-label="Theme" value={theme} onChange={event => setAppearance(event.currentTarget.value as Appearance)}>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </Select>
+    </Field>
   </section>
 }
 
