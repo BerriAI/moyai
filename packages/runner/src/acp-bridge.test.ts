@@ -17,7 +17,7 @@ import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
-import { Agent } from "undici"
+import { Agent, setGlobalDispatcher } from "undici"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
@@ -31,6 +31,13 @@ import { registerImages } from "./images.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
 import { createWorkspaceBundle } from "./workspace.js"
+
+// Node 22's bundled undici (6.x) can kill this process after every test passes: an idle
+// keep-alive parser may be garbage collected before its timer fires, and its onParserTimeout
+// destructures parser.deref() without checking for undefined. The npm undici Agent (7.x)
+// guards that deref, and node's global fetch adopts it through the shared
+// Symbol.for("undici.globalDispatcher.1") registry.
+setGlobalDispatcher(new Agent())
 
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
