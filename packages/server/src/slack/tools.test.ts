@@ -4081,3 +4081,117 @@ test("a child turn delegated from the automation task turn posts to Slack as the
   assert.equal(await refused(3, "C1"), true)
   assert.equal(sends.length, 1)
 })
+
+test("a bot automation's task turn posts through the bot's own Slack app, only where its owner allows", async t => {
+  const { store, sessions, turns, rpc, sends, workspace, notices, controls, complete, call } = await fixture(t)
+  const teamId = "team-default"
+  await store.createUser({
+    id: actor.userId, email: "owner@example.test", name: "Owner", role: "member", teamId, passwordHash: null, disabled: false,
+    sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  const { installation } = (await workspace.current())!
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
+  }))
+  // Install the bot's own managed Slack app and allow one channel for it.
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  const access = (await workspace.managed.status(owner, bot.id)).access!
+  const saved = await workspace.managed.saveAccess(owner, bot.id, { ...access, allowedChannels: ["C1"] })
+  // Automation sessions take the deployment's team, so link the creator there.
+  await workspace.handleEvent({
+    type: "event_callback", team_id: "T1",
+    event: { type: "message", channel_type: "im", channel: "D1", user: "U2", ts: "1700.9001", text: "link" },
+  })
+  await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId }, false, false)
+  const automation = AutomationSchema.parse({
+    id: "auto-bot-slack", name: "Nightly", ownerId: actor.userId, botId: bot.id, triggerType: "cron",
+    cronExpression: "0 9 * * *", prompt: "Post the summary in dev", createdAt: now, updatedAt: now,
+  })
+  await store.upsertAutomation(automation)
+  assert.ok(await sessions.startTask({ automation, bot, userId: actor.userId, prompt: automation.prompt }))
+  for (let i = 0; i < 200 && !turns.length; i++) await delay(5)
+  const [turn] = turns
+  assert.equal((await store.getRun(turn.runId))?.initiatorSource, "automation")
+  assert.ok(turn.slackToken)
+  assert.match(turn.prompt, /own Slack app/)
+  const refused = async (id: number, channel: string) => {
+    const response = await rpc(id, "send_message", { channel, text: "summary" }, turn.slackToken)
+    return response.statusCode !== 200 || response.json().result.isError === true
+  }
+  assert.equal(await refused(1, "C1"), false)
+  // The post went out through the bot's app, authored as the bot, never the workspace app.
+  assert.deepEqual(controls.writers.filter(write => write.method === "chat.postMessage").map(write => write.token), ["example-managed"])
+  assert.equal(sends[0].username, "Docs")
+  // Channel listings show only the channels the owner allowed for the bot.
+  const listed = await call(2, "list_channels", {})
+  assert.equal(listed.isError, undefined)
+  assert.deepEqual(JSON.parse(listed.content[0].text).channels, [{ id: "C1", name: "dev" }])
+  // A channel the creator could reach, but one the owner has not allowed for the bot. Never a DM.
+  assert.equal(await refused(3, "C6"), true)
+  assert.equal(await refused(4, "D1"), true)
+  // The bot's app must be in the channel; the workspace app cannot stand in.
+  controls.botAbsent.add("C1")
+  assert.equal(await refused(5, "C1"), true)
+  controls.botAbsent.delete("C1")
+  // The owner can withdraw a channel mid-turn.
+  const narrowed = await workspace.managed.saveAccess(owner, bot.id, { ...saved, allowedChannels: [] })
+  assert.equal(await refused(6, "C1"), true)
+  let restored = await workspace.managed.saveAccess(owner, bot.id, { ...narrowed, allowedChannels: ["C1"] })
+  // Withdrawing the channel while the Slack membership lookups are in flight
+  // also refuses the post: the list is reread after them, right before sending.
+  controls.beforeMembers = async channel => {
+    if (channel !== "C1") return
+    controls.beforeMembers = async () => {}
+    restored = await workspace.managed.saveAccess(owner, bot.id, { ...restored, allowedChannels: [] })
+  }
+  assert.equal(await refused(7, "C1"), true)
+  controls.beforeMembers = async () => {}
+  restored = await workspace.managed.saveAccess(owner, bot.id, { ...restored, allowedChannels: ["C1"] })
+  // Every call rechecks the automation behind the grant.
+  await store.deleteAutomation(automation.id)
+  assert.equal(await refused(8, "C1"), true)
+  await store.upsertAutomation(automation)
+  assert.equal(sends.length, 1)
+  // A scheduled wake in the automation session is not the admitted task turn.
+  const session = (await store.getSession(turn.sessionId))!
+  await sessions.wakes.schedule(session, (await store.getRun(turn.runId))!, "Check later", { delaySeconds: 30 })
+  await complete()
+  await sessions.wakes.tick(new Date(Date.now() + 60_000))
+  for (let i = 0; i < 200 && turns.length < 2; i++) await delay(5)
+  assert.equal(turns[1].sessionId, turn.sessionId)
+  assert.equal(turns[1].slackToken, undefined)
+})
+
+test("a bot automation turn without an authorized Slack app gets no Slack tools", async t => {
+  const { store, sessions, turns, workspace, notices } = await fixture(t)
+  const teamId = "team-default"
+  await store.createUser({
+    id: actor.userId, email: "owner@example.test", name: "Owner", role: "member", teamId, passwordHash: null, disabled: false,
+    sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  const { installation } = (await workspace.current())!
+  await workspace.handleEvent({
+    type: "event_callback", team_id: "T1",
+    event: { type: "message", channel_type: "im", channel: "D1", user: "U2", ts: "1700.9001", text: "link" },
+  })
+  await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId }, false, false)
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
+  }))
+  const automation = AutomationSchema.parse({
+    id: "auto-bot-slack", name: "Nightly", ownerId: actor.userId, botId: bot.id, triggerType: "cron",
+    cronExpression: "0 9 * * *", prompt: "Post the summary in dev", createdAt: now, updatedAt: now,
+  })
+  await store.upsertAutomation(automation)
+  assert.ok(await sessions.startTask({ automation, bot, userId: actor.userId, prompt: automation.prompt }))
+  for (let i = 0; i < 200 && !turns.length; i++) await delay(5)
+  const [turn] = turns
+  assert.equal((await store.getRun(turn.runId))?.initiatorSource, "automation")
+  assert.equal(turn.slackToken, undefined)
+})

@@ -83,25 +83,28 @@ describe("BotPolicy", () => {
       manage: policy.canManageGateway,
       lookup: policy.canSearchSessions,
       slack: policy.canUseSlackTools(principal),
+      slackAsBot: policy.canUseSlackToolsAsBot(principal),
       testServices: policy.allowsTestServices,
       wake: policy.keepsOwnerAccessOnScheduledWake,
     })
     const none = { tools: false, models: false, mcp: false, taskMcp: false, delegate: false, mode: "task" }
     assert.deepEqual(grants(chat, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, slack: true, testServices: true, wake: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, slack: true, slackAsBot: false, testServices: true, wake: true,
     })
     assert.deepEqual(grants(thread, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, slack: true, testServices: false, wake: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, slack: true, slackAsBot: false, testServices: false, wake: true,
     })
-    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, lookup: false, slack: false, testServices: true, wake: false })
-    assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, lookup: false, slack: false, testServices: false, wake: false })
+    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, lookup: false, slack: false, slackAsBot: true, testServices: true, wake: false })
+    assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, lookup: false, slack: false, slackAsBot: false, testServices: false, wake: false })
     // A different or missing principal never gets the owner's grants.
-    for (const policy of [chat, thread]) {
+    for (const policy of [chat, thread, automation]) {
       for (const principal of [teammate, null]) {
-        const { images, manage, lookup, slack, testServices, wake, ...rest } = grants(policy, principal)
+        const { images, manage, lookup, slack, slackAsBot, testServices, wake, ...rest } = grants(policy, principal)
         assert.deepEqual(rest, none)
         // Slack checks the person separately; only the private chat keeps its pre-policy rule here.
         assert.equal(slack, policy === chat)
+        // The bot's own Slack app serves only its owner's automation task turn.
+        assert.equal(slackAsBot, false)
       }
     }
   })
