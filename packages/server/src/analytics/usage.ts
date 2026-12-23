@@ -115,8 +115,20 @@ function sessionOrigin(session: Session): UsageAnalyticsOrigin {
   return "manual"
 }
 
-function sessionFeature(session: Session): UsageAnalyticsFeature {
-  if (session.automationId) return "automations"
+/** Subagents started by an automation, at any depth, count toward that automation. */
+function startedByAutomation(session: Session, sessionsById: Map<string, Session>): boolean {
+  const seen = new Set<string>()
+  let current: Session | undefined = session
+  while (current && !seen.has(current.id)) {
+    if (current.automationId) return true
+    seen.add(current.id)
+    current = current.parentSessionId ? sessionsById.get(current.parentSessionId) : undefined
+  }
+  return false
+}
+
+function sessionFeature(session: Session, sessionsById: Map<string, Session>): UsageAnalyticsFeature {
+  if (startedByAutomation(session, sessionsById)) return "automations"
   if (session.parentSessionId) return "subagents"
   if (session.botId || session.isBotChat) return "bots"
   return "sessions"
@@ -185,8 +197,9 @@ export class UsageAnalyticsService {
     ])
 
     const filters = this.collectFilters(allScopedSessions, teamAliases)
+    const sessionsById = new Map(allScopedSessions.map(session => [session.id, session]))
     const filteredSessions = allScopedSessions.filter(session => {
-      if (query.feature && sessionFeature(session) !== query.feature) return false
+      if (query.feature && sessionFeature(session, sessionsById) !== query.feature) return false
       if (query.teamId && session.teamId !== query.teamId) return false
       if (query.harnessId && session.harnessId !== query.harnessId) return false
       return true
@@ -282,7 +295,7 @@ export class UsageAnalyticsService {
       completionTokens += entry.completionTokens
 
       const entryFeature: UsageAnalyticsFeature = matchedSession
-        ? sessionFeature(matchedSession)
+        ? sessionFeature(matchedSession, sessionsById)
         : "sessions"
       const dayBucket = dailySpend.get(entry.date) ?? {
         spendUsd: 0,
@@ -340,7 +353,7 @@ export class UsageAnalyticsService {
           harnessId: session.harnessId,
           modelId: session.modelId,
           origin: sessionOrigin(session),
-          feature: sessionFeature(session),
+          feature: sessionFeature(session, sessionsById),
           sizeBucket: sessionSizeBucket(spendUsd),
           status: session.status,
           runsCount: runCounts[session.id] ?? 0,
