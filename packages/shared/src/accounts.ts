@@ -23,6 +23,8 @@ export interface TeamSummary {
   id: string
   alias: string | null
   memberCount: number
+  /** Admin-set instructions Moyai follows on every turn a member of this team sends. */
+  instructions: string | null
 }
 
 export interface SsoSettingsView {
@@ -35,7 +37,29 @@ export interface SsoSettingsView {
   audience: string
   callbackUrl: string
   updatedAt: string | null
+  /** Present when Moyai created the Entra app itself. */
+  entra?: EntraAppDetails
 }
+
+/** What the admin still needs after Moyai creates the Entra app. Contains no secrets. */
+export interface EntraAppDetails {
+  /** Where the admin chooses which groups can sign in. */
+  assignUrl: string
+  /** Missing once an admin replaces the secret by hand. */
+  secretExpiresAt?: string
+  /** The second app that lets LiteLLM accept each person's token. */
+  api?: { assignUrl: string; environment: string }
+}
+
+export interface EntraConnectStart {
+  userCode: string
+  verificationUrl: string
+  intervalSeconds: number
+  /** Sealed by the server and returned unchanged while waiting for approval. */
+  attempt: string
+}
+
+export type EntraConnectResult = { status: "pending" } | { status: "connected"; settings: SsoSettingsView }
 
 export interface AuthOptions {
   mode: string
@@ -44,7 +68,7 @@ export interface AuthOptions {
   ssoSignIn: boolean
 }
 
-export type GatewayAuthMethod = "service-account" | "token-exchange"
+export type GatewayAuthMethod = "service-account" | "token-exchange" | "personal-key"
 
 export interface GatewaySettingsInput {
   url: string

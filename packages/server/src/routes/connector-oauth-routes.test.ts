@@ -16,10 +16,12 @@ function fakeGateway() {
     connected: false,
     exchanges: [] as URLSearchParams[],
     stored: [] as unknown[],
+    /** Body for GET /v1/mcp/discover; a gateway without the endpoint leaves this unset. */
+    catalog: undefined as unknown,
   }
   const server = createHttpServer((request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? "/", "http://gateway.example")
-    const catalog = url.pathname === "/v1/mcp/server" || url.pathname.endsWith("/user-credentials")
+    const catalog = url.pathname === "/mcp" || url.pathname === "/v1/mcp/server" || url.pathname === "/v1/mcp/discover" || url.pathname.endsWith("/user-credentials")
     if (request.headers.authorization !== (catalog ? `Bearer ${gatewayKey}` : "Bearer example-delegated-grant")) {
       response.writeHead(401).end()
       return
@@ -34,8 +36,27 @@ function fakeGateway() {
         { server_id: "docs-1", alias: "Docs", transport: "http" },
       ])
     }
+    if (url.pathname === "/v1/mcp/discover" && state.catalog !== undefined) {
+      assert.equal(url.searchParams.get("deployment_mode"), "remote")
+      return send(200, state.catalog)
+    }
     if (url.pathname === "/v1/mcp/server/linear-1/oauth-user-credential/status") {
       return send(200, { server_id: "linear-1", has_credential: state.connected, is_expired: false })
+    }
+    if (url.pathname === "/mcp" && request.headers["x-mcp-servers"] === "linear-1") {
+      if (request.method !== "POST") return response.writeHead(405).end()
+      let body = ""
+      request.on("data", chunk => { body += chunk })
+      request.on("end", () => {
+        const { id, method, params } = JSON.parse(body)
+        if (method === "notifications/initialized") return response.writeHead(202).end()
+        const result = method === "initialize"
+          ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "Linear", version: "1" } }
+          : { tools: [{ name: params.cursor === "next" ? "Linear-get" : "Linear-search", inputSchema: { type: "object" } }],
+              nextCursor: params.cursor ? undefined : "next" }
+        send(200, { id, jsonrpc: "2.0", result })
+      })
+      return
     }
     if (url.pathname === "/v1/mcp/server/oauth/linear-1/token" && request.method === "POST") {
       let body = ""
@@ -96,6 +117,41 @@ async function moyai(t: TestContext, delegated = true) {
 }
 
 describe("connector OAuth routes", () => {
+  it("lists every page of gateway tool names for a visible, connected server", async t => {
+    const { call, admin, state } = await moyai(t)
+    const tools = (id: string) => call("GET", `/api/integrations/mcps/${id}/tools`, admin)
+    assert.equal((await tools("unknown")).statusCode, 404)
+    assert.equal((await tools("linear-1")).statusCode, 403)
+    state.connected = true
+    assert.deepEqual((await tools("linear-1")).json(), { tools: [{ name: "Linear-search" }, { name: "Linear-get" }] })
+  })
+
+  it("merges the gateway catalog with installed servers and this user's connection", async t => {
+    const { call, admin, state } = await moyai(t)
+    state.catalog = { servers: [
+      { name: "Linear", category: "Project management", icon: "linear" },
+      { name: "Sentry", category: "Developer tools", icon: "sentry", url: "https://mcp.sentry.example/mcp", auth_type: "oauth2" },
+    ] }
+    const body = (await call("GET", "/api/integrations/mcps", admin)).json()
+    assert.deepEqual(body.catalog, [
+      { name: "Linear", category: "Project management", icon: "linear", installed: true, serverId: "linear-1", userConnection: "needed", authStatus: "needs_auth" },
+      { name: "Sentry", category: "Developer tools", icon: "sentry", url: "https://mcp.sentry.example/mcp", authType: "oauth2", installed: false },
+    ])
+    assert.equal(body.mcps.find((server: { id: string }) => server.id === "linear-1").icon, "linear")
+    state.connected = true
+    const after = (await call("GET", "/api/integrations/mcps", admin)).json()
+    assert.equal(after.catalog[0].userConnection, "connected")
+  })
+
+  it("shows installed servers only when the gateway has no catalog", async t => {
+    const { call, admin } = await moyai(t)
+    const response = await call("GET", "/api/integrations/mcps", admin)
+    assert.equal(response.statusCode, 200)
+    const body = response.json()
+    assert.equal(body.catalog, undefined)
+    assert.deepEqual(body.mcps.map((server: { id: string }) => server.id), ["linear-1", "docs-1"])
+  })
+
   it("does not authorize personal connectors using a shared deployment credential", async t => {
     const { call, admin, state } = await moyai(t, false)
     const list = (await call("GET", "/api/integrations/mcps", admin)).json()
@@ -126,6 +182,7 @@ describe("connector OAuth routes", () => {
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(sealedState)}`, admin)
     assert.equal(callback.statusCode, 200)
     assert.match(callback.body, /Linear connected/)
+    assert.match(callback.body, /href="https:\/\/moyai\.example\.test\/connectors">Back to Connectors/)
     assert.equal(state.exchanges[0]?.get("code"), "code-1")
     assert.equal(state.exchanges[0]?.get("grant_type"), "authorization_code")
     assert.ok(state.exchanges[0]?.get("code_verifier"))

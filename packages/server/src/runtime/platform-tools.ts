@@ -44,7 +44,22 @@ export class PlatformToolRegistry {
   }
 }
 
-export function registerPlatformToolCatalogRoutes(app: FastifyInstance, config: AppConfig): void {
+/** Whether some connected Git provider can deliver watch events. */
+type WebhookAvailability = { webhookConfigured(): Promise<boolean> }
+
+export async function platformToolCatalog(webhooks: WebhookAvailability): Promise<PlatformToolCatalog> {
+  if (await webhooks.webhookConfigured()) return PLATFORM_TOOLS_CATALOG
+  const { features } = PLATFORM_TOOLS_CATALOG
+  return {
+    ...PLATFORM_TOOLS_CATALOG,
+    features: {
+      ...features,
+      schedules: { ...features.schedules, tools: features.schedules.tools.filter(tool => tool.name !== "watch") },
+    },
+  }
+}
+
+export function registerPlatformToolCatalogRoutes(app: FastifyInstance, config: AppConfig, webhooks: WebhookAvailability): void {
   app.get("/api/platform/tools", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -54,9 +69,10 @@ export function registerPlatformToolCatalogRoutes(app: FastifyInstance, config: 
       return reply.status(400).send({ error: "Invalid role. Expected interactive_user, bot, or background." })
     }
     const role: PlatformCallerRole = roleParsed?.success ? roleParsed.data : "interactive_user"
+    const catalog = await platformToolCatalog(webhooks)
     return {
-      catalog: PLATFORM_TOOLS_CATALOG,
-      resolved: resolveAllowedPlatformTools(role),
+      catalog,
+      resolved: resolveAllowedPlatformTools(role, undefined, catalog),
     }
   })
 }

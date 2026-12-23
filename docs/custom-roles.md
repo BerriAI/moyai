@@ -4,7 +4,7 @@
 
 Moyai shipped with two fixed roles. **Admin** could do everything and **Member** could do
 almost nothing administrative, so real organizations could not express jobs in between:
-a support engineer who reviews flagged feedback, an IT owner who manages the Slack and
+an IT owner who manages the Slack and
 GitHub connections but not users, or an analyst who sees workspace-wide usage. The
 Roles & permissions page was also a static picture that drifted from the actual product
 surface. This design makes every admin surface an explicit permission, keeps Admin and
@@ -27,7 +27,6 @@ membership itself means; every role has them and they cannot be revoked.
 | `roles.manage` | Create custom roles and change anyone's role | no |
 | `teams.manage` | Rename teams with display aliases | no |
 | `usage.view-all` | See usage and spend across the whole workspace | no |
-| `feedback.review` | Review and export flagged session feedback | no |
 | `harnesses.manage` | Choose which coding agents are available | no |
 | `defaults.manage` | Set the default harness and model for new sessions | no |
 | `sso.manage` | Configure single sign-on | no |
@@ -93,12 +92,16 @@ membership itself means; every role has them and they cannot be revoked.
 
 ## UI
 
-- **Settings → Roles & permissions** renders the live catalog as a matrix with one
+- **Settings → People & access → Roles & permissions** renders the live catalog as a matrix with one
   column per role, a **New role** button, and edit/remove actions on custom roles.
-- **Settings → Users** lists custom roles in the role picker alongside Admin and
+- **Settings → People & access → Users** lists custom roles in the role picker alongside Admin and
   Member.
 - The settings navigation and panels gate on permissions instead of `role === "admin"`,
-  so a custom role sees exactly the admin pages it can use.
+  so a custom role sees exactly the admin pages it can use. Under **Connections**, the
+  GitHub and Slack workspace apps follow `github.manage` and `slack.manage`.
+- Admin surfaces without a mapped permission (organization instructions, session
+  execution, telemetry, PostHog, GitLab, Microsoft Teams, and 1Password workspace apps)
+  stay Admin-only: unmapped `/api/admin/*` routes fail closed.
 
 ## Out of scope (deliberately)
 

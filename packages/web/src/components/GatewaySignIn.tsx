@@ -2,14 +2,15 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, Permission, UserRole } from "@moyai/shared"
+import type { AuthOptions, Permission, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
-import { createSessionRecovery, straightToSso } from "../sessionRecovery"
+import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
+import { desktop } from "../desktop"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
 export interface GatewayAccount {
@@ -19,8 +20,8 @@ export interface GatewayAccount {
   teamId: string | null
   /** Admin-set display name for the team; show it instead of the raw team id when present. */
   teamAlias?: string | null
-  /** The model this person last picked; it starts their new sessions. */
-  preferredModelId?: string
+  sessionPreference?: SessionPreference | null
+  responsePreference?: string | null
   role: UserRole
   /** Resolved for the session's role; gates which settings surfaces appear. */
   permissions?: Permission[]
@@ -29,6 +30,7 @@ export interface GatewayAccount {
   subject?: string
   /** The user-directory row this session belongs to; one password account can also sign in with SSO. */
   directoryId?: string | null
+  personalGateway?: boolean
   gatewaySignIn?: boolean
   skillsEnabled?: boolean
   skillsHubUrl?: string
@@ -43,7 +45,7 @@ function claimsSetup(mode: AuthOptions["mode"]) {
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
-  disabled: "Your Commit account is disabled. Ask an admin to restore access.",
+  disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
 }
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
@@ -61,50 +63,80 @@ export function GatewaySignIn({ children }: {
   locationRef.current = routerLocation
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
+  const statusRef = React.useRef(status)
+  statusRef.current = status
+  const loaderRef = React.useRef<ReturnType<typeof createSessionLoader> | null>(null)
+  if (!loaderRef.current) loaderRef.current = createSessionLoader()
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
+  const [inBrowser, setInBrowser] = React.useState(false)
   const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
   const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
 
   const load = React.useCallback(async () => {
-    const config = await api.authConfig()
-    setOptions(config)
-    const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
-    const response = await fetch("/api/me").catch(() => null)
-    if (signedIn && response?.status === 401) {
-      if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
-      if (straightToSso(config, location.search)) {
-        try {
-          saveCurrentRoute()
-          return location.replace((await api.startOidcLogin()).url)
-        } catch (err) {
-          setError(errorMessage(err))
+    await loaderRef.current!.run(async (signal, isCurrent) => {
+      const config = await api.authConfig(signal)
+      if (!isCurrent()) return
+      setOptions(config)
+      const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
+      const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
+      if (!isCurrent()) return
+      if (signedIn && response?.status === 401) {
+        if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
+        if (straightToSso(config, location.search)) {
+          try {
+            saveCurrentRoute()
+            const { url } = await api.startOidcLogin(signal)
+            if (!isCurrent()) return
+            return location.replace(url)
+          } catch (err) {
+            if (!isCurrent()) return
+            setError(errorMessage(err))
+          }
         }
+        return setStatus("login")
       }
-      return setStatus("login")
-    }
-    if (signedIn && !response?.ok) throw new Error()
-    if (response?.ok) {
-      const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
-      setAccount({
-        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
-        gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
-        canSignOut: config.mode === "accounts" || config.mode === "litellm",
-      })
-    }
-    if (config.setupRequired && claimsSetup(config.mode)) {
-      setStatus("setup")
-      return
-    }
-    const pendingRoute = consumePendingRoute(locationRef.current.pathname)
-    if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
-    setStatus("ready")
+      if (signedIn && !response?.ok) throw new Error()
+      if (response?.ok) {
+        const { user, directoryId, teamAlias, sessionPreference, responsePreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
+        if (!isCurrent()) return
+        setAccount({
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
+          canSignOut: config.mode === "accounts" || config.mode === "litellm",
+        })
+      }
+      if (config.setupRequired && claimsSetup(config.mode)) {
+        setStatus("setup")
+        return
+      }
+      const pendingRoute = consumePendingRoute(locationRef.current.pathname)
+      if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
+      setStatus("ready")
+    })
   }, [routerNavigate])
 
   React.useEffect(() => {
-    void load().catch(() => setStatus("error"))
+    const loader = loaderRef.current!
+    const runLoad = () => {
+      void load().catch(() => setStatus("error"))
+    }
+    runLoad()
+    const onPageHide = () => loader.abort()
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!shouldRetrySessionLoadOnPageShow(event.persisted, statusRef.current, loader.wasInterrupted())) return
+      setStatus("loading")
+      runLoad()
+    }
+    window.addEventListener("pagehide", onPageHide)
+    window.addEventListener("pageshow", onPageShow)
+    return () => {
+      loader.abort()
+      window.removeEventListener("pagehide", onPageHide)
+      window.removeEventListener("pageshow", onPageShow)
+    }
   }, [load])
 
   React.useEffect(() => {
@@ -156,6 +188,11 @@ export function GatewaySignIn({ children }: {
     setBusy(true)
     setError("")
     try {
+      if (desktop) {
+        await desktop.signIn()
+        setInBrowser(true)
+        return setBusy(false)
+      }
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
       const isRetry = new URLSearchParams(location.search).has("signin")
       if (!isRetry || location.pathname !== "/") saveCurrentRoute()
@@ -177,7 +214,7 @@ export function GatewaySignIn({ children }: {
   if (status === "setup") return <main className="center"><div className="login">
     <MoyaiBrand />
     <div className="login-heading">
-      <h1>Set up Commit</h1>
+      <h1>Set up Moyai</h1>
       <p className="muted">{options && claimsSetup(options.mode)
         ? "You’ll be the first workspace admin."
         : "Create the first admin account for this workspace."}</p>
@@ -222,6 +259,7 @@ export function GatewaySignIn({ children }: {
           {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
           <ArrowRight aria-hidden />
         </Button>
+        {inBrowser && <p className="muted" role="status">Finish signing in in your browser. Nothing opened? Try again.</p>}
         {password && <Button variant="outline" onClick={() => { setError(""); setEmailLogin(true) }} disabled={busy}>Sign in with email</Button>}
       </div>}
       {showPassword && <div className="sign-in-actions">

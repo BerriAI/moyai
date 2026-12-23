@@ -9,17 +9,6 @@ import "./computer.css"
 
 type Computer = ReturnType<typeof useComputer>
 
-export function ComputerButton({ computer }: { computer: Computer }) {
-  if (!computer.state?.available) return null
-  const { state, open, show } = computer
-  return (
-    <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open} onClick={() => show(!open)}>
-      <Monitor /> {state.request ? "Action needed" : "Computer"}
-      {state.recording && <Circle aria-label="Recording" className="capture-dot" />}
-    </Button>
-  )
-}
-
 export function ComputerPanel({ computer, session }: { computer: Computer; session: Session }) {
   const { state, show, expanded, setExpanded, busy, error, sync } = computer
   const [clientId] = React.useState(() => crypto.randomUUID())
@@ -77,8 +66,8 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
           <strong>{request.signIn ? "Sign in to continue" : "Your help is needed"}</strong>
           <p>{request.reason}</p>
           <p className="muted">Capture is paused. {request.signIn
-            ? "Close any password prompts before confirming."
-            : "The agent will wait until you confirm or cancel."}</p>
+            ? "Close any private sign-in prompts before confirming or cancelling."
+            : "The harness will wait until you confirm or cancel."}</p>
           <div>
             <Button disabled={busy || connecting} onClick={() => void finish("confirm")}>{request.signIn ? "I’m signed in" : "Done, continue"}</Button>
             <Button disabled={busy || connecting} variant="ghost" onClick={() => void finish("cancel")}>Cancel request</Button>

@@ -1,7 +1,8 @@
 import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { HarnessEntrySchema, PermissionModeSchema, PrepareCommands } from "./catalog.js"
+import type { WorkloadIdentityDenial } from "./workload-identity.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -14,11 +15,16 @@ export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHE
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
 export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
-// The script relay exposes only inference, never the gateway's administration API.
-export const SCRIPT_GATEWAY_PATHS = [
-  "models", "chat/completions", "responses", "messages", "embeddings",
-  "images/generations", "images/edits", "audio/transcriptions",
-]
+export const GATEWAY_MCP_ERROR_HEADER = "x-moyai-mcp-error"
+export const GATEWAY_MCP_AUTH_EXPIRED = {
+  error: "LiteLLM MCP authentication expired. Sign in again before retrying.",
+  code: "auth_expired", retryable: false,
+} as const
+export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
+  error: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+  code: "credential_rejected", retryable: false,
+} as const
+export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -51,6 +57,16 @@ export const ConversationMessageSchema = z.object({
 export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
 export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
+
+const OnePasswordName = z.string().min(1).max(512)
+export const OnePasswordList = z.object({
+  vault: OnePasswordName.optional(),
+  item: OnePasswordName.optional(),
+  query: z.string().max(256).optional(),
+  offset: z.number().int().min(0).max(1_000_000).optional(),
+}).strict()
+export const OnePasswordField = z.object({ vault: OnePasswordName, item: OnePasswordName, field: OnePasswordName }).strict()
+export const OnePasswordRequest = z.union([OnePasswordList, OnePasswordField])
 
 // Only these public explanations may cross from the image relay to the agent.
 export const imageFailureReasons = {
@@ -93,6 +109,8 @@ export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
+  initiatorUserId: z.string().nullable().optional(),
+  nativeStateKey: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
   workspacePreparation: z.object({
@@ -102,37 +120,53 @@ export const RunnerTurnRequestSchema = z.object({
   }).optional(),
   inputFiles: InputFiles.optional(),
   uploadToken: z.string().min(1).optional(),
+  publication: z.object({
+    token: z.string().min(1),
+    previewsEnabled: z.boolean(),
+    previewKey: z.string().min(1).optional(),
+  }).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.
   priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
+  // Admin-managed settings document deep-merged into the harness's native
+  // config file in the workspace before the harness starts.
+  harnessSettings: z.record(z.unknown()).optional(),
   modelId: z.string(),
+  // Absent means the harness default, so older control planes get the same behavior.
+  permissionMode: PermissionModeSchema.optional(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
   workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
+  workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
+  gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   gatewayScriptToken: z.string().min(1).optional(),
-  skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
+  skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
   slackToken: z.string().min(1).optional(),
+  slackScope: z.enum(["wake"]).optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
+  progressDeadline: z.number().int().positive().optional(),
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
+  knowledge: McpEndpointSchema.optional(),
   sessionLookup: McpEndpointSchema.optional(),
+  onePasswordGrant: z.string().min(1).optional(),
   orchestration: McpEndpointSchema.optional(),
-  hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string()).default({}),
   env: z.record(z.string()).default({}),
+  personalSecrets: z.record(z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
   steeringKey: z.string().min(1).optional(),
@@ -151,9 +185,16 @@ export function workspacePreparationPayload(
 }
 
 export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
+export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
+// A 409 whose body carries this code was rejected before any admission or
+// workspace claim: the reservation (admission scope, session, writer epoch)
+// is intact and nothing ran, so the same submission may be retried once the
+// runner finishes its workspace operation. A STALE_WRITER 409 never is.
+export const RUNNER_BUSY_CODE = "RUNNER_BUSY"
+export const RUNNER_ADMISSION_SCOPE_MISMATCH = "admission_scope_mismatch"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -189,9 +230,11 @@ export const RunnerActivitySchema = z.object({
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
   sandboxId: z.string().optional(),
+  bootId: z.string().uuid().optional(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
+  resetting: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
@@ -201,6 +244,8 @@ export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 export const RunnerApprovalDecisionSchema = z.object({
   approvalId: z.string(),
   approved: z.boolean(),
+  // Approve this request and every later one in the turn without asking.
+  always: z.boolean().optional(),
   reason: z.string().optional(),
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>
@@ -235,7 +280,8 @@ export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
 
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prepared_mcp_prompt") }),
-  z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
+  // Null retires the adapter transcript. Continue from Moyai's redacted history.
+  z.object({ type: z.literal("native_session"), nativeSessionId: z.string().nullable() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
   z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
@@ -246,12 +292,53 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
-  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing", "long_wait"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
-  z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
+  z.object({
+    type: z.literal("complete"),
+    text: z.string(),
+    segments: z.array(z.string()).optional(),
+    usage: z.record(z.number()).optional(),
+    // The turn ended on a dropped invisible-only segment: an intentionally
+    // blank reply. Without it the previous visible segment looks final.
+    blankFinal: z.boolean().optional(),
+  }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
+
+const runnerEventControlFields = new Set([
+  "type", "approvalId", "callId", "nativeSessionId", "operationKey", "reason", "code",
+])
+
+export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly string[]): RunnerStreamEvent {
+  if (!secrets.length) return event
+  const redact = (value: string) => {
+    for (const secret of secrets) if (secret) value = value.replaceAll(secret, "[REDACTED]")
+    return value
+  }
+  const walk = (value: unknown, input = false): unknown => {
+    if (typeof value === "string") return redact(value)
+    if (Array.isArray(value)) return value.map(item => walk(item, input))
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
+      .map(([key, item]) => [input ? redact(key) : key, walk(item, input)]))
+    return value
+  }
+  return Object.fromEntries(Object.entries(event).map(([key, value]) => [
+    key, runnerEventControlFields.has(key) || (event.type === "generated_image" && key === "name")
+      ? value : walk(value, key === "input"),
+  ])) as RunnerStreamEvent
+}
+
+// Zero-width and other Unicode format characters (U+200B…U+200F, U+2060,
+// U+FEFF, U+00AD, …) survive String.prototype.trim() but render as nothing,
+// and Slack strips them on chat.postMessage. A reply made only of them must
+// count as blank, or it gets delivered as an empty-looking message.
+const invisibleCharacters = /\p{Cf}/gu
+
+export function hasVisibleText(text: string): boolean {
+  return Boolean(text.replace(invisibleCharacters, "").trim())
+}
 
 export function joinTextSegments(segments: readonly string[]): string {
   if (segments.length <= 1) return segments[0] ?? ""

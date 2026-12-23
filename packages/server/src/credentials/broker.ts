@@ -1,0 +1,61 @@
+import { createHmac, randomBytes } from "node:crypto"
+import type { Run, Session } from "@moyai/shared"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
+import { SecretBox } from "../workspace/messages.js"
+import { GatewayCredentials } from "./gateway.js"
+import type { GitProviderRegistry } from "../git-providers/registry.js"
+import { GitHubCredentials } from "./github.js"
+import { humanRunPrincipal, inheritedTaskScope } from "./grants.js"
+import { OnePasswordSecrets } from "./onepassword.js"
+import { PersonalSecrets } from "./personal-secrets.js"
+import { SlackCredentials, type WorkspaceTools } from "./slack.js"
+
+const fallbackRelaySecret = randomBytes(32).toString("base64url")
+
+export class CredentialBroker {
+  readonly github: GitHubCredentials
+  readonly gateway: GatewayCredentials
+  readonly slack: SlackCredentials
+  readonly personalSecrets: PersonalSecrets
+  readonly onePassword: OnePasswordSecrets
+
+  constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
+    workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry) {
+    const box = new SecretBox(config.sessionSecret)
+    const gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
+    this.github = new GitHubCredentials(config, store, github, box, gitBox, providers)
+    this.gateway = new GatewayCredentials(store, gateway)
+    this.slack = new SlackCredentials(workspaceTools)
+    this.personalSecrets = new PersonalSecrets(config, store, box)
+    this.onePassword = new OnePasswordSecrets(config, store, box)
+  }
+
+  async turnBundle(session: Session, run: Run, harnessId: string, repositories: RepositoryWorkspaceContext,
+    gateway: Awaited<ReturnType<GatewayCredentials["forTurn"]>>, slack: Awaited<ReturnType<SlackCredentials["forTurn"]>>,
+    gatewayMcpToken: typeof gateway.gatewayMcpToken) {
+    const userId = humanRunPrincipal(run)
+    const { env, redactions } = await this.github.workspaceEnv(session, run, repositories)
+    const personalSecrets = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
+    const { sessionSecret } = this.config
+    const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32
+      ? createHmac("sha256", sessionSecret)
+        .update(JSON.stringify(["native-checkpoint-v1", session.id, userId, harnessId])).digest("base64url")
+      : undefined
+    return {
+      credentials: {
+        initiatorUserId: run.initiatorSource === "automation" ? `automation:${run.id}` : userId,
+        nativeStateKey, personalSecrets,
+        slackToken: slack?.slackToken, slackScope: slack?.slackScope,
+        gatewayBaseUrl: gateway.gatewayBaseUrl, gatewayApiKey: gateway.gatewayApiKey,
+        gatewayImageToken: gateway.gatewayImageToken, gatewayScriptToken: gateway.gatewayScriptToken,
+        gatewayMcpToken, skills: gateway.skills,
+      },
+      workspaceFiles: repositories.workspaceFiles,
+      env,
+      redactions: [...Object.values(personalSecrets), ...redactions, ...(nativeStateKey ? [nativeStateKey] : [])],
+    }
+  }
+}

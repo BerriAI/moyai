@@ -34,8 +34,10 @@ for (const backend of ["memory", "postgres"]) {
     t.after(close)
     const patch = (id: string, payload: object) => app.inject({ method: "PATCH", url: `/api/sessions/${id}`, payload })
     assert.equal((await app.inject(create)).statusCode, 409)
+    assert.match((await app.inject(create)).json().error, /^Project name already in use/)
     assert.equal((await patch(other.id, { title: "Changed" })).statusCode, 404)
     assert.equal((await patch(mine.id, { folderId: foreign.id })).statusCode, 404)
+    assert.equal((await patch(mine.id, { folderId: foreign.id })).json().error, "Session or project not found")
     assert.equal((await app.inject({ method: "DELETE", url: folders + "/" + foreign.id })).statusCode, 404)
     assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { folderId: foreign.id } })).statusCode, 404)
     const created = await app.inject({ method: "POST", url: "/api/sessions", payload: { title: "In folder", folderId: folder.id } })
@@ -152,8 +154,7 @@ for (const backend of ["memory", "postgres"]) {
 
     await store.upsertSessionPullRequest({
       sessionId: explicit.id, repository, prNumber: 1, branch: "project-setup", headSha: "head",
-      status: "clean", greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null,
-      bugbotTriggeredSha: null, pendingPrompt: null, pendingOperationKey: null,
+      status: "clean",
     })
     const pullRequests = (await list()).sessions.find((session: { id: string }) => session.id === explicit.id).pullRequests
     assert.deepEqual(pullRequests, [{ repository, prNumber: 1, branch: "project-setup", status: "open" }])

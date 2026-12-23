@@ -13,7 +13,6 @@ export type Permission =
   | "roles.manage"
   | "teams.manage"
   | "usage.view-all"
-  | "feedback.review"
   | "harnesses.manage"
   | "defaults.manage"
   | "sso.manage"
@@ -32,7 +31,7 @@ export interface PermissionGroupDefinition {
 
 export const PERMISSION_GROUPS: readonly PermissionGroupDefinition[] = [
   { id: "people", label: "People & access", description: "Manage users, roles, teams, and single sign-on." },
-  { id: "workspace", label: "Workspace & insights", description: "View workspace usage, review feedback, and configure agents." },
+  { id: "workspace", label: "Workspace & insights", description: "View workspace usage and configure agents." },
   { id: "integrations", label: "Integrations & cloud", description: "Connect the AI Gateway, Slack, GitHub, and cloud access." },
   { id: "baseline", label: "Member baseline", description: "Included in every role and cannot be revoked." },
 ]
@@ -56,7 +55,6 @@ export const PERMISSIONS: readonly PermissionDefinition[] = [
   { id: "teams.manage", label: "Rename teams with display aliases", group: "people", baseline: false },
   { id: "sso.manage", label: "Configure single sign-on", group: "people", baseline: false },
   { id: "usage.view-all", label: "See usage across the whole workspace", group: "workspace", baseline: false },
-  { id: "feedback.review", label: "Review flagged session feedback", group: "workspace", baseline: false },
   { id: "harnesses.manage", label: "Choose which coding agents are available", group: "workspace", baseline: false },
   { id: "defaults.manage", label: "Set session defaults", group: "workspace", baseline: false },
   { id: "gateway.manage", label: "Configure the AI Gateway", group: "integrations", baseline: false },

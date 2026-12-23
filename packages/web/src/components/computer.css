@@ -1,25 +1,29 @@
-@media (min-width: 1001px) {
-  .workspace:not(.computer-expanded):has(.computer-panel) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
+@container conversation (width >= 780px) {
+  .workspace:not(.computer-expanded):has(.computer-panel) { grid-template-columns: minmax(360px, 1fr) minmax(0, var(--side-width, clamp(420px, 50%, 760px))); }
 }
 
 .computer-panel {
   min-width: 0; min-height: 0; display: flex; flex-direction: column;
   overflow: auto;
   color: var(--ui-foreground);
-  background: var(--ui-subtle);
+  background: var(--ui-canvas);
+  border-left: 1px solid var(--ui-border);
   font-size: 12px;
 }
+.workspace.computer-expanded .computer-panel { border-left: 0; }
 
 .computer-toolbar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 10px 12px;
+  gap: 2px;
+  min-height: 44px;
+  padding: 6px 8px 6px 14px;
 }
+.computer-toolbar [data-slot="button"][data-size^="icon"] { width: 28px; height: 28px; color: var(--ui-muted); }
 
-.computer-toolbar > span { margin-right: auto; font-weight: 500; }
-.desktop-stage { position: relative; flex: 1; min-width: 0; min-height: 160px; display: grid; place-items: center; overflow: hidden; }
+.computer-toolbar > span { margin-right: auto; font-size: 13px; font-weight: 500; }
+.desktop-stage { position: relative; flex: 1; min-width: 0; min-height: 160px; display: grid; place-items: center; overflow: hidden; background: color-mix(in srgb, var(--ui-canvas) 94%, var(--ui-foreground)); }
 .desktop-stream { position: absolute; inset: 0; }
 .desktop-keyboard { position: absolute; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; resize: none; padding: 0; }
 .desktop-stage.controlled { touch-action: none; }
@@ -46,10 +50,12 @@
 }
 .computer-captures dialog::backdrop { background: rgb(0 0 0 / 55%); }
 .computer-captures :is(img, video) { max-height: 78dvh; max-width: 92vw; }
-@media (max-width: 1000px) {
+@container conversation (width < 780px) {
   .computer-panel { border: 0; }
   .workspace:has(.computer-panel) .chat, .computer-panel .computer-expand { display: none; }
-  .computer-panel button { min-height: 40px; min-width: 40px; }
+}
+@media (pointer: coarse), (max-width: 720px) {
+  .computer-toolbar { padding-block: 0; }
 }
 
 .computer-keyboard-toggle { display: none; }

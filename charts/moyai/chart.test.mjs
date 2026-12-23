@@ -24,6 +24,12 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
+it("references chart-wide registry pull secrets in the server pod spec only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /imagePullSecrets:/)
+  const deployment = renderDeployment(["imagePullSecrets[0].name=regcred", "imagePullSecrets[1].name=other-regcred"])
+  assert.match(deployment, /^ {6}imagePullSecrets:\n {8}- name: regcred\n {8}- name: other-regcred$/m)
+})
+
 it("renders the advertised A2A base URL only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
   assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
@@ -31,12 +37,28 @@ it("renders the advertised A2A base URL only when configured", () => {
     /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
 })
 
-it("renders default and operator-configured gateway attribution", () => {
-  assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
-  assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
-  const deployment = renderDeployment(["gateway.requestTagsEnabled=false", "gateway.extraRequestTags={env:qa,project:moyai}"])
-  assert.match(deployment, /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "false"/)
-  assert.match(deployment, /name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS\n\s+value: "env:qa,project:moyai"/)
+it("keeps app-level settings out of the Deployment env so the admin UI owns them", () => {
+  const deployment = renderDeployment(["auth.mode=accounts"])
+  for (const name of [
+    "MOYAI_DEFAULT_MODEL",
+    "MOYAI_GATEWAY_REQUEST_TAGS_ENABLED",
+    "MOYAI_GATEWAY_EXTRA_REQUEST_TAGS",
+    "MOYAI_GATEWAY_LOGIN_REGISTRATION",
+    "MOYAI_HINDSIGHT_MCP",
+    "MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS",
+    "MOYAI_OPENSANDBOX_WARM_POOL_SIZE",
+    "MOYAI_OPENSANDBOX_WARM_POOL_MIN",
+    "MOYAI_OPENSANDBOX_WARM_POOL_MAX",
+    "MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES",
+    "MOYAI_BLUEPRINT_RESOURCES",
+    "MOYAI_BLUEPRINT_PREPARE_COMMANDS",
+    "MOYAI_BLUEPRINT_IDLE_TIMEOUTS",
+    "MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN",
+    "MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS",
+    "MOYAI_CHECKPOINT_MAX_BYTES",
+  ]) {
+    assert.doesNotMatch(deployment, new RegExp(`name: ${name}\\b`))
+  }
 })
 
 it("references an existing runner bind signing Secret only when configured", () => {
@@ -55,20 +77,6 @@ it("makes strict OpenSandbox runner identity opt-in", () => {
   assert.match(renderDeployment([domain]), /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)
   assert.match(renderDeployment([domain, "opensandbox.requireRunnerSandboxId=true"]),
     /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "true"/)
-})
-
-it("renders blueprint idle timeouts including zero", () => {
-  assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IDLE_TIMEOUTS/)
-  assert.match(
-    renderDeployment(["opensandbox.blueprintIdleTimeouts.portable-default=0"]),
-    /name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS\n\s+value: "\{\\"portable-default\\":0\}"/,
-  )
-})
-
-it("makes immediate task sandbox release opt-in", () => {
-  assert.match(renderDeployment([]), /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "false"/)
-  assert.match(renderDeployment(["opensandbox.releaseTaskSandboxesAfterTurn=true"]),
-    /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "true"/)
 })
 
 it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
@@ -138,12 +146,18 @@ describe("Moyai Helm chart image wiring", () => {
     assert.match(numericTag, /image: "ghcr\.io\/berriai\/moyai:42"/)
     assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
   })
+
+  it("keeps blueprint image overrides out of the server environment", () => {
+    const deployment = renderDeployment(["opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64"])
+    assert.doesNotMatch(deployment, /MOYAI_BLUEPRINT_IMAGES|registry\.example\.test\/runner:amd64/)
+  })
 })
 
 describe("Moyai Helm chart sandbox image pre-pull", () => {
   const enabled = "sandboxImagePrepull.enabled=true"
   const sandboxImage = deployment => deployment.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
   const initImage = daemonSet => daemonSet.match(/initContainers:\n\s+- name: sandbox-image\n\s+image: "([^"]+)"/)?.[1]
+  const images = manifest => [...manifest.matchAll(/^\s+image: "([^"]+)"$/gm)].map(match => match[1])
 
   it("does not render a DaemonSet by default", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: DaemonSet/)
@@ -153,6 +167,55 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     const rendered = renderTemplate(undefined, ["sandboxImagePrepull=null"])
     assert.match(rendered, /kind: Deployment/)
     assert.doesNotMatch(rendered, /kind: DaemonSet/)
+  })
+
+  it("defaults to rolling updates with 25% unavailable and no surge", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.match(rendered, /^  updateStrategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 0\n      maxUnavailable: ("?)25%\1$/m)
+  })
+
+  it("keeps the parallel rollout default when upgrading with old values", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy=null"], ["--is-upgrade"])
+    assert.match(rendered, /^  updateStrategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 0\n      maxUnavailable: ("?)25%\1$/m)
+  })
+
+  it("renders custom integer and percentage rollout limits", () => {
+    const integer = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=3"])
+    assert.match(integer, /^      maxUnavailable: 3$/m)
+    const percentage = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=50%"])
+    assert.match(percentage, /^      maxUnavailable: ("?)50%\1$/m)
+    const surge = renderTemplate("sandbox-image-prepull", [
+      enabled, "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=0",
+      "sandboxImagePrepull.updateStrategy.rollingUpdate.maxSurge=2",
+    ])
+    assert.match(surge, /^      maxSurge: 2\n      maxUnavailable: 0$/m)
+  })
+
+  it("omits the rolling update settings for OnDelete", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy.type=OnDelete"])
+    assert.match(rendered, /^  updateStrategy:\n    type: OnDelete$/m)
+    assert.doesNotMatch(rendered, /rollingUpdate:/)
+  })
+
+  it("rejects invalid update strategy values", () => {
+    for (const [property, value] of [
+      ["type", "Recreate"],
+      ["rollingUpdate.maxUnavailable", "-1"],
+      ["rollingUpdate.maxUnavailable", "many%"],
+      ["rollingUpdate.maxUnavailable", "101%"],
+      ["rollingUpdate.maxSurge", "-1"],
+      ["rollingUpdate.maxSurge", "101%"],
+    ]) {
+      assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, `sandboxImagePrepull.updateStrategy.${property}=${value}`]),
+        /values don't meet the specifications/)
+    }
+  })
+
+  it("requires exactly one non-zero rolling update limit", () => {
+    for (const limit of ["maxSurge=1", "maxUnavailable=0%"]) {
+      assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, `sandboxImagePrepull.updateStrategy.rollingUpdate.${limit}`]),
+        /exactly one of rollingUpdate\.maxUnavailable and rollingUpdate\.maxSurge must be non-zero/)
+    }
   })
 
   it("shares the sandbox reference for a server image fallback and a digest-pinned override", () => {
@@ -166,7 +229,93 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.equal(initImage(after), sandboxImage(renderDeployment([...fallback, override])))
     assert.match(after, /kind: DaemonSet/)
     assert.match(after, /imagePullPolicy: IfNotPresent/)
-    assert.match(after, /name: pause\n\s+image: registry\.k8s\.io\/pause:/)
+    assert.match(after, /name: pause\n\s+image: "registry\.k8s\.io\/pause:3\.10\.1"/)
+  })
+
+  it("pulls the pre-pull pause container from an explicit registry mirror", () => {
+    const mirror = "registry.example.test/moyai/pause:3.10.1"
+    const runner = "registry.example.test/moyai/runner:canary"
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, `sandboxImagePrepull.pauseImage=${mirror}`, `opensandbox.sandboxImage=${runner}`,
+      "imagePullSecrets[0].name=regcred",
+    ])
+    assert.equal(initImage(rendered), runner)
+    assert.match(rendered, /name: pause\n\s+image: "registry\.example\.test\/moyai\/pause:3\.10\.1"/)
+    assert.match(rendered, /^ {6}imagePullSecrets:\n {8}- name: regcred$/m)
+    assert.doesNotMatch(rendered, /registry\.k8s\.io/)
+  })
+
+  it("uses the global mirror for built-in images and unqualified pre-pull extras", () => {
+    const sets = [
+      enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      "image.tag=canary", "sandboxImagePrepull.extraImages[0]=runner:previous",
+    ]
+    const deployment = renderDeployment(sets)
+    assert.deepEqual(images(deployment), ["ghcr.io/berriai/moyai:canary"])
+    assert.equal(sandboxImage(deployment), "ghcr.io/berriai/moyai:canary")
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [
+      "runner:previous", "ghcr.io/berriai/moyai:canary", "ghcr.io/berriai/moyai:canary", "registry.k8s.io/pause:3.10.1",
+    ])
+
+    const mirror = "registry.example.test/mirror"
+    const mirroredSets = [...sets, `global.imageRegistry=${mirror}`]
+    const mirroredDeployment = renderDeployment(mirroredSets)
+    const runner = `${mirror}/berriai/moyai:canary`
+    assert.deepEqual(images(mirroredDeployment), [runner])
+    assert.equal(sandboxImage(mirroredDeployment), runner)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", mirroredSets)), [
+      `${mirror}/runner:previous`, runner, runner, `${mirror}/pause:3.10.1`,
+    ])
+  })
+
+  it("prefixes only unqualified overrides when a global mirror is configured", () => {
+    const mirror = "registry.example.test"
+    const digest = `sha256:${"a".repeat(64)}`
+    const sets = [
+      enabled, `global.imageRegistry=${mirror}`, "image.repository=custom/server", "image.tag=test",
+      `opensandbox.sandboxImage=runner@${digest}`, "sandboxImagePrepull.pauseImage=custom/pause:test",
+      "sandboxImagePrepull.extraImages[0]=other-registry.example.test/extra:test",
+    ]
+    const deployment = renderDeployment(sets)
+    assert.deepEqual(images(deployment), [`${mirror}/custom/server:test`])
+    assert.equal(sandboxImage(deployment), `${mirror}/runner@${digest}`)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [
+      "other-registry.example.test/extra:test", `${mirror}/runner@${digest}`, `${mirror}/custom/pause:test`,
+    ])
+
+    const qualifiedSets = [
+      ...sets, "image.repository=local-registry:5050/server",
+      `opensandbox.sandboxImage=other-registry.example.test/runner@${digest}`,
+      "sandboxImagePrepull.pauseImage=localhost/pause:test",
+    ]
+    const qualifiedDeployment = renderDeployment(qualifiedSets)
+    assert.deepEqual(images(qualifiedDeployment), ["local-registry:5050/server:test"])
+    assert.equal(sandboxImage(qualifiedDeployment), `other-registry.example.test/runner@${digest}`)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", qualifiedSets)), [
+      "other-registry.example.test/extra:test", `other-registry.example.test/runner@${digest}`, "localhost/pause:test",
+    ])
+  })
+
+  it("mirrors legacy chart defaults carried forward by an upgrade", () => {
+    const mirror = "registry.example.test"
+    const sets = [
+      enabled, `global.imageRegistry=${mirror}`, "image.repository=ghcr.io/berriai/moyai", "image.tag=canary",
+      "sandboxImagePrepull.pauseImage=registry.k8s.io/pause:3.10.1",
+    ]
+    const deployment = renderTemplate("deployment", sets, ["--is-upgrade"])
+    const server = `${mirror}/berriai/moyai:canary`
+    assert.deepEqual(images(deployment), [server])
+    assert.equal(sandboxImage(deployment), server)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets, ["--is-upgrade"])), [
+      server, `${mirror}/pause:3.10.1`,
+    ])
+
+    const withLegacyRunner = [...sets, "opensandbox.sandboxImage=ghcr.io/berriai/moyai-runner:2.0.0"]
+    const legacyRunner = `${mirror}/berriai/moyai-runner:2.0.0`
+    assert.equal(sandboxImage(renderTemplate("deployment", withLegacyRunner, ["--is-upgrade"])), legacyRunner)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", withLegacyRunner, ["--is-upgrade"])), [
+      legacyRunner, `${mirror}/pause:3.10.1`,
+    ])
   })
 
   it("defaults placement to the reference sandbox NodePool when enabled bare", () => {
@@ -223,6 +372,15 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(daemonSet, /imagePullSecrets:\n\s+- name: registry-credentials/)
   })
 
+  it("inherits the chart-wide registry pull secrets unless the DaemonSet overrides them", () => {
+    const sets = [enabled, "imagePullSecrets[0].name=regcred"]
+    const inherited = renderTemplate("sandbox-image-prepull", sets)
+    assert.match(inherited, /^ {6}imagePullSecrets:\n {8}- name: regcred$/m)
+    const overridden = renderTemplate("sandbox-image-prepull", [...sets, "sandboxImagePrepull.imagePullSecrets[0].name=runner-regcred"])
+    assert.match(overridden, /^ {6}imagePullSecrets:\n {8}- name: runner-regcred$/m)
+    assert.doesNotMatch(overridden, /- name: regcred\b/)
+  })
+
   it("renders no node credentials or taint helper without a startup taint key", () => {
     const rendered = renderTemplate("sandbox-image-prepull", [enabled])
     assert.doesNotMatch(rendered, /remove-startup-taint|kind: ServiceAccount|kind: ClusterRole|serviceAccountName:/)
@@ -268,6 +426,153 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
   })
 })
 
+describe("Moyai Helm chart sandbox image pre-pull pools", () => {
+  const enabled = "sandboxImagePrepull.enabled=true"
+  const pools = [
+    "sandboxImagePrepull.pools[0].name=amd64",
+    "sandboxImagePrepull.pools[0].nodeSelector.pool=sandboxes-amd64",
+    "sandboxImagePrepull.pools[1].name=arm64",
+    "sandboxImagePrepull.pools[1].nodeSelector.pool=sandboxes-arm64",
+    "sandboxImagePrepull.pools[1].images[0]=registry.example.test/runner:arm64",
+  ]
+
+  it("renders one DaemonSet per pool with its own placement, images, and selector", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, ...pools])
+    assert.equal([...rendered.matchAll(/kind: DaemonSet/g)].length, 2)
+    assert.match(rendered, /name: moyai-sandbox-prepull-amd64/)
+    assert.match(rendered, /name: moyai-sandbox-prepull-arm64/)
+    assert.match(rendered, /nodeSelector:\n\s+pool: sandboxes-amd64/)
+    assert.match(rendered, /nodeSelector:\n\s+pool: sandboxes-arm64/)
+    assert.doesNotMatch(rendered, /karpenter\.sh\/nodepool|workload\.litellm\.ai\/opensandbox/)
+    // A pool without images caches the chart sandbox image; one with images uses its own list.
+    assert.match(rendered, /- name: sandbox-image\n\s+image: "ghcr\.io\/berriai\/moyai:[^"]+"/)
+    assert.match(rendered, /- name: sandbox-image\n\s+image: "registry\.example\.test\/runner:arm64"/)
+    // Each DaemonSet selects only its own pods.
+    assert.match(rendered, /app\.kubernetes\.io\/component: sandbox-image-prepull-amd64/)
+    assert.match(rendered, /app\.kubernetes\.io\/component: sandbox-image-prepull-arm64/)
+    assert.doesNotMatch(rendered, /app\.kubernetes\.io\/component: sandbox-image-prepull\n/)
+  })
+
+  it("caches a pool's images in order with the last as the runner image", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.pools[0].name=amd64",
+      "sandboxImagePrepull.pools[0].images[0]=registry.example.test/outgoing:previous",
+      "sandboxImagePrepull.pools[0].images[1]=registry.example.test/runner:next",
+    ])
+    assert.match(rendered, /- name: extra-image-0\n\s+image: "registry\.example\.test\/outgoing:previous"/)
+    assert.match(rendered, /- name: sandbox-image\n\s+image: "registry\.example\.test\/runner:next"/)
+    assert.ok(rendered.indexOf("name: extra-image-0") < rendered.indexOf("name: sandbox-image"))
+  })
+
+  it("uses the global mirror for unqualified pool images and preserves qualified overrides", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "global.imageRegistry=mirror.example.test/cache",
+      "sandboxImagePrepull.pools[1].images[1]=team/runner:next",
+      "sandboxImagePrepull.pools[1].startupTaintKey=example.com/arm64-prepull",
+    ])
+    assert.deepEqual([...rendered.matchAll(/^\s+image: "([^"]+)"$/gm)].map(match => match[1]), [
+      "mirror.example.test/cache/berriai/moyai:2.0.0", "mirror.example.test/cache/pause:3.10.1",
+      "registry.example.test/runner:arm64", "mirror.example.test/cache/team/runner:next",
+      "mirror.example.test/cache/team/runner:next", "mirror.example.test/cache/pause:3.10.1",
+    ])
+  })
+
+  it("defaults a pool without placement to the reference sandbox NodePool", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].name=default"])
+    assert.match(rendered, /nodeSelector:\n\s+karpenter\.sh\/nodepool: opensandbox-sandboxes/)
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule/)
+  })
+
+  it("shares pull secrets and resources across pools", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "sandboxImagePrepull.imagePullSecrets[0].name=registry-credentials",
+      "sandboxImagePrepull.resources.requests.cpu=10m",
+    ])
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: registry-credentials/g)].length, 2)
+    assert.ok([...rendered.matchAll(/cpu: 10m/g)].length >= 4)
+  })
+
+  it("lets a pool override the shared pull secrets and resources", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "imagePullSecrets[0].name=chart-credentials",
+      "sandboxImagePrepull.imagePullSecrets[0].name=shared-credentials",
+      "sandboxImagePrepull.resources.requests.cpu=10m",
+      "sandboxImagePrepull.pools[1].imagePullSecrets[0].name=arm64-credentials",
+      "sandboxImagePrepull.pools[1].resources.requests.cpu=20m",
+    ])
+    // The first pool keeps the shared values; the second uses its own.
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: shared-credentials/g)].length, 1)
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: arm64-credentials/g)].length, 1)
+    assert.doesNotMatch(rendered, /chart-credentials/)
+    assert.equal([...rendered.matchAll(/cpu: 10m/g)].length, 2)
+    assert.equal([...rendered.matchAll(/cpu: 20m/g)].length, 2)
+  })
+
+  it("defaults pools to the chart-wide pull secrets unless explicitly overridden", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools, "imagePullSecrets[0].name=chart-credentials",
+    ], ["--set-json", 'sandboxImagePrepull.pools[1].imagePullSecrets=[]'])
+    const daemons = rendered.split(/^---$/m).filter(doc => doc.includes("kind: DaemonSet"))
+    assert.equal(daemons.length, 2)
+    assert.match(daemons[0], /imagePullSecrets:\n\s+- name: chart-credentials/)
+    assert.doesNotMatch(daemons[1], /imagePullSecrets:/)
+  })
+
+  it("rejects pools combined with the single-pool placement fields", () => {
+    for (const conflict of [
+      "sandboxImagePrepull.nodeSelector.pool=sandboxes",
+      "sandboxImagePrepull.tolerations[0].key=sandbox",
+      `sandboxImagePrepull.extraImages[0]=registry.example.test/runner@sha256:${"d".repeat(64)}`,
+    ]) {
+      assert.throws(
+        () => renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].name=amd64", conflict]),
+        /pools replaces the single-pool fields/,
+      )
+    }
+  })
+
+  it("rejects missing, invalid, and duplicate pool names", () => {
+    assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].nodeSelector.pool=x"]),
+      /lowercase DNS label/)
+    assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].name=Bad_Name"]),
+      /lowercase DNS label/)
+    assert.throws(() => renderTemplate("sandbox-image-prepull", [
+      enabled, "sandboxImagePrepull.pools[0].name=amd64", "sandboxImagePrepull.pools[1].name=amd64",
+    ]), /duplicate name/)
+  })
+
+  it("inherits the startup taint key, lets a pool opt out, and shares one node credential", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      ...pools,
+      "sandboxImagePrepull.pools[1].startupTaintKey=",
+    ])
+    // Only the inheriting pool runs the taint helper, on its own runner image.
+    assert.equal([...rendered.matchAll(/- name: remove-startup-taint/g)].length, 1)
+    assert.match(rendered, /- name: remove-startup-taint\n\s+image: "ghcr\.io\/berriai\/moyai:[^"]+"/)
+    assert.equal([...rendered.matchAll(/serviceAccountName: moyai-sandbox-prepull\n/g)].length, 1)
+    // The ServiceAccount, ClusterRole, and binding render once for the release.
+    assert.equal([...rendered.matchAll(/\nkind: ServiceAccount\n/g)].length, 1)
+    assert.equal([...rendered.matchAll(/\nkind: ClusterRole\n/g)].length, 1)
+    assert.equal([...rendered.matchAll(/\nkind: ClusterRoleBinding\n/g)].length, 1)
+  })
+
+  it("runs the taint helper on a pool's own runner image", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "sandboxImagePrepull.pools[1].startupTaintKey=example.com/arm64-prepull",
+    ])
+    assert.equal([...rendered.matchAll(/- name: remove-startup-taint/g)].length, 1)
+    assert.match(rendered, /- name: remove-startup-taint\n\s+image: "registry\.example\.test\/runner:arm64"/)
+    assert.match(rendered, /name: STARTUP_TAINT_KEY\n\s+value: "example\.com\/arm64-prepull"/)
+  })
+})
+
 describe("Moyai Helm chart rolling availability", () => {
   it("requires a Kubernetes version that enables lifecycle sleep by default", () => {
     assert.throws(() => renderTemplate("deployment", [], ["--kube-version", "1.29.9"]), /incompatible with Kubernetes/)
@@ -297,8 +602,26 @@ describe("Moyai Helm chart rolling availability", () => {
     assert.match(ingress, /healthcheck-path: \/api\/health/)
     assert.match(ingress, /healthcheck-interval-seconds: "10"/)
     assert.match(ingress, /target-group-attributes: deregistration_delay.timeout_seconds=30/)
+    assert.match(ingress, /load-balancer-attributes: idle_timeout.timeout_seconds=600/)
     assert.match(ingress, /service:\s+name: moyai\s+port:\s+name: http/)
     assert.throws(() => renderTemplate("ingress", [...sets, "rollout.preStopSeconds=30"]), /preStopSeconds must exceed/)
+  })
+
+  it("keeps the load balancer idle timeout above silent model thinking and preserves operator attributes", () => {
+    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const annotation = "ingress.annotations.alb\\.ingress\\.kubernetes\\.io/load-balancer-attributes"
+    const ingress = renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=900"],
+      ["--set-string", `${annotation}=routing.http2.enabled=true\\, idle_timeout.timeout_seconds=60`])
+    const attributes = ingress.match(/load-balancer-attributes: (.+)/)?.[1].split(",")
+    assert.deepEqual(new Set(attributes), new Set([
+      "routing.http2.enabled=true",
+      "idle_timeout.timeout_seconds=900",
+    ]))
+    assert.throws(() => renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=0"]), /idleTimeoutSeconds must be between/)
+    assert.throws(() => renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=4001"]), /idleTimeoutSeconds must be between/)
+    // Reused values from a release older than the key still render the default.
+    assert.match(renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=null"]),
+      /load-balancer-attributes: idle_timeout.timeout_seconds=600/)
   })
 
   it("passes the configured HTTP drain timeout and reserves time for cleanup", () => {
@@ -397,11 +720,6 @@ describe("Moyai Helm chart autoscaling", () => {
   })
 })
 describe("Moyai Helm chart gateway env wiring", () => {
-  it("defaults the model to Anthropic Fable 5 and supports overriding it", () => {
-    assert.match(renderDeployment(["auth.mode=accounts"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "anthropic\/claude-fable-5"/)
-    assert.match(renderDeployment(["auth.mode=accounts", "gateway.defaultModel=openai/gpt-5.4"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "openai\/gpt-5\.4"/)
-  })
-
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([
       "auth.mode=accounts",

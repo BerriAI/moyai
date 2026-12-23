@@ -1,0 +1,44 @@
+import { execFile, execFileSync } from "node:child_process"
+import { accessSync, constants } from "node:fs"
+import { delimiter, isAbsolute, join } from "node:path"
+import { promisify } from "node:util"
+
+const control = "/usr/local/bin/moyai-agent-isolation"
+const exec = promisify(execFile)
+export const agentIsolation = process.env.MOYAI_ISOLATE_HARNESS === "true"
+export const agentFileMode = agentIsolation ? 0o640 : 0o600
+export const agentDirectoryMode = agentIsolation ? 0o750 : 0o700
+
+export const workspaceGitExecutable = agentIsolation ? control : "git"
+
+export async function resetAgent({ preserveHome = false } = {}) {
+  if (!agentIsolation) return
+  try {
+    await exec(control, [preserveHome ? "stop" : "reset"], { timeout: 10_000, env: {} })
+  } catch {
+    throw new Error(preserveHome ? "Could not stop the isolated agent UID." : "Could not clear the isolated agent UID and home.")
+  }
+}
+
+export function isolatedHarness(executable: string, args: string[]) {
+  if (!agentIsolation) return { executable, args }
+  if (isAbsolute(executable)) return { executable: control, args: ["exec", executable, ...args] }
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    if (!isAbsolute(directory)) continue
+    const candidate = join(directory, executable)
+    try {
+      accessSync(candidate, constants.X_OK)
+      return { executable: control, args: ["exec", candidate, ...args] }
+    } catch {}
+  }
+  throw new Error("Isolated harness executable is unavailable.")
+}
+
+export function signalIsolatedHarness(group: number, signal: "SIGTERM" | "SIGKILL"): boolean {
+  try {
+    execFileSync(control, ["signal", String(group), signal === "SIGTERM" ? "TERM" : "KILL"], { timeout: 1_000, env: {} })
+    return true
+  } catch {
+    return false
+  }
+}

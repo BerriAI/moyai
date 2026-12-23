@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto"
 import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
-import { botContext, firstTaskMessageKey } from "./tasks.js"
+import { firstTaskMessageKey } from "./tasks.js"
+import { BotPolicy } from "./bot-policy.js"
 import type { Store } from "../db/store.js"
 import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
 
 export interface Direction {
   userAuthored?: boolean
+  initiatorUserId?: string | null
   userId: string
   teamId: string | null
   sessionId: string
@@ -52,11 +54,12 @@ export async function steer(
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
   if (await store.hasWebhookDelivery(id)) return "injected"
   if (session.teamId !== input.teamId || session.status === "archived" || session.automationId
-    || ((session.botId || session.isBotChat || session.taskKey) && (!input.webFollowup || !(await botContext(store, session))?.personal))) return input.webFollowup && !previous ? "pending" : "uncertain"
+    || ((session.botId || session.isBotChat || session.taskKey) && (!input.webFollowup || !(await BotPolicy.load(store, session))?.isPrivateChat))) return input.webFollowup && !previous ? "pending" : "uncertain"
   const turn = await store.openTurn(sessionId)
   const active = turn?.run
   if (previous && previous.runId !== active?.id) return "uncertain"
   if (!active) return session.status === "allocating" ? "pending" : "promptRequired"
+  if (!input.initiatorUserId || active.initiatorUserId !== input.initiatorUserId) return previous ? "uncertain" : "promptRequired"
   if (active.status !== "running" || (input.expectedRunId && active.id !== input.expectedRunId)) {
     return previous ? "uncertain" : "pending"
   }
@@ -65,7 +68,7 @@ export async function steer(
   } else {
     const origin = turn?.source as Record<string, unknown> | undefined
     if (!origin || origin.kind !== message.source?.kind || origin.linkId !== message.source?.linkId
-      || origin.channel !== message.source?.channel) return "pending"
+      || origin.channel !== message.source?.channel || origin.threadTs !== message.source?.threadTs) return "pending"
   }
   if (!session.sandboxId || !session.sandboxEndpoint || session.sandboxId !== active.sandboxId
     || session.writerEpoch !== active.writerEpoch) return "pending"

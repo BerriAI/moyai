@@ -1,24 +1,30 @@
 import React from "react"
-import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type FeedbackStatus, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
+import { DropdownMenu, Tabs } from "radix-ui"
+import { BarChart3, Blocks, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
+import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
+import { HarnessSettings } from "./HarnessSettings"
+import { ProfilesSettings } from "./ProfilesSettings"
+import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
+import { OrganizationInstructions, PersonalResponsePreferences, TeamInstructions } from "./ResponsePreferences"
 import { SearchSelect } from "./SearchSelect"
-import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
-import { SlackAccess } from "./SlackAccount"
+import { SessionExecutionSettings } from "./SessionExecutionSettings"
+import { GatewayOptionsCard } from "./GatewayOptionsCard"
+import { SsoSettings } from "./SsoSettings"
+import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
-import { resolveSettingsSection, type SettingsSection } from "../appRoute"
+import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
+import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
-const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
@@ -36,7 +42,7 @@ interface RoleStarter {
 }
 
 const ROLE_STARTERS: readonly RoleStarter[] = [
-  { name: "Support engineer", description: "Reviews flagged feedback and workspace usage.", permissions: ["usage.view-all", "feedback.review"] },
+  { name: "Support engineer", description: "Sees workspace usage and renames teams.", permissions: ["usage.view-all", "teams.manage"] },
   { name: "IT administrator", description: "Manages users, teams, SSO, Slack, and GitHub.", permissions: ["users.manage", "teams.manage", "sso.manage", "slack.manage", "github.manage"] },
   { name: "Platform operator", description: "Configures harnesses, defaults, gateway, and cloud access.", permissions: ["harnesses.manage", "defaults.manage", "gateway.manage", "cloud.manage"] },
 ]
@@ -47,25 +53,31 @@ function canAuthorizeRole(roleId: string, roles: RoleView[] | undefined, held: r
   if (!role) return isAdmin || roleId === "member"
   return role.permissions.every(permission => held.includes(permission))
 }
+type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
   harnesses: HarnessEntry[]
+  defaults?: SessionDefaults
+  defaultLoading: boolean
+  defaultError: boolean
   models: ModelItem[]
   modelsError: string
+  modelLoadFailed: boolean
+  profiles?: SessionProfiles
+  profileError: string
+  onProfilesChange: (profiles: SessionProfiles) => void
+  onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
   onOpenSession: (sessionId: string) => void
   collapsed: boolean
-  onCollapse: () => void
   section: SettingsSection
-  onSelectSection: (section: SettingsSection) => void
+  peopleTab?: PeopleAccessTab
+  onSelectSection: (section: SettingsSection, peopleTab?: PeopleAccessTab) => void
   onReplaceSection: (section: SettingsSection) => void
-  githubReturn: { result: string | null; error: string | null }
-  onGitHubReturnHandled: () => void
-  slackError: string | null
-  onSlackReturnHandled: () => void
+  connections?: React.ReactNode
 }) {
   const admin = account?.role === "admin"
   const held = account?.permissions ?? (admin ? PERMISSIONS.map(({ id }) => id) : [...BASELINE_PERMISSIONS])
@@ -73,36 +85,37 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   // Mirrors the server's usesDirectory: only these modes serve the directory APIs (users, teams, roles).
   const directory = account !== undefined && ["accounts", "litellm", "proxy"].includes(account.mode)
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
-  // Role managers reach the Users page to assign roles; every other user action needs users.manage.
+  // Role managers reach the Users tab to assign roles; every other user action needs users.manage.
   const canSeeUsers = canDo("users.manage") || canDo("roles.manage")
-  const everyOrganizationItem: Array<[SettingsSection, string, LucideIcon, Permission]> = [
-    ...(directory ? [["teams", "Teams", Tag, "teams.manage"] as [SettingsSection, string, LucideIcon, Permission]] : []),
-    ["usage", "Usage", BarChart3, "usage.view-all"],
-    ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound, "sso.manage"] as [SettingsSection, string, LucideIcon, Permission]] : []),
-    ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server, "gateway.manage"] as [SettingsSection, string, LucideIcon, Permission]] : []),
-    ...(directory ? [["harnesses", "Harnesses", Blocks, "harnesses.manage"] as [SettingsSection, string, LucideIcon, Permission]] : []),
-    ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal, "defaults.manage"] as [SettingsSection, string, LucideIcon, Permission]] : []),
-    ["feedback", "Feedback", MessageSquareWarning, "feedback.review"],
-    ["slack", "Slack", Slack, "slack.manage"],
-    ["github", "GitHub", Github, "github.manage"],
-    ["cloud-access", "Cloud access", Cloud, "cloud.manage"],
+  const workspace: SettingsNavItem[] = [
+    ["usage", "Usage", BarChart3], ["connections", "Connections", Plug],
   ]
-  const organization: Array<[SettingsSection, string, LucideIcon]> = [
-    ...(directory && canSeeUsers ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
-    ...everyOrganizationItem
-      .filter(([, , , permission]) => canDo(permission))
-      .map(([id, label, Icon]) => [id, label, Icon] as [SettingsSection, string, LucideIcon]),
+  if (directory) workspace.unshift(["people-and-access", "People & access", UsersRound])
+  // Surfaces without a grantable permission (organization instructions, session execution,
+  // telemetry, PostHog) stay Admin-only, matching the server's fail-closed admin routes.
+  const administration: SettingsNavItem[] = [
+    ...(admin ? [["session-execution", "Session execution", Cpu] as SettingsNavItem] : []),
+    ...(canDo("harnesses.manage") || canDo("defaults.manage") ? [["harnesses", "Harnesses", Blocks] as SettingsNavItem] : []),
+    ...(canDo("gateway.manage") ? [["gateway", "AI Gateway", Server] as SettingsNavItem] : []),
+    ...(admin || canDo("cloud.manage") ? [["security-privacy", "Security & privacy", Shield] as SettingsNavItem] : []),
   ]
-  const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: [
-      ["profile", "Profile", UserRound] as [SettingsSection, string, LucideIcon],
-      ...(canDo("usage.view-all") ? [] : [["usage", "Usage", BarChart3] as [SettingsSection, string, LucideIcon]]),
-      ...(canDo("slack.manage") ? [] : [["slack", "Slack", Slack] as [SettingsSection, string, LucideIcon]]),
-      ...(canDo("github.manage") ? [] : [["github", "GitHub", Github] as [SettingsSection, string, LucideIcon]]),
+  const groups: Array<{ label: string; items: SettingsNavItem[] }> = [
+    { label: "Personal", items: [
+      ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
     ] },
-    ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
-    ...(organization.length ? [{ label: "Organization", items: organization }] : []),
+    { label: "Workspace", items: workspace },
+    ...(administration.length ? [{ label: "Administration", items: administration }] : []),
   ]
+  const items = groups.flatMap(group => group.items)
+  const active = resolveSettingsSection(section, items.map(([id]) => id))
+  const activeLabel = items.find(([id]) => id === active)?.[1]
+  const peopleTabs: Array<{ id: PeopleAccessTab; label: string }> = []
+  if (canSeeUsers) peopleTabs.push({ id: "users", label: "Users" })
+  peopleTabs.push({ id: "team-members", label: "Team members" })
+  if (canDo("teams.manage")) peopleTabs.push({ id: "teams", label: "Teams" })
+  peopleTabs.push({ id: "roles", label: "Roles & permissions" })
+  if (canDo("sso.manage") && account?.mode === "accounts") peopleTabs.push({ id: "sso", label: "Single sign-on" })
+  const selectedPeopleTab = peopleTabs.find(({ id }) => id === peopleTab)?.id ?? peopleTabs[0].id
   const [usersRoleFilter, setUsersRoleFilter] = React.useState("")
   const refreshSignedInAccount = React.useCallback(async () => {
     try {
@@ -114,66 +127,166 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   }, [onAccountChange])
   const openUsersForRole = React.useCallback((roleId: string) => {
     setUsersRoleFilter(roleId)
-    onSelectSection("members")
+    onSelectSection("people-and-access", "users")
   }, [onSelectSection])
-  const visible = groups.flatMap(group => group.items.map(([id]) => id))
-  const active = resolveSettingsSection(section, visible)
   React.useLayoutEffect(() => {
-    if (active !== section) onReplaceSection(active)
-  }, [active, onReplaceSection, section])
+    if (active !== section ||
+      (active === "people-and-access" && peopleTab && selectedPeopleTab !== peopleTab)) onReplaceSection(active)
+  }, [active, onReplaceSection, peopleTab, section, selectedPeopleTab])
   return <div className="settings-layout">
-    <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
+    <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} header={<h2>Settings</h2>}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
-        {groups.length > 1 && <h3>{group.label}</h3>}
+        <h3>{group.label}</h3>
         {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
-          if (id === "members") setUsersRoleFilter("")
-          onSelectSection(id)
+          if (id === "people-and-access") setUsersRoleFilter("")
+          if (id !== "people-and-access" || active !== id) onSelectSection(id)
         }}>
           <Icon size={16} />{label}
         </button>)}
       </div>)}
     </SidebarPane>
+    <header className="settings-mobile-header">
+      <label>
+        <span>Settings</span>
+        <Select aria-label="Settings section" value={active} onChange={event => {
+          const selected = items.find(([id]) => id === event.currentTarget.value)
+          if (selected && selected[0] !== active) onSelectSection(selected[0])
+        }}>
+          {groups.map(group => <optgroup key={group.label} label={group.label}>
+            {group.items.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </optgroup>)}
+        </Select>
+      </label>
+    </header>
     <div className="management-panel" key={active}>
-      <div className={active === "usage" || active === "roles" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+      <div className={active === "usage" || (active === "people-and-access" && selectedPeopleTab === "roles") ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+        <header className="settings-location">
+          Settings <span aria-hidden="true">/</span> <span aria-current="page">{activeLabel}</span>
+        </header>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
+        {active === "personal-credentials" && <>
+          <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
+          <PersonalSecrets />
+          {account?.personalGateway && <PersonalGateway key={account.id} accountId={account.id} />}
+        </>}
+        {active === "session-preferences" && <div className="settings-section">
+          <PanelHeader title="Session preferences" />
+          {account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
+            harnesses={harnesses} defaults={defaults} defaultLoading={defaultLoading} defaultError={defaultError}
+            models={models} modelLoadFailed={modelLoadFailed} profiles={profiles} profileError={profileError} />}
+          <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
+            onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
+        </div>}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
             <UsageAnalyticsPanel onOpenSession={onOpenSession} />
           </React.Suspense>
         )}
-        {active === "team" && <TeamSettings />}
-        {active === "roles" && <RolesSettings canManage={canDo("roles.manage")} canSeeUsers={canSeeUsers} held={held}
-          onOpenUsersForRole={openUsersForRole} onPermissionsChanged={refreshSignedInAccount} />}
-        {active === "members" && canSeeUsers && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id}
-          passwordAccounts={passwordAccounts} canManageUsers={canDo("users.manage")} canManageRoles={canDo("roles.manage")}
-          isAdmin={admin} held={held} roleFilter={usersRoleFilter} onRoleFilterChange={setUsersRoleFilter}
-          onPermissionsChanged={refreshSignedInAccount} />}
-        {active === "teams" && canDo("teams.manage") && <TeamsSettings onAliasSaved={({ id, alias }) => {
-          if (id === account?.teamId) onAccountChange({ teamAlias: alias })
-        }} />}
-        {active === "sso" && canDo("sso.manage") && <SsoSettings />}
-        {active === "gateway" && canDo("gateway.manage") && account?.mode === "accounts" &&
-          <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
-        {active === "harnesses" && canDo("harnesses.manage") && <HarnessSettings onChanged={onCatalogChange} />}
-        {active === "session-defaults" && canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models}
-          modelsError={modelsError} onSave={onCatalogChange} />}
-        {active === "feedback" && canDo("feedback.review") && <FeedbackSettings />}
-        {active === "slack" && (canDo("slack.manage")
-          ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
-              <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} returnError={slackError} onReturnHandled={onSlackReturnHandled} />
-            </React.Suspense>
-          : <section className="settings-section">
-              <PanelHeader title="Slack" />
-              <SlackAccess allowToolChoice={account?.gatewaySignIn} />
-            </section>)}
-        {active === "cloud-access" && canDo("cloud.manage") && <WorkloadIdentitySettings />}
-        {active === "github" && <section className="settings-section">
-          <PanelHeader title="GitHub" />
-          <GitHubAccess admin={canDo("github.manage")} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
-        </section>}
+        {active === "people-and-access" && <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
+          onValueChange={value => {
+            const tab = peopleTabs.find(({ id }) => id === value)
+            if (tab) onSelectSection("people-and-access", tab.id)
+          }}>
+          <PanelHeader title="People & access" />
+          <Tabs.List aria-label="People & access" className="settings-people-tabs">
+            {peopleTabs.map(({ id, label }) => <Tabs.Trigger key={id} value={id}>{label}</Tabs.Trigger>)}
+          </Tabs.List>
+          {peopleTabs.map(({ id: tab }) => tab === "sso" ? <SsoTab key={tab} selected={selectedPeopleTab === tab} />
+            : <Tabs.Content key={tab} value={tab} className="settings-people-panel">
+            {tab === "users" && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id}
+              passwordAccounts={passwordAccounts} canManageUsers={canDo("users.manage")} canManageRoles={canDo("roles.manage")}
+              isAdmin={admin} held={held} roleFilter={usersRoleFilter} onRoleFilterChange={setUsersRoleFilter}
+              onPermissionsChanged={refreshSignedInAccount} />}
+            {tab === "team-members" && <TeamSettings />}
+            {tab === "teams" && <TeamsSettings onAliasSaved={({ id, alias }) => {
+              if (id === account?.teamId) onAccountChange({ teamAlias: alias })
+            }} />}
+            {tab === "roles" && <RolesSettings canManage={canDo("roles.manage")} canSeeUsers={canSeeUsers} held={held}
+              onOpenUsersForRole={openUsersForRole} onPermissionsChanged={refreshSignedInAccount} />}
+          </Tabs.Content>)}
+        </Tabs.Root>}
+        {active === "gateway" && canDo("gateway.manage") && (
+          account?.mode === "accounts"
+            ? <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
+            : <section className="settings-section">
+                <PanelHeader title="AI Gateway"
+                  description={account?.mode === "litellm"
+                    ? "Configure LiteLLM request tags and static OAuth login registration for this deployment."
+                    : "Configure LiteLLM request tags for this deployment."} />
+                <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
+              </section>
+        )}
+        {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
+          defaults={<>
+            {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}
+            {admin && <OrganizationInstructions />}
+          </>} />}
+        {active === "session-execution" && admin && <SessionExecutionSettings />}
+        {active === "connections" && connections}
+        {active === "security-privacy" && <>
+          <PanelHeader title="Security & privacy" description="Manage your organization’s cloud access and privacy settings." />
+          {canDo("cloud.manage") && <WorkloadIdentitySettings />}
+          {admin && directory && <TelemetrySettings />}
+          {admin && <PostHogSettings />}
+        </>}
       </div>
     </div>
   </div>
+}
+
+function SsoTab({ selected }: { selected: boolean }) {
+  const [visited, setVisited] = React.useState(selected)
+  React.useEffect(() => {
+    if (selected) setVisited(true)
+  }, [selected])
+  return <Tabs.Content value="sso" className="settings-people-panel" forceMount={visited || undefined} hidden={!selected}>
+    <SsoSettings active={selected} />
+  </Tabs.Content>
+}
+
+function PersonalSecrets() {
+  const [names, setNames] = React.useState<string[]>([])
+  const [error, setError] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  const [loader] = React.useState(() => personalSecretNamesLoader(api.secretNames, setNames, () => {
+    setError("Could not load secrets.")
+  }))
+  React.useEffect(() => {
+    void loader.reload()
+    return loader.invalidate
+  }, [loader])
+  async function save(name: string, value: string | null, reset?: () => void) {
+    setError("")
+    setBusy(true)
+    try {
+      await savePersonalSecret(api.changeSecret, name, value, reset, loader.reload)
+    } catch {
+      setError("Could not update the secret.")
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <section className="settings-section">
+    <PanelHeader as="h2" title="Session secrets" description="Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed." />
+    {error && <p role="alert">{error}</p>}
+    {names.length > 0 && <div className="settings-card"><table className="settings-table">
+      <thead><tr><th>Name</th><th>Action</th></tr></thead>
+      <tbody>{names.map(name => <tr key={name}><td><code>{name}</code></td><td>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => void save(name, null)}>Remove</Button>
+      </td></tr>)}</tbody>
+    </table></div>}
+    <form className="settings-card" onSubmit={event => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const data = new FormData(form)
+      void save(String(data.get("name")), String(data.get("value")), () => form.reset())
+    }}>
+      <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" disabled={busy} /></Field>
+      <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" disabled={busy} /></Field>
+      <footer className="settings-card-footer"><Button type="submit" disabled={busy}>Save secret</Button></footer>
+    </form>
+  </section>
 }
 
 function Person({ user, you }: { user: Pick<MoyaiUser, "name" | "email">; you?: boolean }) {
@@ -273,7 +386,7 @@ function TeamSettings() {
   const shown = team?.members.filter(member =>
     `${member.name} ${member.email} ${member.role} ${roleLabel(member.role, roleList)}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
   return <section className="settings-section">
-    <PanelHeader title="Team members">{team?.id && <span className="management-muted">
+    <PanelHeader as="h2" title="Team members">{team?.id && <span className="management-muted">
       {team.alias ?? team.id}{team.alias && <> · {team.id}</>}
     </span>}</PanelHeader>
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
@@ -331,7 +444,7 @@ function RolesSettings({ canManage, canSeeUsers, held, onOpenUsersForRole, onPer
     void onPermissionsChanged()
   }
   return <section className="settings-section">
-    <PanelHeader title="Roles & permissions" description="New SSO users join as members. Built-in roles stay fixed; custom roles grant any subset of admin permissions.">
+    <PanelHeader as="h2" title="Roles & permissions" description="New SSO users join as members. Built-in roles stay fixed; custom roles grant any subset of admin permissions.">
       {canManage && <Button onClick={() => setDialog({ kind: "new" })}><Plus size={14} /> New role</Button>}
     </PanelHeader>
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
@@ -562,7 +675,7 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Users" description="SSO adds people to their LiteLLM team automatically.">
+    <PanelHeader as="h2" title="Users" description="SSO adds people to their LiteLLM team automatically.">
       {passwordAccounts && canManageUsers && <Button onClick={() => setDialog({ kind: "add" })}><Plus size={14} /> Add user</Button>}
     </PanelHeader>
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
@@ -691,76 +804,33 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
-function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
-  const { data, setData, error } = useLoad(api.harnessSettings)
-  const [busy, setBusy] = React.useState(false)
-  const [saveError, setSaveError] = React.useState("")
-  const [saved, setSaved] = React.useState(false)
-  const rows = data?.harnesses ?? []
-  const enabledCount = rows.filter(harness => !harness.disabled).length
-
-  async function toggle(id: string, disabled: boolean) {
-    const next = rows.map(harness => harness.id === id ? { ...harness, disabled } : harness)
-    setBusy(true); setSaveError(""); setSaved(false)
-    try {
-      await saveAndRefreshCatalog(
-        () => api.saveHarnessSettings(next.filter(harness => harness.disabled).map(harness => harness.id)),
-        setData, onChanged,
-      )
-      setSaved(true)
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  return <section className="settings-section">
-    <PanelHeader title="Harnesses"
-      description="Choose which coding agents people can use. A disabled agent disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled." />
-    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
-    {!data && !error && <p role="status">Loading harnesses…</p>}
-    {data && <div className="settings-card">
-      <table className="settings-table">
-        <thead><tr><th>Agent</th><th>Status</th></tr></thead>
-        <tbody>{rows.map(harness => {
-          const lastEnabled = !harness.disabled && enabledCount === 1
-          return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
-            <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
-              <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
-            <td>
-              <label className="management-check" title={lastEnabled ? "At least one agent must stay enabled." : undefined}>
-                <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled}
-                  aria-label={`Enable ${harness.name}`} onChange={event => void toggle(harness.id, !event.target.checked)} />
-                {harness.disabled ? "Disabled" : "Enabled"}
-              </label>
-            </td>
-          </tr>
-        })}</tbody>
-      </table>
-    </div>}
-    <span role="status" className="management-muted">{saved ? "Harness settings saved. Existing sessions on a disabled agent can no longer run turns." : ""}</span>
-  </section>
-}
-
 function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {
-  const { data, error, refresh } = useLoad(api.listTeams)
+  const { data, setData, error, refresh } = useLoad(api.listTeams)
   const teams = data?.teams ?? []
+  // Saves update the row from their own response, so a slow reload cannot put older text back.
+  const patch = (saved: Pick<TeamSummary, "id"> & Partial<TeamSummary>) => setData(current => current && {
+    teams: current.teams.map(team => team.id === saved.id ? { ...team, ...saved } : team),
+  })
   return <section className="settings-section">
-    <PanelHeader title="Teams"
-      description="Give each team a readable alias. People see the alias wherever Commit shows their team; the team ID stays the identifier." />
+    <PanelHeader as="h2" title="Teams"
+      description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
-      description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
+      description="Teams appear here once a user belongs to one, from SSO or from the Users tab." />}
     {teams.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Alias</th><th>Team ID</th><th>Members</th></tr></thead>
         <tbody>{teams.map(team => <TeamAliasRow key={team.id} team={team} onSaved={saved => {
           onAliasSaved(saved)
-          return refresh()
+          patch(saved)
         }} />)}</tbody>
       </table>
     </div>}
+    <TeamInstructions teams={teams} onSaved={patch} />
   </section>
 }
 
-function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: Pick<TeamSummary, "id" | "alias">) => Promise<void> }) {
+function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: Pick<TeamSummary, "id" | "alias">) => void }) {
   const [alias, setAlias] = React.useState(team.alias ?? "")
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
@@ -786,6 +856,32 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: P
     <td className="settings-mono-cell">{team.id}</td>
     <td className="settings-muted-cell">{team.memberCount}</td>
   </tr>
+}
+
+function TelemetrySettings() {
+  const { data, setData, error } = useLoad(api.telemetrySettings)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+
+  async function toggle(enabled: boolean) {
+    setBusy(true); setSaveError("")
+    try { setData(await api.saveTelemetrySettings(enabled)) } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader as="h2" title="Telemetry"
+      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {!data && !error && <p role="status">Loading telemetry settings…</p>}
+    {data && <div className="settings-card">
+      <label className="management-check">
+        <input type="checkbox" checked={data.enabled} disabled={busy} aria-label="Send anonymous usage telemetry"
+          onChange={event => void toggle(event.target.checked)} />
+        {!data.enabled ? "Telemetry is off" : data.available ? "Sending anonymous usage telemetry" : "Telemetry is on"}
+      </label>
+      {!data.available && <p className="management-muted">This deployment doesn't send telemetry because Moyai isn't using its own database (DATABASE_URL).</p>}
+    </div>}
+  </section>
 }
 
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
@@ -823,12 +919,12 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
   }
 
-  return <section className="settings-section">
-    <PanelHeader title="Session defaults" />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Workspace session defaults</h3>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the default harness and model for new sessions. Each person’s last model pick starts their own new web and Slack sessions while the AI Gateway still offers it.</p>
+        <p className="management-muted">Choose the fallback harness and model for new sessions when someone hasn’t set an available personal default in Session preferences.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">
@@ -845,68 +941,53 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
         </div>
       </div>
       <footer className="settings-card-footer">
-        <span role="status" className="management-muted">{saved ? "Session defaults saved." : ""}</span>
+        <span role="status" className="management-muted">{saved ? "Workspace session defaults saved." : ""}</span>
         <Button type="submit" disabled={busy || !Object.keys(draft).length}>Save changes</Button>
         <Button type="button" variant="outline" disabled={busy || (!data.harnessId && !data.modelId && !Object.keys(draft).length)}
           onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
       </footer>
     </form>}
-  </section>
+  </div>
 }
 
-const FEEDBACK_STATUS_LABEL: Record<FeedbackStatus, string> = { new: "New", triaged: "Triaged", exported: "Exported", resolved: "Resolved" }
-const feedbackStatuses = (["new", "triaged", "exported", "resolved"] as const).map(value => ({ value, label: FEEDBACK_STATUS_LABEL[value] }))
-
-function reportedAt(createdAt: string) {
-  return new Date(createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
-}
-
-function FeedbackSettings() {
-  const { data, setData, error } = useLoad(api.listFeedback)
-  const [actionError, setActionError] = React.useState("")
-  const rows = data?.feedback ?? []
-
-  async function change(id: string, status: FeedbackStatus) {
-    setActionError("")
+function PersonalGateway({ accountId }: { accountId: string }) {
+  const { data, error } = useLoad(api.personalGateway)
+  const [busy, setBusy] = React.useState(false)
+  const [problem, setProblem] = React.useState("")
+  const [key, setKey] = React.useState("")
+  if (error) return <ErrorNotice>{error}</ErrorNotice>
+  if (!data?.enabled) return null
+  const change = async (value?: string) => {
+    setBusy(true)
+    setProblem("")
     try {
-      const { feedback } = await api.updateFeedback(id, status)
-      setData(current => current && {
-        feedback: current.feedback.map(row => row.id === feedback.id ? feedback : row),
-      })
-    } catch (err) { setActionError(errorMessage(err)) }
+      await api.changeGatewayKey(accountId, data.revision, value)
+      // Drop all catalog and session data associated with the previous key.
+      window.location.reload()
+    } catch (e) {
+      setProblem(errorMessage(e))
+      setBusy(false)
+    }
   }
-
   return <section className="settings-section">
-    <PanelHeader title="Feedback"
-      description="Sessions people flagged with /flag, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
-    {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
-    {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
-      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack thread." />}
-    {rows.length > 0 && <div className="settings-card">
-      <table className="settings-table">
-        <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>
-        <tbody>{rows.map(row => <tr key={row.id}>
-          <td><div className="settings-person"><span>
-            <strong>{row.sessionTitle || row.sessionId}</strong>
-            <small>via {row.surface === "slack" ? "Slack" : "web"} · {row.snapshotSeq} events</small>
-          </span></div></td>
-          <td className="settings-feedback-cell" title={row.expectations}>
-            <span className="settings-feedback-expectations">{row.expectations}</span>
-          </td>
-          <td className="settings-mono-cell">{row.reporter}</td>
-          <td className="settings-muted-cell">{reportedAt(row.createdAt)}</td>
-          <td>
-            <SearchSelect<FeedbackStatus> compact label={`Status for ${row.sessionTitle || row.id}`} value={row.status}
-              options={feedbackStatuses} onChange={status => void change(row.id, status)} />
-          </td>
-          <td className="settings-actions-cell">
-            <Button asChild variant="outline" size="sm">
-              <a href={`/api/admin/feedback/${encodeURIComponent(row.id)}/bundle`} download><Download size={14} /> Harbor bundle</a>
-            </Button>
-          </td>
-        </tr>)}</tbody>
-      </table>
-    </div>}
+    <PanelHeader as="h2" title="Personal virtual key">
+      {data.connected && <span className="management-status active">Key saved</span>}
+    </PanelHeader>
+    <form className="settings-card" onSubmit={event => {
+      event.preventDefault()
+      if (key.trim()) void change(key.trim())
+    }}>
+      <div className="settings-card-body">
+        <Field label="LiteLLM virtual key" hint={"Used only for your account on " + data.url + ". The saved key cannot be viewed. Use a personal key, never the gateway master key."}>
+          <input type="password" required autoComplete="new-password" value={key} onChange={e => setKey(e.target.value)} />
+        </Field>
+        {problem && <ErrorNotice>{problem}</ErrorNotice>}
+      </div>
+      <footer className="settings-card-footer">
+        {data.connected && <Button type="button" variant="outline" disabled={busy} onClick={() => void change()}>Disconnect</Button>}
+        <Button type="submit" disabled={busy || !key.trim()}>{busy ? "Checking…" : data.connected ? "Replace key" : "Connect"}</Button>
+      </footer>
+    </form>
   </section>
 }
 
@@ -923,6 +1004,7 @@ function GatewaySettings({ onSave, signedInWithSso }: {
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
+    <GatewayOptionsCard showLoginRegistration={false} />
   </section>
 }
 
@@ -969,7 +1051,8 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
           <input className="management-input" name="url" type="url" required defaultValue={settings.url} placeholder="https://gateway.example.com" />
         </Field>
         <Field label="Authentication method">
-          <select className="management-input" value={method} onChange={event => setMethod(event.target.value === "token-exchange" ? "token-exchange" : "service-account")}>
+          <select className="management-input" value={method} onChange={event => setMethod(event.target.value as GatewayAuthMethod)}>
+            <option value="personal-key">Personal virtual keys</option>
             <option value="service-account">Service account token</option>
             <option value="token-exchange">Token exchange</option>
           </select>
@@ -980,102 +1063,19 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
           <input className="management-input" name="token" type="password" autoComplete="new-password" required={!settings.hasToken} />
         </Field>}
       </div>
+      {method === "personal-key" && <p className="management-muted">
+        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Personal credentials. Use HTTPS to protect keys in transit.
+      </p>}
       {method === "token-exchange" && <p className="management-muted">
-        Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
+        Moyai sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
         then sign in with SSO to test. Password accounts cannot use this method.
       </p>}
     </div>
     <footer className="settings-card-footer">
       <span role="status" className="management-muted">{status || (saved ? "Gateway settings saved." : "")}</span>
       <Button type="submit" disabled={busy}>Save changes</Button>
-      <Button type="button" variant="outline" onClick={testSavedConnection}
-        disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>
+      {settings.method !== "personal-key" && <Button type="button" variant="outline" onClick={testSavedConnection}
+        disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>}
     </footer>
   </form>
-}
-
-function SsoSettings() {
-  const { data: settings, setData, error } = useLoad<SsoSettingsView>(api.ssoSettings)
-  const [busy, setBusy] = React.useState(false)
-  const [saveError, setSaveError] = React.useState("")
-  const [saved, setSaved] = React.useState("")
-  const [confirmRemove, setConfirmRemove] = React.useState(false)
-  const [removeError, setRemoveError] = React.useState("")
-  const [editing, setEditing] = React.useState(false)
-
-  async function save(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const text = (key: string) => String(form.get(key) ?? "").trim()
-    setBusy(true); setSaveError(""); setSaved("")
-    try {
-      setData(await api.saveSso({
-        issuer: text("issuer"), clientId: text("clientId"), clientSecret: text("clientSecret") || undefined,
-        removeClientSecret: form.get("removeClientSecret") === "on",
-        teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
-      }))
-      setSaved("Single sign-on is ready. People who open Commit now go straight to your identity provider.")
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  async function remove() {
-    setBusy(true); setRemoveError("")
-    try { setData(await api.clearSso()); setConfirmRemove(false); setSaved(""); setEditing(false) } catch (err) { setRemoveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  return <section className="settings-section">
-    <PanelHeader title="Single sign-on">
-      {settings?.configured && <span className="management-status active">Enabled</span>}
-    </PanelHeader>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {settings && !settings.configured && !editing && <EmptyState icon={KeyRound} title="No SSO connection yet"
-      description="Connect an OIDC identity provider so your team can sign in with their work accounts. Password accounts keep working.">
-      <Button onClick={() => setEditing(true)}><Plus size={14} /> Set up SSO</Button>
-    </EmptyState>}
-    {settings && (settings.configured || editing) && <>
-      <div className="settings-card">
-        <div className="settings-card-body">
-          <p className="management-muted">Use the authorization code flow in your OIDC app.</p>
-          <CopyValue label="Sign-in redirect URI" value={settings.callbackUrl} />
-        </div>
-      </div>
-      <form className="settings-card" onSubmit={save} key={settings.updatedAt ?? "new"}>
-        <div className="settings-card-body">
-          {saveError && <ErrorNotice>{saveError}</ErrorNotice>}
-          <div className="settings-form-grid">
-            <Field label="Issuer URL">
-              <input className="management-input" name="issuer" type="url" required defaultValue={settings.issuer} />
-            </Field>
-            <Field label="Client ID"><input className="management-input" name="clientId" required defaultValue={settings.clientId} autoComplete="off" /></Field>
-            <div><Field label="Client secret" hint={settings.hasClientSecret ? "Saved. Leave blank to keep it." : "Leave blank for a public client that uses PKCE only."}>
-              <input className="management-input" name="clientSecret" type="password" autoComplete="off" placeholder={settings.hasClientSecret ? "••••••••••••" : ""} />
-            </Field>
-              {settings.hasClientSecret && <label className="management-check"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
-            </div>
-            <Field label="Team claim" hint="Your identity provider must include this claim in the ID token with the LiteLLM team ID.">
-              <input className="management-input" name="teamClaim" defaultValue={settings.teamClaim} required />
-            </Field>
-          </div>
-          <details className="management-details">
-            <summary>Advanced</summary>
-            <div className="settings-form-grid">
-              <Field label="Scopes"><input className="management-input" name="scopes" defaultValue={settings.scopes} /></Field>
-              <Field label="Audience" hint="Only needed when your gateway expects a specific audience."><input className="management-input" name="audience" defaultValue={settings.audience} /></Field>
-            </div>
-          </details>
-        </div>
-        <footer className="settings-card-footer">
-          <span role="status" className="management-muted">{saved}</span>
-          {!settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setEditing(false); setSaveError("") }}>Cancel</Button>}
-          {settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setRemoveError(""); setConfirmRemove(true) }}>Turn off SSO</Button>}
-          <Button type="submit" disabled={busy}>{busy ? "Checking…" : settings.configured ? "Save changes" : "Enable SSO"}</Button>
-        </footer>
-      </form>
-    </>}
-    {confirmRemove && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setConfirmRemove(false) }} title="Turn off single sign-on?"
-      description="People who use SSO are signed out and can no longer sign in until you turn it back on. Password accounts keep working."
-      footer={<><Button variant="outline" disabled={busy} onClick={() => setConfirmRemove(false)}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>Turn off SSO</Button></>}>
-      {removeError ? <ErrorNotice>{removeError}</ErrorNotice> : <p className="management-muted">Your saved settings are removed.</p>}
-    </ManagementDialog>}
-  </section>
 }

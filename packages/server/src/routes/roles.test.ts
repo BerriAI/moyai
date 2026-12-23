@@ -63,23 +63,23 @@ describe("roles and permissions", () => {
     const grace = await addUser("Grace")
 
     const created = await call("POST", "/api/admin/roles", admin,
-      { name: "Support", description: "Reviews feedback", permissions: ["feedback.review", "usage.view-all"] })
+      { name: "Support", description: "Renames teams", permissions: ["teams.manage", "usage.view-all"] })
     assert.equal(created.statusCode, 201, created.body)
     const role = created.json().role
     assert.equal(role.id, "role-support")
-    assert.ok(role.permissions.includes("feedback.review"))
+    assert.ok(role.permissions.includes("teams.manage"))
     for (const baseline of BASELINE_PERMISSIONS) assert.ok(role.permissions.includes(baseline))
 
     assert.equal((await call("PATCH", `/api/admin/users/${grace.id}`, admin, { role: "role-support" })).statusCode, 200)
     const support = await signIn("grace@example.test", memberPassword)
 
     const me = (await call("GET", "/api/me", support)).json()
-    assert.ok(me.user.permissions.includes("feedback.review"))
+    assert.ok(me.user.permissions.includes("teams.manage"))
     assert.ok(!me.user.permissions.includes("users.manage"))
 
     // Granted surfaces open; everything else stays closed.
-    assert.equal((await call("GET", "/api/admin/feedback", support)).statusCode, 200)
-    for (const [method, url] of [["GET", "/api/admin/users"], ["GET", "/api/admin/sso"], ["GET", "/api/admin/teams"],
+    assert.equal((await call("GET", "/api/admin/teams", support)).statusCode, 200)
+    for (const [method, url] of [["GET", "/api/admin/users"], ["GET", "/api/admin/sso"],
       ["GET", "/api/admin/settings/harnesses"], ["GET", "/api/admin/workload-identity"],
       ["POST", "/api/admin/roles"]] as const) {
       assert.equal((await call(method, url, support)).statusCode, 403, url)
@@ -168,7 +168,7 @@ describe("roles and permissions", () => {
   it("protects built-in roles, assigned roles, and the last admin", async (t) => {
     const { call, admin, addUser } = await moyai(t)
     assert.equal((await call("POST", "/api/admin/roles", admin,
-      { name: "Support", description: "", permissions: ["feedback.review"] })).statusCode, 201)
+      { name: "Support", description: "", permissions: ["usage.view-all"] })).statusCode, 201)
     const grace = await addUser("Grace", "role-support")
     const adminId = (await call("GET", "/api/admin/users", admin)).json()
       .users.find((user: { email: string }) => user.email === "ada@example.test").id

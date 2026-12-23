@@ -11,6 +11,7 @@ import { resolveRolePermissions } from "./roles.js"
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number, options: object) => Promise<Buffer>
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
 const KEY_LENGTH = 64
+export const personalKey = (id: string) => "personal-gateway:" + id
 export const MIN_PASSWORD_LENGTH = 12
 export const SSO_SETTING_KEY = "sso"
 
@@ -314,7 +315,7 @@ export class Accounts {
   }
 
   private async revokeGrants(user: DirectoryUser) {
-    for (const grantId of new Set([user.id, ...user.grantIds])) {
+    for (const grantId of new Set([user.id, personalKey(user.id), ...user.grantIds])) {
       await this.store.updateGatewayGrant(grantId, async () => null)
     }
   }

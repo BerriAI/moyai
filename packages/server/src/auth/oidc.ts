@@ -2,17 +2,18 @@ import {
   constants, createCipheriv, createDecipheriv, createHash, createPublicKey,
   hkdfSync, randomBytes, verify, type JsonWebKey,
 } from "node:crypto"
-import { trace } from "@opentelemetry/api"
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
-import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
+import { gatewayBearerExpiry, readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
 import {
   SESSION_SECONDS, SignInRequired, RenewalUnavailable, carryBrowserRevisions, matchesGrant, endBrowserSession,
   type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type GrantStatus, type LoginRef, type ParkReason,
 } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 import { SubjectIndex } from "../gateway/subject-index.js"
+import { withUpstreamRequest, type UpstreamRequestHook } from "../gateway/upstream.js"
+import { getActiveRecordingSpan } from "../telemetry.js"
 
 // A rejected refresh or an unusable bearer needs a fresh interactive login.
 // Failed signature, issuer, subject or team checks invalidate the whole grant.
@@ -104,11 +105,19 @@ function needsSignIn(grant: OidcGrant): boolean {
   return signInReason(grant) !== undefined
 }
 
+function gatewayRejected(tokens: OidcTokenState, rejectedBearer?: string): boolean {
+  return tokens.rejectedByGateway === true || (rejectedBearer !== undefined && tokens.bearerToken === rejectedBearer)
+}
+
+function needsRenewal(tokens: OidcTokenState, checkGateway: boolean, rejectedBearer?: string): boolean {
+  return tokens.renewAt <= Date.now() || (checkGateway && gatewayRejected(tokens, rejectedBearer))
+}
+
 type GrantRejection = NonNullable<ReturnType<typeof signInReason>> |
   "grant_missing" | "grant_unusable" | "revision_mismatch" | "revision_mismatch_other_subject" | "refresh_rejected"
 
 function rejectedGrant(reason: GrantRejection) {
-  trace.getActiveSpan()?.setAttribute("moyai.oidc.grant_rejection_reason", reason)
+  getActiveRecordingSpan()?.setAttribute("moyai.oidc.grant_rejection_reason", reason)
   console.warn("OIDC grant rejected", { reason })
   return new SignInRequired("Sign in with your organization identity provider again.")
 }
@@ -688,10 +697,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (!current) throw rejectedGrant("grant_missing")
     const reason = rejection(current)
     if (reason) throw rejectedGrant(reason)
-    const gatewayRejected = (tokens: OidcTokenState) =>
-      tokens.rejectedByGateway || (rejectedBearer !== undefined && tokens.bearerToken === rejectedBearer)
     const shouldRenew = (tokens: OidcTokenState) =>
-      tokens.renewAt <= Date.now() || (scope !== "browser" && gatewayRejected(tokens))
+      needsRenewal(tokens, scope !== "browser", rejectedBearer)
     if (!current.tokens || !shouldRenew(current.tokens)) return current
 
     const firstAttempt = await this.claimRefresh(userId, current, shouldRenew)
@@ -753,7 +760,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
           return null
         }
         const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens)
-        if (gatewayRejected(saved.tokens) && nextTokens.bearerToken === saved.tokens.bearerToken) {
+        if (gatewayRejected(saved.tokens, rejectedBearer) && nextTokens.bearerToken === saved.tokens.bearerToken) {
           throw new ReauthenticationRequired()
         }
         refreshed = { ...saved, tokens: nextTokens, refreshingAt: undefined }
@@ -768,7 +775,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
           })
         }
         if (error instanceof SignInRequired) return null
-        if (gatewayRejected(saved.tokens)) {
+        if (gatewayRejected(saved.tokens, rejectedBearer)) {
           unavailable = true
           return this.seal(purpose, {
             ...saved, refreshingAt: firstAttempt ? undefined : saved.refreshingAt,
@@ -793,6 +800,13 @@ export class OidcLogin implements DelegatedGatewayLogin {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
     return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
       (scope === "binding" || !needsSignIn(current)))
+  }
+
+  async freshRequestIdentity(userId: string, revision: string): Promise<AuthUser | undefined> {
+    const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (!current || !matchesGrant(current, userId, revision) || needsSignIn(current)) return
+    if (current.tokens ? needsRenewal(current.tokens, true) : this.hasGatewayExchange) return
+    return current.user
   }
 
   async grantStatus(userId: string): Promise<GrantStatus | undefined> {
@@ -832,32 +846,47 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return needsSignIn(current) ? null : current.revision
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook) {
     if (!this.gatewayRoot) {
       throw new Error("LiteLLM gateway forwarding is not configured")
     }
     const grant = await this.grant(userId, revision)
     if (!grant.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
-    const signal = onUpstreamRequest?.() ?? init.signal
-    const send = (bearer: string) => {
+    const send = (bearer: string) => withUpstreamRequest(signal => {
       signal?.throwIfAborted()
       const headers = new Headers(init.headers)
       headers.set("authorization", `Bearer ${bearer}`)
       return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
-    }
+    }, init.signal, onUpstreamRequest)
     const response = await send(grant.tokens.bearerToken)
-    if (response.status !== 401 || !grant.tokens.refreshToken ||
-        init.method !== "POST" || typeof init.body !== "string" ||
-        !(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
+    if (response.status !== 401 || init.method !== "POST" || typeof init.body !== "string") return response
 
-    const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
-    if (error.message !== "Token Expired") return response
+    const mcp = path === "/mcp"
+    if (mcp) {
+      if (await gatewayBearerExpiry(response) !== "oidc") return response
+    } else {
+      const [route] = path.split("?", 1)
+      if (!grant.tokens.refreshToken || !(modelRequestPaths.has(route) || geminiModelRequestPath.test(route))) return response
+      const rawError = await withUpstreamRequest(async signal => {
+        const text = await readGatewayErrorText(response.clone().body)
+        signal?.throwIfAborted()
+        return text
+      }, init.signal, onUpstreamRequest)
+      const error = sanitizeGatewayError(rawError)
+      if (error.message !== "Token Expired") return response
+    }
 
     void response.body?.cancel().catch(() => {})
-    signal?.throwIfAborted()
+    if (!grant.tokens.refreshToken) throw new SignInRequired()
+    init.signal?.throwIfAborted()
     const renewed = await this.grant(userId, grant.revision, undefined, grant.tokens.bearerToken)
     if (!renewed.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
-    return send(renewed.tokens.bearerToken)
+    const retried = await send(renewed.tokens.bearerToken)
+    if (mcp && await gatewayBearerExpiry(retried) === "oidc") {
+      void retried.body?.cancel().catch(() => {})
+      throw new SignInRequired()
+    }
+    return retried
   }
 
   private async revoke(grant: OidcGrant) {

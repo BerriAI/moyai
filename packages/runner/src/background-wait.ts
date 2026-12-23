@@ -5,7 +5,12 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
 import { openAttachment } from "./attachments.js"
+import { failedTool, type WaitErrorClass } from "./tool-errors.js"
 import { registerTurnMcp } from "./turn-mcp.js"
+
+const WAIT_SCOPE_INSTRUCTIONS =
+  "Background shell jobs and wait_for_task are turn-local, not durable across turn end or sandbox restart. " +
+  "Use schedule_task or a matching watch when monitoring must outlive the turn. For external review bots, use schedule_task."
 
 const WAIT_RESUME_INSTRUCTIONS =
   'If the tool returns outcome "pending", neither the exit status nor the pattern was observed. ' +
@@ -17,7 +22,8 @@ export const BACKGROUND_WAIT_INSTRUCTIONS =
   "Use the shell's background mode with fresh workspace paths for the log and atomic exit-status file, for example: " +
   "(cmd) > task.log 2>&1; printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. " +
   "Then call wait_for_task with the absolute workspace paths of the status and log files, " +
-  "to pause until the command exits, the pattern appears, or the bounded timeout lapses. " + WAIT_RESUME_INSTRUCTIONS
+  "to pause until the command exits, the pattern appears, or the bounded timeout lapses. " +
+  WAIT_RESUME_INSTRUCTIONS + " " + WAIT_SCOPE_INSTRUCTIONS
 
 // Observed on Codex: jobs detached with a bare '&' or under setsid did not
 // survive their exec call's shell and were gone before writing the status
@@ -44,7 +50,7 @@ export const CODEX_BACKGROUND_WAIT_INSTRUCTIONS =
   "only once the launching call is confirmed to have exited without leaving the status file — and even then check " +
   "the log and the job's own effects first: the job may have run with only the status write lost, so never " +
   "automatically rerun a command whose outcome you have not verified, and never blindly retry the wait. " +
-  WAIT_RESUME_INSTRUCTIONS
+  WAIT_RESUME_INSTRUCTIONS + " " + WAIT_SCOPE_INSTRUCTIONS
 
 function waitFileLocation(workspace: string) {
   return `Create the log and status files inside the Moyai workspace (${workspace}), not in /tmp or a hidden directory.`
@@ -79,10 +85,6 @@ const WaitInput = {
     .describe(`Total time to wait, up to ${MAX_WAIT_SECONDS} seconds. Longer waits may return pending with remainingSeconds. On timeout the task keeps running.`),
 }
 
-function failure(text: string) {
-  return { isError: true, content: [{ type: "text" as const, text }] }
-}
-
 // The pattern scan reads only the newest SCAN_BYTES of the log each poll, so
 // one call never holds more than that in memory however large the log grows.
 async function readEnd(workspace: string, path: string, maxBytes: number) {
@@ -110,7 +112,7 @@ type WatchOutcome = { outcome: "exited"; exitCode: number | null }
   | { outcome: "pattern_found"; pattern: string }
   | { outcome: "timeout" }
 
-type WatchResult = (WatchOutcome & { waitedMs: number; logTail?: string }) | { error: string }
+type WatchResult = (WatchOutcome & { waitedMs: number; logTail?: string }) | { error: string; errorClass: WaitErrorClass }
 
 type Watch = {
   started: number
@@ -124,8 +126,10 @@ type Watch = {
 const WAIT_ENDED = "The wait ended with the turn. The background task may still be running."
 
 async function watchTask(
-  workspace: string, signal: AbortSignal, deadline: number, statusFile?: string, logFile?: string, pattern?: string,
+  workspace: string, signal: AbortSignal, deadline: number, onWait: () => void,
+  statusFile?: string, logFile?: string, pattern?: string,
 ): Promise<WatchOutcome> {
+  let waiting = false
   while (true) {
     signal.throwIfAborted()
     if (statusFile) {
@@ -140,6 +144,11 @@ async function watchTask(
     }
     const remaining = deadline - performance.now()
     if (remaining <= 0) return { outcome: "timeout" }
+    signal.throwIfAborted()
+    if (!waiting) {
+      waiting = true
+      onWait()
+    }
     await delay(Math.min(POLL_MS, remaining), undefined, { signal, ref: false })
   }
 }
@@ -149,7 +158,7 @@ function waitResult(result: Record<string, unknown>, restarted: boolean) {
   return { content: [{ type: "text" as const, text }] }
 }
 
-function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: number, watchGraceMs: number) {
+function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: number, watchGraceMs: number, onWait: () => void) {
   const invalidFiles = "Watch regular, non-hidden files inside the workspace. " + waitFileLocation(workspace) +
     " If the task is already running with files elsewhere, monitor it using the launching shell tool; do not relaunch it."
   const watches = new Map<string, Watch>()
@@ -180,10 +189,12 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
     let cancel: AbortController | undefined
     if (!watch) {
       const prefix = restarted ? "Watch not found. " : ""
-      if (pattern && !log_file) return failure(prefix + "Provide log_file with pattern.")
-      if (!status_file && !(log_file && pattern)) return failure(prefix + "Provide status_file, or log_file with pattern.")
-      if (watches.size >= MAX_WATCHES) return failure(prefix + "Too many task watches in this turn.")
-      if (active.aborted) return failure(WAIT_ENDED)
+      if (pattern && !log_file) return failedTool("wait.invalid_watch_input", prefix + "Provide log_file with pattern.")
+      if (!status_file && !(log_file && pattern)) {
+        return failedTool("wait.invalid_watch_input", prefix + "Provide status_file, or log_file with pattern.")
+      }
+      if (watches.size >= MAX_WATCHES) return failedTool("wait.watch_capacity", prefix + "Too many task watches in this turn.")
+      if (active.aborted) return failedTool("wait.watch_cancelled", WAIT_ENDED)
       const started = performance.now()
       const task: Watch = {
         started, deadline: started + timeout_seconds * 1000, logFile: log_file, done: new EventTarget(), exposed: false,
@@ -196,12 +207,14 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
       watches.set(taskId, task)
       const timer = setTimeout(() => removeWatch(taskId), timeout_seconds * 1000 + watchGraceMs)
       expiry.set(taskId, timer.unref())
-      void watchTask(workspace, watching, task.deadline, status_file, log_file, pattern).then(async outcome => {
+      void watchTask(workspace, watching, task.deadline, onWait, status_file, log_file, pattern).then(async outcome => {
         const logTail = log_file ? await readWatched(workspace, log_file, TAIL_BYTES) : undefined
         watching.throwIfAborted()
         task.result = { ...outcome, waitedMs: Math.floor(performance.now() - started), ...(logTail !== undefined && { logTail }) }
       }).catch(() => {
-        task.result = { error: signal.aborted ? WAIT_ENDED : invalidFiles }
+        task.result = signal.aborted
+          ? { errorClass: "wait.watch_cancelled", error: WAIT_ENDED }
+          : { errorClass: "wait.watch_file_rejected", error: invalidFiles }
       }).finally(() => task.done.dispatchEvent(new Event("done")))
     }
 
@@ -225,10 +238,12 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
         }
       }
       if (id !== undefined) removeWatch(id)
-      if ("error" in watch.result) return failure(restarted ? "Watch not found; started a fresh watch. " + watch.result.error : watch.result.error)
+      if ("error" in watch.result) {
+        return failedTool(watch.result.errorClass, (restarted ? "Watch not found; started a fresh watch. " : "") + watch.result.error)
+      }
       return waitResult(watch.result, restarted)
     } catch {
-      return failure(active.aborted ? WAIT_ENDED : invalidFiles)
+      return active.aborted ? failedTool("wait.watch_cancelled", WAIT_ENDED) : failedTool("wait.watch_file_rejected", invalidFiles)
     } finally {
       if (cancel && !watch.exposed && id !== undefined) {
         cancel.abort()
@@ -246,7 +261,7 @@ function waitMcp(workspace: string, waitForTask: ReturnType<typeof watchSession>
       "printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. Pass absolute workspace paths. " +
       "Returns when the status file appears, " +
       "a literal pattern shows up in the log, or the bounded timeout lapses. Regular files only. " +
-      waitFileLocation(workspace) + " " + WAIT_RESUME_INSTRUCTIONS,
+      waitFileLocation(workspace) + " " + WAIT_RESUME_INSTRUCTIONS + " " + WAIT_SCOPE_INSTRUCTIONS,
     inputSchema: WaitInput,
     // Approval routers (Codex MCP Auto mode) treat an absent hint as writable
     // and hold the call for review, which defeats an unattended wait. The tool
@@ -261,10 +276,10 @@ export function registerBackgroundWait(
 ) {
   const mcp = registerTurnMcp(app, "/background-wait/mcp")
   return {
-    begin(abort: AbortSignal) {
+    begin(abort: AbortSignal, onWait: () => void = () => {}) {
       let waitForTask: ReturnType<typeof watchSession> | undefined
       return mcp.begin(abort, signal => {
-        waitForTask ??= watchSession(workspace, signal, callBudgetMs, watchGraceMs)
+        waitForTask ??= watchSession(workspace, signal, callBudgetMs, watchGraceMs, onWait)
         return waitMcp(workspace, waitForTask)
       })
     },

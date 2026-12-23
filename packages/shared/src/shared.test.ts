@@ -6,6 +6,7 @@ import {
   DEFAULT_HARNESSES,
   CreateSessionInputSchema,
   RunnerTurnRequestSchema,
+  hasVisibleText,
   joinTextSegments,
   looksLikeAutoRouterModel,
   preferredHarness,
@@ -17,10 +18,19 @@ it("joins text phases with one paragraph break without altering the outer format
   assert.equal(joinTextSegments(["\nRunning tests.\r\n", "", "\n", "\n\nRenamed the file.\n"]), "\nRunning tests.\n\nRenamed the file.\n")
 })
 
+it("treats zero-width and other format characters as blank text", () => {
+  assert.equal(hasVisibleText(""), false)
+  assert.equal(hasVisibleText("  \n\t"), false)
+  assert.equal(hasVisibleText("​"), false)
+  assert.equal(hasVisibleText(" ​‌‍‎‏⁠﻿­ "), false)
+  assert.equal(hasVisibleText("ok"), true)
+  assert.equal(hasVisibleText("​*bold*​"), true)
+})
+
 describe("@moyai/shared schemas", () => {
-  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, and Custom", () => {
+  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, GitHub Copilot, and Custom", () => {
     const ids = DEFAULT_HARNESSES.map((h) => h.id)
-    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "custom"])
+    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"])
     for (const h of DEFAULT_HARNESSES) {
       assert.equal(h.capabilities.acpVersion, "1")
     }

@@ -1,0 +1,133 @@
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+  slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
+
+const imageLocalReasons = [
+  "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
+  "workspace_copy_failed", "cancelled",
+] as const
+
+type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
+const slackFileErrorClasses = [
+  "slack.file_invalid_metadata", "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
+  "slack.file_missing_scope", "slack.file_rate_limited", "slack.file_delivery_unconfirmed", "slack.file_transfer_timeout",
+  "slack.file_transfer_failed", "slack.file_permission_check_failed",
+] as const
+export type SlackFileErrorClass = typeof slackFileErrorClasses[number]
+const imageClasses = new Set<string>([
+  ...Object.keys(imageFailureReasons), ...imageLocalReasons,
+].map(reason => "image." + reason))
+const slackFileClasses = new Set<string>(slackFileErrorClasses)
+const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
+
+const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
+export type WaitErrorClass = typeof waitErrorClasses[number]
+const waitClasses = new Set<string>(waitErrorClasses)
+
+const slackAvatarErrorClasses = [
+  "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
+  "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
+  "slack.avatar_interrupted",
+] as const
+const browserErrorClasses = [
+  "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
+  "computer.browser_navigation_failed", "computer.browser_network_error",
+  "computer.browser_locator_ambiguous", "computer.browser_element_detached",
+  "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
+  "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
+] as const
+export type BrowserErrorClass = typeof browserErrorClasses[number]
+const computerErrorClasses = [
+  "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
+  "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
+  "computer.browser_action_failed", "computer.handoff_failed",
+  "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
+] as const
+export type ComputerErrorClass = typeof computerErrorClasses[number]
+const computerClasses = new Set<string>(computerErrorClasses)
+
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass
+
+const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
+const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
+const toolClasses = new Map([
+  ["mcp__images__generate_image", imageClasses],
+  ["images: generate_image", imageClasses],
+  ["mcp__wait__wait_for_task", waitClasses],
+  ["wait: wait_for_task", waitClasses],
+  ["mcp__slack_files__send_file", slackFileClasses],
+  ["slack_files: send_file", slackFileClasses],
+  ["mcp__moyai__github_pr_checks", githubChecksClasses],
+  ["moyai: github_pr_checks", githubChecksClasses],
+  ["mcp__slack_files__download_profile_picture", slackAvatarClasses],
+  ["slack_files: download_profile_picture", slackAvatarClasses],
+  ["mcp__computer__browser", browserClasses],
+  ["Computer · browser", browserClasses],
+  ...["Computer", "Computer · desktop", "Computer · capture", "Computer · request_handoff"]
+    .map(name => [name, computerClasses] as const),
+])
+for (const [action, reasons] of Object.entries(githubActionFailures)) {
+  const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
+  toolClasses.set("mcp__moyai__github_" + action, classes)
+  toolClasses.set("moyai: github_" + action, classes)
+}
+
+const slackClasses = new Set<string>(slackToolErrorClasses)
+for (const name of Object.values(slackToolNames)) {
+  toolClasses.set("mcp__slack__" + name, slackClasses)
+  toolClasses.set("slack: " + name, slackClasses)
+}
+
+const orchestrationClasses = new Set<string>(orchestrationToolErrorClasses)
+for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
+  for (const { name } of feature.tools) {
+    toolClasses.set("mcp__orchestration__" + name, orchestrationClasses)
+    toolClasses.set("orchestration: " + name, orchestrationClasses)
+  }
+}
+
+const maxClassLength = 128
+
+export function failedTool(errorClass: ToolErrorClass, message: string) {
+  return { isError: true, content: [toolErrorContent(errorClass, message)] }
+}
+
+function isArtifactCall(name: string) {
+  return isArtifactTool(/^(?:mcp__litellm__|litellm: )(.+)$/.exec(name)?.[1])
+}
+
+export function readToolErrorClass(name: string, text: string | undefined) {
+  const artifact = isArtifactCall(name)
+  const classes = artifact ? artifactClasses : toolClasses.get(name)
+  if (!text) return
+  // Claude Code wraps some failed MCP results in a code fence.
+  const fence = "```\n"
+  const start = text.startsWith(fence) ? fence.length : 0
+  if (!text.startsWith(prefix, start)) {
+    if (artifact) return artifactResultErrorClass(text.slice(start, start + 240).split("\n", 1)[0])
+    return
+  }
+  const classStart = start + prefix.length
+  const errorClass = text.slice(classStart, classStart + maxClassLength + 1).split("\n", 1)[0]
+  if (text[classStart + errorClass.length] !== "\n") return
+  if (classes?.has(errorClass) || matchesGitHubToolErrorClass(name, errorClass) ||
+      ((name === "mcp__orchestration__moyai_api" || name === "orchestration: moyai_api") && moyaiApiErrorClassPattern.test(errorClass))) {
+    return errorClass
+  }
+}
+
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
+  if (name === "Read") {
+    if (/\b(?:ENOENT|no such file or directory|file (?:does not exist|not found))\b/i.test(text)) return "read.not_found"
+    if (/\b(?:EISDIR|is a directory)\b/i.test(text)) return "read.is_directory"
+    if (/\b(?:EACCES|EPERM|permission denied|access denied)\b/i.test(text)) return "read.permission_denied"
+    if (/\b(?:file too large|file (?:is )?too (?:large|big)|exceeds (?:the )?maximum allowed (?:size|tokens?))\b/i.test(text)) return "read.too_large"
+    if (/\b(?:EINVAL|invalid (?:arguments?|parameters?|input|offset|limit)|validation (?:error|failed))\b/i.test(text)) return "read.invalid_arguments"
+  } else {
+    if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|rate[ -]limit(?:ed|ing)?|too many requests|quota exceeded)\b/i.test(text)) return "web_search.rate_limited"
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "web_search.timeout"
+    if (/\b(?:network error|fetch failed|failed to (?:fetch|connect)|connection (?:refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "web_search.network_error"
+    if (/\b(?:invalid (?:arguments?|parameters?|input|query)|validation (?:error|failed)|query (?:is )?required)\b/i.test(text)) return "web_search.invalid_arguments"
+  }
+}

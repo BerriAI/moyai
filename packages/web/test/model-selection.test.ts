@@ -1,15 +1,59 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { resolveSessionPreference } from "@moyai/shared"
+import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
 
-test("a draft uses its pick, then its chosen agent's model, then the person's last pick, each only while the gateway offers it", () => {
-  const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: "openai/gpt-5.4" }]
-  const [haiku, gpt] = models.map(model => model.id)
-  assert.deepEqual(resolveDraftChoice(models, { modelId: gpt }, haiku), { modelId: gpt })
-  assert.deepEqual(resolveDraftChoice(models, { modelId: "gone" }, haiku), { modelId: haiku })
-  assert.deepEqual(resolveDraftChoice(models, { harnessId: "codex", modelId: "gone" }, haiku), { harnessId: "codex", modelId: gpt })
-  assert.deepEqual(resolveDraftChoice(models, { harnessId: "hermes" }, haiku), { harnessId: "hermes", modelId: haiku })
-  assert.deepEqual(resolveDraftChoice(models, undefined, "gone"), { modelId: undefined })
+test("only the newest profile application stays current across async harness switches", async () => {
+  const requests = new Map<string, symbol>()
+  const changes: string[] = []
+  const apply = async (switchHarness: Promise<string>) => {
+    const { isCurrent, finish } = beginProfileApply(requests, "alex", "session-a")
+    const profile = await switchHarness
+    if (isCurrent()) changes.push(profile)
+    finish()
+  }
+  let finishOlder!: (profile: string) => void
+  const older = apply(new Promise(resolve => { finishOlder = resolve }))
+  assert.deepEqual(changes, [])
+  await apply(Promise.resolve("newer"))
+  finishOlder("older")
+  await older
+  assert.deepEqual(changes, ["newer"])
+})
+
+test("other sessions and accounts do not supersede a pending profile application", () => {
+  const requests = new Map<string, symbol>()
+  const original = beginProfileApply(requests, "alex", "session-a")
+  beginProfileApply(requests, "alex", "session-b").finish()
+  beginProfileApply(requests, "alex", null).finish()
+  beginProfileApply(requests, "other", "session-a").finish()
+  assert.equal(original.isCurrent(), true)
+  original.finish()
+  assert.equal(original.isCurrent(), false)
+  assert.equal(requests.size, 0)
+})
+
+test("a draft uses its pick or its chosen harness's model only while the gateway offers it", () => {
+  const gpt = "openai/gpt-5.4"
+  const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: gpt }]
+  assert.deepEqual(resolveDraftChoice(models, { modelId: gpt }), { modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { modelId: "gone" }), { modelId: undefined })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "codex", modelId: "gone" }), { harnessId: "codex", modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "hermes" }), { harnessId: "hermes", modelId: undefined })
+  assert.deepEqual(resolveDraftChoice(models), { modelId: undefined })
+})
+
+test("a web model pick is local to its draft and a fresh draft uses the available Settings default", () => {
+  const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-sonnet-5" }
+  const preference = { kind: "model", id: "anthropic/claude-opus-5" } as const
+  const picked = "anthropic/claude-haiku-5"
+  const models = [defaults.modelId, preference.id, picked].map(id => ({ id }))
+  const currentModel = (offered: typeof models, draft?: { modelId: string }) => selectDraftDefaults(
+    offered, resolveSessionPreference(preference, defaults, () => true, offered) ?? defaults, resolveDraftChoice(offered, draft),
+  ).modelId
+  assert.equal(currentModel(models, { modelId: picked }), picked)
+  assert.equal(currentModel(models), preference.id)
+  assert.equal(currentModel(models.filter(model => model.id !== preference.id)), defaults.modelId)
 })
 
 test("uses the refreshed catalog default for both the picker and submission after disabling a draft agent", () => {
@@ -52,6 +96,30 @@ test("does not submit the implicit catalog model before server defaults load", (
   assert.deepEqual(draftSessionOptions([{ id: selectedModel }], selectedModel, undefined, undefined, true, ""), {
     harnessId: undefined, modelId: undefined,
   })
+})
+
+test("a saved default prevents implicit submission while the harness catalog is pending or unavailable", () => {
+  const modelId = "openai/gpt-5.5"
+  const models = [{ id: modelId }]
+  const preference = { kind: "harness", id: "codex" } as const
+  const options = (choice?: { modelId: string }, defaults?: { harnessId: string; modelId: string }, failed = false) =>
+    draftSessionOptions(models, modelId, choice, defaults, true, "",
+      draftPreferenceCatalogStatus(preference, choice, defaults, failed))
+
+  assert.throws(() => options(), /default is still loading/)
+  assert.throws(() => options(undefined, undefined, true), /Couldn’t load your session default/)
+  assert.deepEqual(options({ modelId }, undefined, true), { harnessId: undefined, modelId })
+  const defaults = { harnessId: "codex", modelId }
+  assert.deepEqual(options(undefined, defaults), defaults)
+  assert.equal(draftPreferenceCatalogStatus(null, undefined, undefined, false), undefined)
+})
+
+test("a saved profile stays pending after the harness catalog loads", () => {
+  const profile = { kind: "profile", id: "review" } as const
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.5" }
+  assert.equal(draftPreferenceCatalogStatus(profile, undefined, defaults, false, true), "loading")
+  assert.equal(draftPreferenceCatalogStatus(profile, undefined, defaults, false, false), undefined)
+  assert.equal(draftPreferenceCatalogStatus(profile, defaults, defaults, false, true), undefined)
 })
 
 test("holds the first prompt while models load instead of rejecting it", () => {

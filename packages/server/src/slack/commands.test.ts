@@ -1,12 +1,29 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { parseSlackCommand } from "./commands.js"
+import { SLACK_COMMAND_KEYWORDS } from "@moyai/shared"
+import { parseSlackCommand, slackCommandHelp } from "./commands.js"
 
 const bot = "U1"
 
 test("command identifiers only lose surrounding code formatting", () => {
   assert.deepEqual(parseSlackCommand("!model ```one`two```", bot), { action: "model", modelId: "one`two" })
   assert.deepEqual(parseSlackCommand("!model ```", bot), { action: "help" })
+})
+
+test("goal controls parse as commands while a goal objective stays a prompt", () => {
+  assert.deepEqual(parseSlackCommand("!goal", bot), { action: "goal", op: "status" })
+  assert.deepEqual(parseSlackCommand("<@U1> !goal STATUS", bot), { action: "goal", op: "status" })
+  assert.deepEqual(parseSlackCommand("!goal pause", bot), { action: "goal", op: "pause" })
+  assert.deepEqual(parseSlackCommand("!goal resume", bot), { action: "goal", op: "resume" })
+  assert.deepEqual(parseSlackCommand("<@U1> !goal cancel", bot), { action: "goal", op: "cancel" })
+  // The objective form flows to the agent, which creates the goal with goal_create.
+  assert.equal(parseSlackCommand("!goal get the build green until CI passes", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> !goal pause the deploys", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> goal status", bot), undefined)
+  // A slash works the same way.
+  assert.deepEqual(parseSlackCommand("<@U1> /goal", bot), { action: "goal", op: "status" })
+  assert.deepEqual(parseSlackCommand("<@U1> /goal pause", bot), { action: "goal", op: "pause" })
+  assert.equal(parseSlackCommand("<@U1> /goal keep the build green", bot), undefined)
 })
 
 test("thread mentions parse into session commands", () => {
@@ -26,6 +43,22 @@ test("thread mentions parse into session commands", () => {
     parseSlackCommand("<@U1>  !agent claude-code anthropic/claude-opus-5-5", bot),
     { action: "agent", harnessId: "claude-code", modelId: "anthropic/claude-opus-5-5" },
   )
+})
+
+test("an explicit command can touch the bot mention", () => {
+  assert.deepEqual(parseSlackCommand("<@U1>!harness", bot), { action: "agent", harnessId: undefined, modelId: undefined })
+  assert.equal(parseSlackCommand("<@U3>!harness", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1>harness", bot), undefined)
+})
+
+test("Slack advertises !harness and still accepts !agent with the same arguments", () => {
+  assert.match(slackCommandHelp, /`!harness <harness> \[model-id\]`/)
+  assert.doesNotMatch(slackCommandHelp, /`!agent/)
+  for (const command of ["!harness", "!agent"]) {
+    assert.deepEqual(parseSlackCommand(`${command} codex test/model`, bot), {
+      action: "agent", harnessId: "codex", modelId: "test/model",
+    })
+  }
 })
 
 test("!flag keeps the raw expectation text, minus one layer of quotes", () => {
@@ -89,17 +122,34 @@ test("bare prefixed replies parse without tagging the bot", () => {
   assert.deepEqual(parseSlackCommand("!model", bot), { action: "model", modelId: undefined })
   assert.deepEqual(parseSlackCommand("!model gpt-6", bot), { action: "model", modelId: "gpt-6" })
   assert.deepEqual(parseSlackCommand("!agent codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("!effort", bot), { action: "effort", effort: undefined })
+  assert.deepEqual(parseSlackCommand("!effort HIGH", bot), { action: "effort", effort: "high" })
+  assert.deepEqual(parseSlackCommand("<@U1> !effort xhigh", bot), { action: "effort", effort: "xhigh" })
+  assert.deepEqual(parseSlackCommand("!effort one two", bot), { action: "help" })
   assert.deepEqual(parseSlackCommand("!profile save fast", bot), { action: "profile", op: "save", name: "fast" })
   assert.deepEqual(parseSlackCommand("!allow <@U3>", bot), { action: "allow", target: "U3" })
   assert.deepEqual(parseSlackCommand("!model one two", bot), { action: "help" })
 })
 
-test("slash text is a prompt, not a command prefix", () => {
-  // Slack's own slash commands intercept bare /model and friends, so the
-  // bot does not treat / as a command prefix at all: such text reaches the
-  // coding agent as a prompt, like /review or any skill invocation.
-  for (const text of ["/model", "/model gpt-6", "<@U1> /model", "<@U1> /model gpt-6", "<@U1> /agent codex",
-    "<@U1> /harness codex", "<@U1> /profile save fast", "<@U1> /flag it broke", "<@U1> /help", "/allow <@U3>"]) {
+test("every command accepts a slash, and other slash text is a prompt", () => {
+  // Slack intercepts a bare /model, but a tagged one arrives.
+  assert.deepEqual(parseSlackCommand("<@U1> /model", bot), { action: "model", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("<@U1>/model gpt-6", bot), { action: "model", modelId: "gpt-6" })
+  assert.deepEqual(parseSlackCommand("/model gpt-6", bot), { action: "model", modelId: "gpt-6" })
+  assert.deepEqual(parseSlackCommand("<@U1> /harness codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("<@U1> /effort high", bot), { action: "effort", effort: "high" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile save fast", bot), { action: "profile", op: "save", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> /help", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> /allow <@U3>", bot), { action: "allow", target: "U3" })
+  assert.deepEqual(parseSlackCommand("<@U1> /revoke <@U3>", bot), { action: "revoke", target: "U3" })
+  assert.deepEqual(parseSlackCommand("<@U1> /allow", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> /flag it broke", bot), { action: "feedback", expectations: "it broke" })
+  for (const keyword of SLACK_COMMAND_KEYWORDS) {
+    const command = parseSlackCommand(`<@U1> !${keyword}`, bot)
+    assert.ok(command, keyword)
+    assert.deepEqual(parseSlackCommand(`<@U1> /${keyword}`, bot), command, keyword)
+  }
+  for (const text of ["<@U1> /review", "<@U1>/review", "<@U2> /model", "<@U2> /allow <@U3>"]) {
     assert.equal(parseSlackCommand(text, bot), undefined, text)
   }
   // Unknown or excited !text is still a prompt, not a command.
@@ -122,4 +172,14 @@ test("prompts, other bots and unknown slash text never become commands", () => {
   assert.equal(parseSlackCommand("model gpt-6", bot), undefined)
   assert.equal(parseSlackCommand("allow <@U3>", bot), undefined)
   assert.equal(parseSlackCommand("/deploy the fix", bot), undefined)
+})
+
+test("pin commands take either prefix, and a sentence after them stays a prompt", () => {
+  for (const [keyword, pinned] of [["pin", true], ["unpin", false]] as const) {
+    assert.deepEqual(parseSlackCommand(`!${keyword}`, bot), { action: "pin", pinned })
+    assert.deepEqual(parseSlackCommand(`/${keyword}`, bot), { action: "pin", pinned })
+    assert.deepEqual(parseSlackCommand(`<@U1> /${keyword}`, bot), { action: "pin", pinned })
+    assert.equal(parseSlackCommand(keyword, bot), undefined)
+    assert.equal(parseSlackCommand(`<@U1> /${keyword} the lodash version`, bot), undefined)
+  }
 })

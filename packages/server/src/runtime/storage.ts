@@ -125,6 +125,10 @@ export function createUploadBucket(config: AppConfig) {
       async function* read() { yield head; yield* body }
       return { head, body: Readable.from(read(), { objectMode: false }).once("close", () => body.destroy()) }
     },
+    // One inclusive byte range, read natively by the bucket so a video seek never fetches the whole file.
+    async range(id: string, start: number, end: number) {
+      return (await client.send(new GetObjectCommand({ ...at(id), Range: `bytes=${start}-${end}` })).catch(failed)).Body as Readable
+    },
     async remove(id: string) {
       await client.send(new DeleteObjectCommand(at(id)))
     },

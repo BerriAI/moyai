@@ -6,8 +6,10 @@ import { z } from "zod"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import type { GatewayAppOptions } from "./app-options.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
 import { SubjectIndex } from "./subject-index.js"
+import { withUpstreamRequest, type UpstreamRequestHook } from "./upstream.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400
@@ -164,13 +166,17 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string; queuedRevision?: string }>
   /** Resolve a sealed, active run's OIDC session. Null means waiting for a fresh sign-in. */
   resolveRunRevision?(userId: string, runRevision: string): Promise<string | null>
+  /** Return the request identity only when the current grant needs no renewal. */
+  freshRequestIdentity?(userId: string, revision: string): Promise<AuthUser | undefined>
   /** Check without renewal. "binding" checks only the sender identity, never permission to work. */
   hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean>
   /** Why this account cannot work right now, for a sign-in prompt that explains itself. */
   grantStatus?(userId: string): Promise<GrantStatus | undefined>
   /** The person's most recent usable sign-in, which may live under a different team-scoped account. */
   accountForSubject?(subject: string): Promise<{ user: AuthUser; revision: string; senderRevision?: string } | undefined>
-  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
+  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response>
+  /** Whether the gateway itself keeps this login off its key, team and user management routes. */
+  routeLimited?(userId: string, revision?: string): Promise<boolean>
 }
 
 export class RenewalUnavailable extends Error {
@@ -207,14 +213,16 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   readonly startPath = "/api/auth/litellm/start"
   readonly callbackPath = "/auth/litellm/callback"
   private readonly callback: string
-  private readonly issuer: string
-  private readonly key: Buffer
+  private readonly sessionSecret: string
+  private issuer: string
+  private key: Buffer
   private readonly configured?: Registration
   private readonly subjects: SubjectIndex
   private cached?: { registration: Registration; until: number }
 
-  constructor(config: AppConfig, private readonly store: Store) {
+  constructor(config: AppConfig, private readonly store: Store, private readonly options?: GatewayAppOptions) {
     if (config.sessionSecret.trim().length < 32) throw new Error("LiteLLM sign-in requires MOYAI_SESSION_SECRET with at least 32 characters.")
+    this.sessionSecret = config.sessionSecret
     this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
     this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
     this.callback = `${this.publicUrl}/auth/litellm/callback`
@@ -230,8 +238,37 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       this.configured = registration
     }
     this.issuer = issuer
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
+    this.key = this.deriveKey(issuer)
     this.subjects = new SubjectIndex(store, this)
+    this.syncRegistration(options?.snapshot().gatewayLoginRegistration)
+    options?.onChange(effective => this.syncRegistration(effective.gatewayLoginRegistration))
+  }
+
+  private deriveKey(issuer: string): Buffer {
+    return Buffer.from(hkdfSync("sha256", this.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, issuer, this.callback]), 32))
+  }
+
+  private setIssuer(issuer: string): void {
+    if (issuer === this.issuer) return
+    this.issuer = issuer
+    this.key = this.deriveKey(issuer)
+  }
+
+  private syncRegistration(raw?: string): void {
+    if (!raw) {
+      this.setIssuer(this.root)
+      return
+    }
+    try {
+      const registration = Registration.parse(JSON.parse(raw))
+      const issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
+      if (registration.gateway === this.root && registration.callback === this.callback
+        && registration.authorize === `${issuer}/authorize`) {
+        this.setIssuer(issuer)
+      }
+    } catch {
+      // Ignore invalid stored registration here; registration() will surface the error on sign-in.
+    }
   }
 
   seal(purpose: string, value: object): string {
@@ -255,6 +292,15 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }
   }
 
+  private async openFresh<T>(purpose: string, sealed?: string | null): Promise<T | null> {
+    const opened = this.open<T>(purpose, sealed)
+    if (opened || !sealed || !this.options) return opened
+    const effective = await this.options.load().catch(() => null)
+    if (!effective) return null
+    this.syncRegistration(effective.gatewayLoginRegistration)
+    return this.open<T>(purpose, sealed)
+  }
+
   // Use the browser-facing issuer, which can differ from the API address.
   get skillsHubUrl() { return this.issuer + "/ui/skills" }
   get mcpDashboardUrl() { return this.issuer + "/ui/mcp-servers" }
@@ -262,7 +308,22 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   get gatewayUiRoot() { return this.issuer }
 
   private async registration(): Promise<Registration> {
-    if (this.configured) return this.configured
+    if (this.options) {
+      const saved = await this.options.loginRegistration()
+      if (saved) {
+        const registration = Registration.parse(JSON.parse(saved))
+        const issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
+        if (registration.gateway !== this.root || registration.callback !== this.callback
+          || registration.authorize !== `${issuer}/authorize`) {
+          throw new Error("The LiteLLM registration must match this gateway and Moyai callback.")
+        }
+        this.setIssuer(issuer)
+        return registration
+      }
+      this.setIssuer(this.root)
+    } else if (this.configured) {
+      return this.configured
+    }
     if (this.cached && this.cached.until > Date.now()) return this.cached.registration
     const discovery = await fetch(`${this.root}/.well-known/litellm-cli-auth`, {
       redirect: "error", signal: AbortSignal.timeout(10000),
@@ -337,7 +398,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string): Promise<string> {
-    const flow = this.open<Flow>("flow", cookie)
+    const flow = await this.openFresh<Flow>("flow", cookie)
     if (!flow || flow.expires <= Date.now() || state !== flow.state || typeof code !== "string" || !code || code.length > 4096) {
       throw new SignInRequired()
     }
@@ -369,7 +430,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
 
   private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<Grant> {
     const purpose = `grant:${userId}`
-    const current = this.open<SavedGrant>(purpose, await this.store.getGatewayGrant(userId))
+    const current = await this.openFresh<SavedGrant>(purpose, await this.store.getGatewayGrant(userId))
     if (!current || !matchesGrant(current, userId, revision, scope) || current.awaitingSignIn) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
     const firstAttempt = await this.claimRefresh(userId, current)
@@ -426,22 +487,29 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async grantStatus(userId: string): Promise<GrantStatus | undefined> {
-    const saved = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    const saved = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     if (!saved) return
     if (saved.awaitingSignIn) return { active: false, signedInAt: saved.signedInAt, parkedAt: saved.parkedAt, reason: saved.parkReason ?? "rejected" }
     return { active: true, signedInAt: saved.signedInAt }
   }
 
   async accountForSubject(subject: string) {
-    const userId = await this.subjects.resolve(subject)
+    let userId = await this.subjects.resolve(subject)
+    if (!userId && this.options) {
+      const effective = await this.options.load().catch(() => null)
+      if (effective) {
+        this.syncRegistration(effective.gatewayLoginRegistration)
+        userId = await this.subjects.resolve(subject)
+      }
+    }
     if (!userId) return
-    const saved = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    const saved = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     if (!saved || saved.user.subject !== subject || saved.awaitingSignIn) return
     return this.account(userId, saved.senderRevision ?? saved.revision, "sender")
   }
 
   async identify(cookie?: string): Promise<AuthUser> {
-    const ref = this.open<LoginRef>("session", cookie)
+    const ref = await this.openFresh<LoginRef>("session", cookie)
     if (!ref) throw new SignInRequired()
     return (await this.grant(ref.userId, ref.revision, "browser")).user
   }
@@ -452,19 +520,31 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean> {
-    const current = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    const current = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
       (scope === "binding" || !current.awaitingSignIn))
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
+  async freshRequestIdentity(userId: string, revision: string): Promise<AuthUser | undefined> {
+    const current = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (current && matchesGrant(current, userId, revision) && !current.awaitingSignIn && current.renewAt > Date.now()) {
+      return current.user
+    }
+  }
+
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook) {
     const grant = await this.grant(userId, revision)
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
     if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
-    const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
+    return withUpstreamRequest(signal => fetch(this.root + path, { ...init, headers, signal, redirect: "error" }), init.signal, onUpstreamRequest)
+  }
+
+  // LiteLLM limits a DPoP-bound login to inference and skill routes. The bearer
+  // login it issues to a loopback callback is the user's full personal key.
+  async routeLimited(userId: string, revision?: string) {
+    return (await this.grant(userId, revision)).bound
   }
 
   private async revoke(grant: Grant) {
@@ -474,12 +554,13 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }).catch(() => {})
   }
 
-  logout(cookie?: string, exceptSession?: string) {
+  async logout(cookie?: string, exceptSession?: string) {
+    if (cookie) await this.openFresh<LoginRef>("session", cookie)
     return endBrowserSession(this.store, this, "grant", cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {
-    const ref = this.open<LoginRef>("session", cookie)
+    const ref = await this.openFresh<LoginRef>("session", cookie)
     if (!ref) return
     let removed: Grant | null = null
     await this.store.updateGatewayGrant(ref.userId, async (encrypted) => {
