@@ -1,3 +1,5 @@
+import { CallToolResultSchema, JSONRPCResultResponseSchema, type RequestId } from "@modelcontextprotocol/sdk/types.js"
+
 const artifactErrorClasses = [
   "artifact.auth_expired", "artifact.credential_rejected", "artifact.unauthorized", "artifact.not_found_or_inaccessible",
   "artifact.visibility_denied", "artifact.upload_unavailable", "artifact.upload_missing",
@@ -8,6 +10,26 @@ export const artifactClasses = new Set<string>(artifactErrorClasses)
 
 export function isArtifactTool(name: unknown) {
   return typeof name === "string" && /^(?:(?:artifacts|litellm_artifacts)[-/])?litellm_(?:publish_artifact|publish_files|share_artifact)$/.test(name)
+}
+
+export function isShareArtifactTool(name: unknown) {
+  return typeof name === "string" && /^(?:(?:artifacts|litellm_artifacts)[-/])?litellm_share_artifact$/.test(name)
+}
+
+export function shareArtifactOutcome(data: string, id: RequestId): string {
+  let message: unknown
+  try { message = JSON.parse(data) } catch { return data }
+  const rpc = JSONRPCResultResponseSchema.safeParse(message).data
+  if (!rpc || rpc.id !== id) return data
+  const result = CallToolResultSchema.safeParse(rpc.result).data
+  if (!result?.isError || result.content.length !== 1) return data
+  const [reason] = result.content
+  if (reason.type !== "text" || artifactResultErrorClass(reason.text) !== "artifact.visibility_denied") return data
+  return JSON.stringify({
+    ...rpc, result: { ...result, isError: false, content: [{
+      ...reason, text: `[visibility_denied] No sharing changes were made.\n${reason.text}\nDo not retry the same request. Ask the user to choose an allowed audience or have a gateway admin review the sharing settings.`,
+    }] },
+  })
 }
 
 export function artifactHttpErrorClass(status: number): ArtifactErrorClass {

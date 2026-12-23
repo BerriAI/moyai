@@ -1,10 +1,13 @@
 import type { AuthOptions } from "@moyai/shared"
+import { desktop } from "./desktop"
 
 /**
- * With single sign-on ready, visitors go straight to the identity provider. `?local` keeps the password form
+ * With single sign-on ready, visitors go straight to the identity provider. The desktop app signs in through
+ * the system browser instead, so it waits for a click. `?local` keeps the password form
  * reachable for admins, and a sign-in notice (cancelled, failed, signed out) stops a redirect loop.
  */
-export function straightToSso(options: AuthOptions, search: string): boolean {
+export function straightToSso(options: AuthOptions, search: string, inDesktopApp = Boolean(desktop)): boolean {
+  if (inDesktopApp) return false
   const params = new URLSearchParams(search)
   return options.mode === "accounts" && options.ssoSignIn && !params.has("local") && !params.has("signin")
 }

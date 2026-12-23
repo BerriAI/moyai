@@ -14,7 +14,7 @@ import pg from "pg"
 import { loadConfig, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import {
-  createSandboxProvider, OpenSandboxProvider, waitForReadyReserve, WarmPoolExhausted, type SandboxProvider,
+  createSandboxProvider, OpenSandboxProvider, waitForSandboxController, WarmPoolExhausted, type SandboxProvider,
 } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { RuntimeSettings } from "./runtime-settings.js"
@@ -458,19 +458,17 @@ describe("OpenSandbox warm capacity", () => {
     const claimSignal = new AbortController()
     const claim = provider.allocate("waiting-for-prewarm", DEFAULT_BLUEPRINTS[0], claimSignal.signal)
     const aborted = assert.rejects(claim, { name: "AbortError" })
-    assert.equal(await provider.ready(), false)
     assert.equal((await provider.status()).warmAvailable, 0)
     releasePrewarm()
     const deadline = Date.now() + 500
     while (!(await provider.status()).warmRefillError && !(await provider.status()).warmAvailable && Date.now() < deadline) await delay(5)
     claimSignal.abort()
     await aborted
-    assert.equal(await provider.ready(), false)
     assert.equal((await provider.status()).warmAvailable, 0)
     assert.equal(connect.mock.callCount(), 0)
   })
 
-  it("waits for a 17-runner ready reserve, and waits for refill rather than cold-creating on overflow", async t => {
+  it("fills a 17-runner reserve and waits for refill rather than cold-creating on overflow", async t => {
     const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: "17",
@@ -497,14 +495,14 @@ describe("OpenSandbox warm capacity", () => {
       ? Response.json({ canStartTurn: true })
       : new Response(null, { status: 200 }))
     provider.warmup(blueprint)
-    assert.equal(await provider.ready(), false)
+    assert.equal((await provider.status()).warmAvailable, 0)
     const stop = Date.now() + 1000
-    while (!await provider.ready() && Date.now() < stop) await delay(5)
-    assert.equal(await provider.ready(), true)
+    while ((await provider.status()).warmAvailable < 17 && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmAvailable, 17)
     const results = await Promise.all(Array.from({ length: 17 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
     assert.equal(new Set(results.map(result => result.sandboxId)).size, 17)
     assert.ok(results.every(result => result.fromWarmPool))
-    assert.equal(await provider.ready(), true)
+    assert.equal((await provider.status()).warmAvailable, 0)
     const cancellation = new AbortController()
     const cancelled = provider.allocate("cancelled", blueprint, cancellation.signal)
     cancellation.abort(new Error("cancelled overflow"))
@@ -521,7 +519,8 @@ describe("OpenSandbox warm capacity", () => {
     t.after(() => provider.close())
     provider.warmup(DEFAULT_BLUEPRINTS[0])
     await delay(0)
-    await assert.rejects(provider.ready(), { code: "ERR_INVALID_URL" })
+    assert.equal((await provider.status()).warmRefillError, "prepare_failed")
+    assert.equal(await provider.controllerReady(), false)
   })
 
   it("waits for the current reserve generation after a failed first refill and after a settings change", async t => {
@@ -583,6 +582,44 @@ describe("OpenSandbox warm capacity", () => {
     assert.ok(create.mock.calls.every(({ arguments: [options] }) => options.timeoutSeconds === DEFAULT_BLUEPRINTS[0].idleTimeoutSeconds))
   })
 
+  it("claims a compatible warm runner before the reserve fills without durable queueing", async t => {
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    const provider = new OpenSandboxProvider(testConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+    }))
+    let resumeRefill!: () => void
+    const refillBlocked = new Promise<void>(resolve => { resumeRefill = resolve })
+    t.after(async () => { resumeRefill(); await provider.close() })
+    const sandbox = {
+      id: "first-warm", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    } as unknown as Sandbox
+    let created = 0
+    t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+      assert.equal(options.timeoutSeconds, blueprint.idleTimeoutSeconds)
+      if (++created > 1) await refillBlocked
+      return sandbox
+    })
+    t.mock.method(Sandbox, "connect", async () => sandbox)
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+
+    provider.warmup(blueprint)
+    const stop = Date.now() + 1000
+    while ((await provider.status()).warmAvailable < 1 && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmAvailable, 1)
+    const allocated = await provider.allocate("session-before-full-reserve", blueprint, undefined, { queueOnOverflow: false })
+    assert.equal(allocated.sandboxId, sandbox.id)
+    assert.equal(allocated.fromWarmPool, true)
+  })
+
   it("reports quota rejection while keeping the new generation unready", async t => {
     const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
@@ -596,7 +633,7 @@ describe("OpenSandbox warm capacity", () => {
     const stop = Date.now() + 1000
     while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(5)
     assert.equal((await provider.status()).warmRefillError, "quota_rejected")
-    assert.equal(await provider.ready(), false)
+    assert.equal((await provider.status()).warmAvailable, 0)
   })
 
   it("reports the runner health deadline as a readiness timeout", async t => {
@@ -649,7 +686,7 @@ describe("OpenSandbox warm capacity", () => {
     while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
     assert.equal((await provider.status()).warmRefillError, "prepare_failed")
     await publish()
-    assert.equal(await provider.ready(), true)
+    assert.equal((await provider.status()).warmAvailable, reserve)
     assert.equal(await unscopedSlots.count(reserve), 0)
     while ((await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
     assert.equal((await provider.status()).warmRefillError, undefined)
@@ -1200,8 +1237,8 @@ describe("OpenSandbox durable overflow queue", () => {
 
     provider.warmup(blueprint)
     const stop = Date.now() + 2000
-    while (!await provider.ready() && Date.now() < stop) await delay(5)
-    assert.equal(await provider.ready(), true)
+    while ((await provider.status()).warmAvailable < 17 && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmAvailable, 17)
 
     // A 17-session burst drains the whole reserve warm; refill is gated.
     const burst = await Promise.all(Array.from({ length: 17 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
@@ -1214,7 +1251,7 @@ describe("OpenSandbox durable overflow queue", () => {
       provider.allocate("session-overflow", blueprint, undefined, { queueOnOverflow: true }),
       (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "empty")
     assert.equal(coldCreates, 0)
-    assert.equal(await provider.ready(), true, "the verified reserve stays latched through the overflow")
+    assert.equal((await provider.status()).warmAvailable, 0)
 
     // Once the claimed slots refill, the durable retry lands on a warm runner.
     yieldCreate()
@@ -1261,12 +1298,12 @@ describe("OpenSandbox durable overflow queue", () => {
     assert.ok(coldCreates >= 2)
   })
 
-  it("opens the worker gate when the reserve verifies and stops waiting on shutdown", async () => {
+  it("opens the worker gate when the pool controller is ready and stops waiting on shutdown", async () => {
     let verify!: (ready: boolean) => void
     const verified = new Promise<boolean>(resolve => { verify = resolve })
-    const provider = { ready: () => verified } as unknown as SandboxProvider
+    const provider = { controllerReady: () => verified } as unknown as SandboxProvider
     const gate = new AbortController()
-    const waited = waitForReadyReserve(provider, gate.signal)
+    const waited = waitForSandboxController(provider, gate.signal)
     verify(true)
     assert.equal(await waited, true)
 
@@ -1276,18 +1313,18 @@ describe("OpenSandbox durable overflow queue", () => {
     let finishProbe!: (ready: boolean) => void
     const pending = new Promise<boolean>(resolve => { finishProbe = resolve })
     const blocked = {
-      ready: () => {
+      controllerReady: () => {
         enter()
         return pending
       },
     } as unknown as SandboxProvider
-    const held = waitForReadyReserve(blocked, aborting.signal)
+    const held = waitForSandboxController(blocked, aborting.signal)
     await entered
     aborting.abort()
     assert.equal(await held, false, "shutdown closes the gate even while the readiness probe is pending")
     finishProbe(true)
 
-    assert.equal(await waitForReadyReserve({} as SandboxProvider, new AbortController().signal), true,
+    assert.equal(await waitForSandboxController({} as SandboxProvider, new AbortController().signal), true,
       "providers without a ready gate are immediately ready")
   })
 })
@@ -1311,7 +1348,7 @@ function rolloutCleanup(t: TestContext, db: pg.Pool, store: PostgresStore, pool:
   return providers
 }
 
-it("overlaps both ready generations until the new reserve meets capacity, queueing turns that arrive early",
+it("overlaps warm generations while the new reserve fills, queueing turns that arrive early",
   { skip: !rolloutDatabaseUrl, timeout: 30000 }, async t => {
     const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
     const store = new PostgresStore(db)
@@ -1364,31 +1401,29 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
       assert.equal((await provider.status()).warmAvailable, expected)
     }
 
-    // The previous generation fills its whole 17-slot reserve and verifies.
+    // The previous generation fills its whole 17-slot reserve.
     previous.warmup(blueprint)
     await settle(previous, 17)
-    assert.equal(await previous.ready(), true)
 
-    // The new generation prewarms independently and stays gated meanwhile.
+    // The new generation prewarms independently.
     next.warmup(blueprint)
     await nextStarted
-    assert.equal(await next.ready(), false)
+    assert.equal((await next.status()).warmAvailable, 0)
     assert.equal((await previous.status()).warmAvailable, 17, "the serving generation keeps its ready reserve")
 
-    // A durable turn reaching the gated generation queues with an empty-pool
+    // A durable turn reaching the new generation queues with an empty-pool
     // miss instead of claiming the previous generation's slots or creating.
     await assert.rejects(next.allocate("session-early", blueprint, undefined, { queueOnOverflow: true }),
       (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "empty")
     assert.equal(coldCreates, 0)
 
-    // Old leases stay undisturbed while the new generation is still gated.
+    // Old leases stay undisturbed while the new generation fills.
     const served = await previous.allocate("session-serving", blueprint, undefined, { queueOnOverflow: true })
     assert.equal(served.fromWarmPool, true)
     assert.match(served.sandboxId, /^previous-/)
 
     releaseNext()
     await settle(next, 17)
-    assert.equal(await next.ready(), true)
     await settle(previous, 17)
     assert.equal(coldCreates, 0, "the overlapping rollout never created a sandbox on an allocation path")
     assert.ok(kill.mock.calls.every(call => !String(call.arguments[0]).startsWith("previous-")),

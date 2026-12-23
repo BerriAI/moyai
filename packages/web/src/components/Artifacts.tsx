@@ -1,10 +1,11 @@
 import React from "react"
 import { api } from "../v2-api"
-import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileText, Link, RefreshCw, X } from "lucide-react"
+import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileDown, FileText, Link, RefreshCw, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
 import { hasStaticMarkup } from "./artifactPreview"
+import { frameSandbox, policy, printMarkdown, printViewer, printableMarkup, viewerHead } from "./artifactPrint"
 import "./artifacts.css"
 
 type Item = { artifact_id: string; title: string; updated_at: string | null; visibility: string; can_edit: boolean }
@@ -33,9 +34,10 @@ function HtmlCover({ page, width }: { page: Page; width: number }) {
     srcDoc={policy + page.source.content} style={{ transform: `scale(${width / 960})` }} />
 }
 
-type CoverProps = { item: Item; cache: Map<string, Page> }
+export type ArtifactCache = Map<string, Page>
+type CoverProps = { item: Pick<Item, "artifact_id" | "updated_at">; cache: ArtifactCache; onLoad?: (title: string | null) => void }
 
-function ArtifactCover({ item, cache }: CoverProps) {
+function ArtifactCover({ item, cache, onLoad }: CoverProps) {
   const cover = React.useRef<HTMLDivElement>(null)
   const [visible, setVisible] = React.useState(false)
   const [width, setWidth] = React.useState(0)
@@ -49,12 +51,12 @@ function ArtifactCover({ item, cache }: CoverProps) {
     return () => { size.disconnect(); viewport.disconnect() }
   }, [])
   return <div className="artifact-cover" ref={cover} aria-hidden="true" inert>
-    {visible && <VisiblePreview key={item.updated_at} item={item} cache={cache} width={width} />}
+    {visible && <VisiblePreview key={item.updated_at} item={item} cache={cache} width={width} onLoad={onLoad} />}
   </div>
 }
 
 // Visible cards own their pages. Only offscreen pages count toward the cache limit.
-function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) {
+function VisiblePreview({ item, cache, width, onLoad }: CoverProps & { width: number }) {
   const key = item.artifact_id + "@" + item.updated_at
   const [page, setPage] = React.useState<Page | null | undefined>(() => cache.get(key))
   React.useEffect(() => {
@@ -72,12 +74,29 @@ function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) 
     }, () => { if (!ctl.signal.aborted) setPage(null) })
     return () => ctl.abort()
   }, [cache, key, item.artifact_id, page])
+  React.useEffect(() => { if (page !== undefined) onLoad?.(page && page.title) }, [page, onLoad])
   if (page === null) return <div className="artifact-cover-placeholder"><FileText size={24} /></div>
   if (!page) return null
   if (page.source.format === "html") return <HtmlCover page={page} width={width} />
   return <div className="artifact-cover-paper"><article className="artifact-cover-sheet">
     <Markdown text={page.source.content.slice(0, 2400)} urlTransform={artifactUrl} />
   </article></div>
+}
+
+/** A page shown in the conversation. Selecting it opens the full viewer. */
+export function InlineArtifact({ id, version, cache, selected, open }: {
+  id: string; version: string; cache: ArtifactCache; selected: boolean; open: () => void
+}) {
+  // Undefined while loading, null when the page is unavailable.
+  const [loaded, setLoaded] = React.useState<string | null>()
+  const title = loaded || "Artifact"
+  return <div className="inline-artifact" data-selected={selected || undefined}>
+    {loaded !== null && <ArtifactCover item={{ artifact_id: id, updated_at: version }} cache={cache} onLoad={setLoaded} />}
+    <button type="button" aria-label={`Open artifact: ${title}`} aria-expanded={selected} onClick={open}>
+      <FileText size={15} aria-hidden /><strong>{title}</strong>
+      <small>{loaded === null ? "Preview unavailable" : loaded === undefined ? "Loading…" : "Open"}</small>
+    </button>
+  </div>
 }
 
 function LibraryResults({ query, open }: { query: string; open: (id: string) => void }) {
@@ -174,9 +193,6 @@ function Sharing({ page, close, saved }: { page: Page; close: () => void; saved:
   </ManagementDialog>
 }
 
-// The sandbox isolates scripts from Moyai and blocks top navigation and forms.
-// The policy restricts resource loads. Markdown never renders raw HTML.
-const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">`
 // Fragment links in srcdoc otherwise resolve against the embedding app URL.
 const sectionLinks = `<script>
 document.addEventListener("click", event => {
@@ -201,17 +217,30 @@ export function ArtifactViewer({ id, close, items, select }: {
   const [attempt, reload] = React.useReducer(n => n + 1, 0)
   const [sharing, setSharing] = React.useState(false)
   const [copied, setCopied] = React.useState(false)
+  const article = React.useRef<HTMLElement>(null)
+  const frame = React.useRef<HTMLIFrameElement>(null)
+  // The viewer frame hears print requests only once its document has loaded.
+  const [frameReady, setFrameReady] = React.useState(false)
+  const printing = React.useRef<() => void>(undefined)
   const path = "/artifacts/" + encodeURIComponent(id)
   const index = items?.indexOf(id) ?? -1
   React.useEffect(() => {
     const ctl = new AbortController()
     setError("")
     setPage(undefined)
+    setFrameReady(false)
     void api.artifact<Page>("/" + encodeURIComponent(id), { signal: ctl.signal })
       .then(result => { if (!ctl.signal.aborted) setPage(result) })
       .catch(e => { if (!ctl.signal.aborted) setError(errorMessage(e)) })
     return () => ctl.abort()
   }, [id, attempt])
+  React.useEffect(() => () => printing.current?.(), [])
+  function downloadPdf() {
+    if (page?.source.format === "html" && frame.current) return printViewer(frame.current)
+    if (page?.source.format !== "markdown" || !article.current) return
+    printing.current?.()
+    printing.current = printMarkdown(page.title, printableMarkup(article.current))
+  }
   React.useEffect(() => {
     if (!copied) return
     const timer = setTimeout(() => setCopied(false), 2000)
@@ -230,6 +259,8 @@ export function ArtifactViewer({ id, close, items, select }: {
         <Button variant="ghost" size="icon" title={copied ? "Copied" : "Copy link"} aria-label="Copy artifact link"
           onClick={() => void navigator.clipboard.writeText(location.origin + path).then(() => setCopied(true), () => setError("Couldn’t copy link."))}>
           {copied ? <Check /> : <Link />}</Button>
+        <Button variant="ghost" size="icon" title="Download PDF" aria-label="Download PDF"
+          disabled={page.source.format === "html" && !frameReady} onClick={downloadPdf}><FileDown /></Button>
         {page.can_edit && page.updated_at && <Button variant="outline" size="sm" onClick={() => setSharing(true)}>Share</Button>}
         {items && <Button asChild variant="ghost" size="icon"><a href={path} target="_blank" rel="noreferrer" aria-label="Open artifact in new tab"><ArrowUpRight /></a></Button>}
       </>}
@@ -238,8 +269,8 @@ export function ArtifactViewer({ id, close, items, select }: {
     {error && <ErrorNotice>{error} <Button variant="ghost" onClick={reload}><RefreshCw />Retry</Button></ErrorNotice>}
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
-      ? <iframe title={page.title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={policy + sectionLinks + page.source.content} />
-      : <article onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
+      ? <iframe ref={frame} onLoad={() => setFrameReady(true)} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerHead(page.title) + sectionLinks + page.source.content} />
+      : <article ref={article} onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
   </aside>
 }

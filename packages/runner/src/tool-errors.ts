@@ -1,4 +1,4 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
@@ -29,13 +29,17 @@ const slackAvatarErrorClasses = [
   "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
   "slack.avatar_interrupted",
 ] as const
-const browserNavigationErrorClasses = [
+const browserErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
-  "computer.browser_navigation_failed",
+  "computer.browser_navigation_failed", "computer.browser_network_error",
+  "computer.browser_locator_ambiguous", "computer.browser_element_detached",
+  "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
+  "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
 ] as const
+export type BrowserErrorClass = typeof browserErrorClasses[number]
 const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
-  "computer.capture_failed", "computer.cancelled", "computer.browser_timeout",
+  "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
   "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
 ] as const
@@ -43,10 +47,10 @@ export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
-const browserClasses = new Set<string>([...browserNavigationErrorClasses, ...computerErrorClasses])
+const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
@@ -83,7 +87,7 @@ for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
   }
 }
 
-const maxClassLength = Math.max(...[artifactClasses, ...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
+const maxClassLength = 128
 
 export function failedTool(errorClass: ToolErrorClass, message: string) {
   return { isError: true, content: [toolErrorContent(errorClass, message)] }
@@ -96,7 +100,7 @@ function isArtifactCall(name: string) {
 export function readToolErrorClass(name: string, text: string | undefined) {
   const artifact = isArtifactCall(name)
   const classes = artifact ? artifactClasses : toolClasses.get(name)
-  if (!classes || !text) return
+  if (!text) return
   // Claude Code wraps some failed MCP results in a code fence.
   const fence = "```\n"
   const start = text.startsWith(fence) ? fence.length : 0
@@ -106,7 +110,11 @@ export function readToolErrorClass(name: string, text: string | undefined) {
   }
   const classStart = start + prefix.length
   const errorClass = text.slice(classStart, classStart + maxClassLength + 1).split("\n", 1)[0]
-  if (classes.has(errorClass) && text[classStart + errorClass.length] === "\n") return errorClass
+  if (text[classStart + errorClass.length] !== "\n") return
+  if (classes?.has(errorClass) || matchesGitHubToolErrorClass(name, errorClass) ||
+      ((name === "mcp__orchestration__moyai_api" || name === "orchestration: moyai_api") && moyaiApiErrorClassPattern.test(errorClass))) {
+    return errorClass
+  }
 }
 
 export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
