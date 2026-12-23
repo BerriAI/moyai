@@ -62,7 +62,7 @@ import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type S
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
-import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { bindSigningKey, nativeClaudeSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -403,6 +403,7 @@ interface SessionListWatchState {
 }
 
 export class SessionOrchestrator {
+  private readonly nativeClaudeKey?: ReturnType<typeof nativeClaudeSigningKey>
   private readonly preparationKey?: ReturnType<typeof bindSigningKey>
   private readonly durable?: PostgresStore
   private readonly box: SecretBox
@@ -441,6 +442,7 @@ export class SessionOrchestrator {
     private readonly runtimeSettings?: RuntimeSettings,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
+    this.nativeClaudeKey = nativeClaudeSigningKey(config)
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0) && !this.preparationKey) {
       throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
@@ -2175,7 +2177,7 @@ export class SessionOrchestrator {
       const workspace = await this.credentials.slack.forTurn(session, run, actor, source)
       const computerKey = this.computerKey(session)
       if (!owner?.email || !owner.emailVerified || owner.disabled || !workspace?.slackOrigin ||
-          !computerKey || !this.preparationKey || !["accounts", "litellm"].includes(this.config.authMode)) {
+          !computerKey || !this.nativeClaudeKey || !["accounts", "litellm"].includes(this.config.authMode)) {
         throw new Error("Verify your Moyai account and Slack link before using Claude Code.")
       }
       let activity = admission.activity
@@ -2189,7 +2191,7 @@ export class SessionOrchestrator {
       const payload = nativeClaudePayload(turn, activity.turnAdmissionScope, owner.email, expiresAt)
       const body = JSON.stringify({
         ...turn, streamMessages: true, slackOrigin: true,
-        nativeClaude: { email: owner.email, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") },
+        nativeClaude: { email: owner.email, expiresAt, signature: sign(null, payload, this.nativeClaudeKey).toString("base64url") },
         harness: this.getHarness(run.harnessId), modelId: "claude-code-default",
         gatewayApiKey: "", gatewayBaseUrl: "", restoreUrl,
         attribution: this.gateway.buildAttributionHeaders({

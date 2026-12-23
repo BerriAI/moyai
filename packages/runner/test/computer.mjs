@@ -67,6 +67,20 @@ it("accepts only signed owner DMs and requests login on a fresh isolated runner"
   assert.equal((await app.inject({ method: "POST", url: "/computer", headers, payload: { action: "signOutClaude" } })).statusCode, 200)
 })
 
+it("lets the isolated login user open xterm without granting the agent access to the screen", async () => {
+  const display = await Display.start({ command: "claude", workspace: "/workspace", login: "owner@example.org" })
+  try {
+    await eventually(() => display.run("xdotool", "search", "--onlyvisible", "--class", "XTerm").catch(() => ""), Boolean)
+    const processes = (await readdir("/proc")).filter(p => /^\d+$/.test(p))
+    const status = await Promise.all(processes.map(pid => readFile("/proc/" + pid + "/status", "utf8").catch(() => "")))
+    assert.ok(status.some(s => /^Name:\s+xterm$/m.test(s) && /^Uid:\s+1002\s+1002\s+1002\s+1002$/m.test(s)))
+    await assert.rejects(promisify(execFile)("/usr/local/bin/moyai-agent-isolation", ["exec", "/usr/bin/xdpyinfo"],
+      { env: { DISPLAY: display.env.DISPLAY } }))
+  } finally {
+    await display.close()
+  }
+})
+
 it("reaps a detached sign-in browser before deleting the terminal home", async t => {
   // Replace only the interactive CLI so the offline test reaches Chromium.
   const launch = Display.prototype.launch

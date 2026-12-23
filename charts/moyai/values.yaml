@@ -85,7 +85,7 @@ opensandbox:
   staticEndpoints: ""
 
 # One authenticated Moyai user ID for native Claude Code in Slack DMs.
-# Requires runnerBind, the isolated runner image and the Computer panel.
+# Requires OpenSandbox or runnerBind, the isolated runner image and the Computer panel.
 nativeClaudeUserId: ""
 
 runnerBind:

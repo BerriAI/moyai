@@ -1,6 +1,6 @@
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
-import { randomUUID } from "node:crypto"
+import { createPublicKey, randomUUID, sign, verify } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -16,11 +16,25 @@ import pg from "pg"
 import { loadConfig, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import {
-  createSandboxProvider, OpenSandboxProvider, waitForSandboxController, WarmPoolExhausted, type SandboxProvider,
+  createSandboxProvider, nativeClaudeSigningKey, OpenSandboxProvider, waitForSandboxController, WarmPoolExhausted, type SandboxProvider,
 } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { RuntimeSettings } from "./runtime-settings.js"
 import { LocalWarmSlots } from "./warm-slots.js"
+
+it("provisions one native signing identity across replicas only for the opted-in user", () => {
+  const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomUUID(),
+    MOYAI_NATIVE_CLAUDE_USER_ID: "owner", OPENSANDBOX_DOMAIN: "sandbox.example" })
+  const key = nativeClaudeSigningKey(config)!
+  const payload = Buffer.from("turn")
+  const signature = sign(null, payload, key)
+  assert.ok(verify(null, payload, createPublicKey(nativeClaudeSigningKey({ ...config })!), signature))
+  const changed = nativeClaudeSigningKey({ ...config, nativeClaudeUserId: "other" })!
+  assert.equal(verify(null, payload, createPublicKey(changed), signature), false)
+  assert.equal(nativeClaudeSigningKey({ ...config, nativeClaudeUserId: undefined }), undefined)
+  assert.equal(nativeClaudeSigningKey({ ...config, sessionSecret: "short" }), undefined)
+  assert.equal(nativeClaudeSigningKey({ ...config, openSandboxDomain: undefined }), undefined)
+})
 
 const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
 

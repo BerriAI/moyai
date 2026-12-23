@@ -76,7 +76,9 @@ export class Display {
       }
       await removeStaleDisplayLock(env.DISPLAY)
       const xvfb = await display.launch("Xvfb", [
-        env.DISPLAY, "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
+        // xhost is a short-lived client. Retain its local-user ACL until
+        // xterm connects, even if no other X client is open in between.
+        env.DISPLAY, ...(subscription?.login ? ["-noreset"] : []), "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
       ])
       await display.launch("dbus-daemon", ["--session", "--nofork", `--address=${env.DBUS_SESSION_BUS_ADDRESS}`])
       if (agentIsolation && !subscription) {

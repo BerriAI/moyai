@@ -10,7 +10,7 @@ The interactive terminal runs as the desktop user and can access workspace files
 
 ### Use a personal login in a Slack DM
 
-This pilot is off by default. Deploy the updated control plane and runner with runner binding keys, harness isolation, the Computer panel and direct outbound access for the official Claude Code client. Set `nativeClaudeUserId` in Helm or `MOYAI_NATIVE_CLAUDE_USER_ID` on the server to **one authenticated Moyai user ID**. Use the ID that owns the session. Keep it in private deployment configuration. The account needs a verified email, a linked Slack identity with DM tools enabled and Claude Code selected.
+This pilot is off by default. Deploy the updated control plane and runner with OpenSandbox or runner binding keys, harness isolation, the Computer panel and direct outbound access for the official Claude Code client. Set `nativeClaudeUserId` in Helm or `MOYAI_NATIVE_CLAUDE_USER_ID` on the server to **one authenticated Moyai user ID**. Use the ID that owns the session. Keep it in private deployment configuration. OpenSandbox automatically provisions a public key for verifying signed native turns. Static runners need the existing runner binding keys. The account needs a verified email, a linked Slack identity with DM tools enabled and Claude Code selected.
 
 1. Send a DM to Moyai. Open the returned session link, then **Computer → Open desktop → Sign in to Claude Code**.
 2. Complete the client's own sign-in on the private display with your matching Claude account. Keep login codes out of Slack and chat.

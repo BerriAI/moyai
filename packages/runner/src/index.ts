@@ -194,6 +194,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
   const publicPem = options.bindPublicKey ?? process.env.MOYAI_RUNNER_BIND_PUBLIC_KEY
   const publicKey = publicPem ? createPublicKey(publicPem) : undefined
+  const nativePem = process.env.MOYAI_NATIVE_CLAUDE_PUBLIC_KEY
+  const nativeKey = nativePem ? createPublicKey(nativePem) : publicKey
+  if (nativeKey && nativeKey.asymmetricKeyType !== "ed25519") throw new Error("Native turn key must be Ed25519")
   if (publicKey && publicKey.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
   const configuredOrigins = checkpointOrigins(options.allowedCheckpointOrigins ??
     (process.env.MOYAI_ALLOWED_CHECKPOINT_ORIGINS?.split(",") ?? []))
@@ -359,7 +362,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
-      ...(agentIsolation && computer?.nativeTurn && publicKey && { supportsNativeClaude: true }),
+      ...(agentIsolation && computer?.nativeTurn && nativeKey && { supportsNativeClaude: true }),
       ...(publicKey && { supportsWorkspacePreparation: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
@@ -925,9 +928,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (parsed.nativeClaude) {
       const { email, expiresAt, signature } = parsed.nativeClaude
       const now = Date.now()
-      if (!scoped || typeof scope !== "string" || !agentIsolation || !computer?.nativeTurn || !publicKey ||
+      if (!scoped || typeof scope !== "string" || !agentIsolation || !computer?.nativeTurn || !nativeKey ||
           expiresAt <= now || expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
-          !verify(null, nativeClaudePayload(parsed, scope, email, expiresAt), publicKey, Buffer.from(signature, "base64url"))) {
+          !verify(null, nativeClaudePayload(parsed, scope, email, expiresAt), nativeKey, Buffer.from(signature, "base64url"))) {
         return reply.code(401).send({ error: "Invalid native Claude Code authorization" })
       }
       validateNativeRequest(parsed)
