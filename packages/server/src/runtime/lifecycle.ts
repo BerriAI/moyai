@@ -2113,6 +2113,15 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
+  // Early tool-first progress belongs to turns a person is watching: the web
+  // composer, or a chat conversation that streams messages (Slack and other
+  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
+    return (run.initiatorSource === "web" || reply?.streamMessages)
+      && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
+      ? Date.parse(run.startedAt) + toolFirstProgress.deadlineMs : undefined
+  }
+
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[],
@@ -2213,12 +2222,7 @@ export class SessionOrchestrator {
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
     const reply = this.credentials.slack.reply(source)
-    // Early tool-first progress belongs to turns a person is watching: the web
-    // composer, or a chat conversation that streams messages (Slack and other
-    // agentchat DMs and threads). Wakes and task follow-ups stay silent.
-    const progressDeadline = (run.initiatorSource === "web" || reply?.streamMessages)
-      && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
-      ? Date.parse(run.startedAt) + toolFirstProgress.deadlineMs : undefined
+    const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
@@ -2791,6 +2795,15 @@ export class SessionOrchestrator {
             if (stopped) return
           } else await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(session), this.config)
           submitted = true
+        } else {
+          // A resumed stream arms the server tool-first fallback too: the
+          // watched-surface decision only needs the prompt's source, not the
+          // full runner request. Personal-secret turns never record deltas,
+          // so silence before the handoff cannot be verified for them and
+          // they stay runner-only (checked where the fallback is scheduled).
+          hasPersonalSecrets = secrets.length > 0
+          const prompt = await this.store.turnStart(sessionId, run.id)
+          progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
         }
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
@@ -2941,10 +2954,15 @@ export class SessionOrchestrator {
                 waitReported = true
                 clearTimeout(toolFirstProgressTimer)
               } else if (event.type === "tool_call" && event.name !== "ToolSearch" && progressDeadline !== undefined
-                  && !resumedStream && !visibleReply && !waitReported && toolFirstProgressTimer === undefined) {
+                  && !(resumedStream && hasPersonalSecrets) && !visibleReply && !waitReported && toolFirstProgressTimer === undefined) {
                 // Fallback for runner builds that predate progressDeadline and never
                 // report tool-first progress themselves, leaving the user to watch a
                 // silent minute-long turn. Past the grace, say work started, once per run.
+                // A resumed stream replays in order from the committed cursor: the
+                // in-memory flags cover everything after it, and the committed-event
+                // check below covers everything delivered before the handoff.
+                // Personal-secret turns stay runner-only once resumed, because their
+                // deltas are never recorded and silence cannot be verified.
                 const message = toolFirstProgressMessage(event.name, event.details?.kind)
                 toolFirstProgressTimer = setTimeout(() => {
                   void this.writeRun(run, recovery, async store => {
@@ -2952,7 +2970,10 @@ export class SessionOrchestrator {
                     const current = await store.getRun(run.id)
                     if (!current || current.finishedAt) return
                     if ((await store.listEvents(sessionId)).some(prior => prior.runId === run.id &&
-                      prior.kind === "status" && prior.payload.code === "long_wait")) return
+                      ((prior.kind === "status" && prior.payload.code === "long_wait")
+                        || prior.kind === "approval_request"
+                        || ((prior.kind === "assistant_delta" || prior.kind === "assistant_segment" || prior.kind === "assistant_message")
+                          && typeof prior.payload.text === "string" && hasVisibleText(prior.payload.text))))) return
                     // The stream may have delivered visible text or a runner notice
                     // while the reads above were in flight.
                     if (visibleReply || waitReported) return

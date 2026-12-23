@@ -17,7 +17,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
-import { RunnerDisconnected, SessionOrchestrator } from "./lifecycle.js"
+import { RunnerDisconnected, SessionOrchestrator, toolFirstProgress } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
@@ -381,6 +381,83 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       count: typeof point.value === "object" && "count" in point.value ? point.value.count : undefined,
     })), [{ mode, count }])
   }
+})
+
+// A worker handoff must not silence the tool-first fallback: the replacement
+// resumes the stream from the committed cursor, so committed events prove what
+// the user already saw and the replay covers everything after it.
+it("a resumed silent tool-first turn still gets the server fallback notice", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  await store.init()
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const saved = { ...toolFirstProgress }
+  Object.assign(toolFirstProgress, { deadlineMs: 50, serverGraceMs: 25 })
+  t.after(() => { Object.assign(toolFirstProgress, saved) })
+  const endpoint = "http://runner.test"
+  const sandboxes: SandboxProvider = {
+    allocate: async () => ({ sandboxId: "resumed-sandbox", endpoint, fromWarmPool: false, profile: "portable" }),
+    release: async () => {},
+    renew: async () => {},
+    checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway)
+  const session = await sessions.createSession({ userId: "resumed-tool-first-test" })
+  t.after(async () => { await store.deleteSession(session.id); await store.close() })
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    if ((options?.method ?? "GET") === "GET") {
+      assert.match(url, /\/events\?/)
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }))
+    }
+    assert.equal(url, endpoint + "/turns")
+    return new Response([{ type: "delta", text: "Bound." }, { type: "complete", text: "Bound." }]
+      .map(event => JSON.stringify(event) + "\n").join(""))
+  })
+  const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  const principal = { source: "web" as const, userId: session.userId }
+  const waits = async (runId: string) => (await store.listEvents(session.id)).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  const emit = (event: object) => stream!.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  // Bind the session to a sandbox with a fresh turn first.
+  const { run: bind } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Bind", initiator: principal })
+  await execute(bind.id)
+  assert.equal((await store.getRun(bind.id))?.status, "completed")
+
+  // A handoff mid-turn: the replacement worker resumes the stream and replays a
+  // silent tool-first turn. The fallback notice must still fire.
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume", initiator: principal })
+  await store.markSubmitted(run.id, "test-scope", false)
+  const executing = execute(run.id)
+  for (let i = 0; !stream && i < 200; i++) await delay(5)
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  for (let i = 0; !(await waits(run.id)).length && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits(run.id)).map(event => event.payload.message), ["I’m running a command."])
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await executing
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+
+  // Visible output committed before the handoff proves the user already saw
+  // text: the resumed worker must stand the fallback down.
+  stream = undefined
+  const { run: spoke } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Spoke", initiator: principal })
+  await store.appendEvent(session.id, spoke.id, "assistant_delta", { text: "Checking the repo." })
+  await store.markSubmitted(spoke.id, "test-scope", false)
+  const resuming = execute(spoke.id)
+  for (let i = 0; !stream && i < 200; i++) await delay(5)
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  await delay(200)
+  assert.deepEqual(await waits(spoke.id), [], "committed visible text must suppress the fallback notice")
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await resuming
+  assert.equal((await store.getRun(spoke.id))?.status, "completed")
 })
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach
