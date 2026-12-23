@@ -353,26 +353,32 @@ export class GitHubConnections {
   }
 
   async isRegisteredGitHubLogin(login: string): Promise<boolean> {
+    return (await this.usersForLogin(login)).length > 0
+  }
+
+  /** Active Moyai users who linked this GitHub login. */
+  async usersForLogin(login: string): Promise<string[]> {
     const normalized = login.trim().toLowerCase()
-    if (!normalized || !this.secret) return false
+    if (!normalized || !this.secret) return []
     await this.ensureLoginIndex()
     const key = loginKey(normalized)
     let indexed: { userIds: string[] } | null
     try {
       indexed = this.decode<{ userIds: string[] }>(key, await this.store.getGatewayGrant(key))
     } catch {
-      return false
+      return []
     }
-    if (!indexed?.userIds?.length) return false
+    if (!indexed?.userIds?.length) return []
     const client = this.client(await this.settings())
-    if (!client) return false
+    if (!client) return []
+    const users: string[] = []
     for (const userId of indexed.userIds) {
       const activeLink = await this.link(userId, client).catch(() => null)
       if (!activeLink || activeLink.login.toLowerCase() !== normalized) continue
       if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, userId)) continue
-      return true
+      users.push(userId)
     }
-    return false
+    return users
   }
 
   private linkFrom({ clientId, login, linkId }: Pick<Link, "clientId" | "login" | "linkId">, response: z.infer<typeof OAuthTokenSchema>): Link {

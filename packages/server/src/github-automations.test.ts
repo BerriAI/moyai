@@ -109,7 +109,7 @@ async function hook(secret: string | null, dispatch: () => Promise<string[]>) {
   const calls = { handled: 0, dispatched: 0 }
   const events = { handleWebhook: async () => { calls.handled++; return {} } } as unknown as PullRequestEvents
   const app = Fastify()
-  registerGitHubHook(app, config, store, events, connections, undefined, async () => { calls.dispatched++; return dispatch() })
+  registerGitHubHook(app, config, store, events, connections, undefined, undefined, async () => { calls.dispatched++; return dispatch() })
   const send = (id: string, sign = true) => {
     const body = JSON.stringify(review)
     return app.inject({

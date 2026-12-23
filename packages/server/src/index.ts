@@ -78,6 +78,7 @@ import { registerTeamsRoutes } from "./routes/teams.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { dispatchIssue } from "./github-issues.js"
+import { GitHubMentions } from "./github-mentions.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { dispatchGitHubAutomations } from "./github-automations.js"
 import { providerFactories } from "./git-providers/index.js"
@@ -433,8 +434,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
+  const mentions = new GitHubMentions(config, store, github, orchestrator)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
     (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId),
+    body => mentions.handle(body),
     (event, body) => dispatchGitHubAutomations({
       store,
       trigger: (auto, context) => scheduler.trigger(auto, context, undefined, false, true),
@@ -443,6 +446,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       appLogin: async () => { const slug = await github.appSlug(); return slug ? `${slug}[bot]` : null },
       log: (error, automationId) => app.log.error({ err: error, automationId }, "GitHub event automation trigger failed"),
     }, event, body))
+  app.addHook("onReady", async () => { void mentions.start().catch(error => app.log.warn({ err: error }, "GitHub mention recovery failed")) })
+  app.addHook("onClose", async () => mentions.close())
   for (const id of Object.keys(providerFactories) as GitProviderId[]) {
     const provider = orchestrator.git.registry.get(id)
     registerGitProviderRoutes(app, config, id, provider)

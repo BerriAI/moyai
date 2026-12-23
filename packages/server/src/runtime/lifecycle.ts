@@ -123,7 +123,7 @@ export interface AuthoredMessage {
 export const PARTICIPATED_LIMIT = 50
 
 interface TurnInput {
-  initiator?: { source: "web" | ChatSurfaceId; userId: string | null }
+  initiator?: { source: "web" | "github" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
@@ -1155,7 +1155,12 @@ export class SessionOrchestrator {
       const ownerWake = input.delegateMcp === true && parentTurn?.interactive === true
       const background = input.background || !!automation || (!!parentTurn?.background && !ownerWake)
       const initiator = !background ? input.initiator : undefined
-      const interactive = !!initiator && (await BotPolicy.load(store, session))?.isPrivateChat === true
+      // Besides a private bot chat, a plain task a verified person asked for
+      // themselves on a connected surface (a GitHub mention) keeps their own
+      // interactive authority, like a web turn. Bot, automation and child
+      // tasks always derive theirs from the bot policy instead.
+      const interactive = !!initiator && ((await BotPolicy.load(store, session))?.isPrivateChat === true
+        || (input.interactive === true && !bot && !automation && !input.parentSessionId && initiator.userId === userId))
       const delegateMcp = !!initiator && input.delegateMcp === true && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
@@ -1164,6 +1169,7 @@ export class SessionOrchestrator {
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         mentions: input.mentions,
+        ...(input.onQueued && { onQueued: (tx: Store, runId: string) => input.onQueued!(tx, session.id, runId) }),
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
           ...(input.prepared && { firstMessageKey: input.operationKey }),
@@ -1337,7 +1343,9 @@ export class SessionOrchestrator {
       if (!initial) {
         const bot = await this.store.getBot(session.botId)
         if (!bot?.enabled) throw taskError(409, "Bot unavailable.")
-        const { ownerDelegation, ...turn } = params
+        // A web turn's onQueued has the turn signature, not the task one; the
+        // prepared-task path never carried it through before either.
+        const { ownerDelegation, onQueued: _webOnQueued, ...turn } = params
         const result = await this.startTask({
           ...turn, bot, prepared: session, parentSessionId: session.parentSessionId,
           initiator: params.initiator?.source === "web" && params.initiator.userId === params.userId

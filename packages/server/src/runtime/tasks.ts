@@ -16,7 +16,7 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
-  initiator?: { source: "web" | ChatSurfaceId; userId: string }
+  initiator?: { source: "web" | "github" | ChatSurfaceId; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
@@ -35,6 +35,15 @@ export interface TaskRequest {
   ownerDelegated?: boolean
   mentions?: Mention[]
   loginRevision?: string
+  /**
+   * A verified, linked person asked for this task themselves on a connected
+   * surface, so the turn runs with their own interactive authority (their
+   * connected tools), like a web turn. Honored only for a plain task: no bot,
+   * no automation, no parent session, and an initiator who is the task's user.
+   */
+  interactive?: boolean
+  /** Persist surface delivery state in the same transaction as the admitted task turn. */
+  onQueued?(store: Store, sessionId: string, runId: string): Promise<void>
 }
 
 // Prepared tasks run under their server-generated task key. The first
