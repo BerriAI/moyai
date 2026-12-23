@@ -282,9 +282,15 @@ async function upload(
       // repair with the owner's stored authorization, and retry once.
       if (publisher.managed && error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
         span?.setAttribute("moyai.slack.file_repair", "started")
-        if (await access.repairFilePublisher()) {
+        if (await access.repairFilePublisher(publisher.client.token)) {
           ({ publisher } = await access.fileTarget(target))
-          const retried = await requestTicket().catch(() => null)
+          // Only another missing scope means the repair did not take. Any
+          // other failure keeps its own handling (rate limits, transfer faults).
+          const retried = await requestTicket().catch(retryError => {
+            if (retryError instanceof WebAPIPlatformError && retryError.data.error === "missing_scope") return null
+            span?.setAttribute("moyai.slack.file_repair", "repaired")
+            throw retryError
+          })
           if (retried) {
             span?.setAttribute("moyai.slack.file_repair", "repaired")
             return retried

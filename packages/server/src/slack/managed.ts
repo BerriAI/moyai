@@ -109,11 +109,13 @@ export class ManagedApps {
   }
 
   // Slack refused a file call despite our flags. Record it so the next repair
-  // reinstalls and the owner UI shows the update prompt.
-  async fileScopesMissing(installation: string, botId: string) {
+  // reinstalls and the owner UI shows the update prompt. A refusal from a token
+  // the app no longer uses is stale news from before a repair; leave it alone.
+  async fileScopesMissing(installation: string, botId: string, failedToken?: string) {
     const app = await this.get(installation, botId)
-    if (!app?.botToken) return
+    if (!app?.botToken || (failedToken && app.botToken !== failedToken)) return
     await this.updateInstalled(installation, botId, app.appId, current => {
+      if (failedToken && current.botToken !== failedToken) return
       current.filesEnabled = false
       current.reinstall = true
     }).catch(() => {})
@@ -133,6 +135,9 @@ export class ManagedApps {
     const { grant, managerKey } = await this.manager(settings, { id: owner.id, teamId: owner.teamId })
     if (!grant?.manifestRead) return false
     const key = this.key(installation, botId)
+    // An in-flight migration may not add scopes. Wait it out, then run our own
+    // upgrade; install() returns without touching Slack when nothing is needed.
+    await this.migrations.get(key)?.then(() => {}, () => {})
     let repair = this.migrations.get(key)
     if (!repair) {
       repair = this.install({ settings, bot, managerKey }, grant.token, { upgrade: true, waitForMigration: true })

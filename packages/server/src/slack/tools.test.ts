@@ -3745,6 +3745,9 @@ test("a managed bot shares files and channel posts through its own app, and stop
   assert.equal(filesEnabled, true)
   await store.updateGatewayGrant(key, async () => box.seal(key, older))
   const updates = controls.manifestUpdates.length
+  // Text posts never need the file scopes and must not trigger a repair.
+  assert.equal((await post(3)).isError, undefined)
+  assert.equal(controls.manifestUpdates.length, updates)
   assert.equal((await upload({ topLevel: true })).statusCode, 200)
   assert.ok(controls.manifestUpdates.length > updates, "the repair must update the app manifest")
   assert.deepEqual((controls.manifestUpdates.at(-1) as { oauth_config: { scopes: { bot: string[] } } }).oauth_config.scopes.bot

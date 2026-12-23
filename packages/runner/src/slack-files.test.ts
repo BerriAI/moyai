@@ -195,7 +195,6 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   for (const [reason, guidance] of [
     ["invalid_grant", "start a new Slack turn"],
     ["turn_inactive", "no longer has an active Slack upload grant"],
-    ["access_denied", "check their Slack link and permissions"],
     ["channel_access_denied", "have access to the Slack channel"],
     ["bot_not_in_channel", "add it to the channel"],
     ["bot_update_required", "select Update app"],
@@ -211,6 +210,8 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   for (const [reason, guidance] of [
     ["destination_mismatch", "omit channel and threadTs"],
     ["upload_url_rejected", "No file was shared"],
+    // The server's catch-all 403 can cover states the agent can correct.
+    ["access_denied", "check their Slack link and permissions"],
   ]) {
     denial = reason
     const failed = await send()
@@ -255,7 +256,9 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   status = 200
   // A capture that grew past its recorded size still sends exactly the bytes
   // that were measured, keeping the stream in step with content-length.
-  const grown = join(workspace, "..", "grown-capture.bin")
+  const captureDir = await mkdtemp(join(tmpdir(), "moyai-slack-captures-"))
+  t.after(() => rm(captureDir, { recursive: true, force: true }))
+  const grown = join(captureDir, "grown-capture.bin")
   await writeFile(grown, Buffer.concat([bytes, Buffer.alloc(64, 7)]))
   captures.set(grown, { path: grown, size: bytes.length })
   const capped = await call("send_file", { path: grown, text: "Capture" })
@@ -263,7 +266,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.match(JSON.stringify(capped), /F2/)
   // A file that shrank below its recorded size fails clearly instead of
   // stalling on a short request body.
-  const shrunk = join(workspace, "..", "shrunk-capture.bin")
+  const shrunk = join(captureDir, "shrunk-capture.bin")
   await writeFile(shrunk, bytes.subarray(0, 1024))
   captures.set(shrunk, { path: shrunk, size: bytes.length })
   const short = await call("send_file", { path: shrunk, text: "Capture" })

@@ -34,8 +34,10 @@ const uploadRecovery: Record<z.infer<typeof SlackUploadDenial> | z.infer<typeof 
 
 // Denials only a person can clear. Report them as a plain outcome instead of a
 // tool error so the agent relays the next step rather than retrying the call.
+// access_denied is the server's catch-all 403 and can cover states the agent
+// can correct (a stale requestTs, a pending correction), so it stays an error.
 const userActionableDenials: ReadonlySet<z.infer<typeof SlackUploadDenial>> = new Set([
-  "invalid_grant", "turn_inactive", "access_denied", "channel_access_denied",
+  "invalid_grant", "turn_inactive", "channel_access_denied",
   "thread_paused", "bot_not_in_channel", "bot_update_required",
 ] as const)
 
