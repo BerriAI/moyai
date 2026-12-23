@@ -4,8 +4,8 @@ html[data-desktop="darwin"] {
   --desktop-titlebar-height: var(--ui-topbar-height);
   body::before { content: ""; position: fixed; inset: 0 0 auto; height: 12px; -webkit-app-region: drag; }
   .sidebar-rail { padding-top: var(--desktop-titlebar-height); }
-  /* Beside the rail, the window buttons overhang each pane, so its top strip stays empty and drags the window. Below 721px the rail gives way to the drawer. */
-  @media (min-width: 721px) {
+  /* Beside the rail, the window buttons overhang each pane, so its top strip stays empty and drags the window. At 720px and below the rail gives way to the drawer. */
+  @media (width > 720px) {
     /* A transparent border, so a scrolling pane like the settings nav clips below the strip instead of sliding under the window buttons. */
     .sidebar-pane { padding-top: 0; border-top: var(--desktop-titlebar-height) solid transparent; }
     /* Fixed, so it ignores the pane's scroll and gap; it keeps its static left edge and takes the pane's width. */
