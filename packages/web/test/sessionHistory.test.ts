@@ -254,7 +254,7 @@ test("the pull request badge takes GitHub's state: open, then merged, then close
   assert.equal(badge([]), undefined)
 })
 
-test("a teammate's session names who started it and offers no owner actions", () => {
+test("a teammate's session names who started it", () => {
   const shared = { ...first, id: "shared", title: "Fix billing", sharedBy: "Olivia Owner" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
@@ -262,9 +262,8 @@ test("a teammate's session names who started it and offers no owner actions", ()
   assert.match(markup, /<summary>Recent/)
   assert.match(markup, /Started by Olivia Owner</)
   assert.match(markup, /From Slack/)
-  // They can pin it for themselves, but not rename, move or delete it.
+  // They can pin it for themselves. sessionLink.test.ts covers its menu.
   assert.match(markup, /Pin session: Fix billing/)
-  assert.doesNotMatch(markup, /Actions for/)
 })
 
 const quiet = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {} }
