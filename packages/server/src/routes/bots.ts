@@ -52,8 +52,10 @@ const DelegationSchema = z.object({
 async function botActivity(store: Store, userId: string, botId: string, offset: number, limit: number): Promise<BotActivity> {
   const sessions = await store.listSessions(userId)
   const children = new Map<string, Session[]>()
-  // Every session run as this bot counts, including Slack threads and DMs with its app.
-  const roots = sessions.filter(session => session.botId === botId)
+  // Roots include externally initiated sessions (e.g. Slack threads): bot-attributed
+  // sessions without a parent, but not parented sessions lacking a task key.
+  const roots = sessions.filter(session => session.botId === botId &&
+    (session.isBotChat || session.taskKey || !session.parentSessionId))
   for (const session of sessions) {
     if (!session.taskKey || !session.parentSessionId) continue
     const siblings = children.get(session.parentSessionId) ?? []

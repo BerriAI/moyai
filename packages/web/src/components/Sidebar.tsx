@@ -178,6 +178,12 @@ export function SidebarPane({ title, className, style, header, children }: {
   </nav>
 }
 
+// A session whose sidebar is its bot's pane instead of the general session list:
+// bot chats, bot tasks, and parentless bot-attributed sessions (e.g. Slack threads).
+export function showsBotPane(session: Session): boolean {
+  return Boolean(session.botId && (session.isBotChat || session.taskKey || !session.parentSessionId))
+}
+
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
@@ -224,7 +230,7 @@ export function Sidebar({
   }
 
   const selected = sessions.find(item => item.id === activeSessionId)
-  const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
+  const botChat = activeTab === "sessions" && selected && showsBotPane(selected) ? selected : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
   const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
