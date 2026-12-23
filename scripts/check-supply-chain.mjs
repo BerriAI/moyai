@@ -8,10 +8,11 @@
 //                      `image:` is pinned with @sha256:<64 hex>. Build-stage aliases are fine.
 //   remote-exec        Remote content is never piped or substituted into a shell or interpreter
 //                      (Dockerfiles, scripts/*.sh, workflow `run:` steps). ADD of a URL needs --checksum.
-//   unverified-archive A download piped straight into `tar` is only accepted when a sha256/sha512
-//                      check (sha256sum, sha512sum, shasum -a 256|512, openssl dgst) appears in the
-//                      same unit: one Dockerfile instruction, one workflow `run:` step, or one
-//                      blank-line-separated block of a shell script. This is a heuristic, not proof.
+//   unverified-archive A download piped straight into `tar`, or a unit that downloads a file and
+//                      extracts with `tar`, is only accepted when a sha256/sha512 check (sha256sum,
+//                      sha512sum, shasum -a 256|512, openssl dgst) appears in the same unit: one
+//                      Dockerfile instruction, one workflow `run:` step, or one blank-line-separated
+//                      block of a shell script. This is a heuristic, not proof.
 //   package-install    Dockerfiles do not use `npm install -g`, `pnpm add -g`, `yarn global add`,
 //                      `npx -y`, or `pip install` without --require-hashes; global tools come from a
 //                      committed lockfile via `npm ci`.
@@ -22,8 +23,9 @@
 //   sandbox-egress     A chart NetworkPolicy for sandboxes has no allow-all `- {}` rule.
 //
 // Escape hatch: `# supply-chain-allow: <reason>` (or `// supply-chain-allow: <reason>`) at the end of
-// the offending line, or alone on the line above it, suppresses that one finding. Every suppression
-// is printed so reviewers see it; a suppression without a reason is ignored.
+// the offending line, or alone on the line above it, suppresses exactly one finding on that line;
+// a second finding on the same line needs its own comment (one same-line plus one line-above at
+// most). Every suppression is printed so reviewers see it; one without a reason is ignored.
 
 import { readdirSync, readFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
@@ -40,14 +42,18 @@ const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "coverage"])
 const CMD = String.raw`(?:\\\n|&(?!&)|[^|;&\n])*`
 const PIPE = String.raw`\|(?!\|)[ \t]*(?:\\?\n[ \t]*)*`
 const FETCH = String.raw`\b(?:curl|wget)\b`
-const PREFIX = String.raw`(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+(?:-\S+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*\/)?`
+// Value-taking sudo flags keep their argument inside the prefix, so `sudo -u root bash` is seen.
+const SUDO = String.raw`(?:sudo\s+(?:(?:-[ugCDRTUh]|--(?:user|group|host|chdir|role|type))[=\s]+\S+\s+|-\S+\s+)*)?`
+const PREFIX = SUDO + String.raw`(?:(?:\S*\/)?env\s+(?:-\S+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*\/)?`
 const INTERPRETER = String.raw`(?:(?:ba|da|k|z|fi)?sh|python[0-9.]*|perl|ruby|node)(?![\w.-])`
 const PIPE_TO_SHELL = new RegExp(`${FETCH}${CMD}(?:${PIPE}${CMD})*?${PIPE}${PREFIX}${INTERPRETER}`, "g")
 const SUBST_TO_SHELL = new RegExp(
-  String.raw`(?:\b(?:(?:ba|da|k|z)?sh|source|eval)|(?:^|[\s;&])\.)\s+(?:-\S+\s+)*["']?(?:<\(|\$\()\s*(?:curl|wget)\b`,
+  String.raw`(?:\b(?:${INTERPRETER}|source|eval)|(?:^|[\s;&])\.)\s+(?:-\S+\s+)*["']?(?:<\(|\$\()\s*(?:curl|wget)\b`,
   "gm",
 )
-const PIPE_TO_TAR = new RegExp(`${FETCH}${CMD}(?:${PIPE}${CMD})*?${PIPE}(?:sudo\\s+)?tar\\b`, "g")
+const PIPE_TO_TAR = new RegExp(`${FETCH}${CMD}(?:${PIPE}${CMD})*?${PIPE}${SUDO}tar\\b`, "g")
+const FETCH_URL = /\b(?:curl|wget)\b[^\n]*?https?:\/\//
+const TAR_EXTRACT = /\btar\s+(?:--[a-z-]+(?:=\S+)?\s+)*-?[A-Za-z]*x|\btar\b[^\n]*\s--extract\b/
 const ARCHIVE_URL = /https?:\/\/(?:github\.com\/[^/\s"']+\/[^/\s"']+\/archive\/|codeload\.github\.com\/)[^\s"'|)]*/g
 
 function lineOf(unit, index) {
@@ -69,8 +75,16 @@ function checkRemoteExec(unit, add) {
     add(lineOf(unit, m.index), "remote-exec", "remote content is executed via substitution; download, verify a checksum, then run")
   }
   if (CHECKSUM.test(unit.text)) return
+  let piped = false
   for (const m of unit.text.matchAll(PIPE_TO_TAR)) {
+    piped = true
     add(lineOf(unit, m.index), "unverified-archive", "download is piped into tar without a sha256/sha512 check in the same step")
+  }
+  if (!piped) {
+    const fetch = unit.text.match(FETCH_URL)
+    if (fetch && TAR_EXTRACT.test(unit.text)) {
+      add(lineOf(unit, fetch.index), "unverified-archive", "downloaded file is extracted by tar without a sha256/sha512 check in the same step")
+    }
   }
 }
 
@@ -109,7 +123,9 @@ function dockerInstructions(text) {
       if (trimmed === "" || trimmed.startsWith("#")) continue
       cur = { line: i + 1, parts: [] }
     } else if (trimmed === "" || trimmed.startsWith("#")) {
-      cur.parts.push("")
+      // Docker drops comment and blank lines inside a continued instruction, so keep the
+      // continuation alive with a lone backslash instead of breaking the command regexes.
+      cur.parts.push("\\")
       continue
     }
     cur.parts.push(raw)
@@ -176,8 +192,16 @@ export function checkDockerfile(file, text) {
       }
     } else if (ins.keyword === "RUN") {
       for (const m of ins.args.matchAll(/--mount=\S*?\bfrom=([^,\s]+)/g)) checkRef(m[1], ins.line, "RUN --mount from image")
-      checkRemoteExec(ins, add)
-      checkPackageInstalls(ins, add)
+      let unit = ins
+      if (ins.args.startsWith("[")) {
+        // Exec form: check the joined argv like a shell command.
+        try {
+          const tokens = JSON.parse(ins.args)
+          if (Array.isArray(tokens)) unit = { line: ins.line, text: tokens.join(" ") }
+        } catch { /* Not valid JSON; Docker treats it as shell form. */ }
+      }
+      checkRemoteExec(unit, add)
+      checkPackageInstalls(unit, add)
     }
   }
   return dedupe(findings)
@@ -198,29 +222,39 @@ export function checkWorkflow(file, text) {
         add(i + 1, "action-pin", `${ref} is not pinned to a 40-hex commit SHA`)
       }
     }
-    const image = line.match(/^\s*(?:-\s+)?image:\s*(['"]?)([^'"\s#]+)\1/)
+    const image = line.match(/^\s*(?:-\s+)?(?:image|container):\s*(['"]?)([^'"\s#]+)\1/)
     if (image && !DIGEST.test(image[2])) add(i + 1, "image-digest", `image ${image[2]} is not pinned by @sha256 digest`)
 
     const run = line.match(/^\s*(?:-\s+)?run:\s*(.*)$/)
     if (run) {
       const keyIndent = line.indexOf("run:")
       let end = i + 1
+      let text
       if (/^[|>][-+0-9]*\s*(?:#.*)?$/.test(run[1])) {
         while (end < lines.length && (lines[end].trim() === "" || lines[end].search(/\S/) > keyIndent)) end++
+        const body = blankComments(lines.slice(i + 1, end))
+        // YAML folds `>` blocks into one line, so check the joined command the step runs.
+        text = run[1].startsWith(">")
+          ? lines[i] + "\n" + body.map((l) => l.trim()).join(" ")
+          : lines[i] + "\n" + body.join("\n")
+      } else {
+        text = line
       }
-      const unit = { line: i + 1, text: blankComments(lines.slice(i, end)).join("\n") }
-      checkRemoteExec(unit, add)
+      checkRemoteExec({ line: i + 1, text }, add)
     }
   }
   return dedupe(findings)
 }
 
 function paragraphs(text) {
-  const lines = blankComments(text.split("\n"))
+  const raw = text.split("\n")
+  const lines = blankComments(raw)
   const out = []
   let start = 0
-  for (let i = 0; i <= lines.length; i++) {
-    if (i === lines.length || lines[i].trim() === "") {
+  for (let i = 0; i <= raw.length; i++) {
+    // Split on lines that are blank in the source; a blanked comment stays inside its
+    // paragraph so a pipeline continued around a comment is still one unit.
+    if (i === raw.length || raw[i].trim() === "") {
       if (i > start) out.push({ line: start + 1, text: lines.slice(start, i).join("\n") })
       start = i + 1
     }
@@ -268,8 +302,19 @@ export function checkChartTemplate(file, text) {
     const isSandboxPolicy = doc.some((l) => /^kind:\s*NetworkPolicy\s*$/.test(l)) && doc.some((l) => /^\s+name:.*sandbox/.test(l))
     if (isSandboxPolicy) {
       doc.forEach((l, j) => {
-        if (/^\s*-\s*\{\s*\}\s*(?:#.*)?$/.test(l)) {
-          findings.push({ file, line: start + j + 1, rule: "sandbox-egress", message: "sandbox NetworkPolicy contains an allow-all `- {}` rule" })
+        const m = l.match(/^(\s*)-\s*\{\s*\}\s*(?:#.*)?$/)
+        if (!m) return
+        // Only an allow-all entry in the egress list matters; walk up to the nearest
+        // shallower mapping key to see which list this entry belongs to.
+        for (let k = j - 1; k >= 0; k--) {
+          const prev = doc[k]
+          if (!prev.trim() || /^\s*(?:#|\{\{)/.test(prev)) continue
+          const indent = prev.search(/\S/)
+          if (indent >= m[1].length) continue
+          if (/^\s*egress:\s*(?:#.*)?$/.test(prev)) {
+            findings.push({ file, line: start + j + 1, rule: "sandbox-egress", message: "sandbox NetworkPolicy contains an allow-all `- {}` egress rule" })
+          }
+          break
         }
       })
     }
@@ -288,15 +333,16 @@ function dedupe(findings) {
   })
 }
 
-function allowReason(lines, line) {
+function allowReasons(lines, line) {
+  const reasons = []
   const same = lines[line - 1]?.match(ALLOW)
-  if (same && same[1].trim()) return same[1].trim()
+  if (same && same[1].trim()) reasons.push(same[1].trim())
   const prev = lines[line - 2]
   if (prev && /^\s*(?:#|\/\/)/.test(prev)) {
     const m = prev.match(ALLOW)
-    if (m && m[1].trim()) return m[1].trim()
+    if (m && m[1].trim()) reasons.push(m[1].trim())
   }
-  return null
+  return reasons
 }
 
 export function kindOf(relPath) {
@@ -317,10 +363,18 @@ export function checkFile(relPath, text, kind = kindOf(relPath)) {
   const lines = text.split("\n")
   const findings = []
   const suppressed = []
+  // Each allow comment is consumed by exactly one finding, so a second finding on the
+  // same line is still reported unless it has its own comment.
+  const used = new Map()
   for (const f of CHECKERS[kind](relPath, text)) {
-    const reason = allowReason(lines, f.line)
-    if (reason) suppressed.push({ ...f, reason })
-    else findings.push(f)
+    const reasons = allowReasons(lines, f.line)
+    const taken = used.get(f.line) ?? 0
+    if (taken < reasons.length) {
+      suppressed.push({ ...f, reason: reasons[taken] })
+      used.set(f.line, taken + 1)
+    } else {
+      findings.push(f)
+    }
   }
   return { findings, suppressed }
 }
