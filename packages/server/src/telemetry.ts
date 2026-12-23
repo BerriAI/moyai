@@ -244,6 +244,7 @@ export interface WithSpanOptions {
   kind?: SpanKind
   parentContext?: Context
   earlyParent?: boolean
+  recordSandboxTransportError?: boolean
 }
 
 export function startEarlyParent(name: string, attributes: Attributes, parent: Context): Context {
@@ -253,6 +254,8 @@ export function startEarlyParent(name: string, attributes: Attributes, parent: C
 }
 
 const recordingSpans = new WeakMap<Span, Span>()
+const sandboxTransportSpans = new WeakSet<Span>()
+const pendingSandboxTransportErrorCodes = new WeakMap<Span, string>()
 
 export function earlyParentContext(parent: Context, recording: Span): Context {
   const marker = trace.getSpan(parent)
@@ -265,6 +268,36 @@ export function getActiveRecordingSpan(): Span | undefined {
   return active && (recordingSpans.get(active) ?? active)
 }
 
+const sandboxTransportErrorCodes = new Set([
+  "ABORT_ERR", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH",
+  "ENOTFOUND", "EPIPE", "ERR_TLS_CERT_ALTNAME_INVALID", "ETIMEDOUT",
+  "UND_ERR_ABORTED", "UND_ERR_BODY_TIMEOUT", "UND_ERR_CLOSED", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+])
+
+function sandboxTransportErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof TypeError) || (error.message !== "fetch failed" && error.message !== "terminated")) return
+
+  let cause: unknown = error.cause
+  for (let depth = 0; depth < 8 && cause !== null && typeof cause === "object"; depth++) {
+    const code = "code" in cause ? cause.code : undefined
+    if (typeof code === "string" && sandboxTransportErrorCodes.has(code)) return code
+    cause = "cause" in cause ? cause.cause : undefined
+  }
+}
+
+export function recordSandboxTransportError(error: unknown): void {
+  const span = getActiveRecordingSpan()
+  if (!span || !sandboxTransportSpans.has(span)) return
+  const code = sandboxTransportErrorCode(error)
+  if (code) pendingSandboxTransportErrorCodes.set(span, code)
+}
+
+export function clearSandboxTransportError(): void {
+  const span = getActiveRecordingSpan()
+  if (span) pendingSandboxTransportErrorCodes.delete(span)
+}
+
 export async function withSpan<T>(
   name: string,
   attributes: Attributes,
@@ -275,6 +308,7 @@ export async function withSpan<T>(
   const incoming = options.parentContext ?? context.active()
   const parent = options.earlyParent ? startEarlyParent(name, attributes, incoming) : incoming
   const span = tracer.startSpan(name, { kind: options.kind ?? SpanKind.INTERNAL, attributes }, parent)
+  if (options.recordSandboxTransportError) sandboxTransportSpans.add(span)
   return context.with(
     options.earlyParent ? earlyParentContext(parent, span) : trace.setSpan(parent, span),
     async () => {
@@ -292,6 +326,10 @@ export async function withSpan<T>(
         }
         return result
       } catch (err) {
+        if (options.recordSandboxTransportError) {
+          const code = sandboxTransportErrorCode(err) ?? pendingSandboxTransportErrorCodes.get(span)
+          if (code) span.setAttribute("moyai.sandbox.transport_error_code", code)
+        }
         span.recordException(err instanceof Error ? err : new Error(String(err)))
         originalSetStatus({
           code: SpanStatusCode.ERROR,
@@ -299,6 +337,7 @@ export async function withSpan<T>(
         })
         throw err
       } finally {
+        pendingSandboxTransportErrorCodes.delete(span)
         span.end()
       }
     },

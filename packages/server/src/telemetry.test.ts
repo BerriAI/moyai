@@ -16,7 +16,7 @@ import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
 import { manageGateway } from "./gateway/management.js"
-import { getMoyaiMetrics, observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
+import { clearSandboxTransportError, getMoyaiMetrics, observePostgresPool, recordSandboxTransportError, registerHttpTelemetry, withSpan } from "./telemetry.js"
 
 it("reuses instruments for each meter provider without retaining no-op instruments after registration", async t => {
   const noop = getMoyaiMetrics()
@@ -650,6 +650,109 @@ describe("@moyai/server end-to-end OTel traces", () => {
     assert.deepEqual(span?.status, { code: SpanStatusCode.ERROR, message: "HTTP 503: Security scanning is not configured" })
     assert.deepEqual(clientSpan?.status, { code: SpanStatusCode.OK })
     assert.equal(clientSpan?.attributes["moyai.gateway.error_detail"], "Reload the latest revision")
+  })
+
+  it("records allowlisted transport codes on sandbox fetch failures", async () => {
+    for (const [code, cause] of [
+      ["ECONNREFUSED", Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })],
+      ["UND_ERR_CONNECT_TIMEOUT", new Error("connect failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } })],
+    ] as const) {
+      const failure = new TypeError("fetch failed", { cause })
+      await assert.rejects(withSpan("moyai.sandbox.control_plane_create", {}, async () => {
+        throw failure
+      }, { recordSandboxTransportError: true }), error => error === failure)
+      const span = exporter.getFinishedSpans().at(-1)
+      assert.equal(span?.attributes["moyai.sandbox.transport_error_code"], code)
+      assert.deepEqual(span?.status, { code: SpanStatusCode.ERROR, message: "fetch failed" })
+    }
+  })
+
+  it("omits sandbox fetch transport telemetry without an allowlisted code", async () => {
+    const url = "https://private.example.invalid/sandbox"
+    const header = "private-header-value"
+    const envValue = "private-env-value"
+    const cause = Object.assign(new Error(`${url} ${header} ${envValue}`), {
+      code: "PRIVATE_CODE", url, headers: { authorization: header }, env: { VALUE: envValue },
+    })
+    cause.cause = cause
+    for (const failure of [new TypeError("fetch failed"), new TypeError("fetch failed", { cause })]) {
+      await assert.rejects(withSpan("moyai.sandbox.allocate", {}, async () => {
+        throw failure
+      }, { recordSandboxTransportError: true }), error => error === failure)
+      const span = exporter.getFinishedSpans().at(-1)
+      assert.ok(span)
+      assert.equal(span.attributes["moyai.sandbox.transport_error_code"], undefined)
+      const recorded = JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status })
+      for (const value of [url, header, envValue, cause.code]) assert.ok(!recorded.includes(value))
+    }
+  })
+
+  it("does not record transport codes on other failures or spans", async () => {
+    const cause = { code: "ECONNRESET" }
+    const failure = new TypeError("fetch failed", { cause })
+    await assert.rejects(withSpan("moyai.test.other", {}, async () => { throw failure }))
+    const otherFailure = new Error("other failure", { cause })
+    await assert.rejects(withSpan("moyai.sandbox.allocate", {}, async () => {
+      throw otherFailure
+    }, { recordSandboxTransportError: true }))
+    for (const span of exporter.getFinishedSpans().slice(-2)) {
+      assert.equal(span.attributes["moyai.sandbox.transport_error_code"], undefined)
+    }
+  })
+
+  it("records sandbox fetch transport codes when reading the response body fails", async () => {
+    const failure = new TypeError("terminated", { cause: { code: "UND_ERR_SOCKET" } })
+    await assert.rejects(withSpan("moyai.sandbox.control_plane_create", {}, async () => {
+      throw failure
+    }, { recordSandboxTransportError: true }), error => error === failure)
+    assert.equal(exporter.getFinishedSpans().at(-1)?.attributes["moyai.sandbox.transport_error_code"], "UND_ERR_SOCKET")
+  })
+
+  it("retains sandbox fetch transport codes when a caught error is replaced by a timeout", async () => {
+    const failure = new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } })
+    const timeout = new DOMException("Sandbox readiness deadline reached", "TimeoutError")
+    await assert.rejects(withSpan("moyai.sandbox.runner_ready", {}, async () => {
+      recordSandboxTransportError(failure)
+      recordSandboxTransportError(new TypeError("fetch failed", { cause: { code: "PRIVATE_CODE" } }))
+      throw timeout
+    }, { recordSandboxTransportError: true }), error => error === timeout)
+    const span = exporter.getFinishedSpans().at(-1)
+    assert.equal(span?.attributes["moyai.sandbox.transport_error_code"], "ECONNREFUSED")
+    assert.deepEqual(span?.status, { code: SpanStatusCode.ERROR, message: timeout.message })
+  })
+
+  it("omits recovered sandbox fetch transport codes on successful spans", async () => {
+    const failure = new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } })
+    await withSpan("moyai.sandbox.runner_ready", {}, async () => {
+      recordSandboxTransportError(failure)
+    }, { recordSandboxTransportError: true })
+    const span = exporter.getFinishedSpans().at(-1)
+    assert.ok(span)
+    assert.equal(span.attributes["moyai.sandbox.transport_error_code"], undefined)
+    assert.equal(span.status.code, SpanStatusCode.OK)
+  })
+
+  it("omits cleared sandbox fetch transport codes when a later step fails", async () => {
+    const failure = new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } })
+    const laterFailure = new Error("Sandbox runner health check rejected: HTTP 401")
+    await assert.rejects(withSpan("moyai.sandbox.runner_ready", {}, async () => {
+      recordSandboxTransportError(failure)
+      clearSandboxTransportError()
+      throw laterFailure
+    }, { recordSandboxTransportError: true }), error => error === laterFailure)
+    const span = exporter.getFinishedSpans().at(-1)
+    assert.ok(span)
+    assert.equal(span.attributes["moyai.sandbox.transport_error_code"], undefined)
+    assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: laterFailure.message })
+  })
+
+  it("omits caught sandbox fetch transport codes outside opted-in spans", async () => {
+    const failure = new TypeError("fetch failed", { cause: { code: "ECONNRESET" } })
+    recordSandboxTransportError(failure)
+    await withSpan("moyai.test.other", {}, async () => { recordSandboxTransportError(failure) })
+    const span = exporter.getFinishedSpans().at(-1)
+    assert.ok(span)
+    assert.equal(span.attributes["moyai.sandbox.transport_error_code"], undefined)
   })
 
   it("preserves explicit ERROR status set inside withSpan on normal return", async () => {
