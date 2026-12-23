@@ -2520,7 +2520,10 @@ export class SessionOrchestrator {
       if (report) this.bus.emit(`session:${report.sessionId}`, report)
     }
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
-    this.recordRunOutcome(store, run, status, failed ? failureReason ?? classifyTerminalFailure(text) : undefined)
+    // A recognized failure message is more specific than the caller's generic tag,
+    // e.g. an ACP setup timeout surfaced through a runner error event.
+    const classified = failed ? classifyTerminalFailure(text) : undefined
+    this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined)
     return queued
   }
 
@@ -3127,7 +3130,7 @@ export class SessionOrchestrator {
           }
           if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
             await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets),
-              { failureReason: "internal_error" })
+              { failureReason: error instanceof HarnessDisabledError ? "harness_disabled" : "internal_error" })
             return
           }
         }
@@ -3177,7 +3180,7 @@ export class SessionOrchestrator {
           if (recovery) throw new RunnerDisconnected(recovery.workerId)
         }
         if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets),
-          { failureReason: "internal_error" }, unrestoredBinding()) && submitted && boundSession) {
+          { failureReason: error instanceof HarnessDisabledError ? "harness_disabled" : "internal_error" }, unrestoredBinding()) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {
