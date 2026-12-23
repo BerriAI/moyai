@@ -83,3 +83,8 @@ export interface GatewaySettingsView {
   supportsPasswordSkills: boolean
   updatedAt: string | null
 }
+
+/** Gateway usage dashboard pre-filtered to Moyai traffic via its `moyai` request tag. */
+export function gatewayUsageUrl(gatewayUiRoot: string): string {
+  return gatewayUiRoot.replace(/\/+$/, "") + "/ui?page=new_usage&view=tag&tag=moyai"
+}

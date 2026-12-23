@@ -33,9 +33,6 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
-import { GatewaySpendClient } from "./gateway/spend.js"
-import { UsageAnalyticsService } from "./analytics/usage.js"
-import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
@@ -359,8 +356,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
-  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions))
-  registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)

@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import {
-  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, SessionPreferenceSchema,
+  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, gatewayUsageUrl, SessionPreferenceSchema,
   type AuthOptions,
 } from "@moyai/shared"
 import { sealSignIn } from "@moyai/shared/desktop-sign-in"
@@ -71,6 +71,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         ? Boolean(gateway && (signIn === "sso" ? gateway.method !== "personal-key" : supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
+      usageUrl: (() => {
+        const root = gatewaySettings ? gateway?.url : login?.gatewayUiRoot
+        return root ? gatewayUsageUrl(root) : undefined
+      })(),
     }
   })
 
