@@ -108,9 +108,9 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
     setError("")
     try { await task() } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
-  const connectMentions = () => run(async () => {
-    if (waiting) {
-      await tracker.setBot(waiting.id, chosen)
+  const connectMentions = (target?: Place) => run(async () => {
+    if (target) {
+      await tracker.setBot(target.id, chosen)
       return refresh()
     }
     if (id === "linear") window.location.assign((await api.installLinear(chosen)).url)
@@ -153,8 +153,15 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
                 </select>
               </Field>}
               {bots?.length === 0 ? <p className="management-muted">Create a bot first. It does the work on these issues.</p>
-                : <Button variant={mentions ? "outline" : "default"} disabled={busy || !chosen || (id === "jira" && !waiting && !status.installUrl)} onClick={() => void connectMentions()}>
-                  {waiting ? `Finish connecting your ${tracker.place}` : mentions ? `Add another ${tracker.place}` : `Connect ${tracker.name}`}</Button>}
+                : <>
+                  {/* Each waiting place is named, so an admin never binds a bot to a site they can't identify. */}
+                  {places.filter(place => !place.botId).map(place => <p className="tracker-place" key={place.id}>
+                    <span>{place.name}</span>
+                    <Button variant="default" disabled={busy || !chosen} onClick={() => void connectMentions(place)}>Finish connecting {place.name}</Button>
+                  </p>)}
+                  {!waiting && <Button variant={mentions ? "outline" : "default"} disabled={busy || !chosen || (id === "jira" && !status.installUrl)} onClick={() => void connectMentions()}>
+                    {mentions ? `Add another ${tracker.place}` : `Connect ${tracker.name}`}</Button>}
+                </>}
             </>}
           {places.filter(place => place.botId).map(place => <React.Fragment key={place.id}>
             <p className="tracker-place">

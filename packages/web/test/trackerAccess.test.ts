@@ -84,8 +84,9 @@ test("Jira: failed checks retry, a missing sign-in shows, and a second site stay
   await view.click("Manage")
   view.button("Sign in to Jira")
 
-  // The second, still unlinked site keeps its connect action even though the first works.
-  view.button("Finish connecting your site")
+  // The second, still unlinked site keeps its connect action even though the first works,
+  // and the button names the site being bound so an admin never links one blind.
+  view.button("Finish connecting Jira site 2")
   // Connected sites are identified by their own address.
   const place = [...view.document.querySelectorAll(".tracker-place span")].find(item => item.textContent?.includes("acme.atlassian.net"))
   assert.equal(place?.textContent, "acme.atlassian.net: Fixer")
