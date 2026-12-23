@@ -12,6 +12,10 @@ function preferenceValue(choice: SessionPreference | null | undefined) {
   return choice ? choice.kind + ":" + choice.id : ""
 }
 
+function effortOf(choice: SessionPreference | null) {
+  return choice && choice.kind !== "harness" ? choice.reasoningEffort : undefined
+}
+
 export function PersonalSessionDefaults({ account, onAccountChange, harnesses, defaults, defaultLoading, defaultError, models, modelLoadFailed, profiles, profileError }: {
   account: GatewayAccount
   onAccountChange: AccountUpdate
@@ -66,7 +70,7 @@ export function PersonalSessionDefaults({ account, onAccountChange, harnesses, d
     <form className="settings-card" onSubmit={save}>
       <div className="settings-card-body">
         <h2>New session default</h2>
-        <p className="management-muted">Choose a harness, model, or saved preset for new web and Slack sessions, and the reasoning effort they start at. Picks in the composer are one-off and don’t change this default.</p>
+        <p className="management-muted">Choose a harness, model, or saved preset for new web and Slack sessions. A model or preset can also set the reasoning effort they start at. Picks in the composer are one-off and don’t change this default.</p>
         <p role="status">
           {defaultError ? "Couldn’t verify the effective default because harnesses couldn’t be loaded."
             : modelLoadFailed ? "Couldn’t verify the effective default because models couldn’t be loaded."
@@ -84,16 +88,17 @@ export function PersonalSessionDefaults({ account, onAccountChange, harnesses, d
           <SearchSelect label="Personal default" value={preferenceValue(selected)} disabled={busy}
             options={entries.map(({ choice, label }) => ({ value: preferenceValue(choice), label }))}
             onChange={value => {
-              setDraft(entries.find(entry => preferenceValue(entry.choice) === value)?.choice ?? null)
+              // Picking the saved default again restores it as saved, effort included.
+              setDraft(value === preferenceValue(current) ? undefined : entries.find(entry => preferenceValue(entry.choice) === value)?.choice ?? null)
               setSaved(false)
             }} />
         </Field>
-        {selected && selectedModel && <EffortSelect modelId={selectedModel} value={selected.reasoningEffort ?? null} disabled={busy}
+        {selected && selected.kind !== "harness" && selectedModel && <EffortSelect modelId={selectedModel} value={selected.reasoningEffort ?? null} disabled={busy}
           onChange={effort => { setDraft({ ...selected, reasoningEffort: effort ?? undefined }); setSaved(false) }} />}
       </div>
       <footer className="settings-card-footer">
         <span role="status" className="management-muted">{saved ? "Default saved." : ""}</span>
-        <Button type="submit" disabled={busy || (preferenceValue(selected) === preferenceValue(current) && selected?.reasoningEffort === current?.reasoningEffort)}>
+        <Button type="submit" disabled={busy || (preferenceValue(selected) === preferenceValue(current) && effortOf(selected) === effortOf(current))}>
           {busy ? "Saving…" : "Save default"}
         </Button>
       </footer>

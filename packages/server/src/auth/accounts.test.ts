@@ -111,6 +111,8 @@ describe("accounts, roles and settings", () => {
     assert.equal((await save(profile)).statusCode, 400)
     assert.equal((await call("PUT", "/api/profiles/review", member, { harnessId: "codex", modelId: "openai/gpt-5" })).statusCode, 200)
     assert.equal((await save(profile, adminId)).statusCode, 409)
+    // An effort goes with a default that names its model; a harness default resolves its model per surface.
+    assert.equal((await save({ kind: "harness", id: "codex", reasoningEffort: "high" })).statusCode, 400)
     for (const choice of [{ kind: "harness", id: "codex" }, { kind: "model", id: "openai/gpt-5", reasoningEffort: "high" }, profile]) {
       assert.equal((await save(choice)).statusCode, 200)
       assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
