@@ -429,10 +429,9 @@
 }
 
 .kanban-card-title {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 7px;
   text-align: left;
   font-size: 13.5px;
   line-height: 1.4;
@@ -440,6 +439,13 @@
   letter-spacing: -0.01em;
   color: var(--ui-foreground);
   overflow-wrap: anywhere;
+}
+
+.kanban-card-title > span:first-child {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .kanban-card-title:hover {

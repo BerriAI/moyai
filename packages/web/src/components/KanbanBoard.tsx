@@ -30,7 +30,7 @@ import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draf
 import { HarnessLogo } from "./HarnessLogo"
 import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
-import { SlackSyncAction, type OrganizationAction } from "./SessionHistory"
+import { SlackSyncAction, UnseenDot, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import {
   boardTasks,
@@ -292,7 +292,7 @@ function KanbanCard({
 
       <div className="kanban-card-content">
         <button className="kanban-card-title" onClick={() => onOpen(session.id)} title={title}>
-          {title}
+          <span>{title}</span><UnseenDot id={session.id} />
         </button>
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
