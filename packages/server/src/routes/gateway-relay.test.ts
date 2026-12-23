@@ -863,6 +863,71 @@ it("streams native Gemini only for the active Antigravity run and forces the run
   assert.deepEqual(calls, [`${issuer}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`])
 })
 
+for (const enabled of [true, false]) {
+  it(`${enabled ? "comments" : "writes nothing"} while the model thinks silently before the first streamed byte${enabled ? "" : " when keepalives are disabled"}`, { timeout: 5000 }, async t => {
+    const previous = process.env.MOYAI_GATEWAY_KEEPALIVE_MS
+    process.env.MOYAI_GATEWAY_KEEPALIVE_MS = enabled ? "20" : "0"
+    t.after(() => {
+      if (previous === undefined) delete process.env.MOYAI_GATEWAY_KEEPALIVE_MS
+      else process.env.MOYAI_GATEWAY_KEEPALIVE_MS = previous
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const accounts = delegated(login, store)
+    const firstEvent = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+    const timers: ReturnType<typeof setTimeout>[] = []
+    t.after(() => timers.forEach(timer => clearTimeout(timer)))
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      assert.equal(url, `${issuer}/v1/chat/completions`)
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          const timer = setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode(firstEvent))
+            controller.close()
+          }, 120)
+          timers.push(timer)
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer)
+            controller.error(init.signal!.reason)
+          }, { once: true })
+        },
+      }), { headers: { "content-type": "text/event-stream" } })
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "keepalive-sandbox" })
+    const run = await store.createRun({
+      id: "keepalive-run", sessionId: session.id, operationKey: "keepalive-op", status: "running", prompt: "think",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "keepalive-sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const revision = (await login.account(user.id)).revision
+    const capability = accounts.seal("run", {
+      userId: user.id, revision, runId: run.id, expires: Date.now() + 60_000,
+    })
+    const res = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/chat/completions",
+      headers: { authorization: `Bearer ${capability}` },
+      payload: { model: session.modelId, stream: true, messages: [] },
+    })
+    assert.equal(res.statusCode, 200, res.body)
+    if (enabled) {
+      assert.ok(res.body.startsWith(": keepalive\n\n"), res.body)
+      assert.ok(res.body.endsWith(firstEvent), res.body)
+      assert.equal(res.body.replaceAll(": keepalive\n\n", ""), firstEvent)
+    } else {
+      assert.equal(res.body, firstEvent)
+    }
+  })
+}
+
 describe("gateway-relay tracing", () => {
   let exporter: InMemorySpanExporter
   let provider: NodeTracerProvider

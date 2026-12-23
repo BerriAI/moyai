@@ -175,9 +175,17 @@ function registerArtifactUploadRelay(app: FastifyInstance, gateway: LiteLLMGatew
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
 export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, store: Store, gateway: LiteLLMGateway) {
+  // Reasoning models can think for minutes before the first streamed token,
+  // so the idle bound tolerates long silence while keepalive comments hold
+  // the client connection open.
   const configuredTimeout = Number(process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS)
   const idleTimeoutMs = Number.isInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 2 ** 31 - 1
-    ? configuredTimeout : 120_000
+    ? configuredTimeout : 600_000
+  // Intermediaries such as load balancers often drop connections idle for 60
+  // seconds, so comment every streaming wait well inside that. Zero disables.
+  const configuredKeepAlive = Number(process.env.MOYAI_GATEWAY_KEEPALIVE_MS)
+  const keepAliveMs = Number.isInteger(configuredKeepAlive) && configuredKeepAlive >= 0 && configuredKeepAlive <= 2 ** 31 - 1
+    ? configuredKeepAlive : 15_000
   const toolLists = new Map<string, { until: number; message: { result: unknown } }>()
   const readToolList = (key: string) => {
     const entry = toolLists.get(key)
@@ -442,17 +450,33 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const timer = armIdleTimeout()
           return { signal: abort.signal, finish: () => clearTimeout(timer) }
         } : undefined
-        // SSE comments keep both the adapter and the runner's inactivity
-        // watchdog alive without fabricating any model output.
-        const keepAlive = () => {
-          if (!streamingModel) return
+        // SSE comments keep the adapter, the runner's inactivity watchdog and
+        // every intermediary's idle timeout alive without fabricating any
+        // model output.
+        const writeComment = (comment: string) => {
+          if (!streamingModel || reply.raw.destroyed) return
           if (!reply.raw.headersSent) {
             reply.hijack()
             reply.raw.writeHead(200, {
               "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no",
             })
           }
-          reply.raw.write(": waiting for sign-in\n\n")
+          reply.raw.write(`: ${comment}\n\n`)
+        }
+        const keepAlive = () => writeComment("waiting for sign-in")
+        // Comments are only safe between upstream chunks, so the keepalive
+        // runs while waiting for the first byte and stops once data flows.
+        let keepAliveTimer: NodeJS.Timeout | undefined
+        const stopKeepAlive = () => {
+          clearInterval(keepAliveTimer)
+          keepAliveTimer = undefined
+        }
+        const startKeepAlive = () => {
+          if (!streamingModel || !keepAliveMs || keepAliveTimer) return
+          keepAliveTimer = setInterval(() => {
+            if (abort.signal.aborted || reply.raw.destroyed) return stopKeepAlive()
+            writeComment("keepalive")
+          }, keepAliveMs)
         }
         const streamError = (message: string, type = "api_error") => {
           reply.raw.end(sseError(message, type))
@@ -630,6 +654,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               throw error
             }
           })
+          startKeepAlive()
           let response: Response
           let toolListKey: string | undefined
           let closeNewSession: (() => void) | undefined
@@ -694,6 +719,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !script && !response.body)) {
+            stopKeepAlive()
             endFirstToken(SpanStatusCode.ERROR)
             const timer = streamingModel ? armIdleTimeout() : undefined
             let rawError: string
@@ -739,6 +765,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
           }
           if (!response.body) {
+            stopKeepAlive()
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
             return reply.send()
@@ -783,6 +810,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
             }
             const first = await read()
+            stopKeepAlive()
             async function* relayChunks() {
               try {
                 for (let chunk = first; !chunk.done; chunk = await read()) yield chunk.value
@@ -824,6 +852,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           return reply.header("x-accel-buffering", "no").send(stream)
         } catch (err) {
+          stopKeepAlive()
           if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
           const failure = idleError() ?? (modelRelay && (err instanceof SignInRequired || err instanceof RenewalUnavailable) ? err : undefined)
           if (failure) {
