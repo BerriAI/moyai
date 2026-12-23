@@ -1,4 +1,4 @@
-import { dotSessionPrefix } from "@moyai/shared"
+import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
@@ -3757,7 +3757,9 @@ export class SessionOrchestrator {
       harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
     })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
-    if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params, blueprint)
+    if (isDotSession(source) || (params.preserveBotChat && source.isBotChat && source.botId)) {
+      return this.switchPersistentChat(source, params, blueprint)
+    }
     const linked = this.newSession({
       ...resolved,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
@@ -3819,13 +3821,13 @@ export class SessionOrchestrator {
     return (await this.store.getSession(linked.id))!
   }
 
-  private async switchBotChat(source: Session, params: {
+  private async switchPersistentChat(source: Session, params: {
     userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
   }, blueprint: Blueprint) {
-    const botId = source.botId!
+    const dot = isDotSession(source)
     const harness = this.getHarness(params.harnessId)
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
-    const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
+    const botChatModelOverride = !dot && (params.modelId !== undefined || source.botChatModelOverride === true)
     const patchFor = (bot: { harnessId: string; modelId: string }) => {
       const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
@@ -3836,7 +3838,12 @@ export class SessionOrchestrator {
       }
     }
     const authorize = async (store: Store, current: Session) => {
-      const bot = await store.getBot(botId)
+      if (dot) {
+        if (current.userId !== params.userId) throw taskError(404, "Session not found")
+        await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
+        return current
+      }
+      const bot = await store.getBot(source.botId!)
       if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
         throw taskError(404, "Bot not found")
       }

@@ -62,6 +62,12 @@ describe("session lookup MCP", () => {
     const [id, again] = await Promise.all([open(), open()])
     assert.match(id, /^sess-dot-/)
     assert.equal(again, id)
+    const switched = await app.inject({
+      method: "POST", url: `/api/sessions/${id}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(switched.statusCode, 200, switched.body)
+    assert.equal(switched.json().session.id, id)
+    assert.equal((await store.listSessions()).length, 1)
     await store.updateSession(id, { title: "Atlas" })
     assert.equal(await open(), id)
     assert.equal((await store.getSession(id))?.title, "Atlas")
