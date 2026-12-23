@@ -491,7 +491,6 @@ export function SessionView({
     selectPanel("pullRequest")
   }
   const isSlack = shared || slack.has(session.id)
-  const channel = slack.get(session.id) ?? slackChannelName
   return (
     <div className="conversation">
       <header className="topbar">
@@ -505,7 +504,7 @@ export function SessionView({
             {isSlack && <Slack size={15} aria-label="Slack" />}
             {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
           </h1>
-          {channel && <span className="session-channel" title={`#${channel}`}>#{channel}</span>}
+          {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&

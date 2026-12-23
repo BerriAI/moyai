@@ -4,7 +4,6 @@ import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
-import { memberRoom } from "./access.js"
 import { slackClient } from "./client.js"
 import { definitelyRejected, deliverOnce, digestOf, slackDeliveryPolicy, type Receipt } from "./delivery.js"
 import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
@@ -339,7 +338,7 @@ const chunk = <T>(items: T[], size: number) =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
 
 export class SlackWorkspace extends AgentChatSurface {
-  private readonly listed = new Map<string, { allowed: boolean; until: number; room?: { installation: string; channel: string; senderId: string } }>()
+  private readonly listed = new Map<string, { allowed: boolean; until: number }>()
   private readonly listing = new Map<string, Promise<void>>()
   readonly managed: ManagedApps
   private readonly threads: SlackThreadEvents
@@ -409,68 +408,11 @@ export class SlackWorkspace extends AgentChatSurface {
     return this.decode(await this.store.getGatewayGrant(settingsKey))
   }
 
-  // A sidebar refresh should not hit Slack once per thread. Share in-flight lookups
-  // only for the same installation and Slack member, and bound cold-start work.
-  private readonly rooms = new Map<string, { until: number; name: Promise<string | undefined> }>()
-  private roomLookups = 0
-  private readonly roomQueue: (() => void)[] = []
-
-  // Past the bound a lookup waits its turn, so a busy sidebar still gets every name.
-  private async roomSlot<T>(run: () => Promise<T>) {
-    if (this.roomLookups < 6) this.roomLookups++
-    else await new Promise<void>(resolve => this.roomQueue.push(resolve))
-    try {
-      return await run()
-    } finally {
-      const next = this.roomQueue.shift()
-      if (next) next()
-      else this.roomLookups--
-    }
-  }
-
-  private async channelName(installation: string, channel: string, senderId: string) {
-    if (!/^[CG][A-Z0-9]+$/.test(channel)) return
-    const key = JSON.stringify([installation, channel, senderId])
-    const now = Date.now()
-    let cached = this.rooms.get(key)
-    if (!cached || cached.until <= now) {
-      for (const [id, entry] of this.rooms) if (entry.until <= now) this.rooms.delete(id)
-      const name = this.roomSlot(async () => memberRoom(await this.botClient(installation), channel, [senderId]))
-        .then(room => room.name).catch(() => {
-          // Retry transient failures on a later refresh rather than keeping them for five minutes.
-          if (this.rooms.get(key) === cached) this.rooms.delete(key)
-          return undefined
-        })
-      cached = { name, until: now + 5 * 60_000 }
-      this.rooms.set(key, cached)
-    }
-    return cached.name
-  }
-
-  async sessionThreads(owner: Pick<AuthUser, "id" | "teamId">) {
+  async sessionIds(owner: Pick<AuthUser, "id" | "teamId">) {
     const settings = await this.current()
-    const channelNames: Record<string, string> = {}
-    if (!settings?.botToken) return { sessions: [], channelNames }
-    const bindings = (await this.messages.conversations(settings.installation, owner))
-      .filter(binding => !binding.conversationId.startsWith("bot-"))
-    const rooms = new Map<string, { channel: string; senderId: string; ids: string[] }>()
-    for (const { conversationId, senderId, sessionId } of bindings) {
-      const [channel] = conversationId.split(":")
-      const key = `${senderId}:${channel}`
-      if (!rooms.has(key)) rooms.set(key, { channel, senderId, ids: [] })
-      rooms.get(key)!.ids.push(sessionId)
-    }
-    // Fill the cache in small batches. Slow Slack calls must not block thread discovery.
-    const load = async () => {
-      for (const batch of chunk([...rooms.values()], 6)) {
-        await Promise.all(batch.map(async ({ channel, senderId, ids }) => {
-          const name = await this.channelName(settings.installation, channel, senderId)
-          if (name) for (const id of ids) channelNames[id] = name
-        }))
-      }
-    }
-    await Promise.race([load(), delay(750, undefined, { ref: false })])
-    return { sessions: bindings.map(binding => binding.sessionId), channelNames: { ...channelNames } }
+    if (!settings?.botToken) return []
+    const bindings = await this.messages.conversations(settings.installation, owner)
+    return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
   // The Slack thread that shares this session's web messages, while Slack is still connected and the session still holds it:
@@ -562,21 +504,7 @@ export class SlackWorkspace extends AgentChatSurface {
       // Another request's check may not have covered every session. A failed one is retried on the next refresh.
       if (late || running) pending = unchecked().map(session => session.id)
     }
-    const joined = sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed)
-    // Labels are optional. Never spend the membership check's deadline on them or
-    // cache a timeout as part of the access decision. A refresh can pick up late names.
-    const names = new Map<string, string>()
-    const remaining = Math.min(100, listedDeadlineMs - (Date.now() - now))
-    if (joined.length && remaining > 0) {
-      const labels = joined.map(async session => {
-        const room = this.listed.get(viewerKey + session.id)?.room
-        if (!room) return
-        const name = await this.channelName(room.installation, room.channel, room.senderId)
-        if (name) names.set(session.id, name)
-      })
-      await Promise.race([Promise.all(labels), delay(remaining, undefined, { ref: false })])
-    }
-    return { sessions: joined.map(session => ({ ...session, slackChannelName: names.get(session.id) })), pending }
+    return { sessions: sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed), pending }
   }
 
   private async checkListed(viewer: Pick<AuthUser, "id" | "teamId">, sessions: Pick<Session, "id" | "userId" | "teamId">[], viewerKey: string) {
@@ -594,8 +522,7 @@ export class SlackWorkspace extends AgentChatSurface {
       // Reuse a membership answer only within this pass, so the two caches never add up. An error is not an answer.
       const allowed = thread ? await this.steering.mayJoin(thread, session, sender, { maxAgeMs: listedPassMs }).catch(() => undefined) : false
       if (allowed === undefined) return
-      const room = allowed && thread ? { installation, channel: thread.channel, senderId: sender.senderId } : undefined
-      this.listed.set(viewerKey + session.id, { allowed, room, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
+      this.listed.set(viewerKey + session.id, { allowed, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
     }))
   }
 
@@ -784,6 +711,9 @@ export class SlackWorkspace extends AgentChatSurface {
     const client = slackClient(token)
     await checkMembership(client, channel, senderId)
     if (!cursor) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
+    // Only a full read needs the header's channel name. Membership is already checked, and a failure just omits it.
+    const channelName = cursor || oldest ? undefined
+      : client.conversations.info({ channel }).then(({ channel: room }) => room?.is_mpim ? undefined : room?.name, () => undefined)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
     const names = new Map<string, Promise<string | undefined>>()
     const resolve = (id: string) => {
@@ -806,12 +736,14 @@ export class SlackWorkspace extends AgentChatSurface {
       const id = message.senderId
       if (id && !message.bot && id !== readerId && users[id]) message.author = users[id]
     }
+    // The thread is ready, so a slow name may hold it up only briefly.
+    const name = channelName && await Promise.race([channelName, delay(750)])
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
     if ((await this.current())?.installation !== installation ||
         !await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...base, threadTs, messages: page.messages, nextCursor: page.nextCursor,
+    return { ...base, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
       ...(Object.keys(users).length ? { users } : {}) }
   }
 
@@ -860,9 +792,6 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!session || (!ownedBy(session, viewer) && !access)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    // Direct links may be opened before the viewer has joined the sidebar.
-    const channelName = access && !cursor && !oldest
-      ? this.channelName(access.thread.installation, access.thread.channel, access.sender.senderId) : undefined
     const page = await this.readThread(session, cursor, oldest, access?.sender.senderId).catch(error => {
       if (error instanceof WorkspaceError) throw error
       // Rate limits and transport failures can recover. Explicit access denials
@@ -881,8 +810,6 @@ export class SlackWorkspace extends AgentChatSurface {
       }
       page.turns = turns
     }
-    // Only time spent waiting after the thread is ready counts toward the label budget.
-    if (channelName) page.channelName = await Promise.race([channelName, delay(750, undefined, { ref: false })])
     return page
   }
 

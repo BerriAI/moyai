@@ -24,8 +24,10 @@ export function slackHistory(
       const from = complete ? pending.oldest : undefined
       const initial = !current
       pending = undefined
-      // Only full reads include the header label, on their first page.
-      let channelName = from ? current?.channelName : undefined
+      // Only full reads include the header label, on their first page. The server omits
+      // it when Slack is slow, so keep the known one while the channel is the same.
+      const known = current
+      let channelName = known?.channelName
       let cursor: string | undefined
       const seen = new Set<string>()
       const messages = new Map(current?.messages.filter(m => from && Number(m.ts) < Number(from)).map(m => [m.ts, m]))
@@ -33,7 +35,9 @@ export function slackHistory(
         do {
           const page = await read(cursor, from)
           if (signal.aborted) return
-          if (!cursor && !from) channelName = page.channelName
+          if (!cursor && !from) {
+            channelName = page.channelName ?? (page.channel === known?.channel ? known.channelName : undefined)
+          }
           for (const message of page.messages) messages.set(message.ts, message)
           cursor = page.nextCursor
           if (cursor && seen.has(cursor)) throw new Error("Repeated Slack cursor")

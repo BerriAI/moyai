@@ -169,10 +169,9 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         return reply.code(403).send({ error: "Your role does not include managing the Slack workspace." })
       }
     })
-    routes.get("/api/integrations/slack/threads", async (request, reply) => {
-      reply.header("cache-control", "no-store")
-      return slack ? slack.sessionThreads(getRequestUser(request, config)!) : { sessions: [], channelNames: {} }
-    })
+    routes.get("/api/integrations/slack/threads", async request => ({
+      sessions: slack ? await slack.sessionIds(getRequestUser(request, config)!) : [],
+    }))
     const sync = "/api/integrations/slack/threads/:id/sync"
     routes.get<{ Params: { id: string } }>(sync, async (request, reply) => {
       reply.header("cache-control", "no-store")
