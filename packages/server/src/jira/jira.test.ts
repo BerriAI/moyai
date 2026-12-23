@@ -36,6 +36,8 @@ async function setup() {
   const comments: { url: string; auth: string; body: string }[] = []
   /** HTTP statuses the next comment posts fail with, consumed in order. */
   const rejections: number[] = []
+  /** HTTP statuses the next requester lookups fail with, consumed in order. */
+  const userLookups: number[] = []
   let watches = 0
   let receive: (event: SessionEvent) => void = () => {}
   let failWatch: (error: Error) => void = () => {}
@@ -55,7 +57,11 @@ async function setup() {
   const fetcher = (async (url: string, init?: RequestInit) => {
     if (url.endsWith("/serverInfo")) return Response.json({ baseUrl: "https://acme.atlassian.net" })
     const accountId = URL.parse(url)?.searchParams.get("accountId")
-    if (accountId) return Response.json({ accountId, active: true, accountType: "atlassian", ...(accountId === "acc-dana" && { emailAddress: "dana@acme.test" }) })
+    if (accountId) {
+      const status = userLookups.shift()
+      if (status) return new Response(null, { status })
+      return Response.json({ accountId, active: true, accountType: "atlassian", ...(accountId === "acc-dana" && { emailAddress: "dana@acme.test" }) })
+    }
     const status = rejections.shift()
     if (status) return new Response(null, { status })
     comments.push({ url, auth: (init!.headers as Record<string, string>).authorization!, body: String(init!.body) })
@@ -68,7 +74,7 @@ async function setup() {
     ...(userAccountId && { userAccountId }), invocationType: "ISSUE_COMMENT_MENTION", issue: { id: "10042", fields: { key: "PAY-42", summary: "Refund fails", description: "500 on refund" } }, comment: { id: "1", body: "@Moyai fix this" } } }] } })
   const emit = (runId: string, kind: string, payload: object) => receive({ id: "e", sessionId: "sess-1", runId, seq: 1, kind, payload, createdAt: now } as SessionEvent)
   const until = async (done: () => Promise<boolean>) => { for (let i = 0; i < 100 && !await done(); i++) await new Promise(r => setTimeout(r, 5)) }
-  return { people, runs, agent, rpc, mention, emit, until, prompts, turns, stopped, comments, rejections, watchCount: () => watches, failWatch: (error: Error) => failWatch(error) }
+  return { people, runs, agent, rpc, mention, emit, until, prompts, turns, stopped, comments, rejections, userLookups, watchCount: () => watches, failWatch: (error: Error) => failWatch(error) }
 }
 
 test("a mention starts one session, and the answer reaches Jira's panel and the work item", async () => {
@@ -203,6 +209,26 @@ test("cancelling stops the session, and a reinstall has to be linked again", asy
   assert.equal((await t.rpc("CancelTask", { id: task.id })).error.code, -32002)
   await t.agent.installed({ ...caller, installationId: "inst-2" })
   assert.equal((await t.agent.sites())[0]!.botId, undefined)
+})
+
+test("a transient requester lookup failure fails the request instead of running as the bot", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  // A retry could match Dana and dedup under a different conversation key, so the message fails now.
+  t.userLookups.push(500)
+  assert.equal((await t.mention("m1", "acc-dana")).error.code, -32603)
+  assert.equal(t.prompts.length, 0)
+  // Jira retries the same message; the lookup now matches and exactly one session starts, as Dana.
+  const { task } = (await t.mention("m1", "acc-dana")).result
+  assert.equal(task.status.state, "TASK_STATE_WORKING")
+  assert.equal(t.prompts.length, 1)
+  assert.equal(t.runs[0].userId, "dana")
+  // A deterministic rejection (Jira hides the person) still falls back to the bot.
+  t.userLookups.push(404)
+  await t.mention("m2", "acc-dana")
+  assert.equal(t.runs[1].userId, "admin")
+  assert.equal(t.runs[1].bot.id, "bot-1")
 })
 
 test("someone with a Moyai account gets their own session and access, and others get the bot", async () => {

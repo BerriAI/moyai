@@ -420,14 +420,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAgentChatRoutes(app, config, chats)
   // Jira agent app: off unless its Forge app ID is set. Site links are stored encrypted, so it needs PostgreSQL.
   if (config.databaseUrl && config.jira) {
-    const jira = new JiraAgent({ publicUrl: config.publicUrl, sessionSecret: config.sessionSecret, findRequester: email => findRequester(config, store, email) }, store, orchestrator)
+    const jira = new JiraAgent({ publicUrl: config.publicUrl, sessionSecret: config.sessionSecret, findRequester: email => findRequester(config, store, gatewayLogin?.senderLogin, email) }, store, orchestrator)
     registerJiraRoutes(app, config, store, jira, new ForgeTokenVerifier(config.jira.appId))
     app.addHook("onReady", async () => { void jira.start().catch(error => app.log.warn({ err: error }, "Jira recovery failed")) })
     app.addHook("onClose", async () => jira.close())
   }
   // Linear agent app: off unless the OAuth app's secrets are set. Tokens are stored encrypted, so it needs PostgreSQL.
   if (config.databaseUrl && config.linear) {
-    const linear = new LinearAgent({ app: config.linear, publicUrl: config.publicUrl, sessionSecret: config.sessionSecret, findRequester: email => findRequester(config, store, email) }, store, orchestrator)
+    const linear = new LinearAgent({ app: config.linear, publicUrl: config.publicUrl, sessionSecret: config.sessionSecret, findRequester: email => findRequester(config, store, gatewayLogin?.senderLogin, email) }, store, orchestrator)
     registerLinearRoutes(app, config, store, linear)
     app.addHook("onReady", async () => linear.start())
     app.addHook("onClose", async () => linear.close())

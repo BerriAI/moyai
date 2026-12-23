@@ -225,11 +225,17 @@ export class JiraAgent {
   /** Matches the Jira user to a Moyai user by email. Jira hides some people's email, and they get the bot. */
   private async person({ apiBaseUrl }: ForgeCaller, accountId: string | undefined, systemToken: string | undefined) {
     if (!accountId || !systemToken || !this.options.findRequester) return undefined
+    // A network failure propagates and fails the request. Only a deterministic rejection
+    // falls back to the bot: a retry that then matches the person would dedup under a
+    // different conversation key and start a second session for the same message.
     const response = await this.fetcher(`${apiBaseUrl}/rest/api/3/user?accountId=${encodeURIComponent(accountId)}`, {
       headers: { authorization: `Bearer ${systemToken}`, accept: "application/json" }, signal: AbortSignal.timeout(10_000),
-    }).catch(() => undefined)
-    if (!response?.ok) return undefined
-    const user = record(await response.json().catch(() => undefined))
+    })
+    if (!response.ok) {
+      if (response.status >= 500 || response.status === 429) throw new Error(`Jira's user lookup returned ${response.status}.`)
+      return undefined
+    }
+    const user = record(await response.json())
     return user?.active === true && user.accountType === "atlassian" && user.accountId === accountId
       ? await this.options.findRequester(text(user.emailAddress)).then(found => found && { ...found, email: text(user.emailAddress)! }) : undefined
   }
@@ -269,7 +275,8 @@ export class JiraAgent {
       else if (kind === "status" && payload.status === "interrupted") finish("CANCELED", "Stopped.")
       else if (kind === "approval_request") {
         void this.update<Task>(TASK + task.id, current => current && !isOver(current)
-          ? { ...current, text: `Moyai needs the bot owner's approval. [Review it](${this.sessionUrl(task.sessionId!)})`, at: new Date().toISOString() } : current).catch(() => {})
+          // The session's owner approves: the matched requester, or the bot's owner when nobody matched.
+          ? { ...current, text: `Moyai needs an approval. [Review it](${this.sessionUrl(task.sessionId!)})`, at: new Date().toISOString() } : current).catch(() => {})
       }
     }
     unsubscribe = this.sessions.watchEvents(task.sessionId!, 0, receive, error => {

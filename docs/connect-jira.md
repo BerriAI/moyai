@@ -12,7 +12,7 @@ Moyai needs PostgreSQL, a persistent `MOYAI_SESSION_SECRET`, and a public HTTPS 
 4. Optional: under **Jira tools**, add Jira to your AI gateway and sign in. Moyai can then search and update other work items as you.
 5. Comment `@Moyai` on a work item.
 
-**Whose access it uses.** If the person's work email matches exactly one Moyai account with a verified email, the work runs in their own session with their GitHub access and connectors. Everyone else gets the bot you picked, which can answer but has no GitHub access. Jira hides some people's email, and they get the bot too.
+**Whose access it uses.** If the person's work email matches exactly one Moyai account with a verified email, the work runs in their own session with their GitHub access and connectors. On single sign-on deployments the person also needs an active Moyai sign-in; without one there is no access to lend. Everyone else gets the bot you picked, which can answer but has no GitHub access. Jira hides some people's email, and they get the bot too.
 
 **Disconnect** stops Moyai from answering. To remove the app completely, uninstall it in Jira's app settings too.
 

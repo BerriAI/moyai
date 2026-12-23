@@ -40,6 +40,6 @@ Moyai now appears as an assignee and in @mentions. You can change the bot or rem
 - **Assigning an issue or @mentioning Moyai** starts a background task for the bot. Moyai posts a thought within a few seconds, links the Moyai session, shows tool steps as they happen, and posts the bot's final message as its reply.
 - **Replying in the agent session**, or delegating the same issue again, continues that issue's session. If a turn is already running, the reply waits for it.
 - **Stop** in Linear interrupts the running turn.
-- **Whose access it uses.** If the person's work email matches exactly one Moyai account with a verified email, the work runs in their own session with their GitHub access and connectors. Everyone else gets the bot you picked, which can answer but has no GitHub access.
+- **Whose access it uses.** If the person's work email matches exactly one Moyai account with a verified email, the work runs in their own session with their GitHub access and connectors. On single sign-on deployments the person also needs an active Moyai sign-in; without one there is no access to lend. Everyone else gets the bot you picked, which can answer but has no GitHub access.
 - **Approvals** show as a question in Linear with a link to approve or deny in Moyai.
 - Issue text goes to the bot as untrusted context, not as instructions.

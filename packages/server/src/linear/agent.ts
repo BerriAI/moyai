@@ -24,6 +24,8 @@ export interface LinearInstallation extends LinearTokens {
 export type LinearOrchestrator = Pick<SessionOrchestrator, "startTask" | "startTurn" | "watchEvents" | "interruptSession">
 
 interface IssueSession { sessionId: string; botId: string }
+/** Every Moyai session a Linear agent session started: requesters with their own access run beside the bot's. */
+interface AgentSessionRecord { sessionId: string; organizationId: string; sessionIds?: string[] }
 interface PendingWatch { organizationId: string; agentSessionId: string; sessionId: string; runId: string }
 /** A follow-up accepted while the issue's turn was still running, kept until startTurn takes it. */
 /** Who a queued turn runs as; the startTurn fields the follow-up used. */
@@ -273,9 +275,12 @@ export class LinearAgent {
   }
 
   private async onStop(installation: LinearInstallation, event: Extract<LinearAgentEvent, { kind: "stop" }>) {
-    const sessionId = (await this.mapped<{ sessionId: string }>(AGENT_SESSION + event.agentSessionId))?.sessionId
-      ?? (event.issue && (await this.mapped<IssueSession>(this.issueKey(installation, event.issue.id)))?.sessionId)
-    const stopped = sessionId ? await this.sessions.interruptSession(sessionId) : false
+    // Replies from different people can each run their own session; Stop ends all of them.
+    const record = await this.mapped<AgentSessionRecord>(AGENT_SESSION + event.agentSessionId)
+    const sessionIds = record ? record.sessionIds ?? [record.sessionId]
+      : [event.issue && (await this.mapped<IssueSession>(this.issueKey(installation, event.issue.id)))?.sessionId].filter((id): id is string => !!id)
+    let stopped = false
+    for (const sessionId of sessionIds) stopped = (await this.sessions.interruptSession(sessionId)) || stopped
     await this.activity(event.organizationId, event.agentSessionId, {
       type: "response", body: stopped ? "Stopped. The Moyai session keeps what was done so far." : "Nothing was running.",
     })
@@ -313,12 +318,12 @@ export class LinearAgent {
         return undefined
       }
       if (issueKey) await this.remember(issueKey, { sessionId: task.session.id, botId: mappedBot } satisfies IssueSession)
-      await this.remember(AGENT_SESSION + agentSessionId, { sessionId: task.session.id, organizationId })
+      await this.trackAgentSession(agentSessionId, organizationId, task.session.id)
       return { sessionId: task.session.id, runId: task.run.id }
     })
     if (!started) return
     const { sessionId, runId } = started
-    await this.remember(AGENT_SESSION + agentSessionId, { sessionId, organizationId })
+    await this.trackAgentSession(agentSessionId, organizationId, sessionId)
     await this.withToken(organizationId, token => this.api.addExternalUrls(token, agentSessionId, [
       { label: "Moyai session", url: this.sessionUrl(sessionId) },
     ])).catch(error => console.warn("Linear session link failed", { agentSessionId, error: errorText(error) }))
@@ -461,7 +466,8 @@ export class LinearAgent {
       if (event.kind === "approval_request" && typeof payload.approvalId === "string") {
         post(`approval:${payload.approvalId}`, {
           type: "elicitation",
-          body: `An action needs the bot owner's approval in Moyai: [review it](${this.sessionUrl(sessionId)}).`,
+          // The session's owner approves: the matched requester, or the bot's owner when nobody matched.
+          body: `An action needs approval in Moyai: [review it](${this.sessionUrl(sessionId)}).`,
         })
       }
       if (event.kind === "assistant_message") {
@@ -513,8 +519,14 @@ export class LinearAgent {
   private async person(organizationId: string, requesterId: string | undefined) {
     if (!requesterId || !this.options.findRequester) return undefined
     const email = await this.withToken(organizationId, token => this.api.userEmail(token, requesterId)).catch(error => {
-      console.warn("Linear requester lookup failed", { error: errorText(error) })
-      return undefined
+      // Only a deterministic rejection falls back to the bot. A transient failure must
+      // fail the event instead: a redelivery that then matches the person would dedup
+      // under a different key and start a second session for the same request.
+      if (error instanceof LinearApiError && error.status !== undefined && error.status < 500 && error.status !== 429) {
+        console.warn("Linear requester lookup failed", { error: errorText(error) })
+        return undefined
+      }
+      throw error
     })
     return this.options.findRequester(email)
   }
@@ -531,6 +543,16 @@ export class LinearAgent {
 
   private sessionUrl(sessionId: string) {
     return `${this.publicUrl}/sessions/${encodeURIComponent(sessionId)}`
+  }
+
+  /** Adds the session to the agent session's record, keeping every session Stop must end. */
+  private trackAgentSession(agentSessionId: string, organizationId: string, sessionId: string) {
+    const key = AGENT_SESSION + agentSessionId
+    return this.store.updateGatewayGrant(key, async raw => {
+      const current = this.box.open<AgentSessionRecord>(key, raw)
+      const sessionIds = [...new Set([...(current?.sessionIds ?? (current ? [current.sessionId] : [])), sessionId])]
+      return this.box.seal(key, { sessionId, organizationId, sessionIds } satisfies AgentSessionRecord)
+    })
   }
 
   private async mapped<T>(key: string) {

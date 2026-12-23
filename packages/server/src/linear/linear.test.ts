@@ -256,6 +256,46 @@ describe("LinearAgent", () => {
     assert.match(String(linear.activities().at(-1)?.content.body), /^Stopped\./)
   })
 
+  it("stops every session the agent session started, not only the latest", async () => {
+    const { sessions, agent } = await setup()
+    const body = createdBody()
+    // Dana's delegation runs with her access; Lee's reply runs as the bot: two live sessions.
+    await agent.handle(parseLinearAgentEvent({ ...body, agentSession: { ...body.agentSession, creator: { id: "dana", name: "Dana" } } })!)
+    await agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue }, agentActivity: { id: "act-2", content: { body: "more" }, user: { id: "lee", name: "Lee" } },
+    })!)
+    assert.equal(sessions.tasks.length, 2)
+    await agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1" }, agentActivity: { id: "act-3", signal: "stop" },
+    })!)
+    assert.deepEqual(sessions.interrupted.toSorted(), ["sess-1", "sess-2"])
+  })
+
+  it("fails a transient requester lookup instead of silently running as the bot", async () => {
+    const { linear, sessions, agent } = await setup()
+    const real = linear.api.userEmail.bind(linear.api)
+    linear.api.userEmail = async () => { throw new LinearApiError("Linear is down", 500) }
+    const body = createdBody()
+    const event = parseLinearAgentEvent({ ...body, agentSession: { ...body.agentSession, creator: { id: "dana", name: "Dana" } } })!
+    await agent.handle(event)
+    // A retry could match Dana and dedup under a different key, so nothing may start now.
+    assert.equal(sessions.tasks.length, 0)
+    assert.match(String(linear.activities().at(-1)?.content.body), /couldn't start this work/)
+    // The redelivery matches deterministically and starts exactly one session, as Dana.
+    linear.api.userEmail = real
+    await agent.handle(event)
+    assert.equal(sessions.tasks.length, 1)
+    assert.equal(sessions.tasks[0].userId, "dana")
+    // A deterministic rejection (Linear hides the person) still falls back to the bot.
+    linear.api.userEmail = async () => { throw new LinearApiError("Forbidden", 403) }
+    const other = createdBody("as-2")
+    await agent.handle(parseLinearAgentEvent({ ...other, agentSession: { ...other.agentSession, issue: { ...issue, id: "issue-2" }, creator: { id: "dana", name: "Dana" } } })!)
+    assert.equal(sessions.tasks.length, 2)
+    assert.equal(sessions.tasks[1].userId, "owner-1")
+  })
+
   it("reports an unavailable bot in Linear instead of failing silently", async () => {
     const { store, bot, linear, sessions, agent } = await setup()
     await store.upsertBot({ ...bot, enabled: false })
