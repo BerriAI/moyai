@@ -877,6 +877,14 @@ describe("control plane orchestration MCP", () => {
     // The child can still download the files its recorded message names.
     for (const id of lateIds) assert.ok(await store.attachments.read(resumed.session.id as string, id))
     assert.equal(drafted.length, before + 1)
+
+    // Closing the server does not stop running turns, so let these finish here or they
+    // reach the fetch mocks of later tests. The late failure was never dispatched.
+    const started = [created, a, recovered].map(child => child.run.id as string)
+    const unfinished = async () => (await Promise.all(started.map(id => store.getRun(id)))).filter(run => !run?.finishedAt)
+    for (let i = 0; i < 500 && (await unfinished()).length; i++) await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual((await unfinished()).map(run => run?.id), [])
+    assert.ok(!turns.some(turn => turn.runId === resumed.run.id))
   })
 
   it("withholds delegation from a background turn that never held the owner's grant", async (t) => {
