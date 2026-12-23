@@ -18,6 +18,7 @@ export interface KanbanColumnSpec<Id extends ColumnId = ColumnId> {
   label: string
   tone: KanbanTone
   custom?: boolean
+  color?: BoardColumn["color"]
 }
 
 export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
@@ -30,7 +31,7 @@ export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
 
 /** The user's own columns sit between the built-in stages and Done. */
 export function boardColumnSpecs(boardColumns: readonly BoardColumn[] = []): KanbanColumnSpec[] {
-  const custom = boardColumns.map(column => ({ id: column.id, label: column.name, tone: "muted" as const, custom: true }))
+  const custom = boardColumns.map(column => ({ id: column.id, label: column.name, tone: "muted" as const, custom: true, color: column.color }))
   return [...PRIMARY_COLUMNS.slice(0, -1), ...custom, ...PRIMARY_COLUMNS.slice(-1)]
 }
 

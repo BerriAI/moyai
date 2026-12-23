@@ -7,6 +7,7 @@ import {
   CreateSessionInputSchema,
   GeneratedImageName,
   SharedMediaName,
+  BoardColumnColorSchema,
   ManualBoardStageSchema,
   PermissionModeSchema,
   OpenSessionPullRequest,
@@ -210,10 +211,17 @@ export function registerSessionRoutes(
         if (!user) return reply.status(401).send({ error: "Not authenticated" })
         const rename = z.object({ name }).strict()
         const input = method === "POST" ? rename.parse(request.body)
-          : z.union([rename, z.object({ move: z.union([z.literal(-1), z.literal(1)]) }).strict()]).parse(request.body)
+          : z.union([rename, z.object({ move: z.union([z.literal(-1), z.literal(1)]) }).strict(),
+            z.object({ color: BoardColumnColorSchema }).strict()]).parse(request.body)
         const { id } = request.params as { id?: string }
         if ("move" in input) {
           if (!id || !await store.moveBoardColumn(user.id, id, input.move)) {
+            return reply.code(404).send({ error: "Column not found" })
+          }
+          return { ok: true }
+        }
+        if ("color" in input) {
+          if (!id || !await store.colorBoardColumn(user.id, id, input.color)) {
             return reply.code(404).send({ error: "Column not found" })
           }
           return { ok: true }

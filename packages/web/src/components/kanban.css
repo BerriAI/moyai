@@ -289,6 +289,130 @@
   text-align: center;
 }
 
+[data-board-color="red"] { --board-color: #e5484d; }
+[data-board-color="pink"] { --board-color: #e93d82; }
+[data-board-color="plum"] { --board-color: #ab4aba; }
+[data-board-color="teal"] { --board-color: #12a594; }
+[data-board-color="cyan"] { --board-color: #0ea5c9; }
+[data-board-color="lime"] { --board-color: #7cb518; }
+[data-board-color="gold"] { --board-color: #d9a400; }
+[data-board-color="brown"] { --board-color: #a97c50; }
+[data-board-color="steel"] { --board-color: #6b7fa8; }
+[data-board-color="olive"] { --board-color: #8a8f2a; }
+
+.kanban-col-icon[data-board-color] {
+  color: var(--board-color);
+}
+
+.kanban-manage-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.kanban-manage-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 3px 0;
+  font-size: 14px;
+}
+
+.kanban-manage-row[data-built-in] {
+  color: var(--ui-muted);
+  opacity: 0.7;
+}
+
+.kanban-manage-row[data-built-in] > .kanban-col-icon {
+  margin: 0 5px;
+}
+
+.kanban-manage-row small {
+  font-size: 12px;
+}
+
+.kanban-manage-name {
+  flex: 1;
+  min-width: 0;
+}
+
+input.kanban-manage-name,
+.kanban-manage-add input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-foreground);
+  font-size: 14px;
+}
+
+input.kanban-manage-name:hover,
+input.kanban-manage-name:focus,
+.kanban-manage-add input {
+  border-color: var(--ui-border);
+}
+
+.kanban-manage-color {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+.kanban-manage-color:hover,
+.kanban-manage-color[aria-expanded="true"] {
+  background: var(--ui-hover);
+}
+
+.kanban-manage-row .kanban-column-add:disabled {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.kanban-manage-swatches {
+  display: flex;
+  flex-basis: 100%;
+  gap: 8px;
+  padding: 4px 2px 6px 34px;
+}
+
+.kanban-manage-swatches button {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--board-color);
+}
+
+.kanban-manage-swatches button[aria-checked="true"] {
+  outline: 2px solid var(--board-color);
+  outline-offset: 2px;
+}
+
+.kanban-manage-note {
+  flex-basis: 100%;
+  padding: 0 2px 4px 34px;
+  color: var(--ui-muted);
+  font-size: 12.5px;
+}
+
+.kanban-manage-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.kanban-manage-add input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+}
+
 .kanban-add-column {
   flex: none;
   align-self: flex-start;

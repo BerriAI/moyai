@@ -223,7 +223,7 @@ test("formatRelativeTime formats seconds, minutes, hours, and days", () => {
 })
 
 test("a custom column holds a session until live state or a deleted column moves it", () => {
-  const qa = { id: "0b0e9c2e-5a53-4a0f-9a8e-0a4d1c7b6f10", name: "QA" }
+  const qa = { id: "0b0e9c2e-5a53-4a0f-9a8e-0a4d1c7b6f10", name: "QA", color: "teal" as const }
   const ids = new Set([qa.id])
   const placed = { ...base, latestEventSeq: 3, boardStage: qa.id }
   assert.equal(columnForSession(placed, ids), qa.id)

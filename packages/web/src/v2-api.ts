@@ -358,6 +358,8 @@ export const api = {
     { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
   moveBoardColumn: (id: string, move: -1 | 1) => req<{ ok: true }>(
     `/api/board-columns/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ move }) }),
+  colorBoardColumn: (id: string, color: BoardColumn["color"]) => req<{ ok: true }>(
+    `/api/board-columns/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ color }) }),
   deleteBoardColumn: (id: string) => req<{ ok: true }>(`/api/board-columns/${encodeURIComponent(id)}`, { method: "DELETE" }),
   // A board stage is a built-in manual stage or the id of one of the user's own columns.
   editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: string | null }) =>

@@ -34,7 +34,10 @@ export type BoardStage = z.infer<typeof BoardStageSchema>
 export const ManualBoardStageSchema = z.enum(["backlog", "in_review", "done"])
 export type ManualBoardStage = z.infer<typeof ManualBoardStageSchema>
 // A column a user added to their own board. Sessions placed in it store its id as their board stage.
-export const BoardColumnSchema = z.object({ id: z.string().uuid(), name: z.string() })
+// Ten colours a user can give a column. None repeats a built-in stage colour.
+export const BoardColumnColorSchema = z.enum(["red", "pink", "plum", "teal", "cyan", "lime", "gold", "brown", "steel", "olive"])
+export type BoardColumnColor = z.infer<typeof BoardColumnColorSchema>
+export const BoardColumnSchema = z.object({ id: z.string().uuid(), name: z.string(), color: BoardColumnColorSchema })
 export type BoardColumn = z.infer<typeof BoardColumnSchema>
 
 export const SessionPullRequestSummarySchema = z.object({

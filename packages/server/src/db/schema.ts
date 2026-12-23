@@ -308,6 +308,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   user_id TEXT NOT NULL,
   name TEXT NOT NULL,
   position INTEGER NOT NULL,
+  color TEXT NOT NULL,
   UNIQUE (user_id, name)
 )`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
