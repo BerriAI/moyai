@@ -2125,7 +2125,8 @@ export class AcpBridge {
               )
               let tool = activeTools.get(callId)
               if (update.sessionUpdate === "tool_call" && !tool) {
-                if (!seenToolCalls.has(callId)) {
+                const firstAnnouncement = !seenToolCalls.has(callId)
+                if (firstAnnouncement) {
                   seenToolCalls.add(callId)
                   finishSegment()
                 }
@@ -2144,18 +2145,17 @@ export class AcpBridge {
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
                 const shell = !computerName && (isShellTool(update) || details?.kind === "execute")
-                const toolSpan = getRunnerTracer().startSpan(
-                  "moyai.runner.tool_call",
-                  {
-                    attributes: {
-                      "moyai.session_id": req.sessionId,
-                      "moyai.run_id": req.runId,
-                      "moyai.tool.call_id": callId,
-                      "moyai.tool.name": shell ? "Bash" : name,
-                    },
-                  },
-                  promptContext,
-                )
+                const tracer = getRunnerTracer()
+                const attributes = {
+                  "moyai.session_id": req.sessionId,
+                  "moyai.run_id": req.runId,
+                  "moyai.tool.call_id": callId,
+                  "moyai.tool.name": shell ? "Bash" : name,
+                }
+                const toolSpan = tracer.startSpan("moyai.runner.tool_call", { attributes }, promptContext)
+                if (firstAnnouncement) {
+                  tracer.startSpan("moyai.runner.tool_call.start", { attributes }, promptContext).end()
+                }
                 const serialized = details ? JSON.stringify(details) : undefined
                 tool = {
                   span: toolSpan,
@@ -2269,18 +2269,15 @@ export class AcpBridge {
                 expired: false } : undefined
               if (tracked) hermesApprovals.set(callId, tracked)
               pausePromptTimeout()
-              const approvalSpan = getRunnerTracer().startSpan(
-                "moyai.runner.approval",
-                {
-                  attributes: {
-                    "moyai.session_id": req.sessionId,
-                    "moyai.run_id": req.runId,
-                    "moyai.approval_id": approvalId,
-                    "moyai.tool.name": redactRunnerText(toolName),
-                  },
-                },
-                promptContext,
-              )
+              const tracer = getRunnerTracer()
+              const attributes = {
+                "moyai.session_id": req.sessionId,
+                "moyai.run_id": req.runId,
+                "moyai.approval_id": approvalId,
+                "moyai.tool.name": redactRunnerText(toolName),
+              }
+              const approvalSpan = tracer.startSpan("moyai.runner.approval", { attributes }, promptContext)
+              tracer.startSpan("moyai.runner.approval.start", { attributes }, promptContext).end()
               activeApprovalSpans.set(approvalId, approvalSpan)
               try {
                 const decision = new Promise<{ approved: boolean; always?: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
@@ -2717,6 +2714,9 @@ export class AcpBridge {
                     cancelPermissions()
                     for (const { span: toolSpan, progressTimer } of activeTools.values()) {
                       if (progressTimer) clearTimeout(progressTimer)
+                      if (timedOutReason) {
+                        toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "ACP prompt timed out with tool pending" })
+                      }
                       toolSpan.end()
                     }
                     activeTools.clear()
@@ -2830,25 +2830,36 @@ export class AcpBridge {
           if (!trimmed.startsWith("data:")) continue
           const payload = trimmed.slice(5).trim()
           if (payload === "[DONE]") continue
+          let chunk: {
+            type?: string
+            error?: { message?: unknown }
+            choices?: Array<{ delta?: { content?: string } }>
+          } | null
           try {
-            const chunk = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>
-            }
-            const delta = chunk.choices?.[0]?.delta?.content
-            if (delta) {
-              if (!firstTokenRecorded) {
-                firstTokenRecorded = true
-                span?.addEvent("first_token")
-              }
-              fullText += delta
-              emit({ type: "delta", text: delta })
-            }
+            chunk = JSON.parse(payload)
           } catch {
-            // ignore malformed SSE keepalives
+            continue
+          }
+          if (chunk?.type === "error" || chunk?.error) {
+            const message = chunk.error?.message
+            const detail = typeof message === "string" && plainActivityText(message).trim().slice(0, 300)
+            throw new Error(detail ? `AI gateway error: ${detail}` : "AI gateway stream failed.")
+          }
+          const delta = chunk?.choices?.[0]?.delta?.content
+          if (typeof delta === "string" && delta) {
+            if (!firstTokenRecorded) {
+              firstTokenRecorded = true
+              span?.addEvent("first_token")
+            }
+            fullText += delta
+            emit({ type: "delta", text: delta })
           }
         }
       }
       signal.throwIfAborted()
+    } catch (err) {
+      void reader.cancel(err).catch(() => {})
+      throw err
     } finally {
       signal.removeEventListener("abort", cancel)
       reader.releaseLock()

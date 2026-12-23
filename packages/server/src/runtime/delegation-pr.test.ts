@@ -304,9 +304,10 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   const [legacyPr] = (await call(legacy, true)).tools
   assert.match(legacyPr.description, /^Open a ready-for-review pull request/)
   assert.match(legacyPr.inputSchema.properties.baseBranch.description, /Required when asOriginalRequester is true/)
-  const [emptyGrantPr] = (await call(current.token, true)).tools
-  assert.equal(emptyGrantPr.name, "open_pull_request")
+  const emptyGrantPr = (await call(current.token, true)).tools.find((tool: { name: string }) => tool.name === "open_pull_request")
+  assert.ok(emptyGrantPr)
   assert.match(emptyGrantPr.description, /No GitHub repositories are granted on this turn.*will be rejected/)
+  assert.ok((await call(current.token, true)).tools.some((tool: { name: string }) => tool.name === "export_local_handoff"))
   assert.match((await call(current.token)).content[0].text, /outside the run's GitHub grant/)
   const requestOnly = internalMcpAccess(config, "delegation", { ...binding, handoffOnly: true })
   const [handoffPr] = (await call(requestOnly.token, true)).tools
@@ -314,11 +315,14 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   assert.match(handoffPr.description, /handoff-only.*asOriginalRequester: true and an explicit baseBranch/)
   assert.match(handoffPr.inputSchema.properties.asOriginalRequester.description, /Required \(true\) on this handoff-only turn/)
   assert.match(handoffPr.inputSchema.properties.baseBranch.description, /Required on handoff-only turns/)
+  assert.deepEqual((await call(requestOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
   assert.match((await call(requestOnly.token)).content[0].text, /only request a handoff/)
   assert.deepEqual(await call(requestOnly.token), {
     isError: true,
     content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_handoff_only_turn\nGitHub operation failed: handoff_only_turn. This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch." }],
   })
+  const localOnly = internalMcpAccess(config, "delegation", { ...binding, localHandoffOnly: true })
+  assert.deepEqual((await call(localOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["export_local_handoff"])
   const rejectedHandoff = await call(legacy, false, { ...prInput, handoffId: "f".repeat(64) })
   assert.equal(rejectedHandoff.isError, true)
   assert.match(rejectedHandoff.content[0].text,

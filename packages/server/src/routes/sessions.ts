@@ -422,20 +422,22 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
-    const [events, runs, approvals, policy, goal] = await Promise.all([
+    const shared = session.userId !== user.id
+    const [events, runs, approvals, policy, goal, handoffs] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       BotPolicy.load(store, session),
       store.sessionGoal(id),
+      shared ? undefined : store.listLocalHandoffs(id),
     ])
-    const shared = session.userId !== user.id
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
+      ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
   })
 
@@ -536,6 +538,18 @@ export function registerSessionRoutes(
       .header("x-content-type-options", "nosniff")
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `attachment; filename="${name}.patch"`)
+      .send(patch)
+  })
+
+  app.get<{ Params: { id: string; runId: string } }>("/api/sessions/:id/git/handoffs/:runId", async (request, reply) => {
+    const { id, runId } = request.params
+    reply.header("cache-control", "private, no-store")
+    const patch = await store.getLocalHandoff(id, runId)
+    if (!patch) return reply.status(404).send({ error: "Local handoff not found" })
+    return reply.type("text/x-patch")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-disposition", 'attachment; filename="local-handoff.patch"')
       .send(patch)
   })
 

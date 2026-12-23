@@ -62,15 +62,18 @@ const gitCommandMs = 5_000
 const scanMs = 7_000
 const pushPrefetchMs = 10_000
 const pushMs = 45_000
+const handoffMs = 45_000
 const requestMarginMs = 5_000
 export const SESSION_GIT_TIMEOUTS = {
   commandMs: gitCommandMs,
   scanMs,
   pushPrefetchMs,
   pushMs,
+  handoffMs,
   statusRequestMs: scanMs + requestMarginMs,
   pushRequestMs: scanMs + 2 * gitCommandMs + pushPrefetchMs + pushMs + requestMarginMs,
   rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
+  handoffRequestMs: handoffMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
@@ -161,6 +164,15 @@ export const SessionGitFilePatch = z.object({
   patch: z.string().max(Math.ceil(SESSION_GIT_PATCH_LIMITS.maxBytes / 3) * 4 + 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
 })
 export type SessionGitFilePatch = z.infer<typeof SessionGitFilePatch>
+
+export const LocalHandoffInput = selection.extend({
+  path: z.string().min(1).max(1024),
+  branch: z.string().min(1).max(1024),
+  base: commitId,
+})
+export type LocalHandoffInput = z.infer<typeof LocalHandoffInput>
+export const RunnerLocalHandoff = SessionGitBinding.merge(LocalHandoffInput)
+export type LocalHandoff = Omit<LocalHandoffInput, "path"> & { runId: string }
 
 const workspacePath = z.string().min(1).max(1024)
 

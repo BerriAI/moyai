@@ -3,7 +3,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitRepoName, OpenSessionPullRequest } from "@moyai/shared"
+import { BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
@@ -87,7 +87,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       return reply.code(403).send()
     }
 
-    if (toolCall?.name === "open_pull_request") {
+    if (!grant.localHandoffOnly && toolCall?.name === "open_pull_request") {
       const checked = OpenPullRequestToolInput.safeParse(toolCall.arguments)
       if (!checked.success) {
         const fields = [...new Set(checked.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
@@ -104,6 +104,23 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     }
 
     const server = new McpServer({ name: "moyai", version: "1.0.0" })
+
+    if (grant.repositories !== undefined && !grant.handoffOnly) {
+      server.registerTool("export_local_handoff", {
+        description: "Save a private, session-scoped patch for committed local-only changes when explicitly requested by the session owner. Exports one base-to-HEAD binary-capable patch per turn; does not push or create a pull request. The download remains available to the owner after pause. Include the returned link, exact base, branch and full HEAD SHA in your final response.",
+        inputSchema: LocalHandoffInput.shape,
+      }, async input => {
+        try {
+          const url = await sessions.exportLocalHandoff(run, input)
+          return { content: [{ type: "text", text: `Saved local handoff for ${input.repository}\nBase: ${input.base}\nBranch: ${input.branch}\nHEAD: ${input.commit}\n[Download patch](${url})\nApply from the exact base with git apply --index.` }] }
+        } catch (error) {
+          const message = error instanceof GitHubAccessError ? error.message : "Could not save the local handoff. Try again."
+          return { isError: true, content: [{ type: "text", text: message }] }
+        }
+      })
+    }
+
+    if (grant.localHandoffOnly) return serveMcp(server, request, reply)
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {

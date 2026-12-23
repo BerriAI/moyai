@@ -707,6 +707,61 @@ esac
   assert.equal(stdout.trim(), "503")
 })
 
+it("distinguishes a missing HEAD from a transient HEAD lookup failure during handoff export", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-handoff-head-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "pipe" })
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd })
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(cwd, "real-git"))
+  await writeFile(join(cwd, "git"), `#!/bin/sh
+case " $* " in
+  *" rev-parse "*" HEAD^{commit} "*) exit "$(cat "$(dirname "$0")/head-exit")" ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  for (const [exit, status] of [["1", "409"], ["128", "503"]]) {
+    await writeFile(join(cwd, "head-exit"), exit)
+    const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      const { exportLocalHandoff } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+      const sha = "a".repeat(40)
+      await exportLocalHandoff(process.argv[1], { path: ".", repository: "example/project", branch: "main", base: sha, commit: sha })
+        .catch(error => console.log(error.statusCode))
+    `, cwd], { env: { ...process.env, PATH: `${cwd}:${process.env.PATH}` } })
+    assert.equal(stdout.trim(), status)
+  }
+})
+
+it("exports a committed diff that outlasts the workspace scan budget", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-handoff-slow-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  const commit = (message: string) => git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", message)
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "base\n")
+  git("add", "notes.txt")
+  commit("Base")
+  const base = git("rev-parse", "HEAD")
+  await writeFile(join(cwd, "notes.txt"), "handoff\n")
+  git("add", "notes.txt")
+  commit("Change")
+  const head = git("rev-parse", "HEAD")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(cwd, "real-git"))
+  await writeFile(join(cwd, "git"), `#!/bin/sh
+case " $* " in
+  *" diff "*" --full-index "*) sleep ${SESSION_GIT_TIMEOUTS.scanMs / 1000 + 0.1} ;;
+esac
+exec "${cwd}/real-git" "$@"
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { exportLocalHandoff } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    const [root, base, commit] = process.argv.slice(1)
+    const patch = await exportLocalHandoff(root, { path: ".", repository: "example/project", branch: "main", base, commit })
+    console.log(patch.toString())
+  `, cwd, base, head], { env: { ...process.env, PATH: `${cwd}:${process.env.PATH}` } })
+  assert.match(stdout, /^\+handoff$/m)
+})
+
 async function startGitHttpRelay(repoRoot: string, repository: string, capability: string) {
   const backend = join(execFileSync("git", ["--exec-path"]).toString().trim(), "git-http-backend")
   const prefix = `/api/internal/git/${repository}.git`

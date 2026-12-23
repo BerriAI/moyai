@@ -13,6 +13,7 @@ import {
 } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 import { SubjectIndex } from "../gateway/subject-index.js"
+import { withUpstreamRequest, type UpstreamRequestHook } from "../gateway/upstream.js"
 
 // A rejected refresh or an unusable bearer needs a fresh interactive login.
 // Failed signature, issuer, subject or team checks invalidate the whole grant.
@@ -845,19 +846,18 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return needsSignIn(current) ? null : current.revision
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook) {
     if (!this.gatewayRoot) {
       throw new Error("LiteLLM gateway forwarding is not configured")
     }
     const grant = await this.grant(userId, revision)
     if (!grant.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
-    const signal = onUpstreamRequest?.() ?? init.signal
-    const send = (bearer: string) => {
+    const send = (bearer: string) => withUpstreamRequest(signal => {
       signal?.throwIfAborted()
       const headers = new Headers(init.headers)
       headers.set("authorization", `Bearer ${bearer}`)
       return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
-    }
+    }, init.signal, onUpstreamRequest)
     const response = await send(grant.tokens.bearerToken)
     if (response.status !== 401 || init.method !== "POST" || typeof init.body !== "string") return response
 
@@ -867,13 +867,18 @@ export class OidcLogin implements DelegatedGatewayLogin {
     } else {
       const [route] = path.split("?", 1)
       if (!grant.tokens.refreshToken || !(modelRequestPaths.has(route) || geminiModelRequestPath.test(route))) return response
-      const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
+      const rawError = await withUpstreamRequest(async signal => {
+        const text = await readGatewayErrorText(response.clone().body)
+        signal?.throwIfAborted()
+        return text
+      }, init.signal, onUpstreamRequest)
+      const error = sanitizeGatewayError(rawError)
       if (error.message !== "Token Expired") return response
     }
 
     void response.body?.cancel().catch(() => {})
     if (!grant.tokens.refreshToken) throw new SignInRequired()
-    signal?.throwIfAborted()
+    init.signal?.throwIfAborted()
     const renewed = await this.grant(userId, grant.revision, undefined, grant.tokens.bearerToken)
     if (!renewed.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
     const retried = await send(renewed.tokens.bearerToken)
