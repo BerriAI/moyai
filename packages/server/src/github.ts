@@ -40,8 +40,8 @@ export function githubAppPermissionLabel(key: string, level: string): string | u
 
 export function githubAppPermissionError(required?: string, upstream?: GitHubAccessError["upstream"]): GitHubToolGuidanceError {
   const message = required
-    ? `GitHub requires ${required} for this operation. Ask a GitHub organization owner to grant or approve the required permission for the Moyai GitHub App.`
-    : "GitHub did not identify the required permission. Ask a GitHub organization owner to check and grant or approve the required permission for the Moyai GitHub App."
+    ? `GitHub requires ${required} for this operation. Do not retry until that permission is granted. Ask a GitHub organization owner to grant or approve the required permission for the Moyai GitHub App.`
+    : "GitHub did not identify the required permission. Do not retry until access changes. Ask a GitHub organization owner to check and grant or approve the required permission for the Moyai GitHub App."
   return new GitHubToolGuidanceError(message, 403, "app_permission_missing", upstream)
 }
 
@@ -176,7 +176,10 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
     const scope = access === "comment" ? (granted.issues === "write" ? "issues" : "pull_requests") : access
     const keys = scope === "open-pr" || scope === "auto-merge" ? ["contents", "pull_requests"] : [scope]
     for (const key of keys) {
-      if (granted[key] !== "write") throw githubAppPermissionError(githubAppPermissionLabel(key, "write"))
+      if (granted[key] !== "write") {
+        const label = githubAppPermissionLabel(key, "write")
+        throw githubAppPermissionError(access === "comment" ? `${githubAppPermissionLabel("issues", "write")} or ${label}` : label)
+      }
       requested[key] = "write"
     }
   }
