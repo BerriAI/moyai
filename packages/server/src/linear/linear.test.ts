@@ -177,8 +177,10 @@ describe("LinearAgent", () => {
     assert.equal(sessions.tasks.length, 1)
     assert.equal(sessions.tasks[0].userId, "owner-1")
     assert.equal(sessions.tasks[0].operationKey, "linear:as-1")
-    assert.match(sessions.tasks[0].prompt, /ENG-7 "Fix the flaky login test"/)
-    assert.match(sessions.tasks[0].prompt, /<linear-context>\n<issue>Fix the flaky login test<\/issue>\n<\/linear-context>/)
+    assert.match(sessions.tasks[0].prompt, /You were assigned Linear issue ENG-7 \(https:\/\/linear\.app\/acme\/issue\/ENG-7\)\./)
+    // The title, requester and issue text are workspace-authored, so they stay inside the untrusted block.
+    assert.match(sessions.tasks[0].prompt,
+      /<linear-context>\nTitle: Fix the flaky login test\nDelegated by: Dana\n<issue>Fix the flaky login test<\/issue>\n<\/linear-context>/)
     const link = linear.calls.find(call => call.query.includes("agentSessionUpdate"))
     assert.deepEqual((link?.variables.input as { addedExternalUrls: unknown }).addedExternalUrls,
       [{ label: "Moyai session", url: "https://moyai.example/sessions/sess-1" }])
@@ -247,12 +249,40 @@ describe("LinearAgent", () => {
     assert.equal(linear.activities().length, 0)
   })
 
-  it("treats a redelivered created event as already handled", async () => {
+  it("treats a redelivered created event as already handled, even delivered concurrently", async () => {
     const { sessions, agent } = await setup()
     await agent.handle(parseLinearAgentEvent(createdBody())!)
     await agent.handle(parseLinearAgentEvent(createdBody())!)
     assert.equal(sessions.tasks.length, 1)
     assert.equal(sessions.turns.length, 0)
+    await Promise.all([agent.handle(parseLinearAgentEvent(createdBody())!), agent.handle(parseLinearAgentEvent(createdBody())!)])
+    assert.equal(sessions.tasks.length, 1)
+    assert.equal(sessions.turns.length, 0)
+    const locks = (agent as unknown as { issueLocks: Map<string, unknown> }).issueLocks
+    await until(() => locks.size === 0, "issue locks to be released")
+  })
+
+  it("tells Linear when a recovered queued follow-up's bot is gone", async () => {
+    const { store, bot, linear, sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    sessions.makeBusy(Number.MAX_SAFE_INTEGER)
+    const handled = agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue }, agentActivity: { id: "act-2", content: { body: "also add a test" } },
+    })!)
+    const pendingKey = "linear:pending:linear:as-1:act-2"
+    await untilSaved(() => store.getGatewayGrant(pendingKey), "pending prompt saved while busy")
+    agent.close()
+    await handled
+    await store.upsertBot({ ...bot, enabled: false })
+
+    const after = fakeOrchestrator(store)
+    const agent2 = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1 }, store, after.orchestrator)
+    agent2.start()
+    await until(() => linear.activities().some(item => /queued follow-up was dropped/.test(String(item.content.body))), "drop notice")
+    await untilGone(() => store.getGatewayGrant(pendingKey), "pending prompt forgotten")
+    assert.equal(after.turns.length, 0)
+    agent2.close()
   })
 
   it("keeps a queued follow-up across a restart and replays it", async () => {

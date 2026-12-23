@@ -23,7 +23,8 @@ export function registerJiraRoutes(app: FastifyInstance, config: AppConfig, stor
   app.post("/hooks/jira/installed", async (request, reply) => {
     const caller = await verifier.verify(request.headers.authorization)
     if (!caller) return reply.code(401).send({ error: "Invalid Atlassian token." })
-    await agent.installed(caller)
+    const token = request.headers["x-forge-oauth-system"]
+    await agent.installed(caller, typeof token === "string" ? token : undefined)
     return reply.code(204).send()
   })
 
@@ -36,9 +37,9 @@ export function registerJiraRoutes(app: FastifyInstance, config: AppConfig, stor
       const sites = await agent.sites()
       return {
         available: true, canManage, installUrl: canManage ? config.jira?.installUrl ?? null : null,
-        sites: await Promise.all(sites.map(async ({ cloudId, installedAt, botId }) => {
+        sites: await Promise.all(sites.map(async ({ cloudId, installedAt, botId, siteUrl }) => {
           const bot = botId ? await store.getBot(botId) : null
-          return { cloudId, installedAt, botId: botId ?? null, botName: bot?.name ?? null, botAvailable: !!bot?.enabled }
+          return { cloudId, installedAt, siteUrl: siteUrl ?? null, botId: botId ?? null, botName: bot?.name ?? null, botAvailable: !!bot?.enabled }
         })),
       }
     })

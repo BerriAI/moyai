@@ -320,10 +320,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
       }
       : undefined,
-    jira: env.JIRA_FORGE_APP_ID?.trim()
+jira: env.JIRA_FORGE_APP_ID?.trim()
       ? { appId: env.JIRA_FORGE_APP_ID.trim(), installUrl: env.JIRA_FORGE_INSTALL_URL?.trim() || undefined } : undefined,
-    linear: env.LINEAR_CLIENT_ID?.trim() && env.LINEAR_CLIENT_SECRET && env.LINEAR_WEBHOOK_SECRET
-      ? { clientId: env.LINEAR_CLIENT_ID.trim(), clientSecret: env.LINEAR_CLIENT_SECRET, webhookSecret: env.LINEAR_WEBHOOK_SECRET }
+    linear: env.LINEAR_CLIENT_ID?.trim() && env.LINEAR_CLIENT_SECRET?.trim() && env.LINEAR_WEBHOOK_SECRET?.trim()
+      ? { clientId: env.LINEAR_CLIENT_ID.trim(), clientSecret: env.LINEAR_CLIENT_SECRET.trim(), webhookSecret: env.LINEAR_WEBHOOK_SECRET.trim() }
       : undefined,
     teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
