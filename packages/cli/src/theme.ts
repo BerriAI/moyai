@@ -19,6 +19,8 @@ export interface Theme {
   /** Diff rows, tinted the way the web UI tints them. */
   added(text: string): string
   removed(text: string): string
+  /** One cell holding two stacked pixels, each a hex color or blank. Empty without color. */
+  pixels(top: string, bottom: string): string
 }
 
 const rgb = (hex: string) => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)).join(";")
@@ -34,6 +36,9 @@ export function createTheme(color: boolean, light = false): Theme {
     bold: wrap("1", "22"), italic: wrap("3", "23"),
     band: fill("surface"),
     added: text => fill("added")(paint("success")(text)), removed: text => fill("removed")(paint("danger")(text)),
+    pixels: (top, bottom) => !color ? "" : !top && !bottom ? " "
+      : !top ? `\x1b[38;2;${rgb(bottom)}m▄\x1b[39m`
+      : `\x1b[38;2;${rgb(top)}${bottom ? `;48;2;${rgb(bottom)}` : ""}m▀\x1b[39;49m`,
   }
 }
 

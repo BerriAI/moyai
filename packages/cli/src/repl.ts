@@ -24,8 +24,21 @@ export interface ReplOptions {
   version: string
 }
 
-// A moai, as far as nine columns of block characters go.
-const LOGO = [" ▄▄▄▄▄▄▄ ", "█████████", "█▀▀▀█▀▀▀█", "██▄ █ ▄██", "███▄█▄███", "██▀▀▀▀▀██", " ▀█████▀ "]
+// Mo, a small moai: two pixels to a cell, drawn from this grid.
+const MO = [
+  "....lllll....", "..lllllllll..", ".lllllllllll.", ".bbbbbbbbbbb.", ".bbiwbbbiwbb.", ".bbiibbbiibb.",
+  ".bppbbbbbppb.", ".bbbibbbibbb.", ".bbbbiiibbbb.", "..bbbbbbbbb..", "...bbbbbbb...", "...bb...bb...",
+]
+const INK: Record<string, string> = { l: "#8794ff", b: "#3a4cff", i: "#0b1033", w: "#ffffff", p: "#ff9ecb" }
+const SPARKLES = [["✦ ", "  "], ["  ", " ✧"], ["  ", "  "], ["· ", "  "], ["  ", " ✦"], ["  ", "  "]]
+const PLAIN_MO = ["  ✦ ╭───────╮  ", "    │ ◕   ◕ │ ✧", "  · │   ‿   │  ", "    ╰─┬───┬─╯ ✦"]
+
+function mascot(theme: Theme): string[] {
+  if (!theme.pixels("#ffffff", "")) return PLAIN_MO
+  return SPARKLES.map(([before, after], row) => theme.warning(before)
+    + [...MO[row * 2]].map((top, column) => theme.pixels(INK[top] ?? "", INK[MO[row * 2 + 1][column]] ?? "")).join("")
+    + theme.warning(after))
+}
 
 function ago(time: string, now: number): string {
   const minutes = Math.max(0, Math.round((now - Date.parse(time)) / 60_000))
@@ -46,7 +59,7 @@ export function welcome(theme: Theme, { version, name, email, host, recent, colu
   const first = name.trim().split(/\s+/)[0]
   const left = [
     "", theme.bold(truncate(`Welcome back${first ? ` ${first}` : ""}!`, leftSize)), "",
-    ...LOGO.map((row, index) => index < 2 ? theme.accent(row) : theme.primary(row)), "",
+    ...mascot(theme), "",
     theme.muted(truncate(email, leftSize)), theme.muted(truncate(`${host} · cloud sandbox`, leftSize)), "",
   ].map(center)
   const heading = (text: string) => theme.bold(theme.accent(text))

@@ -86,6 +86,7 @@ test("draws the startup panel to fit the terminal", () => {
   assert.deepEqual([...new Set(wide.map(width))], [96])
   assert.ok(wide.some(row => row.includes("Welcome back Ada!")))
   assert.ok(wide.some(row => row.includes("2h ago  fix the retry test")))
+  assert.deepEqual([...new Set(welcome(createTheme(true), { ...info, columns: 100 }).slice(0, -1).map(width))], [96])
   const narrow = welcome(plain, { ...info, columns: 40 }).slice(0, -1)
   assert.deepEqual([...new Set(narrow.map(width))], [39])
   assert.ok(!narrow.some(row => row.includes("Recent sessions")))
