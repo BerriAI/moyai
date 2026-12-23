@@ -156,6 +156,12 @@ spec:
             - name: MOYAI_A2A_ADVERTISED_BASE_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.claudeGatewayUserId }}
+            - name: MOYAI_CLAUDE_GATEWAY_URL
+              value: {{ required "claudeGatewayUrl is required for personal Claude Code" $.Values.claudeGatewayUrl | quote }}
+            - name: MOYAI_CLAUDE_GATEWAY_USER_ID
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.runnerBind.existingSecret }}
             - name: MOYAI_RUNNER_BIND_PRIVATE_KEY
               valueFrom:

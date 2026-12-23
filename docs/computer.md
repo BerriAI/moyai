@@ -6,7 +6,17 @@ Start a chat with **Codex** or **Claude Code** using the Moyai image for the san
 
 Open **Computer** in a trusted personal workspace. Once the desktop starts, choose **Claude via Claude Code** or **ChatGPT via Codex**. Sign in with your plan in the CLI and enter prompts in its terminal. The CLI works in the session workspace. Regular Moyai chat continues to use the configured gateway.
 
-The CLI shares the sandbox's operating system account and files with the agent. Only use it with code and processes you trust. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
+The interactive terminal runs as the desktop user and can access workspace files. Only use it with code and processes you trust. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
+
+### Use a personal Claude Code subscription through LiteLLM
+
+An administrator first creates an Anthropic credential with **Claude Code per user** in LiteLLM. This route has no shared key. Set the private Helm values `claudeGatewayUserId` to the authenticated Moyai owner ID and `claudeGatewayUrl` to the HTTPS gateway origin followed by the exact path shown in **Your connections**. These map to `MOYAI_CLAUDE_GATEWAY_USER_ID` and `MOYAI_CLAUDE_GATEWAY_URL`. The pilot requires verified accounts, runner binding keys or OpenSandbox, harness isolation, and the Computer panel.
+
+Connect in LiteLLM under **Your connections**. In a linked personal Slack DM, select Claude Code and send a message. Open the session in Moyai, then choose **Computer**, **Open desktop**, and **Sign in to Claude Code**. Enter your personal LiteLLM virtual key and the one-time display of your connection token in the terminal. Complete the official Claude Code sign-in and select your personal subscription. Keep all secrets out of Slack. Resend the message.
+
+The private client home belongs to an isolated operating system user. It contains the client's account state and the two LiteLLM headers. The server signs the route and owner for each turn, and the client sends its own OAuth authorization to that route. The pilot checks the matching account, Max 20x plan as reported by the CLI, and usage without overage. A failed check stops the turn. Extra usage must be disabled at Anthropic for a hard spending limit. These text turns have no tools or MCP access. Shared channels, scheduled work, bots, and other users retain their normal routing.
+
+Use **Clear login** to erase the sandbox login. A different principal, a switch to ordinary chat, a new sandbox or a new writer requires signing in again. Closing the login window leaves the account available only in the current sandbox for the linked owner's DMs.
 
 ## Record a demo
 

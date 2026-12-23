@@ -30,6 +30,18 @@ if len(sys.argv) == 2 and sys.argv[1] == "detach":
 control = "/usr/local/bin/moyai-agent-isolation"
 run_as_runner(control, "reset")
 run_as_runner(control, "exec", sys.executable, __file__, "detach")
+# A sandbox process running as the agent cannot read or invoke another
+# Unix user's subscription. Neither the runner nor the agent can read HOME.
+native_home = Path("/home/moyai-claude")
+assert native_home.stat().st_uid == 1002 and native_home.stat().st_mode & 0o777 == 0o700
+marker = native_home / ".private-test"
+marker.write_text("isolated")
+for uid in (1000, 1001):
+    assert subprocess.run(["/usr/bin/test", "-r", str(marker)], user=uid, group=uid, extra_groups=[1000]).returncode == 1
+assert run_as_runner(control, "exec", "/bin/sh", "-c", "if " + control + " native reset; then exit 1; fi").returncode == 0
+assert marker.exists()
+run_as_runner(control, "native", "reset")
+assert not marker.exists()
 pid_file = Path("/workspace/child.pid")
 for _ in range(100):
     if pid_file.exists() and pid_file.read_text():

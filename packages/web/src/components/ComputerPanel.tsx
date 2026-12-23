@@ -89,6 +89,14 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
 
       {state?.subscriptions && state.running && !taken && !request && !control && (
         <section className="computer-request" aria-label="Personal subscriptions">
+          {state.nativeClaude ? <>
+            <strong>Claude Code for your Slack DMs</strong>
+            <p>Sign in with your linked account. Only this live sandbox keeps the login. When the window closes, retry in Slack. Signing in again clears the previous login.</p>
+            <div>
+              <Button size="sm" disabled={busy} onClick={() => start("claude")}>Sign in to Claude Code</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void sync({ action: "signOutClaude" })}>Clear login</Button>
+            </div>
+          </> : <>
           <strong>Use your subscription</strong>
           <p>Sign in inside the CLI to work in this sandbox. Only use trusted workspaces. Disconnecting closes the CLI and clears its profile. Chat still uses the gateway.</p>
           <div>
@@ -99,6 +107,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
             ))}
           </div>
           {launchFailed && <p role="alert">Subscription session disconnected. Start a new session to sign in again.</p>}
+          </>}
         </section>
       )}
       {request && !taken && !subscription && (

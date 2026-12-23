@@ -1,7 +1,7 @@
 // Run inside a disposable runner image. This exercises real Linux apps and
 // MCP over HTTP without model calls or any external accounts.
 import assert from "node:assert/strict"
-import { randomUUID } from "node:crypto"
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { once } from "node:events"
@@ -16,6 +16,9 @@ import websocket from "@fastify/websocket"
 import { WebSocket } from "ws"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { DEFAULT_HARNESSES, nativeClaudePayload, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { createRunnerApp } from "../dist/index.js"
+import { signIn } from "../dist/native-claude.js"
 import { Capture } from "../dist/computer/capture.js"
 import { Display } from "../dist/computer/display.js"
 import { registerComputer } from "../dist/computer/routes.js"
@@ -29,6 +32,55 @@ async function eventually(read, condition) {
   } while (Date.now() < deadline)
   assert.fail("Desktop state did not converge")
 }
+
+it("accepts only signed owner DMs and requests login on a fresh isolated runner", async t => {
+  const keys = generateKeyPairSync("ed25519")
+  const app = createRunnerApp({ computer: true, bindPublicKey: keys.publicKey.export({ type: "spki", format: "pem" }).toString() })
+  t.after(() => app.close())
+  const { turnAdmissionScope: scope, supportsNativeClaude } = (await app.inject("/activity")).json()
+  assert.equal(supportsNativeClaude, true)
+  const turn = {
+    sessionId: "private", runId: "first", writerEpoch: 1, initiatorUserId: "owner",
+    streamMessages: true, slackOrigin: true, computerKey: randomUUID(), prompt: "say pong",
+    harness: DEFAULT_HARNESSES.find(h => h.id === "claude-code"), modelId: "claude-code-default",
+    gatewayBaseUrl: "https://gateway.example.org/anthropic/claude-code/personal", gatewayApiKey: "",
+    attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "private", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+  }
+  const email = "owner@example.org"
+  const expiresAt = Date.now() + 10_000
+  const signature = sign(null, nativeClaudePayload(turn, scope, email, expiresAt), keys.privateKey).toString("base64url")
+  const submit = patch => app.inject({
+    method: "POST", url: "/turns", headers: { "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE, [RUNNER_TURN_SCOPE_HEADER]: scope },
+    payload: JSON.stringify({ ...turn, nativeClaude: { email, expiresAt, signature }, ...patch }),
+  })
+  for (const patch of [{ gatewayBaseUrl: "" }, { gatewayBaseUrl: "https://other.example.org/anthropic/claude-code/personal" },
+    { initiatorUserId: "other" }, { prompt: "changed" }, { computerKey: "other" },
+    { sessionId: "other" }, { writerEpoch: 2 }, { runId: "other" }]) {
+    assert.equal((await submit(patch)).statusCode, 401)
+  }
+  const response = await submit({})
+  assert.equal(response.statusCode, 200)
+  const events = response.body.trim().split("\n").map(line => JSON.parse(line))
+  assert.deepEqual(events.map(e => [e.type, e.text]), [["message", signIn], ["complete", signIn]])
+  assert.equal((await app.inject("/computer")).statusCode, 403)
+  const headers = { "x-moyai-computer": turn.computerKey }
+  assert.equal((await app.inject({ url: "/computer", headers })).json().nativeClaude, true)
+  assert.equal((await app.inject({ method: "POST", url: "/computer", headers, payload: { action: "signOutClaude" } })).statusCode, 200)
+})
+
+it("lets the isolated login user open xterm without granting the agent access to the screen", async () => {
+  const display = await Display.start({ command: "claude", workspace: "/workspace", login: "owner@example.org" })
+  try {
+    await eventually(() => display.run("xdotool", "search", "--onlyvisible", "--class", "XTerm").catch(() => ""), Boolean)
+    const processes = (await readdir("/proc")).filter(p => /^\d+$/.test(p))
+    const status = await Promise.all(processes.map(pid => readFile("/proc/" + pid + "/status", "utf8").catch(() => "")))
+    assert.ok(status.some(s => /^Name:\s+xterm$/m.test(s) && /^Uid:\s+1002\s+1002\s+1002\s+1002$/m.test(s)))
+    await assert.rejects(promisify(execFile)("/usr/local/bin/moyai-agent-isolation", ["exec", "/usr/bin/xdpyinfo"],
+      { env: { DISPLAY: display.env.DISPLAY } }))
+  } finally {
+    await display.close()
+  }
+})
 
 it("reaps a detached sign-in browser before deleting the terminal home", async t => {
   // Replace only the interactive CLI so the offline test reaches Chromium.

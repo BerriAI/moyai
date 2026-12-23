@@ -112,7 +112,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       git gh jq curl ca-certificates tar gzip unzip rsync ripgrep \
       openssh-client build-essential python3-pip python3-venv \
-      xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
+      xvfb xauth x11-utils x11-xserver-utils x11vnc openbox chromium ffmpeg \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
       xdotool xclip mousepad xterm xfonts-base xdg-utils
@@ -122,9 +122,11 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     > /etc/chromium/policies/managed/moyai.json
 
 WORKDIR /app
+COPY --chmod=0755 packages/runner/claude-gateway.py /usr/local/bin/moyai-claude-gateway
 COPY packages/runner/agent-isolation.c /tmp/agent-isolation.c
 RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \
-    chmod 0700 /home/moyai-agent && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
+    groupadd -g 1002 moyai-claude && useradd -u 1002 -g 1002 -m moyai-claude && \
+    chmod 0700 /home/moyai-claude /home/moyai-agent && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
     cc -std=c11 -O2 -Wall -Wextra -Werror /tmp/agent-isolation.c -o /usr/local/bin/moyai-agent-isolation && \
     chown 0:1000 /usr/local/bin/moyai-agent-isolation && chmod 4750 /usr/local/bin/moyai-agent-isolation && \
     rm /tmp/agent-isolation.c

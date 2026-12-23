@@ -51,6 +51,7 @@ import {
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
+  nativeClaudePayload,
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
@@ -61,7 +62,7 @@ import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type S
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
-import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { bindSigningKey, nativeClaudeSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -402,6 +403,7 @@ interface SessionListWatchState {
 }
 
 export class SessionOrchestrator {
+  private readonly nativeClaudeKey?: ReturnType<typeof nativeClaudeSigningKey>
   private readonly preparationKey?: ReturnType<typeof bindSigningKey>
   private readonly durable?: PostgresStore
   private readonly box: SecretBox
@@ -440,6 +442,7 @@ export class SessionOrchestrator {
     private readonly runtimeSettings?: RuntimeSettings,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
+    this.nativeClaudeKey = nativeClaudeSigningKey(config)
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0) && !this.preparationKey) {
       throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
@@ -2160,6 +2163,44 @@ export class SessionOrchestrator {
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
+    // The client supplies its personal LiteLLM key. A server-issued inference key would override OAuth.
+    const ownerId = this.config.claudeGatewayUserId
+    const dm = source as { kind?: string; channel?: string; delivery?: string; ownerId?: string } | undefined
+    if (ownerId && session.userId === ownerId && run.initiatorSource === "slack" && run.harnessId === "claude-code"
+      && !session.botId && !session.parentSessionId && !session.taskKey && dm?.kind === "slack" && dm.channel?.startsWith("D")) {
+      if (!interactive || actor.userId !== ownerId || userId !== ownerId || run.initiatorUserId !== ownerId ||
+        dm.delivery !== "dm" || dm.ownerId || agentStarted || delegateMcp || run.operationKey.startsWith(wakePrefix)) {
+        throw new Error("Native Claude Code requires a direct message from the session owner.")
+      }
+      const owner = await findDirectoryUser(this.store, ownerId)
+      const workspace = await this.credentials.slack.forTurn(session, run, actor, source)
+      const computerKey = this.computerKey(session)
+      if (!owner?.email || !owner.emailVerified || owner.disabled || !workspace?.slackOrigin ||
+          !computerKey || !this.nativeClaudeKey || !["accounts", "litellm"].includes(this.config.authMode)) {
+        throw new Error("Verify your Moyai account and Slack link before using Claude Code.")
+      }
+      let activity = admission.activity
+      if (!activity) ({ activity, restoreUrl } = await admission.probe())
+      if (!activity.supportsNativeClaude || !activity.turnAdmissionScope) {
+        throw new Error("This sandbox does not support native Claude Code. Start a new session on an updated runner.")
+      }
+      secrets.push(computerKey)
+      const gatewayBaseUrl = this.config.claudeGatewayUrl
+      if (!gatewayBaseUrl) throw new Error("Personal Claude Code requires a LiteLLM connection URL.")
+      const turn = { gatewayBaseUrl, sessionId, runId: run.id, writerEpoch: session.writerEpoch, initiatorUserId: ownerId, computerKey, prompt: run.prompt }
+      const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+      const payload = nativeClaudePayload(turn, activity.turnAdmissionScope, owner.email, expiresAt)
+      const body = JSON.stringify({
+        ...turn, streamMessages: true, slackOrigin: true,
+        nativeClaude: { email: owner.email, expiresAt, signature: sign(null, payload, this.nativeClaudeKey).toString("base64url") },
+        harness: this.getHarness(run.harnessId), modelId: "claude-code-default",
+        gatewayApiKey: "", restoreUrl,
+        attribution: this.gateway.buildAttributionHeaders({
+          userId: ownerId, teamId, sessionId, runId: run.id, harnessId: run.harnessId, traceparent, tracestate: currentTracestate(),
+        }),
+      })
+      return { body, admissionScope: activity.turnAdmissionScope, restoreUrl, hasPersonalSecrets: false }
+    }
     const policy = await BotPolicy.load(this.store, session)
     const bot = policy?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
