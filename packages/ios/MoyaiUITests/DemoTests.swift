@@ -61,28 +61,25 @@ final class DemoTests: XCTestCase {
     openSidebar()
     visit("Home")
 
-    try quickActionSearch()
+    try quickActionNewSession()
   }
 
-  /// Home Screen quick action: Search Sessions opens the app with the search box focused.
-  private func quickActionSearch() throws {
+  /// Home Screen quick action: New Session brings the app back on the composer.
+  private func quickActionNewSession() throws {
     XCUIDevice.shared.press(.home)
     pause(1.2)
     let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
     let icon = springboard.icons["Moyai"]
     guard icon.waitForExistence(timeout: 5) else { throw XCTSkip("Moyai isn't on the first Home Screen page.") }
     icon.press(forDuration: 1.3)
-    let search = springboard.buttons["Search Sessions"]
-    XCTAssertTrue(search.waitForExistence(timeout: 5))
+    let newSession = springboard.buttons["New Session"]
+    XCTAssertTrue(newSession.waitForExistence(timeout: 5))
     pause(1.2)
-    search.tap()
-    XCTAssertTrue(element("Search sessions", types: [.searchField, .textField]).waitForExistence(timeout: 10))
-    pause(1)
-    type("ios", into: nil)
-    pause(2.5)
+    newSession.tap()
+    XCTAssertTrue(web.staticTexts["What are we building?"].waitForExistence(timeout: 10))
+    pause(2)
   }
 
-  /// The mobile header's sidebar button ("Moyai: Expand sidebar", or "Open sidebar" in older builds).
   private func openSidebar() {
     let toggle = web.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'expand sidebar' OR label CONTAINS[c] 'open sidebar'")).firstMatch
     // Absent while the sidebar is already open.
