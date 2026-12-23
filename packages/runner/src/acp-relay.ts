@@ -8,7 +8,7 @@ import type { McpServer } from "@agentclientprotocol/sdk/unstable"
 import { createParser, type EventSourceParser } from "eventsource-parser"
 import { Agent } from "undici"
 import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
-import { artifactHttpErrorClass, isArtifactTool, isShareArtifactTool, shareArtifactOutcome } from "./artifact-tool-errors.js"
+import { artifactHttpErrorClass, isArtifactTool, isShareArtifactTool, shareArtifactDenial, shareArtifactOutcome } from "./artifact-tool-errors.js"
 import { failedTool } from "./tool-errors.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
@@ -128,13 +128,15 @@ function mcpAuthFailure(endpoint: Endpoint, response: Response): GatewayMcpAuthF
   if (code === GATEWAY_MCP_CREDENTIAL_REJECTED.code) return GATEWAY_MCP_CREDENTIAL_REJECTED
 }
 
-function sendMcpAuthFailure(reply: ServerResponse, failure: GatewayMcpAuthFailure, method?: string, id?: unknown, artifact?: boolean) {
+function sendMcpAuthFailure(reply: ServerResponse, failure: GatewayMcpAuthFailure, method?: string, id?: unknown, artifact?: boolean, shareArtifact?: boolean) {
   const headers = { "content-type": "application/json", "cache-control": "no-store" }
   if (method === "tools/call" && (typeof id === "number" || typeof id === "string")) {
     // A tool failure is a result for the agent, not a broken MCP transport.
+    // A sharing denial only a person can clear is a plain outcome, not an error.
+    const denial = shareArtifact ? shareArtifactDenial(`artifact.${failure.code}`, failure.error) : undefined
     reply.writeHead(200, headers).end(JSON.stringify({
-      jsonrpc: "2.0", id, result: artifact ? failedTool(`artifact.${failure.code}`, failure.error)
-        : { isError: true, content: [{ type: "text", text: failure.error }] },
+      jsonrpc: "2.0", id, result: denial ?? (artifact ? failedTool(`artifact.${failure.code}`, failure.error)
+        : { isError: true, content: [{ type: "text", text: failure.error }] }),
     }))
   } else {
     reply.writeHead(401, { ...headers, [GATEWAY_MCP_ERROR_HEADER]: failure.code })
@@ -353,7 +355,7 @@ export class AcpRelaySession {
     let shareArtifact = false
     const blockMcp = (failure: GatewayMcpAuthFailure) => {
       (turn.blockedMcp ??= new Map()).set(name, failure)
-      sendMcpAuthFailure(reply, failure, rpc, rpcId, artifact)
+      sendMcpAuthFailure(reply, failure, rpc, rpcId, artifact, shareArtifact)
     }
     if (name) {
       route = this.routes.get(name) ?? {}
@@ -379,7 +381,7 @@ export class AcpRelaySession {
       }
       const blocked = turn.blockedMcp?.get(name)
       if (blocked) {
-        sendMcpAuthFailure(reply, blocked, rpc, rpcId, artifact)
+        sendMcpAuthFailure(reply, blocked, rpc, rpcId, artifact, shareArtifact)
         return
       }
       if (supplied !== undefined && (!route.localId || supplied !== route.localId)) {
