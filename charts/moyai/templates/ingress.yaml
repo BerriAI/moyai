@@ -3,7 +3,12 @@
 {{- if le (int .Values.rollout.preStopSeconds) (int $alb.deregistrationDelaySeconds) }}
 {{- fail "rollout.preStopSeconds must exceed ingress.alb.deregistrationDelaySeconds" }}
 {{- end }}
-{{- if or (lt (int $alb.idleTimeoutSeconds) 1) (gt (int $alb.idleTimeoutSeconds) 4000) }}
+{{- /* An upgrade with --reuse-values carries values without the key, so only an explicit setting is validated. */}}
+{{- $idleTimeoutSeconds := 600 }}
+{{- if hasKey $alb "idleTimeoutSeconds" }}
+{{- $idleTimeoutSeconds = int $alb.idleTimeoutSeconds }}
+{{- end }}
+{{- if or (lt $idleTimeoutSeconds 1) (gt $idleTimeoutSeconds 4000) }}
 {{- fail "ingress.alb.idleTimeoutSeconds must be between 1 and 4000" }}
 {{- end }}
 apiVersion: networking.k8s.io/v1
@@ -40,7 +45,7 @@ metadata:
         {{- $_ := set $lbAttributes (trim $pair._0) (trim $pair._1) }}
       {{- end }}
     {{- end }}
-    {{- $_ := set $lbAttributes "idle_timeout.timeout_seconds" (toString (int $alb.idleTimeoutSeconds)) }}
+    {{- $_ := set $lbAttributes "idle_timeout.timeout_seconds" (toString $idleTimeoutSeconds) }}
     {{- $lbAttributeList := list }}
     {{- range $key, $value := $lbAttributes }}
       {{- $lbAttributeList = append $lbAttributeList (printf "%s=%s" $key $value) }}

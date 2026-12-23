@@ -619,6 +619,9 @@ describe("Moyai Helm chart rolling availability", () => {
     ]))
     assert.throws(() => renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=0"]), /idleTimeoutSeconds must be between/)
     assert.throws(() => renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=4001"]), /idleTimeoutSeconds must be between/)
+    // Reused values from a release older than the key still render the default.
+    assert.match(renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=null"]),
+      /load-balancer-attributes: idle_timeout.timeout_seconds=600/)
   })
 
   it("passes the configured HTTP drain timeout and reserves time for cleanup", () => {

@@ -466,13 +466,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const keepAlive = () => writeComment("waiting for sign-in")
         // Comments are only safe between upstream chunks, so the keepalive
         // runs while waiting for the first byte and stops once data flows.
+        // Script passthroughs can answer a stream=true request with plain
+        // JSON, so only the registered model routes, which always stream
+        // SSE on success, are kept alive this way.
         let keepAliveTimer: NodeJS.Timeout | undefined
         const stopKeepAlive = () => {
           clearInterval(keepAliveTimer)
           keepAliveTimer = undefined
         }
         const startKeepAlive = () => {
-          if (!streamingModel || !keepAliveMs || keepAliveTimer) return
+          if (!streamingModel || script || !keepAliveMs || keepAliveTimer) return
           keepAliveTimer = setInterval(() => {
             if (abort.signal.aborted || reply.raw.destroyed) return stopKeepAlive()
             writeComment("keepalive")
@@ -768,6 +771,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             stopKeepAlive()
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
+            // A hijacked reply no longer ends through Fastify.
+            if (reply.raw.headersSent) {
+              reply.raw.end()
+              return reply
+            }
             return reply.send()
           }
           if (access.perUser && rpc?.method === "tools/call" && rpc.id !== undefined &&
