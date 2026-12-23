@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowDown, ArrowUpRight, Check, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
+import { ArrowDown, Check, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
@@ -7,6 +7,7 @@ import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
+import { TaskNotice } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
@@ -169,13 +170,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           const { event, event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)
-            return <article key={id} className="message task-message">
-              <small>{payload.automationId ? "Automation" : "Background task"} · {String(payload.status ?? "Started")}</small>
-              {sessions.some(s => s.id === taskId)
-                ? <button onClick={() => onSelectSession(taskId)}>{String(payload.title)} <ArrowUpRight size={14} /></button>
-                : <strong>{String(payload.title)}</strong>}
-              {text && <ResponseText text={text} sessionId={session.id} media={media} />}
-            </article>
+            return <TaskNotice key={id} event={event} startedAt={item.taskStartedAt}
+              onOpen={sessions.some(s => s.id === taskId) ? () => onSelectSession(taskId) : undefined} />
           }
           if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
           if (kind === "user_message") {

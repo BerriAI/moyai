@@ -26,7 +26,7 @@ interface Activity {
   finished: boolean
 }
 
-type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
+type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number; taskStartedAt?: string }
 type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
   | { kind: "media"; id: string; sessionId: string; file: SharedFile }
   | { kind: "artifact"; id: string; artifact: ArtifactPublication }
@@ -269,6 +269,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
+    let taskStartedAt: string | undefined
     if (kind === "user_message" && payload.automatic === true) return false
     if (kind === "artifact_published") {
       const artifact = ArtifactPublication.safeParse(payload)
@@ -285,7 +286,11 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (kind === "task_result") {
       finishedTasks.add(payload.taskId)
       const pending = pendingTasks.get(payload.taskId)
-      if (pending) items.delete(messageKey(pending))
+      if (pending) {
+        const started = items.get(messageKey(pending))
+        if (started && !Array.isArray(started) && started.kind === "message") taskStartedAt = started.event.createdAt
+        items.delete(messageKey(pending))
+      }
       pendingTasks.delete(payload.taskId)
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
@@ -463,7 +468,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)
     }
     if (kind === "user_message" && !payload.source && !payload.slack) lastUserMessageId = event.id
-    insert(messageKey(event.id), { kind: "message", event, text })
+    insert(messageKey(event.id), { kind: "message", event, text, ...(taskStartedAt && { taskStartedAt }) })
     return true
   }
 

@@ -4,6 +4,7 @@ import type { SessionEvent } from "@moyai/shared"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
+import { TaskNotice, taskDuration } from "../src/components/TaskNotice"
 import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
 import { previewAddress, relativeDocumentPath, tabFromHash, tabHref } from "../src/components/artifactTabs"
@@ -123,6 +124,23 @@ test("shows the result and continuation without an automatic user bubble", () =>
   assert.equal(snapshot.lastUserMessageId, prompt.id)
   assert.equal(snapshot.completedTurn, response.id)
   assert.deepEqual(snapshot.items.map(item => item.kind === "message" && item.event.id), [prompt.id, result.id, response.id])
+})
+
+test("a finished child shows one line with its run time, not its report", () => {
+  const started = { ...event("task_started", { taskId: "child", title: "Docs PR" }, null), createdAt: "2026-01-01T00:00:00.000Z" }
+  const result = { ...event("task_result", { taskId: "child", title: "Docs PR", status: "completed", text: "CHILD REPORT" }, null), createdAt: "2026-01-01T00:05:42.000Z" }
+  const [item] = sessionTimeline([started, result])
+  assert.ok(item.kind === "message" && item.event.id === result.id)
+  assert.equal(item.taskStartedAt, started.createdAt)
+  const html = renderToStaticMarkup(createElement(TaskNotice, { event: result, startedAt: item.taskStartedAt, onOpen: () => {} }))
+  assert.match(html, /data-state="completed"/)
+  assert.match(html.replace(/<[^>]+>/g, ""), /^Agent “Docs PR” finished · 5m 42s$/)
+  assert.doesNotMatch(html, /CHILD REPORT/)
+  const failed = renderToStaticMarkup(createElement(TaskNotice, { event: { ...result, payload: { ...result.payload, status: "failed", automationId: "a" } } }))
+  assert.match(failed.replace(/<[^>]+>/g, ""), /^Automation “Docs PR” failed$/)
+  assert.match(renderToStaticMarkup(createElement(TaskNotice, { event: started })).replace(/<[^>]+>/g, ""), /^Agent “Docs PR” started$/)
+  assert.equal(taskDuration("2026-01-01T00:00:00Z", "2026-01-01T02:03:09Z"), "2h 3m")
+  assert.equal(taskDuration("2026-01-01T00:00:00Z", "2026-01-01T00:00:09Z"), "9s")
 })
 
 test("exposes turn completion even without a running status event", () => {
