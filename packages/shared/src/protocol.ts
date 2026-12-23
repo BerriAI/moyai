@@ -340,17 +340,15 @@ const invisibleCharacters = /\p{Cf}/gu
 // blank entities must count as blank too.
 const blankEntities = /&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|lrm|rlm|shy|#(\d{1,7})|#x([0-9a-f]{1,6}));/gi
 
-function isBlank(text: string) {
-  return !text.replace(invisibleCharacters, "").trim()
-}
-
 export function hasVisibleText(text: string): boolean {
-  if (isBlank(text)) return false
-  return !isBlank(text.replace(blankEntities, (entity, decimal?: string, hex?: string) => {
-    if (!decimal && !hex) return " "
+  // Strip format characters first so one inside an entity cannot hide it.
+  const shown = text.replace(invisibleCharacters, "")
+  return Boolean(shown.replace(blankEntities, (entity, decimal?: string, hex?: string) => {
+    if (!decimal && !hex) return ""
     const code = decimal ? Number(decimal) : parseInt(hex!, 16)
-    return code > 0 && code <= 0x10ffff && isBlank(String.fromCodePoint(code)) ? " " : entity
-  }))
+    if (code <= 0 || code > 0x10ffff) return entity
+    return String.fromCodePoint(code).replace(invisibleCharacters, "").trim() ? entity : ""
+  }).trim())
 }
 
 export function joinTextSegments(segments: readonly string[]): string {

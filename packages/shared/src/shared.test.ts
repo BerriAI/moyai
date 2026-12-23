@@ -30,7 +30,10 @@ it("treats zero-width and other format characters as blank text", () => {
 it("treats a reply made only of blank HTML entities as blank text", () => {
   assert.equal(hasVisibleText("&nbsp;"), false)
   assert.equal(hasVisibleText(" &nbsp;\n&NBSP; &#160;&#xA0;&#8203;&zwj; "), false)
+  assert.equal(hasVisibleText("&nb\u200bsp;"), false)
+  assert.equal(hasVisibleText("&\u2060#160\ufeff;"), false)
   assert.equal(hasVisibleText("&nbsp;done"), true)
+  assert.equal(hasVisibleText("a&nbsp;b"), true)
   assert.equal(hasVisibleText("Use `&nbsp;` for a space"), true)
   assert.equal(hasVisibleText("&amp;"), true)
   assert.equal(hasVisibleText("&#65;"), true)
