@@ -11,7 +11,15 @@ export type CredentialGrant = {
   expires: number
 }
 
-export async function activeCredentialGrant(store: Store, grant: CredentialGrant) {
+/**
+ * A grant is live only while its run is. A grant on an automation run acts for
+ * the automation's creator, so the stored creator is rechecked on every use:
+ * losing the automation, the account or the team ends the grant mid-run.
+ * `creatorOptional` is for the two grants that hold nothing of the creator's:
+ * the service model credential, where the relay checks creator tokens itself,
+ * and the orchestration tools, whose child turns are checked on their own.
+ */
+export async function activeCredentialGrant(store: Store, grant: CredentialGrant, { creatorOptional = false } = {}) {
   if (!Number.isFinite(grant.expires) || grant.expires <= Date.now() || !grant.sandboxId) return
   const [run, session] = await Promise.all([store.getRun(grant.runId), store.getSession(grant.sessionId)])
   if (!run || !session || run.finishedAt || !["running", "waiting_approval"].includes(run.status)
@@ -19,6 +27,7 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
     || (run.initiatorUserId ?? null) !== grant.userId || run.writerEpoch !== grant.writerEpoch
     || session.writerEpoch !== grant.writerEpoch || run.sandboxId !== grant.sandboxId
     || session.sandboxId !== grant.sandboxId) return
+  if (!creatorOptional && run.initiatorSource === "automation" && !await automationCreator(store, run, session)) return
   return { run, session }
 }
 

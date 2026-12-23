@@ -14,7 +14,7 @@ There is no list of tools that automations may use. A tool that works in the cre
 | --- | --- | --- |
 | 1 | An automation's run acts as its creator, for every trigger: schedule, webhook, Slack mention and GitHub event. | Automations had a separate identity that was refused every tool until someone wrote an exception for it. Each new tool was missing in automations, and runs reported success while unable to do their job. The same job already ran with full access as a recurring task inside a chat, so the limit moved the work without protecting it. |
 | 2 | The creator is the one saved on the automation. Nothing in a webhook body or event can change who the run acts as. | Incoming data is not identity. |
-| 3 | The creator is rechecked when the run starts and on each gateway and Slack call. | A person who leaves, is disabled or changes team stops having runs act for them, including a run already in progress. |
+| 3 | The creator is rechecked when the run starts and on every use of a credential that acts for them: gateway, Slack, GitHub, session search, 1Password and cloud tokens. | A person who leaves, is disabled or changes team stops having runs act for them, including a run already in progress. |
 | 4 | Only the automation's own run qualifies. A later wake-up or a result message in the same session gets no credentials. | Those turns were not started by the automation and carry text the creator never wrote. |
 | 5 | An automation that runs a bot stays on the bot's rules: the connector tools the bot's owner selected, and none of the creator's other credentials. | The bot's tool list is a limit its owner chose. Picking a bot is how you run an automation with less access. |
 | 6 | Model calls stay on the shared service credential, not the creator's own gateway login. | A scheduled job keeps running when the creator's sign-in has expired. Without a current sign-in the run still starts, but without connector tools, skills or image generation. |
@@ -48,7 +48,7 @@ An automation has no originating thread, so it behaves like a private Moyai chat
 ## For contributors
 
 - Ask `runPrincipal(store, run)` in `packages/server/src/credentials/grants.ts` whose credentials a run may use. Do not branch on `run.initiatorSource === "automation"` to withhold a capability, and do not add a per-tool exception for automations.
-- `automationCreator` is the creator check. A route that accepts a creator credential from an automation run must call it on each request, as the gateway relay and the Slack tools do.
+- `automationCreator` is the creator check. `activeCredentialGrant` calls it for every run-scoped grant, so a route that validates its grant there gets the recheck for free. A route with its own liveness check must call it on each request.
 - A new tool that is given to a person's turn needs no extra work to reach automations. If it should not reach them, write the reason here first.
 - Tests: `runs an automation's task turn with its creator's credentials and nothing after it` in `gateway/login.test.ts`, and `an automation's task turn posts to Slack as its creator, only where the creator belongs` in `slack/tools.test.ts`. They cover the grants and the cases that must still be refused.
 

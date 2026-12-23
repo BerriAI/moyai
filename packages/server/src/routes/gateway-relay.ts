@@ -270,7 +270,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if ((access.service && (script || mcp || path === managementPath || path === skillsPath || path === imagesPath)) ||
           !await activeCredentialGrant(store, {
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
-          })) return refuseInactive("grant_inactive")
+          }, { creatorOptional: true })) return refuseInactive("grant_inactive")
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
         // Every creator credential an automation holds is rechecked against the

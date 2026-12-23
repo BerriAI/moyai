@@ -783,8 +783,24 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual(botTurn.personalSecrets, {})
     await finish(botTurn)
 
+    // GitHub and session search recheck the creator on every call.
+    const { automation: second } = await post("/api/automations", { name: "Hourly", prompt: "Check", cronExpression: "0 * * * *" })
+    const live = await task((await post(`/api/automations/${second.id}/run`, {})).sessionId, true)
+    const tools = (grant?: { url: string; token: string }) => app.inject({
+      method: "POST", url: new URL(grant!.url).pathname,
+      headers: { authorization: `Bearer ${grant!.token}`, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+    })
+    for (const grant of [live.delegation, live.sessionLookup]) {
+      assert.equal((await tools(grant)).statusCode, 200)
+    }
+
     // A disabled creator's automation runs with no personal credentials at all.
     await store.updateUser(directoryId(creator), { disabled: true })
+    for (const grant of [live.delegation, live.sessionLookup]) {
+      assert.equal((await tools(grant)).statusCode, 403)
+    }
+    await finish(live)
     const stored = await store.getAutomation(automation.id)
     assert.ok(stored)
     const started = await orchestrator.startTask({ automation: stored, userId: "someone-else", prompt: stored.prompt })
