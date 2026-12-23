@@ -27,7 +27,7 @@ interface IssueSession { sessionId: string; botId: string }
 interface PendingWatch { organizationId: string; agentSessionId: string; sessionId: string; runId: string }
 /** A follow-up accepted while the issue's turn was still running, kept until startTurn takes it. */
 /** Who a queued turn runs as; the startTurn fields the follow-up used. */
-interface FollowUpAs { userId: string; background?: boolean; initiator?: { source: "linear"; userId: string } }
+interface FollowUpAs { userId: string; background?: boolean; interactive?: boolean; initiator?: { source: "linear"; userId: string } }
 /** `botId` is set when the turn runs as the bot, so recovery can skip a bot disabled since. */
 interface PendingPrompt { organizationId: string; agentSessionId: string; sessionId: string; prompt: string; operationKey: string; as: FollowUpAs; botId: string }
 
@@ -299,12 +299,12 @@ export class LinearAgent {
       const session = existing?.botId === mappedBot ? await this.store.getSession(existing.sessionId) : null
       if (session && session.status !== "archived" && session.userId === ownerId) {
         const run = await this.followUp(organizationId, agentSessionId, session.id, prompt, operationKey,
-          { userId: ownerId, ...(initiator ? { initiator } : { background: true }) }, mappedBot)
+          { userId: ownerId, ...(initiator ? { initiator, interactive: true } : { background: true }) }, mappedBot)
         return run ? { sessionId: session.id, runId: run } : undefined
       }
       const task = await this.sessions.startTask({
         prompt, userAuthored: true, operationKey,
-        ...(person ? { ...person, initiator } : { userId: bot.ownerId, bot, background: true }),
+        ...(person ? { ...person, initiator, interactive: true } : { userId: bot.ownerId, bot, background: true }),
       })
       if (!task) {
         await this.activity(organizationId, agentSessionId, {
@@ -406,7 +406,10 @@ export class LinearAgent {
             }).catch(() => {})
             return this.forget(PENDING + saved.operationKey)
           }
+          // A row saved before requester access has no `as`; it always ran as the bot.
+          saved.as ??= { userId: bot.ownerId, background: true }
         }
+        if (!saved.as) return this.forget(PENDING + saved.operationKey)
         const runId = await this.followUp(saved.organizationId, saved.agentSessionId, saved.sessionId, saved.prompt, saved.operationKey, saved.as, saved.botId)
         if (!runId) return
         const watch: PendingWatch = { organizationId: saved.organizationId, agentSessionId: saved.agentSessionId, sessionId: saved.sessionId, runId }

@@ -30,7 +30,7 @@ interface Task {
   systemToken?: string
 }
 
-interface Conversation { sessionId: string; botId: string; email?: string; issue?: Task["issue"] }
+interface Conversation { sessionId: string; botId: string; email?: string; userId?: string; issue?: Task["issue"] }
 
 const SITE = "jira:site:"
 const TASK = "jira:task:"
@@ -160,7 +160,10 @@ export class JiraAgent {
       // Jira keeps an agent conversation private to the person who started it, so a follow-up runs as them.
       // Looked up again each time, so someone who lost their Moyai account loses this too.
       const email = requesterId ? person?.email : previous?.email
-      const actor = person ?? (requesterId ? undefined : await this.options.findRequester?.(email))
+      let actor = person ?? (requesterId ? undefined : await this.options.findRequester?.(email))
+      // A follow-up carries no user id, so it must stay with whoever started the
+      // conversation: an email later verified on another account matches nobody.
+      if (!requesterId && actor && previous?.userId && actor.userId !== previous.userId) actor = undefined
       const issue = issueId ? { id: issueId, key: text(fields?.key) ?? issueId } : previous?.issue
       const task: Task = { id, contextId, ...caller, state: "WORKING", text: "Moyai is picking this up.", at: new Date().toISOString(), ...(issue && { issue }), ...(systemToken && { systemToken }) }
 
@@ -188,7 +191,7 @@ export class JiraAgent {
         return this.end(task, "FAILED", "Moyai is still working on this item. Try again when that finishes.")
       }
       await this.save(task)
-      const conversation: Conversation = { sessionId: task.sessionId!, botId: actor ? "" : bot.id, ...(actor && email && { email }), ...(issue && { issue }) }
+      const conversation: Conversation = { sessionId: task.sessionId!, botId: actor ? "" : bot.id, ...(actor && email && { email, userId: actor.userId }), ...(issue && { issue }) }
       await this.write(`${CONVERSATION}${caller.installationId}:${contextId}`, conversation)
       if (issue) await this.write(issueKey(issue.id, actor), conversation)
       this.watch(task)
@@ -209,7 +212,7 @@ export class JiraAgent {
 
   private async begin(bot: Bot, prompt: string, operationKey: string, previous?: Conversation | null, person?: Requester) {
     const ownerId = person?.userId ?? bot.ownerId
-    const as = person ? { userId: person.userId, teamId: person.teamId, initiator: { source: "jira" as const, userId: person.userId } } : { userId: bot.ownerId, background: true }
+    const as = person ? { userId: person.userId, teamId: person.teamId, interactive: true, initiator: { source: "jira" as const, userId: person.userId } } : { userId: bot.ownerId, background: true }
     const session = previous?.botId === (person ? "" : bot.id) ? await this.store.getSession(previous.sessionId) : null
     if (session && session.status !== "archived" && session.userId === ownerId) {
       const { run } = await this.sessions.startTurn({ sessionId: session.id, prompt, operationKey, userAuthored: true, ...as })

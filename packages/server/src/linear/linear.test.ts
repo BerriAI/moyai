@@ -4,6 +4,7 @@ import { describe, it } from "node:test"
 import { BotSchema, SessionSchema, type SessionEvent } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
 import { SessionBusy } from "../runtime/lifecycle.js"
+import { SecretBox } from "../workspace/messages.js"
 import { LinearAgent, type LinearOrchestrator } from "./agent.js"
 import { LinearApi, LinearApiError } from "./api.js"
 import { parseLinearAgentEvent, verifyLinearWebhook } from "./webhook.js"
@@ -229,19 +230,19 @@ describe("LinearAgent", () => {
     const { sessions, agent } = await setup()
     const body = createdBody()
     await agent.handle(parseLinearAgentEvent({ ...body, agentSession: { ...body.agentSession, creator: { id: "dana", name: "Dana" } } })!)
-    assert.deepEqual([sessions.tasks[0].userId, sessions.tasks[0].initiator, sessions.tasks[0].bot, sessions.tasks[0].background],
-      ["dana", { source: "linear", userId: "dana" }, undefined, undefined])
+    assert.deepEqual([sessions.tasks[0].userId, sessions.tasks[0].initiator, sessions.tasks[0].bot, sessions.tasks[0].background, sessions.tasks[0].interactive],
+      ["dana", { source: "linear", userId: "dana" }, undefined, undefined, true])
     const reply = (id: string, user: object) => agent.handle(parseLinearAgentEvent({
       type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
       agentSession: { id: "as-1", issue, creator: { id: "dana" } }, agentActivity: { id, content: { body: "more" }, ...user },
     })!)
     await reply("act-2", { user: { id: "dana", name: "Dana" } })
-    assert.deepEqual([sessions.turns[0].sessionId, sessions.turns[0].userId, sessions.turns[0].initiator], ["sess-1", "dana", { source: "linear", userId: "dana" }])
+    assert.deepEqual([sessions.turns[0].sessionId, sessions.turns[0].userId, sessions.turns[0].initiator, sessions.turns[0].interactive], ["sess-1", "dana", { source: "linear", userId: "dana" }, true])
     // Someone else, or an unknown writer, never runs with Dana's access.
     await reply("act-3", { user: { id: "lee", name: "Lee" } })
     await reply("act-4", {})
     assert.deepEqual([sessions.tasks[1].userId, sessions.tasks[1].bot.id, sessions.tasks[1].initiator], ["owner-1", "bot-1", undefined])
-    assert.deepEqual([sessions.turns[1].sessionId, sessions.turns[1].userId, sessions.turns[1].background], ["sess-2", "owner-1", true])
+    assert.deepEqual([sessions.turns[1].sessionId, sessions.turns[1].userId, sessions.turns[1].background, sessions.turns[1].interactive], ["sess-2", "owner-1", true, undefined])
   })
 
   it("stops the running turn", async () => {
@@ -332,6 +333,27 @@ describe("LinearAgent", () => {
     await untilGone(() => store.getGatewayGrant(pendingKey), "pending prompt forgotten after replay")
     after.emit("sess-1", "turn-1", "assistant_message", { text: "Added." })
     await until(() => linear.activities().some(item => item.content.type === "response"), "replayed final response")
+    agent2.close()
+  })
+
+  it("replays a queued follow-up saved before requester access as the bot", async () => {
+    const { store, linear, sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    assert.equal(sessions.tasks.length, 1)
+    agent.close()
+    // A row written by the pre-requester-access code: botId only, no `as`.
+    const box = new SecretBox(SECRET, "moyai-linear-v1")
+    const legacyKey = "linear:pending:linear:as-1:act-9"
+    await store.updateGatewayGrant(legacyKey, async () => box.seal(legacyKey, {
+      organizationId: "org-1", agentSessionId: "as-1", sessionId: "sess-1", botId: "bot-1",
+      prompt: "legacy follow-up", operationKey: "linear:as-1:act-9",
+    }))
+    const after = fakeOrchestrator(store)
+    const agent2 = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1 }, store, after.orchestrator)
+    agent2.start()
+    await until(() => after.turns.length === 1, "legacy follow-up replayed")
+    assert.deepEqual([after.turns[0].userId, after.turns[0].background, after.turns[0].prompt], ["owner-1", true, "legacy follow-up"])
+    await untilGone(() => store.getGatewayGrant(legacyKey), "legacy pending row cleared")
     agent2.close()
   })
 

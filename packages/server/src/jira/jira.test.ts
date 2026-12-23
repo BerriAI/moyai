@@ -192,14 +192,19 @@ test("someone with a Moyai account gets their own session and access, and others
   await t.agent.installed(caller)
   await t.agent.setBot("cloud-1", "bot-1")
   const { task } = (await t.mention("m1", "acc-dana")).result
-  assert.deepEqual([t.runs[0].userId, t.runs[0].initiator, t.runs[0].bot, t.runs[0].background], ["dana", { source: "jira", userId: "dana" }, undefined, undefined])
+  assert.deepEqual([t.runs[0].userId, t.runs[0].initiator, t.runs[0].bot, t.runs[0].background, t.runs[0].interactive], ["dana", { source: "jira", userId: "dana" }, undefined, undefined, true])
   await t.mention("m2", "acc-hidden-email")
-  assert.deepEqual([t.runs[1].userId, t.runs[1].initiator, t.runs[1].bot.id, t.runs[1].background], ["admin", undefined, "bot-1", true])
+  assert.deepEqual([t.runs[1].userId, t.runs[1].initiator, t.runs[1].bot.id, t.runs[1].background, t.runs[1].interactive], ["admin", undefined, "bot-1", true, undefined])
 
   const followUp = (messageId: string) => t.rpc("SendMessage", { message: { messageId, contextId: task.contextId, parts: [{ text: "And a test" }] } })
   await followUp("m3")
-  assert.deepEqual([t.runs[2].sessionId, t.runs[2].userId, t.runs[2].initiator], ["sess-1", "dana", { source: "jira", userId: "dana" }])
+  assert.deepEqual([t.runs[2].sessionId, t.runs[2].userId, t.runs[2].initiator, t.runs[2].interactive], ["sess-1", "dana", { source: "jira", userId: "dana" }, true])
   t.people.clear()
   assert.equal((await followUp("m4")).result.task.status.state, "TASK_STATE_FAILED")
+  assert.equal(t.runs.length, 3)
+  // The email later verified on another Moyai account matches nobody: the
+  // conversation stays with whoever started it, never the new account.
+  t.people.set("dana@acme.test", { userId: "mallory", teamId: "t2" })
+  assert.equal((await followUp("m5")).result.task.status.state, "TASK_STATE_FAILED")
   assert.equal(t.runs.length, 3)
 })
