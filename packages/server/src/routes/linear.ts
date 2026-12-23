@@ -15,7 +15,7 @@ const BotChoice = z.object({ botId: z.string().trim().min(1).max(200) }).strict(
  * - `POST /hooks/linear`: Linear's agent session webhooks, signed with the app's webhook secret.
  * - `GET  /api/integrations/linear`: installed workspaces (anyone signed in can see that Linear is available).
  * - `POST /api/integrations/linear/install`: admins get the Linear consent URL for a chosen bot.
- * - `GET  /auth/linear/callback`: finishes the install.
+ * - `GET  /api/integrations/linear/callback`: finishes the install.
  * - `PATCH`/`DELETE /api/integrations/linear/:organizationId`: change the bot or uninstall.
  */
 export function registerLinearRoutes(app: FastifyInstance, config: AppConfig, store: Store, agent: LinearAgent) {
@@ -73,7 +73,7 @@ export function registerLinearRoutes(app: FastifyInstance, config: AppConfig, st
       return { url: agent.api.authorizeUrl(agent.redirectUri, agent.installState(user.id, parsed.data.botId)) }
     })
 
-    routes.get<{ Querystring: { code?: string; state?: string; error?: string } }>("/auth/linear/callback", async (request, reply) => {
+    routes.get<{ Querystring: { code?: string; state?: string; error?: string } }>("/api/integrations/linear/callback", async (request, reply) => {
       const user = getRequestUser(request, config)!
       const done = (result: string) => reply.redirect(`/integrations?linear=${result}`)
       if (request.query.error) return done("cancelled")
