@@ -1,5 +1,5 @@
 {
-  "name": "@moyai/cli",
+  "name": "litellm-moyai",
   "version": "0.1.0",
   "description": "Moyai in your terminal",
   "author": "BerriAI",
@@ -18,9 +18,6 @@
   ],
   "engines": {
     "node": ">=22.0.0"
-  },
-  "publishConfig": {
-    "access": "public"
   },
   "scripts": {
     "build": "node build.mjs",

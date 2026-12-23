@@ -7,7 +7,7 @@
 With Node.js 22 or later:
 
 ```sh
-npm install -g @moyai/cli
+npm install -g litellm-moyai
 ```
 
 ## Run it from source
