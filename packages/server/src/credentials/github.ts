@@ -179,9 +179,9 @@ export class GitHubCredentials {
     const grant: GitReadGrant | null = push ? { ...push, repositories: [push.repository.toLowerCase()] }
       : this.gitBox.open<GitReadGrant>("git-read", token)
     if (!parsed || !grant?.userId) return
-    // Outside the grant, a run read grant can still clone public GitHub repositories, anonymously.
+    // Outside the grant, only a live run read grant can clone public GitHub repositories, anonymously.
     const anonymous = !grant.repositories?.includes(repository.toLowerCase())
-    if (anonymous && (push || parsed.provider.id !== "github")) return
+    if (anonymous && (!grant.runId || push || parsed.provider.id !== "github")) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false

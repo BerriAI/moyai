@@ -131,6 +131,10 @@ test("the Git upload-pack relay only sends credentials for repositories in its r
   const runRelay = await broker.github.gitReadRelay(session, "org/repo", run)
   assert.equal((await broker.github.gitRead(runRelay.capability, "org/repo", "info/refs", {}))?.ok, true)
   assert.equal(fetch.mock.callCount(), 4)
+  // A runless session capability stays scoped to its repository, even for public ones.
+  const sessionRelay = await broker.github.gitReadRelay(session, "org/repo")
+  assert.equal(await broker.github.gitRead(sessionRelay.capability, "public/repo", "info/refs", {}), undefined)
+  assert.equal(fetch.mock.callCount(), 4)
   // An ended turn loses anonymous reads too, so the relay is never an open proxy.
   await finish(run.id)
   assert.equal(await broker.github.gitRead(token, "public/repo", "info/refs", {}), undefined)
