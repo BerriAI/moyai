@@ -548,16 +548,51 @@ export class CheckpointObjectMissing extends Error {
   }
 }
 
-async function checkpointResponseBody(target: URL, signal?: AbortSignal) {
-  const res = await fetch(target, { redirect: "error", signal })
-  if (!res.ok || !res.body) {
+/**
+ * Checkpoint downloads are idempotent GETs, so a transient relay failure (a 5xx from a
+ * database connection timeout, a dropped connection) is retried a bounded number of times
+ * before the turn fails. The retry happens here, before any workspace mutation and without
+ * touching sandbox acquisition: the caller's `use` callback only runs on a successful response.
+ */
+export interface CheckpointDownloadRetry {
+  /** Total attempts, including the first one. */
+  attempts: number
+  baseDelayMs: number
+  maxDelayMs: number
+}
+
+export const CHECKPOINT_DOWNLOAD_RETRY: CheckpointDownloadRetry = { attempts: 4, baseDelayMs: 500, maxDelayMs: 4_000 }
+
+const retryableDownloadStatus = new Set([408, 429, 500, 502, 503, 504])
+
+// fetch wraps connection resets and timeouts in a TypeError; aborts surface as DOMException.
+const retryableNetworkError = (error: unknown) => error instanceof TypeError
+
+async function checkpointResponseBody(target: URL, signal?: AbortSignal, retry: CheckpointDownloadRetry = CHECKPOINT_DOWNLOAD_RETRY) {
+  for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted()
+    const backoff = async () => {
+      await delay(Math.min(retry.maxDelayMs, retry.baseDelayMs * 2 ** (attempt - 1)), undefined, { signal })
+    }
+    let res: Response
+    try {
+      res = await fetch(target, { redirect: "error", signal })
+    } catch (error) {
+      if (attempt >= retry.attempts || !retryableNetworkError(error)) throw error
+      await backoff()
+      continue
+    }
+    if (res.ok && res.body) return res.body
     const body = await res.text()
     if (res.status === 404 && (
       body === '{"error":"Checkpoint not found"}' || /<Error>\s*<Code>NoSuchKey<\/Code>/.test(body)
     )) throw new CheckpointObjectMissing()
+    if (attempt < retry.attempts && retryableDownloadStatus.has(res.status)) {
+      await backoff()
+      continue
+    }
     throw new Error(`Checkpoint download failed (${res.status}): ${body}`)
   }
-  return res.body
 }
 
 async function useBundleStream<T>(body: Readable, use: (body: Readable) => Promise<T>): Promise<T> {
@@ -576,6 +611,7 @@ export async function streamBundle<T>(
   allowed: ReadonlySet<string>,
   use: (body: Readable) => Promise<T>,
   signal?: AbortSignal,
+  retry?: CheckpointDownloadRetry,
 ): Promise<T> {
   const parsed = new URL(url)
   assertBundleUrl(parsed)
@@ -590,7 +626,7 @@ export async function streamBundle<T>(
       return await useBundleStream(file.createReadStream(), use)
     } finally { await file.close() }
   }
-  const response = await checkpointResponseBody(trustedCheckpointUrl(parsed, allowed), signal)
+  const response = await checkpointResponseBody(trustedCheckpointUrl(parsed, allowed), signal, retry)
   return useBundleStream(Readable.fromWeb(response), use)
 }
 
@@ -599,6 +635,7 @@ export async function downloadBundle<T>(
   allowed: ReadonlySet<string>,
   use: (bundle: WorkspaceBundle) => Promise<T>,
   signal?: AbortSignal,
+  retry?: CheckpointDownloadRetry,
 ): Promise<T> {
   const parsed = new URL(url)
   assertBundleUrl(parsed)
@@ -615,7 +652,7 @@ export async function downloadBundle<T>(
   const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
   const path = join(scratch, "workspace.tar.gz")
   try {
-    await pipeline(await checkpointResponseBody(target, signal), createWriteStream(path), { signal })
+    await pipeline(await checkpointResponseBody(target, signal, retry), createWriteStream(path), { signal })
     return await use({ path, bytes: (await stat(path)).size })
   } finally {
     await rm(scratch, { recursive: true, force: true })
