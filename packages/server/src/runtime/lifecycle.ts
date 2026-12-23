@@ -247,9 +247,27 @@ function isDeletedSandbox(error: unknown): boolean {
 /** First retry delay after an idle checkpoint fails. Each further failure doubles it. */
 const IDLE_CHECKPOINT_RETRY_BASE_MS = 60_000
 const IDLE_CHECKPOINT_RETRY_MAX_MS = 15 * 60_000
+/** An archive over the storage limit stays over it until the session is used again, so retries are rare. */
+const IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS = 6 * 60 * 60_000
 
 function isUnusableSandbox(error: unknown): boolean {
   return error instanceof StaleSandboxError || isDeletedSandbox(error)
+}
+
+/** Checkpoint storage rejected the workspace archive as larger than it accepts. */
+class CheckpointTooLarge extends Error {}
+
+/** A checkpoint that did not start for an expected reason, named for the span. */
+class CheckpointSkipped extends Error {
+  constructor(message: string, readonly skipReason: string) { super(message) }
+}
+
+/** Refusals that are part of normal operation, so their spans are not counted as failed checkpoints. */
+function checkpointSkipReason(error: unknown): string | undefined {
+  if (error instanceof CheckpointSkipped) return error.skipReason
+  if (error instanceof SessionBusy) return "session_busy"
+  if (isUnusableSandbox(error)) return "sandbox_gone"
+  if ((error as { statusCode?: number } | null)?.statusCode === 409) return "workspace_busy"
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
@@ -414,10 +432,8 @@ export class SessionOrchestrator {
   readonly sandboxRegistry: SandboxRegistry
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
-  /** Idle checkpoints that failed, so the reaper backs off instead of retrying every tick. */
-  private readonly idleCheckpointRetries = new Map<string, {
-    sandboxId: string; lastActiveAt: string; failures: number; retryAt: number; renewedAt: number
-  }>()
+  /** When this replica last renewed the lease of a session that is waiting to retry an idle checkpoint. */
+  private readonly idleCheckpointRenewals = new Map<string, number>()
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
@@ -3517,10 +3533,10 @@ export class SessionOrchestrator {
     publish: (store: Store, source: Session, checkpointKey: string) => Promise<void>
     switchChat?: Pick<Session, "harnessId" | "blueprintId" | "runtimeProfile" | "modelId" | "botChatModelOverride">
   }, idleReap = false): Promise<{ checkpointKey: string }> {
-    return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
+    return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async span => {
       const session = fork?.source ?? await this.store.getSession(sessionId)
       if (!session || !session.sandboxId || !session.sandboxEndpoint) {
-        throw new Error(`Session ${sessionId} has no active sandbox to checkpoint`)
+        throw new CheckpointSkipped(`Session ${sessionId} has no active sandbox to checkpoint`, "no_active_sandbox")
       }
 
       const { endpoint, headers } = await this.runner(session)
@@ -3623,7 +3639,14 @@ export class SessionOrchestrator {
         })
         if (!res.ok) {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
-          throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
+          const message = fork ? `Could not switch harnesses: ${detail}` : detail
+          // The runner reports a rejected upload as its own 500 and quotes the storage status.
+          if (res.status === 413 || detail.includes("Checkpoint upload failed (413)")) {
+            span.setAttribute("moyai.checkpoint.too_large", true)
+            throw new CheckpointTooLarge(message)
+          }
+          // The runner answers 409 while the workspace is in use (STALE_WRITER).
+          throw res.status === 409 ? new CheckpointSkipped(message, "workspace_busy") : new Error(message)
         }
         getMoyaiMetrics().checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
@@ -3635,6 +3658,7 @@ export class SessionOrchestrator {
           sandboxId: null,
           sandboxEndpoint: null,
           sandboxBootId: null,
+          idleCheckpointRetry: null,
           status: "paused",
           ...(fork?.switchChat && { ...fork.switchChat, nativeSessionId: null, checkpointNativeSessionId: null }),
         }, fork && (async (store, current) => {
@@ -3664,7 +3688,7 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
       }
       return { checkpointKey }
-    })
+    }, { skipReason: checkpointSkipReason })
   }
 
   private async enqueueWake(tx: Store, session: Session, wake: SessionWake) {
@@ -4158,19 +4182,26 @@ export class SessionOrchestrator {
     const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??
       blueprint?.idleTimeoutSeconds ?? runtime.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
-    // A retry only applies to the same idle workspace. New activity or a new sandbox starts over.
-    const retry = this.idleCheckpointRetries.get(s.id)
-    const previousFailures = retry?.sandboxId === s.sandboxId && retry.lastActiveAt === s.lastActiveAt ? retry.failures : 0
-    if (previousFailures && now < retry!.retryAt) {
-      // The reaper may reach the retry a tick or more after retryAt. Renewing every quarter lease, while the
-      // delay is capped at half a lease, leaves at least three quarters of a lease when the retry comes due.
-      if (blueprint && now - retry!.renewedAt >= leaseSeconds(blueprint, runtime) * 250) {
-        retry!.renewedAt = now
-        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).catch(() => {})
+    // The backoff lives on the session so every replica shares it and a restart keeps it. It only applies
+    // to the same idle workspace: new activity or a new sandbox starts over.
+    const waiting = (session: Session) => {
+      const retry = session.idleCheckpointRetry
+      return retry && retry.sandboxId === s.sandboxId && retry.lastActiveAt === s.lastActiveAt ? retry : undefined
+    }
+    // The sweep's snapshot may predate a failure another sweep just recorded, so read again before retrying.
+    let retry = waiting(s)
+    if (!retry || now >= Date.parse(retry.retryAt)) retry = waiting(await this.store.getSession(s.id) ?? s)
+    if (retry && now < Date.parse(retry.retryAt)) {
+      // No checkpoint renews the lease while a retry waits, however long the delay, so renew every quarter
+      // lease. A failed renewal is tried again on the next tick.
+      if (blueprint && now - (this.idleCheckpointRenewals.get(s.id) ?? 0) >= leaseSeconds(blueprint, runtime) * 250) {
+        const renewed = await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).then(() => true, () => false)
+        if (renewed !== false) this.idleCheckpointRenewals.set(s.id, now)
       }
       return false
     }
-    this.idleCheckpointRetries.delete(s.id)
+    const previousFailures = retry?.failures ?? 0
+    this.idleCheckpointRenewals.delete(s.id)
     try {
       await this.checkpointAndRelease(s.id, undefined, true)
       return true
@@ -4181,15 +4212,18 @@ export class SessionOrchestrator {
       if (!refused && !isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
         // A workspace that cannot be archived fails the same way every time. Retrying each tick keeps the
         // session in "checkpointing" almost continuously, which also blocks deletion. The delay starts when
-        // the attempt fails and stays under the renewed lease so the sandbox survives. Each replica keeps
-        // its own delays, so N replicas retry at most N times per delay.
+        // the attempt fails. The sandbox outlives it because the lease is renewed while the retry waits.
         const failures = previousFailures + 1
-        const capMs = Math.min(IDLE_CHECKPOINT_RETRY_MAX_MS, blueprint ? leaseSeconds(blueprint, runtime) * 500 : IDLE_CHECKPOINT_RETRY_MAX_MS)
-        const delayMs = Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), capMs)
+        const tooLarge = error instanceof CheckpointTooLarge
+        const delayMs = tooLarge
+          ? IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS
+          : Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), IDLE_CHECKPOINT_RETRY_MAX_MS)
         const failedAt = Date.now()
-        this.idleCheckpointRetries.set(s.id, {
-          sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures, retryAt: failedAt + delayMs, renewedAt: failedAt,
-        })
+        await this.store.updateSession(s.id, { idleCheckpointRetry: {
+          sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures,
+          retryAt: new Date(failedAt + delayMs).toISOString(), ...(tooLarge && { reason: "workspace_too_large" as const }),
+        } }).catch(() => console.warn(`Could not record the idle checkpoint retry for session ${s.id}.`))
+        this.idleCheckpointRenewals.set(s.id, failedAt)
       }
       if (isUnusableSandbox(error)) {
         if (await this.forgetDeletedSandbox(s).catch(() => false)) {
@@ -4227,7 +4261,7 @@ export class SessionOrchestrator {
   async reapIdleSessions(): Promise<number> {
     // Only prune entries that existed before the snapshot. A session created during the sweep can
     // record a retry through reapAfterTurn without being in this list.
-    const tracked = [...this.idleCheckpointRetries.keys()]
+    const tracked = [...this.idleCheckpointRenewals.keys()]
     const sessions = await this.store.listSessions()
     const now = Date.now()
     // Recover abandoned checkpoints first: the idle pass below calls each sandbox in turn, and one
@@ -4244,7 +4278,7 @@ export class SessionOrchestrator {
       if (reaped) released += 1
     }
     const live = new Set(sessions.map(s => s.id))
-    for (const id of tracked) if (!live.has(id)) this.idleCheckpointRetries.delete(id)
+    for (const id of tracked) if (!live.has(id)) this.idleCheckpointRenewals.delete(id)
     return released
   }
 }

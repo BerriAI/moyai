@@ -1296,6 +1296,84 @@ describe("@moyai/server end-to-end lifecycle", () => {
     })
   })
 
+  it("keeps the idle checkpoint backoff across replicas and restarts, past half a lease", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("The operation was aborted due to timeout")
+    })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+    // Another replica, or this one after a deploy, sweeps with no process-local state.
+    const sweepFromAnotherReplica = async () => {
+      for (const value of Object.values(server.orchestrator)) if (value instanceof Map && value.has(sessionId)) value.delete(sessionId)
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    }
+
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // 30 seconds into the 60 second delay.
+    t.mock.timers.tick(30_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // Delays double per failure: 1, 2, 4 and 8 minutes, then stay at the 15 minute cap.
+    for (const [minutes, expected] of [[1, 2], [2, 3], [4, 4], [8, 5]] as const) {
+      t.mock.timers.tick(minutes * 60_000)
+      await sweepFromAnotherReplica()
+      assert.equal(attempts, expected)
+    }
+    // Half of this blueprint's 18 minute lease is 9 minutes. The cap is 15.
+    t.mock.timers.tick(14 * 60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 5)
+    t.mock.timers.tick(60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 6)
+    t.mock.timers.reset()
+  })
+
+  for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    it(`stops retrying a checkpoint the relay rejected as too large until the session is used again (${databaseUrl ? "postgres" : "memory"})`, async t => {
+      let attempts = 0
+      const { server, createSource } = await harnessSwitchFixture(t, async () => {
+        attempts++
+        throw new Error('Checkpoint upload failed (413): {"error":"Checkpoint exceeds the relay limit of 1073741824 bytes."}')
+      }, databaseUrl)
+      const sessionId = await createSource("Start work")
+      const session = (await server.store.getSession(sessionId))!
+      const lastActiveAt = new Date(0).toISOString()
+      await server.store.updateSession(sessionId, { lastActiveAt })
+      const warn = t.mock.method(console, "warn", () => {})
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 1)
+      // An hour of sweeps, well past the 15 minute cap for other failures.
+      for (let minute = 0; minute < 60; minute++) {
+        t.mock.timers.tick(60_000)
+        assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      }
+      assert.equal(attempts, 1)
+      const current = (await server.store.getSession(sessionId))!
+      assert.equal(current.status, "idle")
+      assert.equal(current.sandboxId, session.sandboxId)
+      assert.equal(current.lastActiveAt, lastActiveAt)
+      assert.equal(current.idleCheckpointRetry?.reason, "workspace_too_large")
+      assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[
+        `Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} ` +
+        `host=${new URL(session.sandboxEndpoint!).host} errorClass=CheckpointTooLarge`,
+      ]])
+
+      // New activity may have changed the workspace, so the next idle sweep tries again.
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(1).toISOString() })
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 2)
+      t.mock.timers.reset()
+    })
+  }
+
   it("recovers an abandoned checkpoint before a stalled idle sweep and counts it", async t => {
     const { server, createSource } = await harnessSwitchFixture(t)
     const stuckId = await createSource("Stuck checkpoint")
