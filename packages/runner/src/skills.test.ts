@@ -23,6 +23,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     calls.push(request.body)
     const body = request.body as { action: string; skill?: { name: string } }
     if (offline || (body.action === "load" && body.skill?.name === "broken")) return reply.code(503).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "missing") return reply.code(404).send("upstream detail")
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
@@ -76,10 +77,19 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const error = await load()
   assert.equal(error.isError, true)
   assert.doesNotMatch(JSON.stringify(error), /upstream detail|example-skills/)
+  assert.match((error.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
+  const searchError = await client.callTool({ name: "search_skills", arguments: { query: "handoff", offset: 2 } })
+  assert.equal(searchError.isError, true)
+  assert.doesNotMatch(JSON.stringify(searchError), /upstream detail|example-skills/)
+  assert.match((searchError.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
   offline = false
+  const missing = await client.callTool({ name: "load_skill", arguments: { name: "missing" } })
+  assert.equal(missing.isError, true)
+  assert.doesNotMatch(JSON.stringify(missing), /upstream detail|example-skills/)
+  assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
   const loaded = await load()
   assert.deepEqual(await load(), loaded)
-  assert.equal(calls.length, 3)
+  assert.equal(calls.length, 5)
   const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
   assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
   const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })

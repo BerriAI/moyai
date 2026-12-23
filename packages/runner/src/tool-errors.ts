@@ -24,6 +24,13 @@ const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wa
 export type WaitErrorClass = typeof waitErrorClasses[number]
 const waitClasses = new Set<string>(waitErrorClasses)
 
+const skillsErrorClasses = [
+  "skills.access_denied", "skills.not_found", "skills.rate_limited", "skills.hub_unavailable",
+  "skills.archive_invalid", "skills.load_failed",
+] as const
+export type SkillsErrorClass = typeof skillsErrorClasses[number]
+const skillsClasses = new Set<string>(skillsErrorClasses)
+
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
   "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
@@ -47,7 +54,7 @@ export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | BrowserErrorClass
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
@@ -66,6 +73,8 @@ const toolClasses = new Map([
   ["Computer · browser", browserClasses],
   ...["Computer", "Computer · desktop", "Computer · capture", "Computer · request_handoff"]
     .map(name => [name, computerClasses] as const),
+  ...["load_skill", "search_skills"].flatMap(name =>
+    [["mcp__skills__" + name, skillsClasses], ["skills: " + name, skillsClasses], ["skills · " + name, skillsClasses]] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))

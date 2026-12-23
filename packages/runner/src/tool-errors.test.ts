@@ -37,6 +37,22 @@ it("reads upstream error classes only for the matching MCP tool", () => {
   }
 })
 
+it("reads skills error classes for load_skill and search_skills in every tool name form", () => {
+  for (const tool of ["load_skill", "search_skills"]) {
+    for (const errorClass of [
+      "skills.access_denied", "skills.not_found", "skills.rate_limited",
+      "skills.hub_unavailable", "skills.archive_invalid", "skills.load_failed",
+    ]) {
+      const { text } = toolErrorContent(errorClass, "safe guidance")
+      assert.equal(readToolErrorClass(`mcp__skills__${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`skills: ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`skills · ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`other: ${tool}`, text), undefined)
+    }
+    assert.equal(readToolErrorClass(`mcp__skills__${tool}`, toolErrorContent("skills.management_network_error", "").text), undefined)
+  }
+})
+
 it("rejects unknown reasons, incorrect tools, and malformed statuses or routes", () => {
   const cases = [
     ["mcp__moyai__github_pr_checks", "github.pr_checks_http_403_arbitrary"],

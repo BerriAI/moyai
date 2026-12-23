@@ -9,6 +9,7 @@ import { z } from "zod"
 import { GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
+import { failedTool, type SkillsErrorClass } from "./tool-errors.js"
 import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import {
   ORCHESTRATION_SKILL_CONTENT,
@@ -24,6 +25,23 @@ const BUILTIN_SKILLS = [
   },
 ] as const
 
+// Static, relay-status-derived guidance only: upstream response text can carry
+// gateway details that must not reach the agent (see skills.test.ts).
+class SkillsError extends Error {
+  constructor(readonly errorClass: SkillsErrorClass, message: string) { super(message) }
+}
+
+function hubFailure(status: number, action: "load" | "search") {
+  if (status === 401 || status === 403) {
+    return new SkillsError("skills.access_denied", "Your LiteLLM account doesn’t have access to these skills. Ask the user to check their LiteLLM access.")
+  }
+  if (status === 404 && action === "load") {
+    return new SkillsError("skills.not_found", "This skill is no longer available. Use search_skills to check the name against the current catalog.")
+  }
+  if (status === 429) return new SkillsError("skills.rate_limited", "Skills Hub is busy. Try again in a moment.")
+  return new SkillsError("skills.hub_unavailable", "Skills Hub could not complete the request. Try again shortly.")
+}
+
 const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
 
 class TurnSkills {
@@ -38,12 +56,28 @@ class TurnSkills {
   ) {}
 
   private async request(body: object) {
-    if (!this.endpoint || !this.credential) throw new Error("Skills Hub unavailable.")
-    return fetch(this.endpoint, {
-      method: "POST", body: JSON.stringify(body), redirect: "error",
-      headers: { authorization: `Bearer ${this.credential}`, "content-type": "application/json" },
-      signal: AbortSignal.any([this.done.signal, this.signal, AbortSignal.timeout(45_000)]),
-    })
+    if (!this.endpoint || !this.credential) {
+      throw new SkillsError("skills.hub_unavailable", "Skills Hub is not connected for this turn. Only built-in skills are available; use search_skills to list them.")
+    }
+    try {
+      return await fetch(this.endpoint, {
+        method: "POST", body: JSON.stringify(body), redirect: "error",
+        headers: { authorization: `Bearer ${this.credential}`, "content-type": "application/json" },
+        signal: AbortSignal.any([this.done.signal, this.signal, AbortSignal.timeout(45_000)]),
+      })
+    } catch (error) {
+      throw this.classifyTransport(error)
+    }
+  }
+
+  // Keep turn cancellation distinct from a Hub failure: selected-skill preloads
+  // rely on AbortError to stop the turn instead of degrading the load.
+  private classifyTransport(error: unknown) {
+    if (this.done.signal.aborted || this.signal.aborted) return error
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      return new SkillsError("skills.hub_unavailable", "Skills Hub timed out. Try again shortly.")
+    }
+    return new SkillsError("skills.hub_unavailable", "Couldn’t reach Skills Hub. Try again shortly.")
   }
 
   private matchingBuiltins(query: string) {
@@ -63,7 +97,7 @@ class TurnSkills {
       if (!response.ok) {
         await response.body?.cancel()
         if (builtins.length > 0) return JSON.stringify({ skills: builtins, nextOffset: null })
-        throw new Error("Skills Hub unavailable.")
+        throw hubFailure(response.status, "search")
       }
       const { skills, nextOffset } = await response.json() as SkillPage
       const remote = skills.filter(s => s.portable).map(({ name, description }) => ({ name, description }))
@@ -98,7 +132,21 @@ class TurnSkills {
 
   private async unpack(skill: string | SkillRef) {
     const name = typeof skill === "string" ? skill : skill.name
-    const zip = await readSkillZip(await this.request({ action: "load", skill }))
+    const response = await this.request({ action: "load", skill })
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw hubFailure(response.status, "load")
+    }
+    let zip: Buffer
+    try {
+      zip = await readSkillZip(response)
+    } catch (error) {
+      if (this.done.signal.aborted || this.signal.aborted) throw error
+      if (error instanceof DOMException && error.name === "TimeoutError") {
+        throw new SkillsError("skills.hub_unavailable", "Skills Hub timed out. Try again shortly.")
+      }
+      throw new SkillsError("skills.archive_invalid", "This skill’s archive is invalid or exceeds LiteLLM’s size limit. Report this to the skill’s publisher.")
+    }
     // A fresh directory outside the checkout cannot shadow a local skill or
     // be captured by a workspace checkpoint. Nothing in the ZIP is executed.
     const directory = await mkdtemp(join(tmpdir(), "moyai-skill-"))
@@ -139,8 +187,14 @@ class TurnSkills {
 
 async function result(call: () => Promise<string>) {
   try { return { content: [{ type: "text" as const, text: await call() }] } }
-  catch {
-    return { isError: true, content: [{ type: "text" as const, text: "Couldn’t load that skill from LiteLLM. Check access or retry." }] }
+  catch (error) {
+    if (error instanceof SkillsError) return failedTool(error.errorClass, error.message)
+    const text = "Couldn’t load that skill from LiteLLM. Check access or retry."
+    // Turn cancellation is not a skill failure; nobody reads this result.
+    if (error instanceof DOMException && error.name === "AbortError") {
+      return { isError: true, content: [{ type: "text" as const, text }] }
+    }
+    return failedTool("skills.load_failed", text)
   }
 }
 
