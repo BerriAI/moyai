@@ -869,6 +869,25 @@ describe("control plane orchestration MCP", () => {
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
   })
 
+  it("returns a terminal read_session result for missing and inaccessible targets", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const caller = await orchestrator.createSession({ userId: "alex" })
+    const foreign = await orchestrator.createSession({ userId: "sam" })
+    await activeRun(store, caller.id, "run-transcript")
+    const call = toolCaller(app, config, store)
+
+    for (const sessionId of [foreign.id, "missing-session"]) {
+      const transcript = await call("run-transcript", undefined, "read_session", { sessionId })
+      assert.notEqual(transcript.result?.isError, true)
+      assert.deepEqual(parseJson(transcript.result), {
+        code: "not_found_or_inaccessible",
+        retryable: false,
+        message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+      })
+    }
+  })
+
   it("deduplicates create_session retries with operationKey and recovers from transient turn start failures", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
