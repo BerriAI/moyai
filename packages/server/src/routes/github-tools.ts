@@ -1,6 +1,7 @@
 import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { trace } from "@opentelemetry/api"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, GitHubToolGuidanceError, githubAppPermissionError, githubAppPermissionLabel, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
@@ -139,6 +140,18 @@ function formatAcceptedPermissions(header: string | null): string | undefined {
   return alternatives.join(" or ") || undefined
 }
 
+// GitHub words its 403s differently for a missing App permission, a user without access and
+// a policy block. Keep that wording on the tool span, with anything shaped like a credential removed.
+function recordUpstreamDenial(response: Response, detail: string) {
+  const span = trace.getActiveSpan()
+  if (!span) return
+  span.setAttribute("moyai.github.upstream_403_detail", detail
+    .replace(/\b(?:gh[pousr]_|github_pat_)\w+|\bBearer\s+\S+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi, "[redacted]")
+    .replace(/\s+/g, " ").trim().slice(0, 200))
+  const accepted = response.headers.get("x-accepted-github-permissions")
+  if (accepted) span.setAttribute("moyai.github.accepted_permissions", accepted.slice(0, 200))
+}
+
 export async function readApiJson<T = unknown>(response: Response, requiredPermission?: string): Promise<T> {
   const text = response.ok ? await response.text() : await response.text().catch(() => "")
   let parsed: unknown
@@ -152,6 +165,7 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
     const failureStatus = githubHttpFailureStatus(response, detail)
+    if (response.status === 403) recordUpstreamDenial(response, detail)
     if (response.status === 403 && failureStatus === 403 && /resource not accessible by integration/i.test(detail)) {
       const permission = formatAcceptedPermissions(response.headers.get("x-accepted-github-permissions")) ?? requiredPermission
       throw githubAppPermissionError(permission, { errorClass: "http", statusCode: 403 })
@@ -328,7 +342,7 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
     const method = (options.method ?? "GET").toUpperCase()
     const write = path === "/graphql" ? !!options.graphqlMutation : method !== "GET" && method !== "HEAD"
     if (write && !await canWrite(options.repository)) {
-      throw new GitHubAccessError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App.", 403)
+      throw new GitHubToolGuidanceError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App. Ask a repository maintainer to grant the owner write access. Do not retry until access changes.", 403, "repo_write_denied")
     }
     return github.apiRequest(undefined, path, options)
   }

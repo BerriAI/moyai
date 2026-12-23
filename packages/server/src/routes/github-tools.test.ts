@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { z } from "zod"
 import { githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
@@ -514,6 +516,37 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     t.after(() => app.close())
     await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1", action: "rerun", runId: 301 },
       /^Moyai tool error: github\.workflow_runs_http_403_access_denied\n/)
+  })
+
+  it("records the upstream 403 detail on the tool span without credentials", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    const leaked = "ghs_" + randomBytes(18).toString("hex")
+    const cases = [
+      { message: "Resource not accessible by integration", accepted: "actions=read", reason: "app_permission_missing",
+        attributes: { "moyai.github.upstream_403_detail": "Resource not accessible by integration", "moyai.github.accepted_permissions": "actions=read" } },
+      { message: `Must have admin rights\nto Repository. token ${leaked} Bearer ${leaked}`, reason: "access_denied",
+        attributes: { "moyai.github.upstream_403_detail": "Must have admin rights to Repository. token [redacted] [redacted]" } },
+    ]
+    let current = cases[0]!
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.endsWith("/actions/runs")) return
+      const response = json({ message: current.message }, 403)
+      if (current.accepted) response.headers.set("x-accepted-github-permissions", current.accepted)
+      return response
+    })
+    t.after(() => app.close())
+    for (const [index, entry] of cases.entries()) {
+      current = entry
+      span = tracer.getTracer("test").startSpan("tool")
+      await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1" },
+        new RegExp(`^Moyai tool error: github\\.workflow_runs_http_403_${entry.reason}\\n`))
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans()[index]?.attributes, entry.attributes)
+    }
   })
 
   it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {

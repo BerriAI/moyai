@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import type { GitHubAccess } from "../github.js"
-import { actAsGitHubApp } from "./github-tools.js"
+import { GitHubToolGuidanceError, type GitHubAccess } from "../github.js"
+import { actAsGitHubApp, githubToolFailure } from "./github-tools.js"
 
 let runs = 0
 const RUN = () => `run-${++runs}`
@@ -92,5 +92,16 @@ describe("actAsGitHubApp", () => {
       )
       assert.equal(calls.length, 0)
     }
+  })
+
+  it("reports an owner write denial as a typed permission error with its own guidance", async () => {
+    const { github } = fakeGitHub({ pull: true, push: false })
+    const error = await actAsGitHubApp(github, "owner", RUN())
+      .apiRequest("owner", "/repos/acme/app/actions/runs/301/rerun", { repository: "acme/app", method: "POST" })
+      .then(() => undefined, (reason: unknown) => reason)
+    assert.ok(error instanceof GitHubToolGuidanceError)
+    assert.equal(error.reason, "repo_write_denied")
+    assert.equal(githubToolFailure("workflow_runs", error).content[0]!.text,
+      "Moyai tool error: github.workflow_runs_repo_write_denied\nGitHub operation failed: repo_write_denied. The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App. Ask a repository maintainer to grant the owner write access. Do not retry until access changes.")
   })
 })
