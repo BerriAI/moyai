@@ -104,4 +104,16 @@ describe("actAsGitHubApp", () => {
     assert.equal(githubToolFailure("workflow_runs", error).content[0]!.text,
       "Moyai tool error: github.workflow_runs_repo_write_denied\nGitHub operation failed: repo_write_denied. The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App. Ask a repository maintainer to grant the owner write access. Do not retry until access changes.")
   })
+
+  it("reports a failed owner lookup as retryable, not as a write denial", async () => {
+    const { github } = fakeGitHub({ push: true })
+    github.linkedUserPermissions = async () => { throw new Error("rate limited") }
+    const error = await actAsGitHubApp(github, "owner", RUN())
+      .apiRequest("owner", "/repos/acme/app/actions/runs/301/rerun", { repository: "acme/app", method: "POST" })
+      .then(() => undefined, (reason: unknown) => reason)
+    assert.ok(error instanceof GitHubToolGuidanceError)
+    assert.equal(error.reason, undefined)
+    assert.equal(githubToolFailure("workflow_runs", error).content[0]!.text,
+      "Moyai tool error: github.workflow_runs_unavailable\nGitHub operation failed: unavailable. The bot owner's write access to this repository could not be checked. Try again shortly.")
+  })
 })
