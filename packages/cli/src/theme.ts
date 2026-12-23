@@ -1,7 +1,7 @@
 /** Moyai's colors, from the web UI's dark and light themes. */
 const PALETTE = {
-  dark: { accent: "#8794ff", primary: "#3a4cff", muted: "#9a9eab", danger: "#f87171", success: "#4ade80", warning: "#fbbf24", surface: "#1d2030" },
-  light: { accent: "#0117be", primary: "#0117be", muted: "#6b7080", danger: "#b91c1c", success: "#15803d", warning: "#b45309", surface: "#eef0f6" },
+  dark: { accent: "#8794ff", primary: "#3a4cff", muted: "#9a9eab", danger: "#f87171", success: "#4ade80", warning: "#fbbf24", surface: "#1d2030", added: "#12301f", removed: "#3a1620" },
+  light: { accent: "#0117be", primary: "#0117be", muted: "#6b7080", danger: "#b91c1c", success: "#15803d", warning: "#b45309", surface: "#eef0f6", added: "#dcf5e3", removed: "#fbe1e1" },
 }
 type Color = keyof typeof PALETTE.dark
 
@@ -16,6 +16,9 @@ export interface Theme {
   italic(text: string): string
   /** A full-width band, the way a sent message is shown. */
   band(text: string): string
+  /** Diff rows, tinted the way the web UI tints them. */
+  added(text: string): string
+  removed(text: string): string
 }
 
 const rgb = (hex: string) => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)).join(";")
@@ -24,11 +27,13 @@ export function createTheme(color: boolean, light = false): Theme {
   const palette = light ? PALETTE.light : PALETTE.dark
   const wrap = (open: string, close: string) => (text: string) => color && text ? `\x1b[${open}m${text}\x1b[${close}m` : text
   const paint = (name: Color) => wrap(`38;2;${rgb(palette[name])}`, "39")
+  const fill = (name: Color) => wrap(`48;2;${rgb(palette[name])}`, "49")
   return {
     accent: paint("accent"), primary: paint("primary"), muted: paint("muted"), danger: paint("danger"),
     success: paint("success"), warning: paint("warning"),
     bold: wrap("1", "22"), italic: wrap("3", "23"),
-    band: wrap(`48;2;${rgb(palette.surface)}`, "49"),
+    band: fill("surface"),
+    added: text => fill("added")(paint("success")(text)), removed: text => fill("removed")(paint("danger")(text)),
   }
 }
 

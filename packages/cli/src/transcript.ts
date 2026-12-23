@@ -120,7 +120,7 @@ export class Transcript {
     for (const edit of details?.edits ?? []) {
       const removed = edit.oldText ? edit.oldText.split("\n") : [], added = edit.newText ? edit.newText.split("\n") : []
       rows.push(`${edit.oldText === null ? "Wrote" : "Updated"} ${theme.bold(edit.path)} with ${added.length} addition${added.length === 1 ? "" : "s"} and ${removed.length} removal${removed.length === 1 ? "" : "s"}`)
-      const diff = [...removed.map(line => theme.danger(`- ${line}`)), ...added.map(line => theme.success(`+ ${line}`))]
+      const diff = [...removed.map(line => theme.removed(`- ${line}`)), ...added.map(line => theme.added(`+ ${line}`))]
       rows.push(...diff.slice(0, DIFF_LINES))
       if (diff.length > DIFF_LINES) rows.push(theme.muted(`… +${diff.length - DIFF_LINES} lines`))
     }

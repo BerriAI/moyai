@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import type { SessionEvent } from "../src/client"
+import type { Session, SessionEvent } from "../src/client"
+import { welcome } from "../src/repl"
 import { createTheme, stripAnsi, truncate, width, wrap } from "../src/theme"
 import { BULLET, Transcript } from "../src/transcript"
 import { TURN } from "./fake-server"
@@ -75,4 +76,17 @@ test("measures and wraps colored and wide text", () => {
   assert.deepEqual(wrap("abcdef", 4), ["abcd", "ef"])
   assert.deepEqual(wrap(theme.accent("abcdef"), 4).map(stripAnsi), ["abcd", "ef"])
   assert.equal(truncate("abcdef", 4), "abc…")
+})
+
+test("draws the startup panel to fit the terminal", () => {
+  const recent = [{ id: "sess-1", title: "fix the retry test", status: "idle", lastActiveAt: "2026-01-01T10:00:00Z" }] as Session[]
+  const info = { version: "0.1.0", name: "Ada Lovelace", email: "ada@example.com", host: "moyai.example.com", recent, now: Date.parse("2026-01-01T12:00:00Z") }
+  const wide = welcome(plain, { ...info, columns: 100 }).slice(0, -1)
+  assert.match(wide[0], /^╭─── Moyai v0\.1\.0 ─+╮$/)
+  assert.deepEqual([...new Set(wide.map(width))], [96])
+  assert.ok(wide.some(row => row.includes("Welcome back Ada!")))
+  assert.ok(wide.some(row => row.includes("2h ago  fix the retry test")))
+  const narrow = welcome(plain, { ...info, columns: 40 }).slice(0, -1)
+  assert.deepEqual([...new Set(narrow.map(width))], [39])
+  assert.ok(!narrow.some(row => row.includes("Recent sessions")))
 })

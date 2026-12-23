@@ -19,19 +19,48 @@ export interface ReplOptions {
   resume?: string
   modelId?: string
   harnessId?: string
+  name: string
   email: string
   version: string
 }
 
-export function welcome(theme: Theme, host: string, email: string, columns: number): string[] {
-  const rows = [
-    `${theme.accent("🗿")} Welcome to ${theme.bold("Moyai")}!`, "",
-    theme.muted("  /help for help, /resume for your sessions"), "",
-    theme.muted(`  server: ${host}`), theme.muted(`  signed in as ${email}`),
-  ].map(row => truncate(row, columns - 5))
-  const inner = Math.max(...rows.map(width))
+// A moai, as far as nine columns of block characters go.
+const LOGO = [" ▄▄▄▄▄▄▄ ", "█████████", "█▀▀▀█▀▀▀█", "██▄ █ ▄██", "███▄█▄███", "██▀▀▀▀▀██", " ▀█████▀ "]
+
+function ago(time: string, now: number): string {
+  const minutes = Math.max(0, Math.round((now - Date.parse(time)) / 60_000))
+  return minutes < 60 ? `${minutes}m ago` : minutes < 1_440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1_440)}d ago`
+}
+
+export interface Welcome { version: string; name: string; email: string; host: string; recent: Session[]; columns: number; now?: number }
+
+/** The startup panel: who and where on the left, what to do next on the right. The right side is dropped in a narrow terminal. */
+export function welcome(theme: Theme, { version, name, email, host, recent, columns, now = Date.now() }: Welcome): string[] {
+  const total = Math.max(24, Math.min(columns - 1, 96))
+  const leftSize = total >= 72 ? 32 : total - 4
+  const rightSize = total - 7 - leftSize
+  const center = (row: string) => {
+    const gap = Math.max(0, leftSize - width(row))
+    return " ".repeat(gap >> 1) + row + " ".repeat(gap - (gap >> 1))
+  }
+  const first = name.trim().split(/\s+/)[0]
+  const left = [
+    "", theme.bold(truncate(`Welcome back${first ? ` ${first}` : ""}!`, leftSize)), "",
+    ...LOGO.map((row, index) => index < 2 ? theme.accent(row) : theme.primary(row)), "",
+    theme.muted(truncate(email, leftSize)), theme.muted(truncate(`${host} · cloud sandbox`, leftSize)), "",
+  ].map(center)
+  const heading = (text: string) => theme.bold(theme.accent(text))
+  const right = [
+    heading("Tips for getting started"), "Describe a task and press enter", "/resume picks up a session, /model switches models",
+    "Close the terminal and the session keeps running", theme.muted("─".repeat(Math.max(0, rightSize))), heading("Recent sessions"),
+    ...(recent.length ? recent.slice(0, 4).map(session => `${theme.muted(ago(session.lastActiveAt, now).padEnd(8))}${session.title}`) : [theme.muted("No sessions yet")]),
+  ].map(row => truncate(row, rightSize))
   const side = theme.accent("│")
-  return [theme.accent(`╭${"─".repeat(inner + 2)}╮`), ...rows.map(row => `${side} ${row}${" ".repeat(inner - width(row))} ${side}`), theme.accent(`╰${"─".repeat(inner + 2)}╯`), ""]
+  const title = ` ${theme.bold(theme.accent("Moyai"))} ${theme.muted(`v${version}`)} `
+  const rows = left.map((row, index) => rightSize > 0
+    ? `${side} ${row} ${side} ${right[index] ?? ""}${" ".repeat(rightSize - width(right[index] ?? ""))} ${side}`
+    : `${side} ${row} ${side}`)
+  return [`${theme.accent("╭───")}${title}${theme.accent(`${"─".repeat(Math.max(0, total - 5 - width(title)))}╮`)}`, ...rows, theme.accent(`╰${"─".repeat(total - 2)}╯`), ""]
 }
 
 /** The interactive terminal: one session at a time, streamed as it happens. */
@@ -57,6 +86,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   function refresh() {
     screen.pending = transcript.pending
     screen.status = [session?.harnessId, modelId ?? session?.modelId].filter(Boolean).join(" · ")
+    screen.title(session ? `✳ ${session.title}` : "Moyai")
     screen.setBusy(transcript.busy ? transcript.activity : null)
     screen.render()
     const [approval] = transcript.approvals.values()
@@ -163,8 +193,10 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     }
   }
 
-  process.stdout.write(welcome(theme, client.host, options.email, (process.stdout.columns || 80)).join("\n") + "\n")
+  const recent = (await client.sessions().catch(() => [])).filter(item => item.status !== "archived").sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
+  process.stdout.write(welcome(theme, { ...options, host: client.host, recent, columns: process.stdout.columns || 80 }).join("\n") + "\n")
   screen.start()
+  refresh()
   const stop = () => finish()
   process.on("SIGTERM", stop).on("SIGHUP", stop)
   try {

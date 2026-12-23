@@ -135,7 +135,7 @@ async function main(): Promise<number> {
     const piped = process.stdin.isTTY ? "" : await readStdin()
     return print([prompt, piped].filter(Boolean).join("\n\n"), { resume, modelId: values.model, harnessId: values.harness, verbose: Boolean(values.verbose) })
   }
-  await repl(client, theme, { prompt: prompt || undefined, resume, modelId: values.model, harnessId: values.harness, email: user.email, version })
+  await repl(client, theme, { prompt: prompt || undefined, resume, modelId: values.model, harnessId: values.harness, name: user.name, email: user.email, version })
   return 0
 }
 

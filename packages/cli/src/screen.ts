@@ -34,6 +34,9 @@ export class Screen {
   /** Shown beside the spinner. Null hides it. */
   activity: string | null = null
   status = ""
+  /** The highlighted row of the slash command menu. */
+  private menu = 0
+  private titled = ""
   private notice = ""
   private noticeTimer: NodeJS.Timeout | undefined
   private history: string[] = []
@@ -70,6 +73,7 @@ export class Screen {
     clearInterval(this.ticker)
     clearTimeout(this.noticeTimer)
     this.erase()
+    this.title("")
     this.stdin.off("keypress", this.onKey)
     this.stdout.off("resize", this.render)
     this.stdout.write("\x1b[?2004l\x1b[?25h")
@@ -104,6 +108,17 @@ export class Screen {
       this.dialog = { title, body, options, selected: 0, done: index => { this.dialog = undefined; resolve(index); this.render() } }
       this.render()
     })
+  }
+
+  /** Names the terminal's tab or window, so several panes can be told apart. */
+  title(text: string) {
+    if (text === this.titled) return
+    this.titled = text
+    if (!this.closed) this.stdout.write(`\x1b]0;${text.replace(/[\x00-\x1f\x7f]/g, " ")}\x07`)
+  }
+
+  private matches() {
+    return /^\/\S*$/.test(this.input) ? this.handlers.commands(this.input) : []
   }
 
   flash(message: string) {
@@ -144,17 +159,18 @@ export class Screen {
       rows.push(theme.muted("  ↑↓ to choose · enter to confirm · esc to cancel"))
       at = { row: rows.length - 1, column: 0 }
     } else {
-      const inner = columns - 6
+      const inner = columns - 2
       const before = wrap(this.input.slice(0, this.cursor), inner)
-      const lines = wrap(this.input, inner)
+      const rule = theme.muted("─".repeat(columns))
       const first = rows.length
-      rows.push(theme.accent(`╭${"─".repeat(columns - 2)}╮`))
-      rows.push(...lines.map((line, index) => `${theme.accent("│")} ${index ? " " : theme.accent(">")} ${line}${" ".repeat(Math.max(0, inner - width(line)))} ${theme.accent("│")}`))
-      rows.push(theme.accent(`╰${"─".repeat(columns - 2)}╯`))
-      at = { row: first + before.length, column: 4 + width(before.at(-1)!) }
-      const matches = /^\/\S*$/.test(this.input) ? this.handlers.commands(this.input) : []
+      rows.push(rule, ...wrap(this.input, inner).map((line, index) => `${index ? " " : theme.accent(">")} ${line}`), rule)
+      at = { row: first + before.length, column: 2 + width(before.at(-1)!) }
+      const matches = this.matches()
       if (matches.length) {
-        rows.push(...matches.map(({ name, description }) => truncate(`  ${theme.accent(name.padEnd(12))} ${theme.muted(description)}`, columns)))
+        rows.push(...matches.map(({ name, description }, index) => {
+          const row = truncate(`  ${name.padEnd(12)} ${description}`, columns)
+          return index === this.menu ? theme.accent(row) : theme.muted(row)
+        }))
       } else {
         const left = this.notice || "? for shortcuts"
         const right = truncate(this.status, Math.max(0, columns - width(left) - 6))
@@ -169,6 +185,7 @@ export class Screen {
   }
 
   private edit(input: string, cursor: number) {
+    if (input !== this.input) this.menu = 0
     this.input = input
     this.cursor = Math.max(0, Math.min(cursor, input.length))
     this.render()
@@ -191,6 +208,7 @@ export class Screen {
     }
     if (this.dialog) return this.dialogKey(sequence, key)
     const { input, cursor } = this
+    const matches = this.matches()
     if (this.pasting) return this.insert(name === "return" || name === "enter" ? "\n" : sequence && !key.ctrl && !key.meta ? sequence : "")
     if (name === "return" || name === "enter") {
       if (key.meta || key.shift || name === "enter") return this.insert("\n")
@@ -199,15 +217,19 @@ export class Screen {
       this.history.push(input)
       this.historyAt = this.history.length
       this.input = ""
-      this.cursor = 0
-      return this.handlers.submit(input)
+      this.cursor = this.menu = 0
+      return this.handlers.submit(matches[this.menu]?.name ?? input)
     }
     if (name === "escape") return this.activity ? this.handlers.interrupt() : this.edit("", 0)
     if (key.ctrl && name === "d") return input ? undefined : this.handlers.exit()
     if (key.ctrl && name === "l") return this.render()
     if (name === "tab") {
-      const [match] = /^\/\S*$/.test(input) ? this.handlers.commands(input) : []
+      const match = matches[this.menu]
       return match ? this.edit(match.name + " ", match.name.length + 1) : undefined
+    }
+    if ((name === "up" || name === "down") && matches.length) {
+      this.menu = (this.menu + (name === "up" ? matches.length - 1 : 1)) % matches.length
+      return this.render()
     }
     if (name === "up" || name === "down") {
       const next = this.historyAt + (name === "up" ? -1 : 1)
