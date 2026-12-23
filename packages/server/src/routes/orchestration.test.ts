@@ -1092,6 +1092,24 @@ describe("control plane orchestration MCP", () => {
 })
 
 describe("bot child sessions", () => {
+  async function drainBotTurns(
+    store: Store,
+    pending: Map<string, () => void>,
+    runs: Array<{ id: string; parentSessionId?: string }>,
+    wait: (condition: () => Promise<boolean>) => Promise<void>,
+  ) {
+    await wait(async () => {
+      for (const finish of pending.values()) finish()
+      for (const { id, parentSessionId } of runs) {
+        if (!(await store.getRun(id))?.finishedAt) return false
+        if (parentSessionId && !(await store.findRunByOperationKey(parentSessionId, `delegation-result:${id}`))?.finishedAt) {
+          return false
+        }
+      }
+      return true
+    })
+  }
+
   for (const mode of ["immediate", "prepared", "delegated", "specialist"] as const) {
     it(`keeps bot instructions and parent wake-up without personal child credentials for ${mode} work`, async t => {
       const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
@@ -1250,12 +1268,17 @@ describe("bot child sessions", () => {
     assert.equal(turns[1].computerKey, undefined)
     assert.equal(turns[1].sessionLookup, undefined)
     assert.equal(turns[1].steeringKey, undefined)
+    const runs: Array<{ id: string; parentSessionId?: string }> = [
+      { id: run.id },
+      { id: turns[1].runId, parentSessionId: thread.id },
+    ]
     // Workers cannot pass the owner's principal further down.
     const nested = await toolCaller(app, config, store)(turns[1].runId, undefined, "create_session", { prompt: "Nested" })
     if (!nested.result?.isError) {
       await wait(() => turns.length === 3)
       assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
       assert.equal(access.mock.calls[2]?.arguments[6], undefined)
+      runs.push({ id: turns[2].runId, parentSessionId: sessionId })
     }
     // A worker the thread prepares first and starts later gets the same grant.
     const prepared = parseJson((await invoke("create_session", { title: "Showdown", operationKey: "later" })).result)
@@ -1268,8 +1291,8 @@ describe("bot child sessions", () => {
     assert.equal(preparedTurn.sessionId, prepared.session.id)
     assert.equal((await store.getRun(preparedTurn.runId))?.initiatorUserId, userId)
     assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
-    for (const finish of pending.values()) finish()
-    await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+    runs.push({ id: preparedTurn.runId, parentSessionId: thread.id })
+    await drainBotTurns(store, pending, runs, wait)
   })
   it("does not hand the delegation principal to a bot delegated from a participant-steered turn", async t => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
@@ -1279,13 +1302,11 @@ describe("bot child sessions", () => {
       name: "Thread", systemPrompt: "Answer in the thread.", harnessId: "codex", maxChildSessions: 3,
     } })).json().bot
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
-    const turns: RunnerTurnRequest[] = []
     const pending = new Map<string, () => void>()
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
-      turns.push(turn)
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
@@ -1305,12 +1326,13 @@ describe("bot child sessions", () => {
     const delegated = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
       { botId: bot.id, prompt: "Open a PR", operationKey: "steered" })
     assert.ok(!delegated.result?.isError)
-    await wait(() => turns.length === 2)
-    const childRun = await store.getRun(turns[1].runId)
+    const { runId } = parseJson(delegated.result)
+    assert.equal(typeof runId, "string")
+    await wait(() => pending.has(runId))
+    const childRun = await store.getRun(runId)
     assert.equal(childRun?.initiatorSource, "system")
     assert.equal(childRun?.initiatorUserId ?? null, null)
-    for (const finish of pending.values()) finish()
-    await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+    await drainBotTurns(store, pending, [{ id: run.id }, { id: runId, parentSessionId: thread.id }], wait)
   })
 
   it("lets workers started from the owner's scheduled wake in their bot thread keep the owner's access", async t => {
