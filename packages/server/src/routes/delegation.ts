@@ -92,6 +92,9 @@ function pushRequestErrorCode(error: unknown) {
 }
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
+  // Held check waits end when this replica starts draining, before the drain cuts their connections.
+  const draining = new AbortController()
+  app.addHook("preClose", async () => draining.abort())
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
     const toolCall = delegationToolCall(request.body)
@@ -232,7 +235,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     if (github && grant.repositories?.length) {
       registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
-        run.initiatorUserId, grant.repositories)
+        run.initiatorUserId, grant.repositories, draining.signal)
     }
 
     // Available only to bot chats with sub-task delegation configured.
