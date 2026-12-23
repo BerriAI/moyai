@@ -7,6 +7,7 @@ import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 import { ConnectionOverview, connectionNames, type ConnectionStatus } from "./ConnectionOverview"
 import { GitHubAccess } from "./GitHubAccess"
 import { GitProviderAccess, gitProviders } from "./GitProviderAccess"
+import { LinearAccess } from "./LinearAccount"
 import { PanelHeader, useLoad } from "./ManagementUI"
 import { OnePasswordConnection } from "./OnePasswordConnection"
 import { SlackAccess } from "./SlackAccount"
@@ -43,6 +44,7 @@ export function Connections({ provider, workspace, workspaceApps, allowOnePasswo
       <ConnectionList onSelect={provider => onSelect(provider)} />
       {admin && <ConnectionList workspace visible={provider => canManageWorkspaceApp(workspaceApps, provider)}
         allowOnePassword={allowOnePassword && canManageWorkspaceApp(workspaceApps, "onepassword")} onSelect={provider => onSelect(provider, true)} />}
+      <LinearAccess />
     </div>
 }
 

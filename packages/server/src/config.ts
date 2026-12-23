@@ -169,6 +169,12 @@ const ConfigSchema = z.object({
     tenantId: z.string().min(1).optional(),
     allowedTenants: z.array(z.string().min(1)),
   }).optional(),
+  /** Linear agent app (OAuth app with agent session webhooks). Off unless all three are set. */
+  linear: z.object({
+    clientId: z.string().min(1),
+    clientSecret: z.string().min(1),
+    webhookSecret: z.string().min(1),
+  }).optional(),
   /** Overrides the public client "Add to Microsoft Teams" signs in with. */
   teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
@@ -311,6 +317,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         // The home tenant is always accepted; TEAMS_ALLOWED_TENANTS adds others.
         allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
       }
+      : undefined,
+    linear: env.LINEAR_CLIENT_ID?.trim() && env.LINEAR_CLIENT_SECRET?.trim() && env.LINEAR_WEBHOOK_SECRET?.trim()
+      ? { clientId: env.LINEAR_CLIENT_ID.trim(), clientSecret: env.LINEAR_CLIENT_SECRET.trim(), webhookSecret: env.LINEAR_WEBHOOK_SECRET.trim() }
       : undefined,
     teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,

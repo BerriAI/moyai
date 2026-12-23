@@ -158,7 +158,7 @@ function skillRoute(segment: string | undefined, q: string): CustomizationRoute 
   return { tab: "customizations", section: "skills", skillName, q: skillName ? "" : q }
 }
 
-const returnParams = ["github", "github_error", "gitlab", "gitlab_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "local", "signin"] as const
+const returnParams = ["github", "github_error", "gitlab", "gitlab_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "linear", "local", "signin"] as const
 type ReturnParam = typeof returnParams[number]
 
 export function appRouteUrl(

@@ -171,6 +171,23 @@ export class ApiError extends Error {
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
+export interface LinearInstallation {
+  organizationId: string
+  organizationName: string
+  botId: string
+  botName: string | null
+  botAvailable: boolean
+  installedAt: string
+}
+
+export interface LinearStatus {
+  available: boolean
+  canManage: boolean
+  webhookUrl: string
+  redirectUrl: string
+  installations: LinearInstallation[]
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     cache: "no-store",
@@ -592,6 +609,14 @@ export const api = {
     req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }),
+  /** Linear agent app. 404 when the server has no Linear app configured. */
+  linearStatus: () => req<LinearStatus>("/api/integrations/linear"),
+  installLinear: (botId: string) =>
+    req<{ url: string }>("/api/integrations/linear/install", { method: "POST", body: JSON.stringify({ botId }) }),
+  setLinearBot: (organizationId: string, botId: string) =>
+    req<{ ok: true }>(`/api/integrations/linear/${encodeURIComponent(organizationId)}`, { method: "PATCH", body: JSON.stringify({ botId }) }),
+  removeLinear: (organizationId: string) =>
+    req<{ ok: true }>(`/api/integrations/linear/${encodeURIComponent(organizationId)}`, { method: "DELETE" }),
   confirmChatSignIn: (surface: string, token: string) =>
     req<{ ok: true; resuming?: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sign-in`, { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackSignIn: (token: string) =>
