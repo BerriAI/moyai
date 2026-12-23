@@ -11,6 +11,7 @@ it("reads upstream error classes only for the matching MCP tool", () => {
     ["moyai: github_submit_pr_review", "github.submit_pr_review_unexpected_error"],
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.sessions_id.404"],
     ["orchestration: moyai_api", "orchestration.moyai_api.post.bots.400"],
+    ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.bots.failed"],
   ]
   for (const [tool, errorClass] of cases as [string, string][]) {
     const { text } = toolErrorContent(errorClass, "safe detail")
@@ -28,7 +29,9 @@ it("rejects unknown reasons, incorrect tools, and malformed statuses or routes",
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.sessions_id.200"],
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.sessions/id.404"],
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get." + "a".repeat(65) + ".404"],
+    ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.sessions_id.error"],
     ["orchestration: read_session", "orchestration.moyai_api.get.sessions_id.404"],
+    ["orchestration: read_session", "orchestration.moyai_api.get.bots.failed"],
   ]
   for (const [tool, errorClass] of cases as [string, string][]) {
     assert.equal(readToolErrorClass(tool, toolErrorContent(errorClass, "").text), undefined)

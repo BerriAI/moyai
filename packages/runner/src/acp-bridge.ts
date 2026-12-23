@@ -16,7 +16,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -405,6 +405,8 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
         if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status }
       }
     }
+    const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
+    if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
     return { reason: errorClass, type: errorClass }
   }
   if (isBrowserCall(tool.name)) {

@@ -15,7 +15,7 @@ import { createServer } from "../index.js"
 import { acpPeerToken, internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
-import { ATTACHED_FILE_CHUNK_BYTES } from "./orchestration.js"
+import { ATTACHED_FILE_CHUNK_BYTES, moyaiApiFailure } from "./orchestration.js"
 
 function fixture(mode = "dev", endpoints: string[] = []) {
   return createServer({
@@ -89,6 +89,34 @@ function parseJson(result: ToolResult | undefined) {
   assert.ok(block, "Expected MCP tool content")
   return JSON.parse(block.text)
 }
+
+describe("moyai_api failure classification", () => {
+  it("builds the error class from the method, route template and HTTP status", () => {
+    assert.deepEqual(moyaiApiFailure("GET", "/api/sessions/:sessionId", 404),
+      { route: "/api/sessions/:id", errorClass: "orchestration.moyai_api.get.sessions_id.404" })
+    assert.deepEqual(moyaiApiFailure("POST", "/api/bots", 400),
+      { route: "/api/bots", errorClass: "orchestration.moyai_api.post.bots.400" })
+    assert.deepEqual(moyaiApiFailure("DELETE", "/api/automations/:id/runs/*", 500),
+      { route: "/api/automations/:id/runs/:id", errorClass: "orchestration.moyai_api.delete.automations_id_runs_id.500" })
+  })
+
+  it("marks calls that threw before any HTTP response with a failed terminal", () => {
+    assert.deepEqual(moyaiApiFailure("PUT", "/api/settings/profile", "failed"),
+      { route: "/api/settings/profile", errorClass: "orchestration.moyai_api.put.settings_profile.failed" })
+  })
+
+  it("falls back to an unknown route when no route pattern matched", () => {
+    assert.deepEqual(moyaiApiFailure("GET", undefined, "failed"),
+      { route: "/api/unknown", errorClass: "orchestration.moyai_api.get.unknown.failed" })
+    assert.deepEqual(moyaiApiFailure("GET", "/healthz", 404),
+      { route: "/api/unknown", errorClass: "orchestration.moyai_api.get.unknown.404" })
+  })
+
+  it("bounds the route slug so the error class stays within the telemetry limit", () => {
+    const { errorClass } = moyaiApiFailure("GET", "/api/" + "a".repeat(200), 404)
+    assert.equal(errorClass, "orchestration.moyai_api.get." + "a".repeat(64) + ".404")
+  })
+})
 
 describe("control plane orchestration MCP", () => {
   for (const kind of ["orchestration", "session-lookup", "delegation"] as const) {

@@ -51,9 +51,17 @@ export type OrchestrationToolErrorClass = typeof orchestrationToolErrorClasses[n
 
 export const MOYAI_API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const
 export const MOYAI_API_ROUTE_SLUG_LIMIT = 64
+// orchestration.moyai_api.<method>.<route slug>.<HTTP status>, or a terminal
+// "failed" when the call threw before an HTTP response existed.
 export const moyaiApiErrorClassPattern = new RegExp(
-  `^orchestration\\.moyai_api\\.(${MOYAI_API_METHODS.join("|").toLowerCase()})\\.[a-z0-9_]{1,${MOYAI_API_ROUTE_SLUG_LIMIT}}\\.[45]\\d{2}$`,
+  `^orchestration\\.moyai_api\\.(${MOYAI_API_METHODS.join("|").toLowerCase()})\\.[a-z0-9_]{1,${MOYAI_API_ROUTE_SLUG_LIMIT}}\\.([45]\\d{2}|failed)$`,
 )
+
+export function moyaiApiErrorStatus(errorClass: string): number | undefined {
+  if (!moyaiApiErrorClassPattern.test(errorClass)) return undefined
+  const status = Number(errorClass.slice(errorClass.lastIndexOf(".") + 1))
+  return Number.isNaN(status) ? undefined : status
+}
 
 export interface ResolvedPlatformFeatures {
   version: string

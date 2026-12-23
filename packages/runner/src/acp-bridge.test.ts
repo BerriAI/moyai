@@ -3393,6 +3393,10 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
       { name: "orchestration: read_session", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
         terminal: { content: [...content(output('{"error":"Session not found."}')), ...content("Moyai tool error: orchestration.not_found_or_inaccessible\n")] } },
+      { name: "mcp__orchestration__moyai_api", reason: "orchestration.moyai_api.get.sessions_id.502", errorClass: "orchestration.moyai_api.get.sessions_id.502",
+        terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.get.sessions_id.502\nGET /api/sessions/:id returned HTTP 502.")) } },
+      { name: "orchestration: moyai_api", reason: "orchestration.moyai_api.post.bots.failed", errorClass: "orchestration.moyai_api.post.bots.failed",
+        terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.post.bots.failed\nPOST /api/bots failed without an HTTP response: socket hang up")) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
         terminal: { content: content(output("The classifier blocked this request.")),
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
@@ -3490,6 +3494,10 @@ describe("ACP process reuse", () => {
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
       if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
         assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)))
+      }
+      if (errorClass?.startsWith("orchestration.moyai_api.")) {
+        const status = Number(errorClass.slice(errorClass.lastIndexOf(".") + 1))
+        assert.equal(span.attributes["http.response.status_code"], Number.isNaN(status) ? undefined : status, name)
       }
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)

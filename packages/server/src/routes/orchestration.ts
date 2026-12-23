@@ -151,6 +151,18 @@ export function apiTarget(method: string, path: string): { url: string } | { err
   return { url: `${url.pathname}${url.search}` }
 }
 
+/**
+ * Builds the classified failure for a moyai_api call: the route template with
+ * raw IDs normalized to :id, and an error class carrying method + route slug
+ * plus the HTTP status, or "failed" when no HTTP response exists.
+ */
+export function moyaiApiFailure(method: string, routePattern: string | undefined, outcome: number | "failed") {
+  const route = routePattern?.startsWith("/api/") ? routePattern.replace(/:[^/]+|\*/g, ":id") : "/api/unknown"
+  const slug = route.slice("/api/".length).toLowerCase().replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "").slice(0, MOYAI_API_ROUTE_SLUG_LIMIT) || "unknown"
+  return { route, errorClass: `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${outcome}` as const }
+}
+
 function apiRoutes(app: FastifyInstance) {
   const routes: string[] = []
   for (const line of app.printRoutes({ commonPrefix: false }).split("\n")) {
@@ -398,20 +410,26 @@ export function registerOrchestration(
       }, async ({ method, path, body }) => {
         const target = apiTarget(method, path)
         if ("error" in target) return textResult({ error: target.error }, "orchestration.scope_denied")
-        const user = await actingAs(store, config, caller)
-        if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
         const matched: { pattern?: string } = {}
-        const response = await apiRoute.run(matched, () => injectAsUser(user, headers => app.inject({
-          method, url: target.url, headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
-          ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
-        })))
+        let response
+        try {
+          const user = await actingAs(store, config, caller)
+          if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
+          response = await apiRoute.run(matched, () => injectAsUser(user, headers => app.inject({
+            method, url: target.url, headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
+            ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
+          })))
+        } catch (error) {
+          const { route, errorClass } = moyaiApiFailure(method, matched.pattern, "failed")
+          const detail = error instanceof Error ? error.message : String(error)
+          const message = `${method} ${route} failed without an HTTP response: ${detail}`
+          return textResult({ error: message, route }, errorClass, message)
+        }
         if (response.statusCode >= 400) {
-          const route = matched.pattern?.startsWith("/api/") ? matched.pattern.replace(/:[^/]+|\*/g, ":id") : "/api/unknown"
-          const slug = route.slice("/api/".length).toLowerCase().replace(/[^a-z0-9]+/g, "_")
-            .replace(/^_+|_+$/g, "").slice(0, MOYAI_API_ROUTE_SLUG_LIMIT) || "unknown"
           const status = response.statusCode
+          const { route, errorClass } = moyaiApiFailure(method, matched.pattern, status)
           const message = `${method} ${route} returned HTTP ${status}.`
-          return textResult({ error: message, route, status }, `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${status}`, message)
+          return textResult({ error: message, route, status }, errorClass, message)
         }
         let data: unknown = response.body
         try { data = JSON.parse(response.body) } catch { /* not JSON */ }
