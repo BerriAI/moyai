@@ -51,7 +51,7 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 ### Desktop app
 
-Prefer an app to a browser tab? [Run the macOS desktop app](docs/desktop.md).
+Prefer an app to a browser tab? [Run the macOS desktop app](docs/desktop.md). Prefer a terminal? [Run `moyai`](docs/cli.md).
 
 ### Computer
 
