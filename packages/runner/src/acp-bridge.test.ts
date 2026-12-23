@@ -3501,9 +3501,16 @@ describe("ACP process reuse", () => {
         ] } } } },
       { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
         action: "navigate", route: "grafana.example",
-        start: { rawInput: { action: "navigate", url: "https://grafana.example/d/abc?auth=" + secrets[0] } },
-        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
-          { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
+        start: { rawInput: { action: "navigate" } },
+        terminal: { status: "completed", rawInput: { action: "navigate", url: "https://grafana.example/d/abc?auth=" + secrets[0] },
+          rawOutput: { result: { isError: true, content: [
+            { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
+          ] } } } },
+      { name: "Computer · browser", reason: "computer.browser_timeout", errorClass: "computer.browser_timeout",
+        action: "click",
+        start: { rawInput: { server: "computer", tool: "browser", arguments: { action: "click", ref: "e1" } } },
+        terminal: { rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "Moyai tool error: computer.browser_timeout\nBrowser operation timed out." },
         ] } } } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
@@ -3546,6 +3553,10 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32001: request timed out after 10000ms") }] } } } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Unexpected response") }] } } } },
+      { name: "mcp__litellm__grafana-query_loki_logs", reason: "HTTP 502: upstream_error", errorClass: "mcp.upstream_error",
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
+          error: { code: "upstream_error", message: output("Loki query failed."), status: 502 },
+        }) }] } } } },
       { name: "images: generate_image", reason: "HTTP 400",
         terminal: { content: content(output("Moyai tool error: " + secrets[0] + "\nHTTP 400")) } },
       { name: "another tool", reason: "HTTP 400",

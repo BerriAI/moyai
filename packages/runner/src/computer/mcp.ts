@@ -168,12 +168,15 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
 // names), never raw messages: Playwright messages and stacks can include browser inputs.
 function browserFailureCause(error: unknown) {
   if (error instanceof NetworkHttpError) return `HTTP ${error.status}`
-  if (!(error instanceof Error)) return
-  const net = /\bnet::(ERR_[A-Z0-9_]{1,64})\b/.exec(error.message)?.[1]
-  if (net) return "net::" + net
-  const code = field(error, "code")
-  if (typeof code === "string" && /^(?:ERR_)?[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code
-  if (error.name && error.name !== "Error" && /^[A-Za-z0-9_$.]{1,64}$/.test(error.name)) return error.name
+  let name: string | undefined
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++, error = error.cause) {
+    const net = /\bnet::(ERR_[A-Z0-9_]{1,64})\b/.exec(error.message)?.[1]
+    if (net) return "net::" + net
+    const code = field(error, "code")
+    if (typeof code === "string" && /^(?:ERR_)?[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code
+    if (!name && error.name !== "Error" && /^[A-Za-z0-9_$.]{1,64}$/.test(error.name)) name = error.name
+  }
+  return name
 }
 
 function field(value: unknown, key: string): unknown {

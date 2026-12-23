@@ -372,9 +372,11 @@ const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 
 // Connectors behind the gateway report failures as {"error":{"code","status",...}}. Export
 // only the identifier-like code and HTTP status; the free-text message can carry user data.
+const MAX_STRUCTURED_ERROR_LENGTH = 65_536
+
 function structuredMcpFailure(signals: (string | undefined)[]) {
   for (const text of signals) {
-    if (!text || text.length > FAILURE_SIGNAL_WINDOW * 2) continue
+    if (!text || text.length > MAX_STRUCTURED_ERROR_LENGTH) continue
     let body = text.trim()
     const fence = /^`{3,}\w*\r?\n([\s\S]*?)\r?\n`{3,}$/.exec(body)
     if (fence) body = fence[1].trim()
@@ -399,9 +401,11 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
   const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
   if (server) attributes["moyai.tool.mcp.server"] = server
   if (name.startsWith("Computer · ") || name.startsWith("mcp__computer__") || name === "Computer") {
-    const action = textField(update.rawInput, "action")
+    // Some harnesses wrap MCP input as { server, tool, arguments }.
+    const input = field(update.rawInput, "arguments") ?? update.rawInput
+    const action = textField(input, "action")
     if (action && /^[a-z_]{1,32}$/.test(action)) attributes["moyai.tool.action"] = action
-    const url = textField(update.rawInput, "url")
+    const url = textField(input, "url")
     if (url && url !== "about:blank") {
       try {
         const { host } = new URL(url)
@@ -2284,7 +2288,11 @@ export class AcpBridge {
                   }
                 }
                 tool.skillsManagement ||= isSkillsManagementCall(update)
-                tool.failureAttributes ??= toolFailureAttributes(update, tool.name)
+                const updateFailureAttributes = toolFailureAttributes(update, tool.name)
+                if (updateFailureAttributes) {
+                  // Merge per key, keeping the earliest capture: inputs can arrive across updates.
+                  tool.failureAttributes = { ...updateFailureAttributes, ...tool.failureAttributes }
+                }
                 if (tool.computer) {
                   tool.terminal = undefined
                   tool.stderrBuffer = undefined
@@ -2325,7 +2333,8 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed" || (!!tool && (tool.skillsManagement || isBrowserCall(tool.name)) &&
+              const isError = update.status === "failed" || (!!tool &&
+                (tool.skillsManagement || isBrowserCall(tool.name) || (!tool.shell && isMcpToolCall(update, tool.name))) &&
                 update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined

@@ -308,6 +308,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
       const { result, browser } = await call("snapshot")
       assert.equal(snapshots, beforeSnapshots + 2)
       assert.equal(browser.attributes["moyai.tool.error.type"], "computer.browser_network_error")
+      assert.equal(browser.attributes["moyai.tool.error.reason"], "ECONNRESET")
       assert.match(JSON.stringify(result), /computer\.browser_network_error/)
       assert.ok(!JSON.stringify([result, browser.status, browser.events]).includes(url))
     } finally {
