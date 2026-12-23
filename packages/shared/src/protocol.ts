@@ -335,9 +335,22 @@ export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly st
 // and Slack strips them on chat.postMessage. A reply made only of them must
 // count as blank, or it gets delivered as an empty-looking message.
 const invisibleCharacters = /\p{Cf}/gu
+// A model told to reply with whitespace can write the blank as an HTML entity
+// instead ("&nbsp;"). Slack shows that text literally, so a reply made only of
+// blank entities must count as blank too.
+const blankEntities = /&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|lrm|rlm|shy|#(\d{1,7})|#x([0-9a-f]{1,6}));/gi
+
+function isBlank(text: string) {
+  return !text.replace(invisibleCharacters, "").trim()
+}
 
 export function hasVisibleText(text: string): boolean {
-  return Boolean(text.replace(invisibleCharacters, "").trim())
+  if (isBlank(text)) return false
+  return !isBlank(text.replace(blankEntities, (entity, decimal?: string, hex?: string) => {
+    if (!decimal && !hex) return " "
+    const code = decimal ? Number(decimal) : parseInt(hex!, 16)
+    return code > 0 && code <= 0x10ffff && isBlank(String.fromCodePoint(code)) ? " " : entity
+  }))
 }
 
 export function joinTextSegments(segments: readonly string[]): string {
