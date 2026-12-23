@@ -32,7 +32,8 @@ test("resolves an SSO row to the current team-scoped sign-in that holds the cred
   assert.deepEqual(await find(signedIn), { userId: "litellm-dana-t2", teamId: "t2" })
   // No active sign-in means no access to lend: the request falls back to the bot.
   assert.equal(await find({ accountForSubject: async () => undefined }), undefined)
-  assert.equal(await find({ accountForSubject: async () => { throw new Error("parked") } }), undefined)
+  // A lookup failure propagates so the tracker retries; it must not silently become the bot.
+  await assert.rejects(find({ accountForSubject: async () => { throw new Error("parked") } }), /parked/)
   assert.equal(await find({ accountForSubject: async () => ({ user: { id: "other", teamId: null, subject: "someone-else" } as never }) }), undefined)
   // A password account signs in by its row ID; the login is not consulted.
   as({ id: "user-1", email: "dana@acme.test", emailVerified: true, disabled: false, teamId: "t1", passwordHash: "hash" })

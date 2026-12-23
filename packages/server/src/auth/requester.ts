@@ -27,7 +27,9 @@ export async function findRequester(config: Pick<AppConfig, "authMode" | "litell
   // Password accounts sign in by their row ID, and without a single-sign-on login
   // (proxy mode) the row ID is the sign-in ID too.
   if (match.passwordHash || !login?.accountForSubject) return { userId: match.id, teamId: match.teamId }
-  const account = await login.accountForSubject(match.id).catch(() => undefined)
+  // A lookup failure propagates so the tracker retries the event: swallowing it
+  // would silently run a matched person's request as the bot instead.
+  const account = await login.accountForSubject(match.id)
   return account && account.user.subject === match.id
     ? { userId: account.user.id, teamId: account.user.teamId }
     : undefined
