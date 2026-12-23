@@ -115,6 +115,9 @@ class TurnSkills {
         // mid-read), which is still a Hub failure, not a load failure.
         throw this.classifyTransport(error)
       }
+      if (!page || !Array.isArray(page.skills)) {
+        throw new SkillsError("skills.hub_unavailable", "Skills Hub returned an unexpected response. Try again shortly.")
+      }
       const { skills, nextOffset } = page
       const remote = skills.filter(s => s.portable).map(({ name, description }) => ({ name, description }))
       const seen = new Set(remote.map(s => s.name))
@@ -180,6 +183,10 @@ class TurnSkills {
       })
     } catch (error) {
       if (this.done.signal.aborted || this.signal.aborted) throw error
+      // Local filesystem failures from the save callback (ENOSPC, EMFILE, ...)
+      // carry a syscall; they are the runner's fault, not the publisher's, so
+      // leave them to the generic skills.load_failed fallback.
+      if (error instanceof Error && "syscall" in error) throw error
       throw new SkillsError("skills.archive_invalid", "This skill’s archive is invalid. Report this to the skill’s publisher.")
     }
     const { instructions, files } = unpacked

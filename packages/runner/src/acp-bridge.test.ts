@@ -3453,6 +3453,8 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool open_pull_request: commit: Missing commit SHA")) } },
       { name: "Computer · browser", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool browser: action: Required")) } },
+      { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
       { name: "mcp__skills__load_skill", reason: "skills.not_found", errorClass: "skills.not_found",
         terminal: { content: content(output("Moyai tool error: skills.not_found\nThis skill is no longer available.")) } },
       { name: "skills: search_skills", reason: "skills.hub_unavailable", errorClass: "skills.hub_unavailable",

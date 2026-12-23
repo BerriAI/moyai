@@ -34,6 +34,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
       reply.raw.destroy()
       return reply
     }
+    if (body.action === "search" && (body as { query?: string }).query === "malformed") return { skills: null }
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
@@ -110,9 +111,12 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const droppedSearch = await client.callTool({ name: "search_skills", arguments: { query: "dropped", offset: 2 } })
   assert.equal(droppedSearch.isError, true)
   assert.match((droppedSearch.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
+  const malformedSearch = await client.callTool({ name: "search_skills", arguments: { query: "malformed", offset: 2 } })
+  assert.equal(malformedSearch.isError, true)
+  assert.match((malformedSearch.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
   const loaded = await load()
   assert.deepEqual(await load(), loaded)
-  assert.equal(calls.length, 10)
+  assert.equal(calls.length, 11)
   const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
   assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
   const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })
