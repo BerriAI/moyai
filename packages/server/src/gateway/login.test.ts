@@ -3,8 +3,9 @@ import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { request as httpRequest } from "node:http"
 import { describe, it, type TestContext } from "node:test"
 import { zipSync, strToU8 } from "fflate"
-import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { AutomationSchema, BotSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
+import { GatewayCredentials } from "../credentials/gateway.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider, WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
@@ -569,14 +570,16 @@ describe("delegated LiteLLM sign-in", () => {
       assert.ok(result.statusCode < 300, result.body)
       return result.json()
     }
-    const task = async (sessionId: string, interactive = false) => {
+    const task = async (sessionId: string, interactive = false, skills = false) => {
       for (let i = 0; i < 200 && !turns.has(sessionId); i++) await new Promise(resolve => setTimeout(resolve, 5))
       const turn = turns.get(sessionId)
       assert.ok(turn)
       if (!interactive) {
         assert.equal(turn.gatewayScriptToken, undefined)
         assert.equal(turn.gatewayImageToken, undefined)
-        assert.equal(turn.skills, undefined)
+        // Only an automation's admitted task turn reads its creator's skills, and it never manages them.
+        assert.equal(!!turn.skills?.token, skills)
+        assert.equal(turn.skills?.management, undefined)
         assert.equal(turn.computerKey, undefined)
         assert.equal(turn.sessionLookup, undefined)
       }
@@ -584,7 +587,7 @@ describe("delegated LiteLLM sign-in", () => {
     }
     const automate = async (botId?: string) => {
       const { automation } = await post("/api/automations", { botId, name: "Daily review", prompt: "Read", cronExpression: "0 9 * * *" })
-      return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId)
+      return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId, false, true)
     }
     const call = (turn: RunnerTurnRequest, name: string) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
@@ -595,7 +598,7 @@ describe("delegated LiteLLM sign-in", () => {
     return { app, store, orchestrator, scheduler, creator, userId, post, task, automate, call, bot }
   }
 
-  it("grants only MCP to automation and delegated task runs and rechecks the bot's selection", async t => {
+  it("grants only MCP, plus skills for automations, to automation and delegated task runs and rechecks the bot's selection", async t => {
     const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
     const defaultTurn = await automate()
     assert.ok(defaultTurn.gatewayMcpToken)
@@ -701,7 +704,7 @@ describe("delegated LiteLLM sign-in", () => {
     const [webhook] = response.json().triggeredSessions
     assert.ok(webhook)
     for (const sessionId of [scheduled, webhook]) {
-      const turn = await task(sessionId)
+      const turn = await task(sessionId, false, true)
       const run = await store.getRun(turn.runId)
       assert.equal(run?.initiatorUserId, userId)
       assert.equal(run?.initiatorSource, "automation")
@@ -1895,6 +1898,70 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.equal((await relay(key)).statusCode, 401)
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(key)).statusCode, 403)
+  })
+
+  it("lets only an automation's admitted task turn read its creator's skills", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const credentials = new GatewayCredentials(store, gateway)
+    const flow = await login.begin()
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === issuer + "/token") return Response.json(token)
+      if (url === root + "/ops-handoff") return Response.json(skill)
+      assert.equal(url, root + "/ops-handoff/archive")
+      return new Response(pack("Instructions"))
+    })
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    await new Accounts(config, store).recordSignIn(user)
+    const created = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+    const now = new Date().toISOString()
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "sweep", name: "Sweep", ownerId: user.id, triggerType: "cron", cronExpression: "* * * * *", prompt: "Sweep",
+      createdAt: now, updatedAt: now,
+    }))
+    await store.updateSession(created.id, { sandboxId: "sandbox", automationId: "sweep", taskKey: "task" })
+    const session = (await store.getSession(created.id))!
+    const start = (operationKey: string) => store.createRun({
+      id: operationKey, sessionId: session.id, operationKey, status: "running", prompt: "sweep",
+      initiatorUserId: user.id, initiatorSource: "automation",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: now, finishedAt: null,
+    })
+    const task = await start("task")
+    const access = await credentials.forTurn(task, session, "trace", false, undefined, undefined, "task")
+    assert.ok(access.gatewayMcpToken)
+    assert.ok(access.skills?.token)
+    assert.equal(access.skills.management, undefined)
+    assert.deepEqual(access.skills.selected, [])
+    // Without the admitted task grant, and on a later wake of the same session, no skills are issued.
+    assert.equal((await credentials.forTurn(task, session, "trace", false)).skills, undefined)
+    const wake = await start("wake")
+    assert.equal((await credentials.forTurn(wake, session, "trace", false, undefined, undefined, "task")).skills, undefined)
+    const relay = (credential: string, path = "/v1/skills") => app.inject({
+      method: "POST", url: "/api/internal/gateway" + path, payload: { action: "load", skill: ref },
+      headers: { authorization: "Bearer " + credential },
+    })
+    const download = await relay(access.skills.token)
+    assert.equal(download.statusCode, 200, download.body)
+    assert.equal(download.headers["content-type"], "application/zip")
+    assert.equal((await relay(access.skills.token, "/v1/management")).statusCode, 401)
+    // A skills credential sealed for the later wake is refused: the relay rechecks the admitted task.
+    const forged = delegated(login, store).seal("run-skills", {
+      userId: user.id, revision: (await login.account(user.id)).revision, runId: wake.id, traceparent: "trace", expires: Date.now() + 60_000,
+    })
+    assert.equal((await relay(forged)).statusCode, 403)
+    // Under a bot, only the creator's own bot reads the creator's skills.
+    for (const [id, ownerId, status] of [["theirs", "someone-else", 403], ["mine", user.id, 200]] as const) {
+      await store.upsertBot(BotSchema.parse({ id, ownerId, name: id, visibility: "organization", createdAt: now, updatedAt: now }))
+      await store.updateSession(session.id, { botId: id })
+      assert.equal((await relay(access.skills.token)).statusCode, status)
+    }
+    await store.deleteAutomation("sweep")
+    assert.equal((await relay(access.skills.token)).statusCode, 403)
   })
 
   it("preserves mentions for replay but only attaches the current web draft to the runner", async t => {

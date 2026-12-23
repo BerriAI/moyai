@@ -274,9 +274,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           })) return refuseInactive("grant_inactive")
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
-        if (automation && !access.service &&
-          (!mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
-          return refuseInactive("automation_access")
+        if (automation && !access.service) {
+          // The creator's MCP tools and skills, rechecked on every request.
+          const creator = (mcp && access.task) || route === skillsPath ? await automationMcpCreator(store, run, session) : undefined
+          const permitted = creator && (mcp
+            ? creator.teamId === access.teamId && access.teamId !== undefined
+            : !session.botId || (await BotPolicy.load(store, session))?.isOwnedBy(access.userId) === true)
+          if (!permitted) return refuseInactive("automation_access")
         }
         if (gemini && run.harnessId !== "antigravity") {
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })

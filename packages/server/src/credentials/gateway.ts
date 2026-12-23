@@ -33,7 +33,8 @@ export class GatewayCredentials {
     if (!creator) return service
     try {
       const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, false, undefined, undefined, "automation")
-      return access.teamId === creator.teamId ? { ...service, gatewayMcpToken: access.gatewayMcpToken } : service
+      return access.teamId === creator.teamId
+        ? { ...service, gatewayMcpToken: access.gatewayMcpToken, skills: access.skills } : service
     } catch (error) {
       if (error instanceof SignInRequired) return service
       throw error

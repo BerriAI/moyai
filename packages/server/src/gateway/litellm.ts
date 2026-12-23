@@ -277,11 +277,13 @@ export class LiteLLMGateway {
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
+      // An automation's admitted task turn can search and load its creator's
+      // skills, the same reach as its MCP grant. It can never manage them.
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
           ? login.seal("run-management", { ...runAccess, teamId: user.teamId ?? null, personalKey: !user.subject }) : undefined,
-      } : undefined,
+      } : mcp === "automation" ? { selected: [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
   }
