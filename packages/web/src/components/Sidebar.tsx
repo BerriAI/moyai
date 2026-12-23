@@ -1,3 +1,4 @@
+import buddyIcon from "../assets/buddy.png"
 import { buddyTitle } from "./buddyTitle"
 import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
@@ -88,15 +89,6 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   </>
-}
-
-function BuddyIcon() {
-  return <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none"
-    stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M5 8V6a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v2l-1 10a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3Z" />
-    <path d="M5 8h8l1 7h-3" />
-    <path d="M8.5 12q1-1.6 2 0m4.5 0q1-1.6 2 0" strokeWidth="1.5" />
-  </svg>
 }
 
 function RailButton({ label, active, onClick, children }: {
@@ -279,7 +271,7 @@ export function Sidebar({
             <House size={18} />
           </RailButton>
           <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
-            <BuddyIcon />
+            <img src={buddyIcon} alt="" width={20} height={24} />
           </RailButton>
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
