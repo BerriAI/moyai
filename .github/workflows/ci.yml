@@ -67,7 +67,12 @@ jobs:
             fi
             sleep 1
           done
-          npm test
+          npm test 2>&1 | tee "$RUNNER_TEMP/test-output.log"
+          status=${PIPESTATUS[0]}
+          echo "::group::failing-tests"
+          grep -an "not ok" "$RUNNER_TEMP/test-output.log" | tail -100 || true
+          echo "::endgroup::"
+          exit "$status"
       - uses: azure/setup-helm@v4
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
