@@ -130,12 +130,13 @@ function McpMenuItems() {
 }
 
 function McpMenu() {
-  return <DropdownMenu.Root>
+  const [open, setOpen] = React.useState(false)
+  return <DropdownMenu.Root open={open} onOpenChange={setOpen}>
     <Tooltip.Root>
       <Tooltip.Trigger asChild>
         <DropdownMenu.Trigger className="rail-button" aria-label="MCPs"><Server size={18} /></DropdownMenu.Trigger>
       </Tooltip.Trigger>
-      <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>MCPs</Tooltip.Content></Tooltip.Portal>
+      {!open && <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>MCPs</Tooltip.Content></Tooltip.Portal>}
     </Tooltip.Root>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu mcp-menu" side="right" align="start" sideOffset={8} collisionPadding={8}>
