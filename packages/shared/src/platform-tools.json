@@ -59,6 +59,21 @@
           "name": "cancel_scheduled_task",
           "access": "write",
           "description": "Cancel a pending timer, recurring task, or watch in this session."
+        },
+        {
+          "name": "goal_create",
+          "access": "write",
+          "description": "Create this session's persistent goal: an objective plus externally checkable acceptance criteria it works until met, with optional turn or time budgets."
+        },
+        {
+          "name": "goal_update",
+          "access": "write",
+          "description": "Report goal progress (continue, blocked, or done) at the end of a working turn; the server schedules the next check."
+        },
+        {
+          "name": "goal_status",
+          "access": "read",
+          "description": "Read this session's persistent goal, if any."
         }
       ]
     },
@@ -94,6 +109,11 @@
           "description": "Read bounded conversation messages from a session in scope."
         },
         {
+          "name": "read_attached_file",
+          "access": "read",
+          "description": "List or read files a session in scope attached with attach_file, even while its sandbox is paused."
+        },
+        {
           "name": "interrupt_session",
           "access": "write",
           "description": "Interrupt an active turn in another session."
@@ -102,6 +122,11 @@
           "name": "delete_session",
           "access": "write",
           "description": "Delete an idle session in scope."
+        },
+        {
+          "name": "set_session_title",
+          "access": "write",
+          "description": "Give this session a short sidebar title unless the user already renamed it."
         }
       ]
     },
@@ -120,6 +145,67 @@
           "name": "delegate_to_bot",
           "access": "write",
           "description": "Start a background child task on an enabled bot whose result reports back."
+        }
+      ]
+    },
+    "outcomes": {
+      "label": "Outcomes",
+      "description": "Measure and report on a long-running outcome a bot owns: its metrics, dashboards and feed.",
+      "readAllowed": ["interactive_user", "bot", "background"],
+      "writeAllowed": ["bot", "background"],
+      "tools": [
+        {
+          "name": "list_outcomes",
+          "access": "read",
+          "description": "List the owner's outcomes with their bot, state and primary metric."
+        },
+        {
+          "name": "outcome_state",
+          "access": "read",
+          "description": "Read an outcome: its statement, metrics with recent points, and dashboards."
+        },
+        {
+          "name": "read_feed",
+          "access": "read",
+          "description": "Read an outcome's feed posts, newest first."
+        },
+        {
+          "name": "define_metric",
+          "access": "write",
+          "description": "Create or update a metric for the outcome this bot owns, with how it's computed."
+        },
+        {
+          "name": "record_metric",
+          "access": "write",
+          "description": "Record one or more dated values for a metric."
+        },
+        {
+          "name": "upsert_dashboard",
+          "access": "write",
+          "description": "Create or replace a dashboard of stat, line, bar, table and note panels."
+        },
+        {
+          "name": "post_feed",
+          "access": "write",
+          "description": "Post an update, finding, blocker, win or lesson to the outcome's feed."
+        }
+      ]
+    },
+    "api": {
+      "label": "Moyai API",
+      "description": "Do anything the session owner can do in the Moyai web app, including bots, profiles, automations and admin settings, through the same API the UI uses.",
+      "readAllowed": ["interactive_user"],
+      "writeAllowed": ["interactive_user"],
+      "tools": [
+        {
+          "name": "moyai_api_routes",
+          "access": "read",
+          "description": "List the Moyai web API routes this session can call."
+        },
+        {
+          "name": "moyai_api",
+          "access": "write",
+          "description": "Call a Moyai web API route as the session owner, with the owner's own permissions."
         }
       ]
     }

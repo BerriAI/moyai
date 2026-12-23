@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto"
 import type { IncomingHttpHeaders } from "node:http"
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
   context,
   defaultTextMapGetter,
@@ -12,6 +13,8 @@ import {
   trace,
   type Attributes,
   type Context,
+  type Meter,
+  type MeterProvider,
   type Span,
   type Tracer,
 } from "@opentelemetry/api"
@@ -21,10 +24,13 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http"
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http"
 import { PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
 import { Resource } from "@opentelemetry/resources"
-import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions"
+import { ATTR_SERVICE_INSTANCE_ID, ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions"
 import type { AppConfig } from "./config.js"
+import type { Run } from "@moyai/shared"
+import type { Store } from "./db/store.js"
 
 const w3cPropagator = new W3CTraceContextPropagator()
+const serviceInstanceId = randomUUID()
 
 let sdk: NodeSDK | null = null
 
@@ -34,6 +40,7 @@ export function initTelemetry(config: AppConfig): void {
   while (base.endsWith("/")) base = base.slice(0, -1)
   sdk = new NodeSDK({
     resource: new Resource({
+      [ATTR_SERVICE_INSTANCE_ID]: serviceInstanceId,
       [ATTR_SERVICE_NAME]: config.otelServiceName,
       [ATTR_SERVICE_VERSION]: "2.0.0",
     }),
@@ -104,8 +111,6 @@ export function currentTracestate(ctx: Context = context.active()): string | und
   return injectTraceHeaders({}, ctx).tracestate
 }
 
-const meter = metrics.getMeter("moyai-server", "2.0.0")
-
 export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
@@ -127,29 +132,112 @@ export function observePostgresPool(
   return () => poolMeter.removeBatchObservableCallback(collect, instruments)
 }
 
-export const moyaiMetrics = {
-  warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
-    description: "Number of sandbox allocations served from warm pool",
-  }),
-  warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
-    description: "Number of sandbox allocations that missed warm pool",
-  }),
-  timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
-    description: "Latency from run start to first streamed token",
-    unit: "ms",
-  }),
-  checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
-    description: "Duration of workspace + harness state checkpointing",
-    unit: "ms",
-  }),
-  runFailures: meter.createCounter("moyai.run.failures", {
-    description: "Total failed runs",
-  }),
+function createMoyaiMetrics(meter: Meter) {
+  const ttfr = { unit: "ms", advice: {
+    explicitBucketBoundaries: [100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10_000, 12_000, 15_000, 20_000, 30_000, 60_000, 120_000, 300_000],
+  } }
+  return {
+    warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
+      description: "Number of sandbox allocations served from warm pool",
+    }),
+    warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
+      description: "Number of sandbox allocations that missed warm pool",
+    }),
+    timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
+      description: "Latency from run start to first streamed token",
+      unit: "ms",
+    }),
+    resumedTimeToFirstOutputMs: meter.createHistogram("moyai.run.resumed_time_to_first_output_ms", {
+      description: "Latency from run recovery to first streamed delta on a reattached runner stream",
+      unit: "ms",
+    }),
+    timeToModelFirstTokenMs: meter.createHistogram("moyai.run.time_to_model_first_token_ms", {
+      description: "Latency from turn start to first model content observed at the gateway (first bytes for unclassified protocols)",
+      ...ttfr,
+    }),
+    timeToRunnerFirstOutputMs: meter.createHistogram("moyai.run.time_to_runner_first_output_ms", {
+      description: "Latency from turn start to first runner text, activity or reply received",
+      ...ttfr,
+    }),
+    timeToFirstVisibleReplyMs: meter.createHistogram("moyai.run.time_to_first_visible_reply_ms", {
+      description: "Latency from turn start to first reply written to live Web SSE or confirmed by Slack",
+      ...ttfr,
+    }),
+    checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
+      description: "Duration of workspace + harness state checkpointing",
+      unit: "ms",
+    }),
+    runFailures: meter.createCounter("moyai.run.failures", {
+      description: "Total failed runs",
+    }),
+    runOutcomes: meter.createCounter("moyai.run.outcomes", {
+      description: "Finalized runs by outcome",
+    }),
+  }
+}
+
+const metricsByProvider = new WeakMap<MeterProvider, ReturnType<typeof createMoyaiMetrics>>()
+
+export function getMoyaiMetrics() {
+  const provider = metrics.getMeterProvider()
+  let instruments = metricsByProvider.get(provider)
+  if (!instruments) {
+    instruments = createMoyaiMetrics(provider.getMeter("moyai-server", "2.0.0"))
+    metricsByProvider.set(provider, instruments)
+  }
+  return instruments
+}
+
+type TimingRun = Pick<Run, "id" | "sessionId" | "harnessId" | "startedAt" | "traceId">
+
+export function recordRunTiming(
+  store: Store, run: TimingRun, phase: "model" | "web" | "slack", kind: string, at: number,
+  parentContext = context.active(),
+): void {
+  const elapsed = Math.max(0, at - Date.parse(run.startedAt))
+  void store.claimRunTiming(run.id, phase).then(claimed => {
+    if (!claimed) return
+    const attributes = { harness: run.harnessId, kind }
+    const name = phase === "model" ? "model_first_token" : "first_visible_reply"
+    const span = getTracer().startSpan(`moyai.run.${name}`, { startTime: at, attributes: {
+      "moyai.session_id": run.sessionId,
+      "moyai.run_id": run.id,
+      "moyai.harness_id": run.harnessId,
+      "moyai.run.trace_id": run.traceId ?? undefined,
+      [`moyai.run.${name}_ms`]: elapsed,
+      ...(phase === "model" ? { "moyai.first_token.kind": kind } : { "moyai.reply.surface": phase, "moyai.reply.kind": kind }),
+    } }, parentContext)
+    span.addEvent(name, at)
+    span.end(at)
+    const instruments = getMoyaiMetrics()
+    if (phase === "model") instruments.timeToModelFirstTokenMs.record(elapsed, attributes)
+    else instruments.timeToFirstVisibleReplyMs.record(elapsed, { ...attributes, surface: phase })
+  }).catch(() => {})
 }
 
 export interface WithSpanOptions {
   kind?: SpanKind
   parentContext?: Context
+  earlyParent?: boolean
+}
+
+export function startEarlyParent(name: string, attributes: Attributes, parent: Context): Context {
+  const start = getTracer().startSpan(`${name}.start`, { attributes }, parent)
+  start.end()
+  return trace.setSpan(parent, start)
+}
+
+const recordingSpans = new WeakMap<Span, Span>()
+
+export function earlyParentContext(parent: Context, recording: Span): Context {
+  const marker = trace.getSpan(parent)
+  if (marker) recordingSpans.set(marker, recording)
+  return parent
+}
+
+export function getActiveRecordingSpan(): Span | undefined {
+  const active = trace.getActiveSpan()
+  return active && (recordingSpans.get(active) ?? active)
 }
 
 export async function withSpan<T>(
@@ -158,12 +246,13 @@ export async function withSpan<T>(
   fn: (span: Span, traceparent: string) => Promise<T>,
   options: WithSpanOptions = {},
 ): Promise<T> {
-  const parent = options.parentContext ?? context.active()
-  return getTracer().startActiveSpan(
-    name,
-    { kind: options.kind ?? SpanKind.INTERNAL, attributes },
-    parent,
-    async (span) => {
+  const tracer = getTracer()
+  const incoming = options.parentContext ?? context.active()
+  const parent = options.earlyParent ? startEarlyParent(name, attributes, incoming) : incoming
+  const span = tracer.startSpan(name, { kind: options.kind ?? SpanKind.INTERNAL, attributes }, parent)
+  return context.with(
+    options.earlyParent ? earlyParentContext(parent, span) : trace.setSpan(parent, span),
+    async () => {
       const traceparent = currentTraceparent(context.active()) ?? ""
       let statusExplicitlySet = false
       const originalSetStatus = span.setStatus.bind(span)
@@ -196,6 +285,18 @@ export interface HttpTelemetryOptions {
   resolveFallbackTraceparent?: (request: FastifyRequest) => string | undefined
 }
 
+declare module "fastify" {
+  interface FastifyContextConfig {
+    earlyTraceParent?: boolean
+  }
+}
+
+const httpErrorDetails = new WeakMap<FastifyReply, string>()
+
+export function setHttpErrorDetail(reply: FastifyReply, detail: string): void {
+  httpErrorDetails.set(reply, detail)
+}
+
 export function registerHttpTelemetry(
   app: FastifyInstance,
   options: HttpTelemetryOptions = {},
@@ -210,20 +311,17 @@ export function registerHttpTelemetry(
       return
     }
     const fallbackTraceparent = options.resolveFallbackTraceparent?.(request)
-    const parentCtx = extractTraceContext(request.headers, fallbackTraceparent)
     const route = request.routeOptions?.url || path
-    const span = getTracer().startSpan(
-      `${request.method} ${route}`,
-      {
-        kind: SpanKind.SERVER,
-        attributes: {
-          "http.request.method": request.method,
-          "http.route": route,
-          "url.path": path,
-        },
-      },
-      parentCtx,
-    )
+    const name = `${request.method} ${route}`
+    const attributes = {
+      "http.request.method": request.method,
+      "http.route": route,
+      "url.path": path,
+    }
+    const incoming = extractTraceContext(request.headers, fallbackTraceparent)
+    const earlyParent = request.routeOptions.config.earlyTraceParent
+    const parent = earlyParent ? startEarlyParent(name, attributes, incoming) : incoming
+    const span = getTracer().startSpan(name, { kind: SpanKind.SERVER, attributes }, parent)
     spans.set(request, span)
     reply.raw.once("close", () => {
       const pending = spans.get(request)
@@ -235,7 +333,7 @@ export function registerHttpTelemetry(
         pending.end()
       }
     })
-    context.with(trace.setSpan(parentCtx, span), () => done())
+    context.with(earlyParent ? earlyParentContext(parent, span) : trace.setSpan(parent, span), () => done())
   })
 
   app.addHook("onError", (request, _reply, error, done) => {
@@ -252,8 +350,10 @@ export function registerHttpTelemetry(
     if (span) {
       spans.delete(request)
       span.setAttribute("http.response.status_code", reply.statusCode)
+      const detail = httpErrorDetails.get(reply)
+      if (detail) span.setAttribute("moyai.gateway.error_detail", detail)
       if (reply.statusCode >= 500) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
+        span.setStatus({ code: SpanStatusCode.ERROR, message: detail ? `HTTP ${reply.statusCode}: ${detail}` : `HTTP ${reply.statusCode}` })
       } else {
         span.setStatus({ code: SpanStatusCode.OK })
       }

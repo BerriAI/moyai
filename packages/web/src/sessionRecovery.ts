@@ -1,10 +1,13 @@
 import type { AuthOptions } from "@moyai/shared"
+import { desktop } from "./desktop"
 
 /**
- * With single sign-on ready, visitors go straight to the identity provider. `?local` keeps the password form
+ * With single sign-on ready, visitors go straight to the identity provider. The desktop app signs in through
+ * the system browser instead, so it waits for a click. `?local` keeps the password form
  * reachable for admins, and a sign-in notice (cancelled, failed, signed out) stops a redirect loop.
  */
-export function straightToSso(options: AuthOptions, search: string): boolean {
+export function straightToSso(options: AuthOptions, search: string, inDesktopApp = Boolean(desktop)): boolean {
+  if (inDesktopApp) return false
   const params = new URLSearchParams(search)
   return options.mode === "accounts" && options.ssoSignIn && !params.has("local") && !params.has("signin")
 }
@@ -83,4 +86,49 @@ export function createSessionRecovery(cooldownMs = REDIRECT_COOLDOWN_MS) {
     }, cooldownMs)
   }
   return { recover, reset: clearCooldown, dispose }
+}
+
+/**
+ * Guards initial session loads against aborted navigations (e.g. leaving the tab for an API URL
+ * while `/api/auth/config` or `/api/me` is in flight) and overlapping retries so stale completions
+ * never freeze the page on the error screen in bfcache.
+ */
+export function createSessionLoader() {
+  let generation = 0
+  let controller: AbortController | null = null
+  let interrupted = false
+
+  const abort = () => {
+    if (controller !== null) interrupted = true
+    generation += 1
+    controller?.abort()
+    controller = null
+  }
+
+  const run = async (task: (signal: AbortSignal, isCurrent: () => boolean) => Promise<void>): Promise<void> => {
+    controller?.abort()
+    interrupted = false
+    const next = new AbortController()
+    controller = next
+    const gen = ++generation
+    const isCurrent = () => !next.signal.aborted && gen === generation
+    try {
+      await task(next.signal, isCurrent)
+    } catch (err) {
+      if (!isCurrent()) return
+      throw err
+    } finally {
+      if (controller === next) controller = null
+    }
+  }
+
+  return { run, abort, wasInterrupted: () => interrupted }
+}
+
+export function shouldRetrySessionLoadOnPageShow(
+  persisted: boolean,
+  status: "loading" | "ready" | "login" | "setup" | "error",
+  interrupted = false,
+): boolean {
+  return persisted && (interrupted || status === "error" || status === "loading")
 }

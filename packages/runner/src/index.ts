@@ -1,17 +1,28 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
-import { existsSync } from "node:fs"
+import { execFile } from "node:child_process"
+import { AsyncLocalStorage } from "node:async_hooks"
+import { lstatSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
+import websocket from "@fastify/websocket"
+import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
+  RunnerGitRebase,
+  RunnerLocalHandoff,
+  type RunnerGitCheckoutMismatch,
+  type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
+  RUNNER_ADMISSION_SCOPE_MISMATCH,
+  RUNNER_BOOT_ID_HEADER,
+  RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
   RUNNER_SANDBOX_ID_HEADER,
@@ -19,29 +30,40 @@ import {
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
+  hasVisibleText,
   SessionGitBinding,
+  SESSION_WORKSPACE_LIMITS,
   type RunnerStreamEvent,
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
+import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
+import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { publicationsPath, registerPublications } from "./publications.js"
+import { registerRunnerPreview } from "./preview.js"
+import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
+import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
-import { AcpBridge } from "./acp-bridge.js"
+import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
+import { startMemoryMonitor } from "./memory-monitor.js"
+import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
-import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { checkoutChanges, exportLocalHandoff, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
+  addRedactedSecret,
   initRunnerTelemetry,
   redactRunnerError,
   redactRunnerText,
@@ -56,6 +78,8 @@ import {
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
+  extractWorkspaceStream,
+  streamBundle,
   uploadBundle,
   checkpointOrigins,
 } from "./workspace.js"
@@ -65,6 +89,7 @@ export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 export interface ComputerHandle {
   readonly busy: boolean
   readonly hasHumanControl: boolean
+  helperPids(): Iterable<number>
   readCapture: ReadCapture
   reset(): Promise<void>
   begin(req: RunnerTurnRequest, signal: AbortSignal): { url: string; token: string } | undefined
@@ -95,25 +120,35 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
 function collectTurnSecrets(req: {
+  nativeStateKey?: string
   gatewayApiKey?: string
   gatewayMcpToken?: string
   gatewayImageToken?: string
   gatewayScriptToken?: string
-  skills?: { token: string }
+  skills?: { token: string; management?: string }
   computerKey?: string
   steeringKey?: string
   slackToken?: string
   delegation?: { token?: string }
   uploadToken?: string
+  publication?: { token: string; previewKey?: string }
+  knowledge?: { token?: string }
   sessionLookup?: { token?: string }
+  onePasswordGrant?: string
   orchestration?: { token?: string }
-  hindsight?: { token?: string }
   acpPeerToken?: string
   env?: Record<string, string>
+  personalSecrets?: Record<string, string>
   gitHubRefresh?: { capability: string }
   workloadIdentity?: { capability: string }
 }): string[] {
   const secrets: string[] = []
+  if (req.nativeStateKey) secrets.push(req.nativeStateKey)
+  secrets.push(...Object.values(req.personalSecrets ?? {}))
+  if (req.env?.MOYAI_GIT_READ_RELAY) {
+    const grant = JSON.parse(req.env.MOYAI_GIT_READ_RELAY) as { token?: string }
+    if (grant.token) secrets.push(grant.token)
+  }
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
   if (req.gitHubRefresh) secrets.push(req.gitHubRefresh.capability)
   if (req.workloadIdentity) secrets.push(req.workloadIdentity.capability)
@@ -121,14 +156,20 @@ function collectTurnSecrets(req: {
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.gatewayScriptToken) secrets.push(req.gatewayScriptToken)
   if (req.skills) secrets.push(req.skills.token)
+  if (req.skills?.management) secrets.push(req.skills.management)
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.uploadToken) secrets.push(req.uploadToken)
+  if (req.publication) {
+    secrets.push(req.publication.token)
+    if (req.publication.previewKey) secrets.push(req.publication.previewKey)
+  }
+  if (req.knowledge?.token) secrets.push(req.knowledge.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
+  if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
-  if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.acpPeerToken) secrets.push(req.acpPeerToken)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
@@ -144,7 +185,7 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -159,6 +200,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const app = Fastify({ logger: false })
   app.addContentTypeParser(RUNNER_SCOPED_TURN_CONTENT_TYPE, { parseAs: "string" }, app.getDefaultJsonParser("error", "error"))
   registerRunnerHttpTelemetry(app, {
+    earlyParentRoutes: ["POST /turns"],
     resolveBodyTraceContext: (request) => {
       const body = request.body as { attribution?: { traceparent?: string; tracestate?: string } } | null | undefined
       const attribution = body?.attribution
@@ -167,32 +209,81 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     },
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
+  void app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const activity = new ActivityTracker()
+  const bootId = randomUUID()
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
-  app.addHook("onRequest", async request => {
+  app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url
     const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
     if (!sandboxId || route === "/health" || target === sandboxId) return
     if (target === undefined && !requireSandboxId) return
     const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
     if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
+    if (route === "/git/push" || route === "/git/rebase") {
+      recordGitFailure(route === "/git/push" ? "push" : "rebase", "sandbox_mismatch", "WorkspaceConflict")
+      return reply.status(409).send({ error: "Request is addressed to another sandbox", code: "STALE_WRITER",
+        reason: "sandbox_mismatch" satisfies RunnerGitPushConflictReason })
+    }
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
+  let memoryMonitor: ReturnType<typeof startMemoryMonitor> | undefined
+  let oomGuard: ReturnType<typeof startOomGuard> | undefined
+  app.addHook("onReady", async () => {
+    if (agentIsolation) process.umask(0o002)
+    await resetAgent()
+    memoryMonitor = startMemoryMonitor({
+      logger: {
+        warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
+      },
+    })
+    const runnerUid = process.getuid?.()
+    oomGuard = startOomGuard({
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
+      protectUid: agentIsolation ? runnerUid : undefined,
+      harnessPids: () => bridge.harnessPids(),
+      protectedPids: () => computer?.helperPids() ?? [],
+      kill: ({ pgid, uid }) => {
+        if (uid === runnerUid) {
+          process.kill(-pgid, "SIGKILL")
+          return true
+        }
+        return agentIsolation && signalIsolatedHarness(pgid, "SIGKILL")
+      },
+      logger: {
+        warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
+      },
+    })
+  })
   // Harness processes inherit the runner environment, so installing here puts
   // the moyai-oidc CLI on PATH for every shell in the sandbox.
   const workloadIdentity = new WorkloadIdentityLease()
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
-  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
+  const publications = registerPublications(app, workspaceDir, computer?.readCapture)
+  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
+  let previousPrincipal: string | null | undefined
+  let nativeStateKey: string | undefined
+  // Once a field has been read, only resume an ID issued by a subsequent
+  // turn on this binding. Null blocks all resumes until we see a fresh ID.
+  let allowedNativeSessionId: string | null | undefined
+  let nativeResetPending = false
+  async function discardNativeState() {
+    nativeResetPending = true
+    await bridge.clear()
+    await resetAgent()
+    nativeResetPending = false
+  }
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
   const acpPeer = registerAcpServer(app, {
@@ -201,9 +292,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     currentSteering: () => steering,
   })
   let turnAdmissionScope = randomUUID()
+  const assertTurnAdmissionScope = (scope: unknown, required = false) => {
+    if ((required || scope !== undefined) && scope !== turnAdmissionScope) {
+      throw new StaleWriterError("Runner turn admission scope changed", RUNNER_ADMISSION_SCOPE_MISMATCH)
+    }
+  }
   let restorePending = false
   const admissions = new Map<string, "started" | "interrupted">()
-  const decisions = new Map<string, boolean>()
+  const decisions = new Map<string, string>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
   type AttachBinding = { runId: string; sessionId: string; writerEpoch: number }
   let preparedMcp: { binding: AttachBinding; slackToken?: string; files?: ReturnType<typeof attachments.begin>;
@@ -219,6 +315,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   }
 
   app.addHook("preClose", async () => {
+    memoryMonitor?.stop()
+    oomGuard?.stop()
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
@@ -227,7 +325,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof StaleWriterError) {
-      return reply.status(409).send({ error: err.message, code: "STALE_WRITER" })
+      return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
     if ((err as { statusCode?: number }).statusCode === 409) {
       return reply.status(409).send({ error: "The desktop is in use or has changed." })
@@ -240,12 +338,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     tmpdir(),
     `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
   )
-  const isRestorePending = () => restorePending || existsSync(restoreMarker)
+  const hasRestoreMarker = () => {
+    const marker = lstatSync(restoreMarker, { throwIfNoEntry: false })
+    return !!marker?.isFile() && (!agentIsolation || marker.uid === process.getuid?.())
+  }
+  const isRestorePending = () => restorePending || hasRestoreMarker()
+  const markRestorePending = async () => {
+    restorePending = true
+    if (!hasRestoreMarker()) await writeFile(restoreMarker, "1", { flag: "wx", mode: 0o600 })
+  }
 
   const activityState = () => {
     const state = activity.getActivity()
     return {
       ...state,
+      bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
       ...(publicKey && { supportsWorkspacePreparation: true }),
@@ -253,6 +360,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
+      // A checkpoint or restore is mutating the bound workspace: report it so the
+      // server gates admission up front instead of discovering an ambiguous 409 on
+      // submit. Only while bound — the warm pool kills unbound sandboxes (e.g. mid
+      // prewarm) that report themselves not admission-ready.
+      ...(resetting && state.sessionId !== null
+        ? { resetting: true, canStartTurn: false, reason: "The workspace is busy with a checkpoint or restore" }
+        : {}),
     }
   }
 
@@ -286,7 +400,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/acp/prepared-mcp-attach", async (request, reply) => {
     const state = activity.getActivity()
-    if (resetting || preparedMcp || !state.canRelease || isRestorePending()) {
+    if (resetting || preparedMcp || !state.canRelease || isRestorePending() || previousPrincipal !== undefined) {
       return { attached: false, servers: [] }
     }
     const body = request.body as {
@@ -350,9 +464,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "Invalid request" })
     }
     // Require scope on DELETE: a cancel from the wrong server must not dispose a live entry.
-    if (typeof body.admissionScope !== "string" || body.admissionScope !== turnAdmissionScope) {
-      return reply.status(409).send({ error: "Runner turn admission scope changed" })
-    }
+    assertTurnAdmissionScope(body.admissionScope, true)
     const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
     if ((preparedMcp?.binding.runId === binding.runId && !matchesAttach(preparedMcp.binding, binding)) ||
         (turn?.runId === binding.runId && (turn.sessionId !== binding.sessionId || turn.epoch !== binding.writerEpoch))) {
@@ -372,6 +484,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
   }
+  const preview = registerRunnerPreview(app, ownsGitWorkspace)
 
   app.get("/git", async (request, reply) => {
     const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
@@ -439,6 +552,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return result
   }
 
+  app.post("/git/handoff", async (request, reply) => {
+    const parsed = RunnerLocalHandoff.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid local handoff request." })
+    const { sessionId, writerEpoch } = parsed.data
+    try {
+      const patch = await fencedWorkspaceRead(sessionId, writerEpoch, () => exportLocalHandoff(resolve(workspaceDir), parsed.data))
+      return { patch: patch.toString("base64") }
+    } catch (error) {
+      if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
   app.get("/git/changes", async (request, reply) => {
     const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
     const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
@@ -467,31 +593,50 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.get("/workspace/file", async (request, reply) => {
-    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown; full?: unknown }
     const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
     if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
     if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
     const file = query.file
+    // A parent sharing a file with a child needs the whole file, not a preview.
+    const maxBytes = query.full === "1" ? SESSION_WORKSPACE_LIMITS.sharedFileBytes : SESSION_WORKSPACE_LIMITS.fileBytes
     const { sessionId, writerEpoch } = parsed.data
     try {
-      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file))
+      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file, maxBytes))
     } catch (error) {
       if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
     }
   })
 
+  const recordGitFailure = (stage: "push" | "rebase", reason: string, errorClass: string, mismatch?: string) => {
+    const span = trace.getActiveSpan()
+    span?.setAttributes({
+      "moyai.pull_request.stage": stage,
+      "moyai.pull_request.failure_reason": reason,
+      "moyai.pull_request.error_class": errorClass,
+    })
+    if (mismatch) span?.setAttribute("moyai.pull_request.checkout_mismatch", mismatch)
+  }
+
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
-    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
-    if (pushing) throw new StaleWriterError("A branch push is already in progress.")
+    if (!parsed.success) {
+      recordGitFailure("push", "invalid_arguments", "ValidationError")
+      return reply.status(400).send({ error: "Invalid branch push request." })
+    }
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) => {
+      recordGitFailure("push", reason, "WorkspaceConflict")
+      return reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    }
+    if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
-      throw new StaleWriterError("This run is no longer active.")
+      return conflict("run_inactive", "This run is no longer active.")
     }
     if (runId === undefined ? computer?.busy : computer?.hasHumanControl) {
-      throw new StaleWriterError("A person is using the desktop. Wait for them to finish and try again.")
+      return conflict("desktop_in_use", "A person is using the desktop. Wait for them to finish and try again.")
     }
     pushing = true
     const operation = "git-push"
@@ -500,8 +645,57 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await pushWorkspaceBranch(resolve(workspaceDir), parsed.data)
       return { ok: true }
     } catch (error) {
-      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message })
+      if (error instanceof GitPushError) {
+        recordGitFailure("push", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
+        const mismatch = error.checkoutMismatch
+        const checkoutMismatch: RunnerGitCheckoutMismatch | undefined = mismatch && mismatch !== "unresolved"
+          ? mismatch === "repository" ? "checkout_origin" : `checkout_${mismatch}`
+          : undefined
+        return reply.status(error.statusCode).send({
+          error: error.message, reason: error.statusCode === 409 || error.statusCode === 413 ? error.reason : undefined, checkoutMismatch,
+        })
+      }
+      trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")
+      recordGitFailure("push", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
+    } finally {
+      pushing = false
+      activity.finishRun(operation)
+    }
+  })
+
+  app.post("/git/rebase", async (request, reply) => {
+    const parsed = RunnerGitRebase.safeParse(request.body)
+    if (!parsed.success) {
+      recordGitFailure("rebase", "invalid_arguments", "ValidationError")
+      return reply.status(400).send({ error: "Invalid branch rebase request." })
+    }
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) => {
+      recordGitFailure("rebase", reason, "WorkspaceConflict")
+      return reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    }
+    if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
+    const { sessionId, writerEpoch, runId } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (runId !== undefined && !activity.isRunActive(runId)) {
+      return conflict("run_inactive", "This run is no longer active.")
+    }
+    if (runId === undefined ? computer?.busy : computer?.hasHumanControl) {
+      return conflict("desktop_in_use", "A person is using the desktop. Wait for them to finish and try again.")
+    }
+    pushing = true
+    const operation = "git-rebase"
+    activity.startRun(operation)
+    try {
+      const commit = await rebaseWorkspaceBranch(resolve(workspaceDir), parsed.data)
+      return { ok: true, commit }
+    } catch (error) {
+      if (error instanceof GitPushError) {
+        recordGitFailure("rebase", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
+        return reply.status(error.statusCode).send({ error: error.message, reason: error.statusCode === 409 ? error.reason : undefined })
+      }
+      recordGitFailure("rebase", "unexpected_error", "Error")
+      return reply.status(502).send({ error: "The workspace branch could not be rebased." })
     } finally {
       pushing = false
       activity.finishRun(operation)
@@ -544,6 +738,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
+      await resetAgent()
       await bridge.clear()
       await computer?.reset()
       turn = undefined
@@ -558,6 +753,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await Promise.all(
         entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
       )
+      previousPrincipal = undefined
+      nativeStateKey = undefined
+      allowedNativeSessionId = undefined
+      nativeResetPending = false
       if (bind) activity.bind(bind, 0)
       allowedOrigins = nextOrigins
       return reply.send({ ok: true })
@@ -575,7 +774,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
+      await resetAgent()
       await bridge.clear()
+      previousPrincipal = undefined
+      nativeStateKey = undefined
       await rm(join(workspaceDir, workspacePreparationState), { recursive: true, force: true })
       const bytes = await withRunnerSpan(
         "moyai.runner.restore",
@@ -600,6 +802,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/checkpoint", async (request, reply) => {
     const receivedAt = performance.now()
+    const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
+    assertTurnAdmissionScope(scope)
     if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
     const archiveDeadline = parsed.archiveBudgetMs === undefined ? undefined : receivedAt + parsed.archiveBudgetMs
@@ -609,10 +813,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Workspace restore did not complete")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    const controller = new AbortController()
+    const abortCheckpoint = () => {
+      if (!reply.raw.writableFinished) controller.abort(new Error("Checkpoint client disconnected"))
+    }
+    // The request body has already been read; observe the lifetime of the response.
+    reply.raw.once("close", abortCheckpoint)
+    if (reply.raw.destroyed) abortCheckpoint()
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
       await bridge.clear()
+      await resetAgent({ preserveHome: true })
       const bytes = await withRunnerSpan(
         "moyai.runner.checkpoint",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
@@ -622,14 +834,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             await withRunnerSpan(
               "moyai.runner.bundle_upload",
               { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
+              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
             )
             return bundle.bytes
-          }, archiveDeadline)
+          }, archiveDeadline, nativeStateKey, controller.signal)
         },
       )
       return reply.send({ ok: true, bytes })
     } finally {
+      reply.raw.off("close", abortCheckpoint)
       resetting = false
     }
   })
@@ -649,7 +862,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     // The ack is a fence: callers persist retryable failures on it and the user's
     // retry turn must be admissible, so it cannot precede the workspace release.
     if (interrupted) await activity.whenReleased(runId)
-    return reply.send({ ok: interrupted })
+    const retired = turn?.runId === runId && turn.nativeSessionId() === null
+    return reply.send({ ok: interrupted, ...(retired && { nativeSessionId: null }) })
   })
 
   app.post("/approvals/:approvalId/decide", async (request, reply) => {
@@ -658,12 +872,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    // A replay must match the whole decision, including Always allow, to be acknowledged.
+    const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
-      const same = decisions.get(approvalId) === body.approved
+      const same = decisions.get(approvalId) === decision
       return reply.status(same ? 200 : 409).send({ ok: same })
     }
-    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason)
-    if (resolved) decisions.set(approvalId, body.approved)
+    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason, body.always)
+    if (resolved) decisions.set(approvalId, decision)
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })
 
@@ -677,10 +893,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const { runId } = request.params as { runId: string }
     const { sessionId, epoch, after } = request.query as Record<string, string>
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
-    if (scope !== undefined && scope !== turnAdmissionScope) {
-      throw new StaleWriterError("Runner turn admission scope changed")
-    }
+    assertTurnAdmissionScope(scope)
     if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
+      // While a checkpoint or restore holds the workspace, "no matching turn" is not
+      // authoritative evidence that the turn was never admitted elsewhere in time: a
+      // scoped caller gets a retryable busy conflict instead of an ambiguous 404 that
+      // would send its recovery into the zero-cursor resubmission path mid-mutation.
+      if (resetting && scope !== undefined) {
+        return reply.status(409).send({
+          error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+          code: RUNNER_BUSY_CODE, reason: "resetting",
+        })
+      }
       return reply.status(404).send({ error: "Turn unavailable" })
     }
     turn.attach(reply.raw, Number(after))
@@ -691,14 +915,23 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
-    if (resetting || ((scoped || scope !== undefined) && scope !== turnAdmissionScope)) {
-      throw new StaleWriterError("Runner turn admission scope changed")
+    assertTurnAdmissionScope(scope, scoped)
+    if (resetting) {
+      // Rejected before any admission bookkeeping: nothing was claimed and nothing ran.
+      // A caller that proved the current reservation gets a typed busy conflict it may
+      // retry verbatim; an unscoped legacy caller keeps the opaque stale-writer 409.
+      if (scope === undefined) throw new StaleWriterError("Workspace busy")
+      return reply.status(409).send({
+        error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+        code: RUNNER_BUSY_CODE, reason: "resetting",
+      })
     }
     if (scope && turn?.runId === parsed.runId && turn.sessionId === parsed.sessionId && turn.epoch === parsed.writerEpoch) {
       const state = activity.getActivity()
       if (state.sessionId !== parsed.sessionId || state.writerEpoch !== parsed.writerEpoch) {
         throw new StaleWriterError("Workspace ownership changed")
       }
+      reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
       turn.attach(reply.raw, 0)
       return reply.hijack()
     }
@@ -733,10 +966,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    // The server can miss the retirement event and retry the old ID across
+    // multiple failed turns. An intervening turn alone cannot lift the fence.
+    if (allowedNativeSessionId !== undefined && parsed.nativeSessionId !== allowedNativeSessionId) {
+      parsed.nativeSessionId = null
+    }
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
-    const reuseFiles = Boolean(pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
+    const principalChanged = previousPrincipal !== undefined && previousPrincipal !== (parsed.initiatorUserId ?? null)
+    const reuseFiles = Boolean(!principalChanged && pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
       !pending.cancel.signal.aborted && pending.slackToken === parsed.slackToken && !parsed.restoreUrl &&
       parsed.harness.id === "claude-code" && !parsed.nativeSessionId)
     if (reuseFiles && pending) {
@@ -753,25 +992,65 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }, prepare)
     steering = input
     turn = stream
-    if (parsed.acpPeerToken) {
-      acpPeer.bind({
-        sessionId: parsed.sessionId,
-        writerEpoch: parsed.writerEpoch,
-        token: parsed.acpPeerToken,
-        harnessId: parsed.harness.id,
-        nativeSessionId: parsed.nativeSessionId ?? null,
-        activeRunId: parsed.runId,
-      })
-    }
     reply.hijack()
+    reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
+    let hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0
     const missingUploadServer = parsed.uploadToken && !readInput
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
+    let hasReply = false
+    let hasVisiblePersonalMessage = false
+    let reportedLongWait = false
+    let toolFirst = false
+    let progressTimer: NodeJS.Timeout | undefined
+    const reportLongWait = (message: string) => {
+      if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
+      reportedLongWait = true
+      clearTimeout(progressTimer)
+      stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
+    const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
+      if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
+      toolFirst = true
+      const name = event.name.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+      const message = event.details?.kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+        ? "I’m running a command."
+        : event.details?.kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+          : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+            : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+              : "I’m using tools to work on this."
+      const send = () => {
+        if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
+      }
+      const remaining = parsed.progressDeadline - Date.now()
+      if (remaining <= 0) send()
+      else progressTimer = setTimeout(send, remaining).unref()
+    }
     const emit = (event: RunnerStreamEvent) => {
-      if (event.type === "complete" || event.type === "error") terminal = event
-      else stream.emit(event, secrets)
+      if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      // Chat replies need every complete message. A personal-secret turn withholds
+      // its deltas, so a complete message (redacted as a whole) is the only way
+      // the transcript can place narration between that turn's tool calls.
+      if (event.type === "message" && !parsed.streamMessages) {
+        if (hasPersonalSecrets) {
+          if (hasVisibleText(event.text)) hasVisiblePersonalMessage = true
+          stream.emit(event, secrets)
+        }
+        return
+      }
+      if ((event.type === "delta" || event.type === "message") && hasVisibleText(event.text)) hasReply = true
+      if (event.type === "tool_call" && event.name === "Compact conversation") {
+        reportLongWait("I’m compacting the conversation so I can continue.")
+      }
+      if (event.type === "complete" || event.type === "error") {
+        terminal = event
+        clearTimeout(progressTimer)
+      } else {
+        stream.emit(event, secrets)
+        if (event.type === "tool_call") reportToolProgress(event)
+      }
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -786,9 +1065,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
-          if (pending && !reuseFiles) await dropPreparedMcp(pending)
-          if (parsed.restoreUrl) {
+          if (nativeResetPending) await discardNativeState()
+          if (agentIsolation && previousPrincipal === undefined && !parsed.restoreUrl) parsed.nativeSessionId = null
+          if (principalChanged) {
+            await resetAgent()
             await bridge.clear()
+            if (pending) await dropPreparedMcp(pending)
+            await computer?.reset()
+            if (agentIsolation && !parsed.restoreUrl) parsed.nativeSessionId = null
+          }
+          previousPrincipal = parsed.initiatorUserId ?? null
+          nativeStateKey = parsed.nativeStateKey
+          if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
+          if (parsed.restoreUrl) {
+            if (!principalChanged) await resetAgent()
+            await bridge.clear()
+            let nativeRestored = false
             await withRunnerSpan(
               "moyai.runner.restore",
               { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
@@ -796,15 +1088,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 await mkdir(workspaceDir, { recursive: true })
                 const existing = await readdir(workspaceDir)
                 if (existing.length === 0) {
-                  restorePending = true
-                  await writeFile(restoreMarker, "1", "utf8")
+                  await markRestorePending()
                 }
                 const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
                   workspaceGeneration++
                   if (!restorePending) {
-                    restorePending = true
-                    await writeFile(restoreMarker, "1", "utf8")
+                    await markRestorePending()
                   }
                   await clearWorkspace(workspaceDir, options.removeWorkspaceEntry)
                   await extract?.()
@@ -812,9 +1102,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = false
                 }
                 try {
-                  await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
-                    span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
-                    await restore(() => extractWorkspaceBundle(workspaceDir, bundle))
+                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async body => {
+                    await restore(async () => {
+                      const key = agentIsolation && parsed.nativeSessionId ? nativeStateKey : undefined
+                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal)
+                      span.setAttribute("moyai.checkpoint.bytes", result.bytes)
+                      span.setAttribute("moyai.restore.extract_ms", result.extractMs)
+                      span.setAttribute("moyai.restore.native_ms", result.nativeMs)
+                      nativeRestored = result.nativeRestored
+                    })
                   }, controller.signal)
                 } catch (error) {
                   if (!(error instanceof CheckpointObjectMissing)) throw error
@@ -828,49 +1124,109 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 }
               },
             )
+            if (agentIsolation && !nativeRestored) parsed.nativeSessionId = null
           }
+          if (parsed.acpPeerToken) {
+            acpPeer.bind({
+              sessionId: parsed.sessionId,
+              writerEpoch: parsed.writerEpoch,
+              token: parsed.acpPeerToken,
+              harnessId: parsed.harness.id,
+              nativeSessionId: parsed.nativeSessionId ?? null,
+              activeRunId: parsed.runId,
+            })
+          }
+          delete parsed.nativeStateKey
           controller.signal.throwIfAborted()
-          if (files.length > 0) {
+          const writeWorkspaceFiles = async (entries: [string, string][]) => {
             await withRunnerSpan(
               "moyai.runner.workspace_files",
-              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
+              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": entries.length },
               async () => {
-                for (const [relPath, content] of files) {
-                  const fullPath = resolve(wsRoot, relPath)
-                  await mkdir(dirname(fullPath), { recursive: true })
-                  await writeFile(fullPath, content, "utf8")
+                if (agentIsolation) {
+                  const writer = isolatedHarness(process.execPath, ["-e", `
+                    const fs = require("node:fs")
+                    const path = require("node:path")
+                    for (const [file, content] of JSON.parse(fs.readFileSync(0, "utf8"))) {
+                      fs.mkdirSync(path.dirname(file), { recursive: true })
+                      fs.writeFileSync(file, content)
+                    }
+                  `])
+                  await new Promise<void>((resolve, reject) => {
+                    const child = execFile(writer.executable, writer.args, {
+                      cwd: wsRoot, env: {}, signal: controller.signal,
+                    }, error => error ? reject(new Error("Could not write workspace files")) : resolve())
+                    child.stdin?.on("error", reject)
+                    child.stdin?.end(JSON.stringify(entries))
+                  })
+                } else {
+                  for (const [relPath, content] of entries) {
+                    const fullPath = resolve(wsRoot, relPath)
+                    await mkdir(dirname(fullPath), { recursive: true })
+                    await writeFile(fullPath, content, "utf8")
+                  }
                 }
               },
             )
           }
+          if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          controller.signal.throwIfAborted()
+          // After preparation so the settings land in the directory the
+          // harness will actually start in (a lone repository checkout once
+          // cloned, otherwise the workspace root). Runs even without a
+          // document so a cleared one gets unapplied from this workspace.
+          const settingsWrites = await harnessSettingsWrites(
+            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.harnessSettings)
+          if (settingsWrites.length > 0) await writeWorkspaceFiles(settingsWrites)
           controller.signal.throwIfAborted()
           const preparingResume = resumePreparation && !workspaceLost
             ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
               AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
             : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
-          const prepared = await skills.begin(parsed, controller.signal)
+          if (parsed.onePasswordGrant) {
+            const local = onePassword.begin(parsed.onePasswordGrant, controller.signal, AsyncLocalStorage.bind((value: string) => {
+              // A command can print the field into the adapter's private transcript
+              // before stream redaction. Retire it before exposing the file path.
+              allowedNativeSessionId = null
+              nativeStateKey = undefined
+              stream.emit({ type: "native_session", nativeSessionId: null }, secrets)
+              hasPersonalSecrets = true
+              secrets.push(value)
+              addRedactedSecret(value)
+            }))
+            if (local) additionalServers.onepassword = local
+            delete parsed.onePasswordGrant
+          }
+          const prepared = await skills.begin(parsed, controller.signal,
+            message => stream.emit({ type: "status", message }, secrets))
           if (slack) {
             additionalServers.slack = slack
-            let files
-            if (reuseFiles && pending) {
-              const attached = await pending.attached.then(result => result.attached, () => false)
-              if (attached && !pending.cancel.signal.aborted) files = pending.files
-              else await dropPreparedMcp(pending)
+            if (parsed.slackScope !== "wake") {
+              let files
+              if (reuseFiles && pending) {
+                const attached = await pending.attached.then(result => result.attached, () => false)
+                if (attached && !pending.cancel.signal.aborted) files = pending.files
+                else await dropPreparedMcp(pending)
+              }
+              controller.signal.throwIfAborted()
+              files ??= attachments.begin(slack, controller.signal)
+              if (files) additionalServers.slack_files = files
             }
-            controller.signal.throwIfAborted()
-            files ??= attachments.begin(slack, controller.signal)
-            if (files) additionalServers.slack_files = files
           }
           controller.signal.throwIfAborted()
-          workloadIdentity.begin(parsed.workloadIdentity)
+          workloadIdentity.begin(parsed.workloadIdentity, parsed.workloadIdentityDenial ?? "unavailable_for_turn")
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const waitServer = waits.begin(controller.signal)
+          const publicationServer = publications.begin(parsed, controller.signal, { slackFiles: Boolean(additionalServers.slack_files) })
+          if (publicationServer) additionalServers.publications = publicationServer
+          preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
+          delete parsed.publication
+          const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
@@ -886,18 +1242,30 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               .catch(error => { throw redactRunnerError(error) }),
           )
         },
+        { earlyParent: true },
       ),
     )
       .catch((err) => {
+        clearTimeout(progressTimer)
         terminal = {
           type: "error",
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
         }
       })
       .finally(() => images.end())
+      .finally(() => publications.end())
+      .finally(() => onePassword.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {
+        const nativeId = stream.nativeSessionId()
+        if (nativeId === null) {
+          await discardNativeState().catch(() => {
+            terminal = { type: "error", message: "Could not clear the private harness session." }
+          })
+        } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
+          allowedNativeSessionId = nativeId
+        }
         if (resumePreparation) {
           resumePreparation.abort()
           await bridge.discardRestoredResume(parsed.runId)
@@ -930,6 +1298,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 // Start server when run directly
 const isMain = import.meta.url === `file://${process.argv[1]}`
 if (isMain) {
+  enforceSudoPolicy()
   initRunnerTelemetry()
   const port = Number(process.env.PORT ?? 8788)
   const host = process.env.HOST ?? "0.0.0.0"

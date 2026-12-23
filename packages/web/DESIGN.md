@@ -4,22 +4,30 @@ Start with the task someone came to do. On Home, that is writing a prompt. In a 
 
 ## Layout
 
-Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css). A 56px rail holds destinations, with appearance directly above Settings. The adjacent `SidebarPane` holds sessions or settings. Reuse its header, collapse button and `sidebar-link` rows. Each list can collapse independently. Use a book for Skills and a gear for Settings.
+Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css), and follow the [visual direction](ui/DESIGN.md). A 56px rail holds destinations, with appearance directly above Settings. The adjacent `SidebarPane` holds sessions or settings. Reuse its header, collapse button and `sidebar-link` rows. Each list can collapse independently. Use a book for Skills and a gear for Settings.
 
 | Surface | Width and alignment | Main action |
 | --- | --- | --- |
 | Home | Center the 760px composer in the remaining workspace | Send a prompt |
-| Conversation | Center the transcript and composer on the same 840px column | Reply, stop, or resolve a pending request |
+| Conversation | Center the transcript and composer on the same 46rem (736px) column. The details card floats 12px from the top right; on wide screens the column stays clear of it | Reply, stop, or resolve a pending request |
 | Library | Center a column up to 1040px wide | Put the create action opposite the page title |
 | Settings | Keep navigation flush with the rail. Use up to 940px for content and 560px for a profile form | Keep Save beside the fields it affects |
 
 At 720px and below, move navigation into the drawer. Adapt each panel to its available width with container queries. Keep touch targets at least 44px high on small screens. Let long names wrap where they affect a decision.
 
+## Session chrome
+
+- The top bar is 52px: the title (with a muted parent crumb) on the left, three icon toggles on the right: details, files and diff, Computer. Toggles are 28px, icon-only, with a tooltip and `aria-pressed`.
+- Session state lives in the details card, not the top bar. Group rows into sections separated by hairlines: sandbox (Computer, Files, Pause), Git (branch, pull request, changes), then child sessions with their harness logo and status. Rows are 32px, icon then label then a muted trailing value.
+- Files and Computer open as a docked panel on the right with a hairline left border and a compact 44px toolbar of small tabs and icon buttons. Opening a panel hides the details card. The diff uses sticky file rows, 12px mono code on 20px lines, a tinted hunk bar and a 2px add/remove edge.
+
+- A session’s pull requests, on GitHub or GitLab, open as a docked panel too. The server reads and changes them through the Git provider, so a new host only implements its ChangeFacet. Overview answers three questions in one line each, checks, review bots and approval, then shows the images. The description stays collapsed and the file list lives in Files. Files shows one diff at a time, with a file tree once the panel is wide. Show a check or review that could not be read as unavailable, never as passed. A footer holds the merge verdict with Close and Merge. Each opens an inline card in place of the footer, like GitHub’s merge box: the pull request’s name and title, its branches and size, the ready-for-review line, the merge method as a segmented control and the commit title, with Cancel and an explicit confirm button. Ready for review means checks and review bots passed on the latest commit and nobody has approved yet. It informs, and only GitHub’s own rules disable Merge.
+
 ## Color and type
 
 - Use `--ui-canvas` for the workspace, `--ui-subtle` for the side pane and `--ui-secondary` for inputs. Leave space between groups. Keep shadows for floating controls.
 - Give hover and selection distinct tones with `--ui-hover` and `--ui-selection`. Reserve blue for focus, links, active icons and mentions. Pair semantic color with a word, icon or diff sign.
-- Use Geist for text and Geist Mono for code, commands and paths. Use a single page heading, 15px row titles, 14px controls and 13px supporting text. Use sentence case.
+- Use Geist for text and Geist Mono for code, commands and paths. Use 14px for titles, messages and controls, 12px for bylines and times, 11px for section labels. Use sentence case.
 - Use an 8px control radius, 8–12px between related controls and 24–28px between sections. The shared gutter scales with the viewport.
 
 ## Build a page

@@ -1,14 +1,20 @@
-import { createHmac, randomUUID } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { PullRequestReviewLoop } from "../runtime/pr-review-loop.js"
+import type { PullRequestEvents } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
-import { equalSecret, hookVerificationRequired } from "./integrations.js"
+import type { GitHubConnections } from "../github-connections.js"
+import { hookVerificationRequired } from "./integrations.js"
+import { githubWebhooks } from "../git-providers/github.js"
 
-function requestOrigin(request: FastifyRequest, config: AppConfig): string {
+const webhookPath = "/hooks/github"
+const webhookSettingsPath = "/api/admin/integrations/github/webhook"
+const webhookSettingsSchema = z.object({ secret: z.string().trim().min(1).max(1024).nullable() })
+
+export function requestOrigin(request: FastifyRequest, config: AppConfig): string {
   const origin = applicationOrigin(config)
   if (config.authMode === "dev" && new URL(origin).hostname === "localhost"
       && /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(request.host)) {
@@ -25,8 +31,8 @@ const querySchema = z.object({
   error: z.string().optional(),
 })
 
-const errorLocation = (error: unknown) => `/?github_error=${encodeURIComponent(error instanceof GitHubAccessError
-  ? error.message : "GitHub connection failed. Please try again.")}`
+const errorLocation = (error: unknown, workspace = false) => `/?github_error=${encodeURIComponent(error instanceof GitHubAccessError
+  ? error.message : "GitHub connection failed. Please try again.")}${workspace ? "&view=workspace" : ""}`
 
 export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, github: GitHubAccess): void {
   const service = github.connections
@@ -71,13 +77,39 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     return { ok: true }
   })
 
+  app.get(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    return { configured: await service.webhookConfigured(), url: `${requestOrigin(request, config)}${webhookPath}` }
+  })
+
+  app.put(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const body = webhookSettingsSchema.safeParse(request.body)
+    if (!body.success) return reply.status(400).send({ error: "Enter a GitHub webhook signing secret or explicitly clear it." })
+    await service.saveWebhookSecret(body.data.secret)
+    return { configured: body.data.secret !== null, url: `${requestOrigin(request, config)}${webhookPath}` }
+  })
+
+  app.post(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const secret = randomBytes(32).toString("hex")
+    await service.saveWebhookSecret(secret)
+    return reply.header("Cache-Control", "no-store").send({ configured: true, url: `${requestOrigin(request, config)}${webhookPath}`, secret })
+  })
+
   app.get("/api/github/install/start", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
       return reply.redirect(await service.installUrl(user, requestOrigin(request, config)))
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      return reply.redirect(errorLocation(error, true))
     }
   })
 
@@ -94,7 +126,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
       if (!query.installation_id) throw new GitHubAccessError("GitHub did not return an app installation.", 400)
       return reply.redirect(await service.authorizeUrl(user, origin, query.installation_id))
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      return reply.redirect(errorLocation(error, true))
     }
   })
 
@@ -111,13 +143,25 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get("/api/github/oauth/callback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const origin = requestOrigin(request, config)
+    let state: string | undefined
     try {
       const query = querySchema.parse(request.query)
+      state = query.state
       if (query.error || !query.code) throw new GitHubAccessError("GitHub authorization was not completed.", 400)
-      const installation = await github.completeOAuth(query.code, query.state, user, requestOrigin(request, config))
+      const installation = await github.completeOAuth(query.code, state, user, origin)
       return reply.redirect(installation ? "/?github=installed" : "/?github=connected")
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      let workspace = false
+      if (state) {
+        try {
+          service.state(state, user, origin, ["verify-install"])
+          workspace = true
+        } catch {
+          // Invalid or personal OAuth state does not identify a workspace install.
+        }
+      }
+      return reply.redirect(errorLocation(error, workspace))
     }
   })
 
@@ -129,13 +173,12 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   })
 }
 
-function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, secret: string): boolean {
-  if (!rawBody || typeof signature !== "string" || !/^sha256=[a-f0-9]{64}$/.test(signature)) return false
-  return equalSecret(signature, `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`)
-}
-
-/** GitHub App webhook feeding the pull request review loop (POST /hooks/github). */
-export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop): void {
+/** GitHub App webhook for PR tracking, session watches and issue bots. */
+export function registerGitHubHook(
+  app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections,
+  onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+  onAutomationEvent?: (event: string, body: Record<string, unknown>) => Promise<string[]>,
+): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -146,31 +189,41 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
       parseJson(request, body.toString("utf8"), done)
     })
 
-    hooks.post("/hooks/github", async (request, reply) => {
-      const secret = config.githubWebhookSecret
-      if (!secret && hookVerificationRequired(config)) {
+    hooks.post(webhookPath, async (request, reply) => {
+      const secret = await connections.webhookSecret()
+      const event = githubWebhooks.eventName(request.headers)
+      if (!secret && (event === "issues" || hookVerificationRequired(config))) {
         return reply.status(503).send({ error: "This trigger's request verification is not configured." })
       }
-      if (secret && !verifyGitHubSignature(rawBodies.get(request), request.headers["x-hub-signature-256"], secret)) {
+      if (secret && !githubWebhooks.verify(request.headers, rawBodies.get(request), secret)) {
         return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }
-      const event = request.headers["x-github-event"]
       const body = request.body
-      if (typeof event !== "string" || !event || body === null || typeof body !== "object" || Array.isArray(body)) {
+      if (!event || body === null || typeof body !== "object" || Array.isArray(body)) {
         return reply.status(400).send({ error: "Expected a GitHub webhook event with a JSON object payload." })
       }
-      const deliveryId = String(request.headers["x-github-delivery"] ?? randomUUID())
+      const deliveryId = githubWebhooks.deliveryId(request.headers) ?? randomUUID()
       const deliveryKey = `github:${deliveryId}`
       if (!await store.recordWebhookDelivery(deliveryKey, "github")) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
       try {
-        const result = await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
-        return { ok: true, deduplicated: false, deliveryId, ...result }
+        const result = event === "issues" && onIssue ? { handled: await onIssue(body, deliveryId) }
+          : await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
+        // GitHub event automations start only from signed deliveries. A failure here
+        // must not release the claim: redelivery would repeat the handling above.
+        const automationSessions = secret && onAutomationEvent
+          ? await onAutomationEvent(event, body as Record<string, unknown>).catch((error: unknown) => {
+            request.log.error({ err: error }, "GitHub event automations failed")
+            return []
+          })
+          : []
+        return { ok: true, deduplicated: false, deliveryId, ...result,
+          ...(automationSessions.length ? { triggeredSessions: automationSessions } : {}) }
       } catch {
-        // Release the claim so GitHub's retry of this delivery is processed, not deduplicated.
+        // Release the claim so a redelivery can be processed.
         await store.deleteWebhookDelivery(deliveryKey).catch(() => {})
-        return reply.status(503).send({ error: "The webhook could not be processed. GitHub retries the delivery." })
+        return reply.status(503).send({ error: "The webhook could not be processed. Redeliver it from GitHub." })
       }
     })
   })

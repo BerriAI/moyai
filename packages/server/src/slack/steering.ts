@@ -6,7 +6,7 @@ import { SignInRequired } from "../gateway/login.js"
 import { ownerSignIn, WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceContext, type WorkspaceMessages } from "../workspace/messages.js"
 import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
 import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
-import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
+import { checkMembership, localTeammate, type SlackThread, type SlackThreadEvents } from "./thread.js"
 
 type Owner = { senderId: string; userId: string; teamId: string | null }
 type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; policyId?: string }
@@ -50,7 +50,9 @@ function isOwner(owner: Owner, sender: SenderProfile) {
   return owner.senderId === sender.senderId && owner.userId === sender.account.userId && owner.teamId === sender.account.teamId
 }
 
-function permission(thread: Thread, owner: SenderProfile, participant: SenderProfile, ts: string) {
+type Permitted = Pick<SenderProfile, "senderId" | "linkId" | "policyId" | "allowOrganization">
+
+function permission(thread: Thread, owner: Permitted, participant: Permitted, ts: string) {
   // Keep the ID used by turns admitted under a per-thread grant before
   // organization steering became the default. Explicit policy changes rotate it.
   const entry = thread.access[participant.senderId]
@@ -59,9 +61,13 @@ function permission(thread: Thread, owner: SenderProfile, participant: SenderPro
   if (owner.allowOrganization) return owner.policyId
 }
 
-// A grant authorizes input to one thread. It never creates a conversation
-// binding for the teammate or changes the session's credential principal.
+const memberTtlMs = 60_000
+const nonMemberTtlMs = 5_000
+
+// A grant authorizes input to one thread, not access to the owner's credentials.
 export class SlackSteering {
+  private readonly recentMembers = new Map<string, { checkedAt: number; until: number; member: Promise<boolean> }>()
+
   constructor(
     private readonly store: Store,
     private readonly box: SecretBox,
@@ -117,6 +123,50 @@ export class SlackSteering {
       if (error instanceof WebAPIPlatformError && ["user_not_found", "channel_not_found", "not_in_channel"].includes(error.data.error)) return false
       throw error
     }
+  }
+
+  // Opening a session in the web app makes many requests at once. Posts and turns never use this cache.
+  private async recentMember(
+    installation: string, workspaceId: string, channel: string, owner: string, participant: string, maxAgeMs = Infinity,
+  ) {
+    const id = JSON.stringify([installation, workspaceId, channel, owner, participant])
+    const now = Date.now()
+    for (const [key, { until }] of this.recentMembers) if (until <= now) this.recentMembers.delete(key)
+    const cached = this.recentMembers.get(id)
+    // A check in progress is as fresh as a new one.
+    if (cached && now - cached.checkedAt <= maxAgeMs) return cached.member
+    const entry = { checkedAt: Infinity, until: Infinity, member: this.members(installation, workspaceId, channel, owner, participant) }
+    this.recentMembers.set(id, entry)
+    try {
+      const member = await entry.member
+      entry.checkedAt = Date.now()
+      entry.until = entry.checkedAt + (member ? memberTtlMs : nonMemberTtlMs)
+      return member
+    } catch (error) {
+      // A failed recheck says nothing new, so an earlier answer keeps the time it has left.
+      if (this.recentMembers.get(id) === entry) {
+        if (cached && cached.until > Date.now()) this.recentMembers.set(id, cached)
+        else this.recentMembers.delete(id)
+      }
+      throw error
+    }
+  }
+
+  /** Whether a linked teammate may open this thread's session in Moyai: the same people who may steer it by replying. */
+  async mayJoin(
+    { installation, workspaceId, channel, threadTs, senderId }: SlackThread,
+    session: Pick<Session, "userId" | "teamId">, participant: Permitted, { fresh = false, maxAgeMs }: { fresh?: boolean; maxAgeMs?: number } = {},
+  ) {
+    if (!threadTs || channel.startsWith("D")) return false
+    const [owner, saved] = await Promise.all([
+      this.messages.storedLinkedSender(installation, session, senderId), this.read(key(installation, channel, threadTs)),
+    ])
+    const expected = { senderId, userId: session.userId, teamId: session.teamId }
+    if (!owner || (saved && (saved.owner.senderId !== senderId || saved.owner.userId !== session.userId
+      || saved.owner.teamId !== session.teamId))) return false
+    if (!permission(saved ?? { owner: expected, access: {} }, owner, participant, String(Date.now() / 1000))) return false
+    return fresh ? this.members(installation, workspaceId, channel, senderId, participant.senderId)
+      : this.recentMember(installation, workspaceId, channel, senderId, participant.senderId, maxAgeMs)
   }
 
   // A different person's failed renewal must not prompt the requester to sign in.
@@ -225,9 +275,11 @@ export class SlackSteering {
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"],
     onDecision?: WorkspaceContext["onDecision"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
+    // An agent-authored opening (start_thread) is a prompt, never a command:
+    // "use sonnet" written by a model must not change the requester's settings.
+    const chatCommand = !command && !request.agentAuthored && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
-    const prepared = this.sessionCommands.prepare(request, sender, current)
+    const prepared = request.agentAuthored ? undefined : this.sessionCommands.prepare(request, sender, current)
     const thread = await this.thread(request, sender, prepared?.validateOpening)
     if (typeof thread === "string") return thread
     if (!thread || !threadTs) {
@@ -280,11 +332,20 @@ export class SlackSteering {
         installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
       )
       if (!session) return "Start a session in this thread first."
-      return this.sessionCommands.recordFeedback(session, command.expectations, request)
+      return this.sessionCommands.sendFeedback(session, command.expectations, sender, request)
+    }
+    if (command?.action === "pin") {
+      // Anyone who may open this session can keep it in their own sidebar.
+      if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
+      if (!permissionId || !await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)) return denied
+      const session = await this.messages.conversationSession(
+        installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
+      )
+      return session ? this.sessionCommands.pin(session, sender, command.pinned) : "Start a session in this thread first."
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."
-        : "Only the session owner can change the agent or model."
+        : "Only the session owner can change the harness or model."
     }
     if (!owner || !isOwner(thread.owner, owner)) {
       if (!isMention) return
@@ -343,5 +404,39 @@ export class SlackSteering {
       || owner.linkId !== source.linkId || participant.linkId !== source.participantLinkId
       || !source.permissionId || permission(thread, owner, participant, ts) !== source.permissionId) return false
     return true
+  }
+
+  async anonymousAuthorized(
+    installation: string, workspaceId: string, session: Pick<Session, "userId" | "teamId">, source: Record<string, string>,
+    phase: "admission" | "delivery",
+  ) {
+    const { channel, threadTs, ownerId, senderId, ts, linkId, ownerPolicyId } = source
+    if (source.anonymousRoute !== "true" || !ownerId || !senderId || ownerId === senderId ||
+      !channel || !threadTs || !ts || ts === threadTs || !linkId || !ownerPolicyId) return false
+    if (!await this.members(installation, workspaceId, channel, ownerId, senderId)) return false
+    const [thread, owner] = await Promise.all([
+      this.read(key(installation, channel, threadTs)),
+      this.otherProfile(installation, ownerId),
+    ])
+    return !!thread && !!owner && isOwner(thread.owner, owner) &&
+      session.userId === owner.account.userId && session.teamId === owner.account.teamId &&
+      owner.linkId === linkId && owner.policyId === ownerPolicyId && owner.allowOrganization &&
+      !thread.access[senderId] && (phase === "delivery" || !ignoresReply(thread, ts))
+  }
+
+  async anonymousRoute(request: SlackRequest, workspaceId: string): Promise<ConversationRoute | undefined> {
+    const { installation, channel, threadTs, ts, userId } = request
+    if (!threadTs || threadTs === ts || request.command || this.sessionCommands.isChatCommand(request.message.text)) return
+    const id = key(installation, channel, threadTs)
+    const thread = await this.read(id)
+    if (!thread || ignoresReply(thread, ts) || thread.owner.senderId === userId || thread.access[userId]) return
+    const owner = await this.otherProfile(installation, thread.owner.senderId)
+    if (!owner || !isOwner(thread.owner, owner) || !owner.allowOrganization) return
+    const source = { ownerId: owner.senderId, anonymousRoute: "true", ownerPolicyId: owner.policyId }
+    const allowed = () => this.anonymousAuthorized(installation, workspaceId, owner.account, {
+      ...source, channel, threadTs, ts, senderId: userId, linkId: owner.linkId,
+    }, "admission")
+    if (!await allowed()) return
+    return { owner, source, allowed }
   }
 }

@@ -1,10 +1,10 @@
 import type { ServerResponse } from "node:http"
-import type { RunnerStreamEvent } from "@moyai/shared"
+import { redactRunnerEvent, type RunnerStreamEvent } from "@moyai/shared"
 import { StaleWriterError } from "./activity.js"
 
 // Postgres holds committed output. Retain a bounded tail only for the interval
 // between a worker's last commit and a replacement attaching to this process.
-const MAX_REPLAY_BYTES = 8 * 1024 * 1024
+const MAX_REPLAY_BYTES = 32 * 1024 * 1024
 const MAX_OBSERVER_BUFFER_BYTES = 1 * 1024 * 1024
 const KEEPALIVE_MS = 20_000
 
@@ -17,7 +17,7 @@ export class TurnStream {
   private readonly approvalExpiries = new Map<string, (() => void) | undefined>()
   private finished = false
   private completedLine?: string
-  private nativeSessionLine?: string
+  private nativeId?: string | null
 
   constructor(
     readonly runId: string,
@@ -34,9 +34,8 @@ export class TurnStream {
     if (this.completedLine) return JSON.parse(this.completedLine)
   }
 
-  nativeSessionId(): string | undefined {
-    if (!this.nativeSessionLine) return
-    return (JSON.parse(this.nativeSessionLine) as { nativeSessionId: string }).nativeSessionId
+  nativeSessionId(): string | null | undefined {
+    return this.nativeId
   }
 
   trackApprovalExpiry(approvalId: string, acknowledge?: () => void): void {
@@ -92,13 +91,14 @@ export class TurnStream {
   }
 
   emit(event: RunnerStreamEvent, secrets: string[]) {
-    const line = JSON.stringify(event, (_key, value) => {
-      if (typeof value !== "string") return value
-      for (const secret of secrets) value = value.replaceAll(secret, "[REDACTED]")
-      return value
-    }) + "\n"
+    if (event.type === "native_session") {
+      // Recovery can announce a new ID after the prompt. A retired turn must
+      // stay retired on the live stream, replay and a racing interrupt.
+      if (this.nativeId === null) return
+      this.nativeId = event.nativeSessionId
+    }
+    const line = JSON.stringify(redactRunnerEvent(event, secrets)) + "\n"
     if (event.type === "complete") this.completedLine = line
-    if (event.type === "native_session") this.nativeSessionLine = line
     this.lines.push(line)
     this.bytes += Buffer.byteLength(line)
     while (this.bytes > MAX_REPLAY_BYTES) {

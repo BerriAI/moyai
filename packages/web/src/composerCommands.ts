@@ -8,10 +8,11 @@ import type { Mention } from "@moyai/shared"
 export type ComposerCommand =
   | { action: "model"; modelId?: string }
   | { action: "agent"; harnessId?: string; modelId?: string }
+  | { action: "pin"; pinned: boolean }
   | { action: "help" }
   | { action: "slack-only"; keyword: string }
 
-const keywords = new Set(["model", "agent", "harness", "help", "commands", "profile", "profiles", "allow", "revoke"])
+const keywords = new Set(["model", "agent", "harness", "help", "commands", "profile", "profiles", "allow", "revoke", "pin", "unpin"])
 const slackOnly = new Set(["profile", "profiles", "allow", "revoke"])
 
 /** Resolves a typed agent name against the catalog by id, slug, or display name. */
@@ -25,9 +26,10 @@ export function findHarness<H extends { id: string; slug: string; name: string }
 
 export const composerCommandHelp = [
   "Composer commands (prefix with ! or /):",
-  "!model — show the session’s agent and model · !model <model-id> — use another model from the next turn",
-  "!agent — show the agent and the alternatives · !agent <agent> [model-id] — switch the coding agent (alias !harness)",
-  "!flag <what you expected> — flag this session for admin review",
+  "!model — show the session’s harness and model · !model <model-id> — use another model from the next turn",
+  "!harness — show the current harness and alternatives · !harness <harness> [model-id] — switch harnesses",
+  "!pin and !unpin — pin this session in your sidebar, or remove the pin",
+  "!flag <what you expected> — send feedback to PostHog",
   "!profile, !allow and !revoke manage Slack threads — send them in a Slack thread instead.",
 ].join("\n")
 
@@ -49,6 +51,8 @@ export function composerCommand(prompt: string, mentions?: readonly Mention[],
   const leading = prompt.length - prompt.trimStart().length
   if (mentions?.some(mention => mention.kind === "skill" && mention.start === leading)) return
   if (slackOnly.has(action)) return { action: "slack-only", keyword: action }
+  // `/pin the dependency versions` is a prompt for the agent.
+  if (action === "pin" || action === "unpin") return args.length ? undefined : { action: "pin", pinned: action === "pin" }
   if (action === "help" || action === "commands") return { action: "help" }
   if (action === "model") {
     return args.length <= 1 ? { action: "model", modelId: args[0] } : { action: "help" }

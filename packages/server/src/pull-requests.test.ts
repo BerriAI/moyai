@@ -4,7 +4,7 @@ import { it } from "node:test"
 import { OpenSessionPullRequest } from "@moyai/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
-import { GitHubAccess, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
+import { GitHubAccess, GitHubAccessError, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
 
 const origin = "https://moyai.example.com"
 const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
@@ -32,7 +32,7 @@ it("opens a draft only when draft is explicitly requested", async () => {
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-it("pushes and opens a draft with the repository-scoped app token when OAuth is not linked", async () => {
+it("falls back to the GitHub App installation token when opening a pull request without user OAuth", async () => {
   const { github, scoped, calls } = await setup(200, "", { appFallback: true })
   const result = await github.openSessionPullRequest("another-user", input, async value => {
     assert.equal(value, scoped)
@@ -42,14 +42,37 @@ it("pushes and opens a draft with the repository-scoped app token when OAuth is 
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
+it("names the GitHub identity used when the push is denied", async () => {
+  const denied = new GitHubAccessError("GitHub denied the push: the branch is protected.", 403)
+  const { github } = await setup()
+  await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { throw denied }),
+    { statusCode: 403, message: "GitHub denied the push: the branch is protected. (pushed to Example/project as GitHub user member)" })
+  const { github: unlinked } = await setup(200, "", { appFallback: true })
+  await assert.rejects(unlinked.openSessionPullRequest("another-user", input, async () => { throw denied }),
+    { statusCode: 403, message: "GitHub denied the push: the branch is protected. (pushed to Example/project as the GitHub App installation)" })
+  const conflict = new GitHubAccessError("The remote branch has newer commits.", 409, "non_fast_forward")
+  await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { throw conflict }), error => error === conflict)
+  const inactive = new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
+  await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { throw inactive }), error => error === inactive)
+})
+
+it("falls back to the GitHub App for Git writes when unlinked and never grants writes to the default branch", async () => {
+  const { github, actorToken } = await setup()
+  assert.equal(await github.gitWriteAccess(user.id, input.repository, "main"), undefined)
+  assert.equal(await github.gitWriteAccess(user.id, input.repository, input.branch), actorToken)
+  const { github: unlinked, scoped } = await setup(200, "", { appFallback: true, gitWrite: true })
+  assert.equal(await unlinked.gitWriteAccess("another-user", input.repository, "main"), undefined)
+  assert.equal(await unlinked.gitWriteAccess("another-user", input.repository, input.branch), scoped)
+})
+
 it("validates an explicit base and opens a stacked draft with the same GitHub identity", async () => {
-  const { github, scoped, calls } = await setup(200, "", { appFallback: true, base: stackedBase })
+  const { github, actorToken, calls } = await setup(200, "", { base: stackedBase, draft: true })
   const stacked = OpenSessionPullRequest.parse({ ...input, baseBranch: stackedBase })
-  const result = await github.openSessionPullRequest("another-user", stacked, async value => {
-    assert.equal(value, scoped)
+  const result = await github.openSessionPullRequest(user.id, { ...stacked, draft: true }, async value => {
+    assert.equal(value, actorToken)
     calls.push("push")
   })
-  assert.deepEqual(calls, ["installation", "grant", "repository", "base", "push", "draft"])
+  assert.deepEqual(calls, ["repository", "base", "push", "draft"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
@@ -100,6 +123,14 @@ it("reads the current stacked base and head commit from GitHub with a read-only 
   assert.deepEqual(calls, ["installation", "grant", "repository", "existing"])
 })
 
+it("reads PR status without requesting Contents on a PR-only installation", async () => {
+  const { github, calls } = await setup(200, "", { appFallback: true, openPR: true, readOnly: true, withoutContents: true })
+  const status = await github.sessionPullRequestStatus("another-user", input.repository, input.branch)
+  assert.equal(status.openPullRequest?.commit, input.commit)
+  await assert.rejects(github.gitReadAccess("another-user", input.repository), { statusCode: 403 })
+  assert.equal(calls.filter(call => call === "grant").length, 1)
+})
+
 it("reports permission and validation failures without exposing GitHub response bodies", async () => {
   for (const [status, validation, message] of [
     [401, "", /authorization expired or was revoked/],
@@ -143,6 +174,10 @@ it("credits Moyai on published pull requests whichever harness wrote the descrip
     withMoyaiPrAttribution("Fix the bug.\n\nGenerated with [Claude Code](https://github.com/anthropics/claude-code/commit/abc)"),
     `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`,
   )
+  // Descriptions published while the product was called Commit are updated, not double-credited.
+  for (const footer of ["🤖 Generated with [Commit](https://github.com/BerriAI/commit)", "Generated with Commit"]) {
+    assert.equal(withMoyaiPrAttribution(`Fix the bug.\n\n${footer}`), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
+  }
   assert.equal(withMoyaiPrAttribution("Fix the bug.\n\nGenerated with Codex"), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
   // An existing Moyai footer is kept as-is, and prose mentioning a harness is not a footer.
   assert.equal(withMoyaiPrAttribution(`Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
@@ -153,15 +188,15 @@ it("credits Moyai on published pull requests whichever harness wrote the descrip
 })
 
 it("accepts the active environment App installation even with an older stored App", async () => {
-  const { github, scoped } = await setup(200, "", { storedApp: true, appFallback: true })
+  const { github, scoped } = await setup(200, "", { storedApp: true, appFallback: true, readOnly: true, gitRead: true })
   assert.equal((await github.connections.settings())?.app.id, 23)
-  await github.openSessionPullRequest("another-user", input, async value => { assert.equal(value, scoped) })
-  const wrongApp = await setup(200, "", { storedApp: true, installationAppId: 23, appFallback: true })
-  await assert.rejects(wrongApp.github.openSessionPullRequest("another-user", input, async () => assert.fail()), /GitHub App is installed/)
+  assert.equal(await github.gitReadAccess("another-user", input.repository), scoped)
+  const wrongApp = await setup(200, "", { storedApp: true, installationAppId: 23, appFallback: true, readOnly: true, gitRead: true })
+  await assert.rejects(wrongApp.github.gitReadAccess("another-user", input.repository), /GitHub App is installed/)
 })
 
 async function setup(status = 200, validation = "", {
-  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false,
+  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false, gitRead = false, gitWrite = false, withoutContents = false,
 } = {}) {
   const token = randomBytes(32).toString("base64url")
   const scoped = randomBytes(32).toString("base64url")
@@ -198,11 +233,11 @@ async function setup(status = 200, validation = "", {
         }) : Response.json({}, { status })
       case "/repos/Example/project/installation":
         calls.push("installation")
-        return Response.json({ ...installation, app_id: installationAppId })
+        return Response.json({ ...installation, app_id: installationAppId, ...(withoutContents ? { permissions: { pull_requests: "read" } } : {}) })
       case "/app/installations/17/access_tokens":
         calls.push("grant")
         assert.deepEqual(JSON.parse(String(init?.body)),
-          { repositories: ["project"], permissions: readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
+          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : gitWrite ? { contents: "write" } : readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
         return Response.json({ token: scoped, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 })
       case `/repos/Example/project/branches/${encodeURIComponent(base)}`:
         calls.push("base")
