@@ -625,23 +625,26 @@ it("explains how to supply the pull request checkout path and commit SHA over MC
   const invalid = await call({ ...prInput, path: undefined, commit: "abc1234" })
   assert.equal(invalid.isError, true)
   assert.equal(invalid.content[0].text, [
-    "MCP error -32602: Input validation error: Invalid arguments for tool open_pull_request: Missing checkout path (use the workspace-relative checkout directory containing .git, e.g. repositories/owner/name) at path",
-    'Expected a full 40- or 64-character lowercase hex SHA (run `git -C <path> rev-parse HEAD` after committing) at commit',
+    "Moyai tool error: github.open_pull_request_invalid_arguments",
+    "GitHub operation failed: invalid_arguments. Invalid pull request arguments:",
+    "path: Missing checkout path (use the workspace-relative checkout directory containing .git, e.g. repositories/owner/name)",
+    'commit: Expected a full 40- or 64-character lowercase hex SHA (run `git -C <path> rev-parse HEAD` after committing)',
   ].join("\n"))
 
   const wrongTypes = await call({ ...prInput, path: 42, commit: 42 })
   assert.equal(wrongTypes.isError, true)
-  assert.match(wrongTypes.content[0].text, /Expected a string.*workspace-relative checkout directory.*\) at path/)
-  assert.match(wrongTypes.content[0].text, /Expected a string.*git -C <path> rev-parse HEAD.*\) at commit/)
+  assert.match(wrongTypes.content[0].text, /^Moyai tool error: github\.open_pull_request_invalid_arguments\n/)
+  assert.match(wrongTypes.content[0].text, /path: Expected a string.*workspace-relative checkout directory.*\)/)
+  assert.match(wrongTypes.content[0].text, /commit: Expected a string.*git -C <path> rev-parse HEAD.*\)/)
 
   const emptyPath = await call({ ...prInput, path: "", commit: undefined })
   assert.equal(emptyPath.isError, true)
-  assert.match(emptyPath.content[0].text, /Expected a nonempty path.*workspace-relative checkout directory/)
-  assert.match(emptyPath.content[0].text, /Missing commit SHA.*git -C <path> rev-parse HEAD/)
+  assert.match(emptyPath.content[0].text, /path: Expected a nonempty path.*workspace-relative checkout directory/)
+  assert.match(emptyPath.content[0].text, /commit: Missing commit SHA.*git -C <path> rev-parse HEAD/)
 
   const emptyCommit = await call({ ...prInput, commit: "" })
   assert.equal(emptyCommit.isError, true)
-  assert.match(emptyCommit.content[0].text, /Empty commit SHA.*git -C <path> rev-parse HEAD/)
+  assert.match(emptyCommit.content[0].text, /commit: Empty commit SHA.*git -C <path> rev-parse HEAD/)
   assert.equal(pushBodies.length, 0)
 
   const valid = await call(prInput)
@@ -678,8 +681,16 @@ it("records safe failure reasons for invalid arguments, handoff-required, and pr
   assert.equal(invalid.statusCode, 200)
   assert.deepEqual(invalid.json().result, {
     isError: true,
-    content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_invalid_arguments\nGitHub operation failed: invalid_arguments. Check the pull request arguments: commit." }],
+    content: [{
+      type: "text",
+      text: [
+        "Moyai tool error: github.open_pull_request_invalid_arguments",
+        "GitHub operation failed: invalid_arguments. Invalid pull request arguments:",
+        'commit: Expected a full 40- or 64-character lowercase hex SHA (run `git -C <path> rev-parse HEAD` after committing)',
+      ].join("\n"),
+    }],
   })
+  assert.ok(!invalid.json().result.content[0].text.includes(secretValue), "must not leak argument values into tool error text")
   const validateSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.stage"] === "validate")
   assert.ok(validateSpan, "must emit a validate span on invalid MCP arguments")
   assert.equal(validateSpan.status.code, SpanStatusCode.ERROR)

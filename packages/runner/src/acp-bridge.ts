@@ -354,13 +354,66 @@ function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
   for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
     if (block?.type === "content" && block.content?.type === "text") signals.push(textField(block.content, "text"))
   }
-  const rawContent = field(raw, "content")
-  if (Array.isArray(rawContent)) {
+  for (const container of [raw, field(raw, "result")]) {
+    const rawContent = field(container, "content")
+    if (!Array.isArray(rawContent)) continue
     for (const block of rawContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
   return signals
+}
+
+function isMcpToolCall(update: ToolCall | ToolCallUpdate, name: string) {
+  return name.startsWith("mcp__") || /^[\w-]{1,64}: \S/.test(name) || update._meta?.is_mcp_tool_call === true
+}
+
+const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
+
+// Connectors behind the gateway report failures as {"error":{"code","status",...}}. Export
+// only the identifier-like code and HTTP status; the free-text message can carry user data.
+const MAX_STRUCTURED_ERROR_LENGTH = 65_536
+
+function structuredMcpFailure(signals: (string | undefined)[]) {
+  for (const text of signals) {
+    if (!text || text.length > MAX_STRUCTURED_ERROR_LENGTH) continue
+    let body = text.trim()
+    const fence = /^`{3,}\w*\r?\n([\s\S]*?)\r?\n`{3,}$/.exec(body)
+    if (fence) body = fence[1].trim()
+    if (!body.startsWith("{")) continue
+    let parsed: unknown
+    try { parsed = JSON.parse(body) } catch { continue }
+    const error = field(parsed, "error")
+    const code = textField(error, "code")
+    if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) continue
+    const status = integerField(error, "status")
+    const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+    return {
+      reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
+      type: "mcp." + code,
+      ...(httpStatus !== undefined && { httpStatus }),
+    }
+  }
+}
+
+function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
+  const attributes: Record<string, string> = {}
+  const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
+  if (server) attributes["moyai.tool.mcp.server"] = server
+  if (name.startsWith("Computer · ") || name.startsWith("mcp__computer__") || name === "Computer") {
+    // Some harnesses wrap MCP input as { server, tool, arguments }.
+    const input = field(update.rawInput, "arguments") ?? update.rawInput
+    const action = textField(input, "action")
+    if (action && /^[a-z_]{1,32}$/.test(action)) attributes["moyai.tool.action"] = action
+    const url = textField(input, "url")
+    if (url && url !== "about:blank") {
+      try {
+        const { host } = new URL(url)
+        if (host && host.length <= 256) attributes["moyai.tool.route"] = host
+      } catch { /* not a URL: record no route */ }
+    }
+  }
+  return Object.keys(attributes).length ? attributes : undefined
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
@@ -389,26 +442,18 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
-  if (tool.skillsManagement || isBrowserCall(tool.name)) {
-    const resultContent = field(field(raw, "result"), "content")
-    if (Array.isArray(resultContent)) {
-      for (const block of resultContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
-        if (field(block, "type") === "text") signals.push(textField(block, "text"))
-      }
-    }
-    if (tool.skillsManagement) {
-      const type = "skills.management_network_error"
-      for (const signal of signals) {
-        const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
-        const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(text)
-        const status = Number(match?.[1])
-        const detail = safeManagementErrorDetail(match?.[2])
-        const reason = detail ? `HTTP ${status}: ${redactRunnerText(detail)}` : `HTTP ${status}`
-        if (isNetworkStatus(status)) return { reason, type, httpStatus: status }
-        if (match && detail) return { reason }
-        if (text.startsWith("Could not verify the outcome due to a network error.") ||
-          isNetworkError(new Error(text))) return { reason: "network error", type }
-      }
+  if (tool.skillsManagement) {
+    const type = "skills.management_network_error"
+    for (const signal of signals) {
+      const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
+      const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(text)
+      const status = Number(match?.[1])
+      const detail = safeManagementErrorDetail(match?.[2])
+      const reason = detail ? `HTTP ${status}: ${redactRunnerText(detail)}` : `HTTP ${status}`
+      if (isNetworkStatus(status)) return { reason, type, httpStatus: status }
+      if (match && detail) return { reason }
+      if (text.startsWith("Could not verify the outcome due to a network error.") ||
+        isNetworkError(new Error(text))) return { reason: "network error", type }
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
@@ -439,6 +484,11 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const failure = shellToolFailure(update, tool.details?.exitCode, boundedSignals)
     if (failure) return failure
   }
+  const mcpCall = !tool.shell && isMcpToolCall(update, tool.name)
+  if (mcpCall) {
+    const structured = structuredMcpFailure(signals)
+    if (structured) return structured
+  }
   for (const text of boundedSignals) {
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return { reason: `HTTP ${httpStatus}` }
@@ -451,7 +501,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
   }
-  return { reason: "tool call failed" }
+  return { reason: "tool call failed", ...(mcpCall && { type: "mcp.tool_failed" }) }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -1136,6 +1186,10 @@ function extractRpcDetail(error: unknown): string {
   return ""
 }
 
+export class ModelPermissionDeniedError extends Error {
+  readonly code = "model_permission_denied"
+}
+
 function formatAcpError(
   error: unknown,
   modelId: string,
@@ -1143,6 +1197,12 @@ function formatAcpError(
 ): Error {
   const baseMessage = error instanceof Error ? error.message : String(error)
   const isGeneric = /^(internal error|unknown error|request failed)$/i.test(baseMessage.trim())
+  if (gatewayError && (gatewayError.status === 401 || gatewayError.status === 403)) {
+    const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
+    return new ModelPermissionDeniedError(
+      `Model '${modelId}' was refused by the AI gateway (HTTP ${gatewayError.status}): ${detail}. This permission denial is permanent for the turn, so the request was not retried.`,
+    )
+  }
   if (gatewayError && isGeneric) {
     const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
     return new Error(`Model '${modelId}' request failed (HTTP ${gatewayError.status}): ${detail}`)
@@ -2027,6 +2087,7 @@ export class AcpBridge {
             lastEmittedAt: number
             progressTimer?: NodeJS.Timeout
             computer: boolean
+            failureAttributes?: Record<string, string>
           }>()
           const pendingDenialSpans = new Map<string, {
             span: Span
@@ -2224,6 +2285,7 @@ export class AcpBridge {
                   lastEmittedDetails: serialized,
                   lastEmittedAt: Date.now(),
                   computer: !!computerName,
+                  failureAttributes: toolFailureAttributes(update, name),
                 }
                 activeTools.set(callId, tool)
                 emit({ type: "tool_call", callId, name, input: {}, details })
@@ -2236,6 +2298,11 @@ export class AcpBridge {
                   }
                 }
                 tool.skillsManagement ||= isSkillsManagementCall(update)
+                const updateFailureAttributes = toolFailureAttributes(update, tool.name)
+                if (updateFailureAttributes) {
+                  // Merge per key, keeping the earliest capture: inputs can arrive across updates.
+                  tool.failureAttributes = { ...updateFailureAttributes, ...tool.failureAttributes }
+                }
                 if (tool.computer) {
                   tool.terminal = undefined
                   tool.stderrBuffer = undefined
@@ -2276,7 +2343,8 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed" || (!!tool && (tool.skillsManagement || isBrowserCall(tool.name)) &&
+              const isError = update.status === "failed" || (!!tool &&
+                (tool.skillsManagement || isBrowserCall(tool.name) || (!tool.shell && isMcpToolCall(update, tool.name))) &&
                 update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
@@ -2289,6 +2357,7 @@ export class AcpBridge {
                 let deferSpanEnd = false
                 if (isError) {
                   const { reason, type, httpStatus } = toolCallFailure(update, tool, denial)
+                  if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })

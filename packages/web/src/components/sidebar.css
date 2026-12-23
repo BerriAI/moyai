@@ -86,6 +86,10 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   color: var(--ui-muted); gap: 6px; position: relative; white-space: nowrap;
   font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
 }
+.session-unseen {
+  display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--ui-accent); opacity: .75;
+}
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
 .session-byline > * + *::before { content: "·"; margin-right: 6px; color: var(--ui-muted); }
 .session-byline > .session-source { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 24px; }
