@@ -1,4 +1,5 @@
-import type { Run } from "@moyai/shared"
+import type { Run, Session } from "@moyai/shared"
+import { findDirectoryUser } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 
 export type CredentialGrant = {
@@ -24,6 +25,33 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
 export function humanRunPrincipal(run: Run) {
   // Connector consent binds the relay to the owner, not a new human turn.
   return run.initiatorSource === "automation" || run.initiatorSource === "connector" ? null : run.initiatorUserId ?? null
+}
+
+/**
+ * The stored creator of an automation, for its admitted task turn only. The
+ * creator comes from the automation record, never webhook data, and must
+ * still own the automation and be active in the run's team.
+ */
+export async function automationCreator(store: Store, run: Run, session: Session) {
+  if (run.initiatorSource !== "automation" || !run.initiatorUserId || !session.automationId ||
+      run.sessionId !== session.id || session.taskKey !== run.operationKey) return
+  const [automation, creator] = await Promise.all([
+    store.getAutomation(session.automationId), findDirectoryUser(store, run.initiatorUserId),
+  ])
+  if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
+      !creator || creator.disabled || creator.teamId !== session.teamId) return
+  return creator
+}
+
+/**
+ * Whose credentials a run may use. An automation's task turn acts as its
+ * creator, with the same GitHub, Slack, skills and secrets as the creator's
+ * own turn. A bot's automation stays on the bot's policy and gets none here.
+ */
+export async function runPrincipal(store: Store, run: Run) {
+  if (run.initiatorSource !== "automation") return humanRunPrincipal(run)
+  const session = await store.getSession(run.sessionId)
+  return session && !session.botId && await automationCreator(store, run, session) ? run.initiatorUserId ?? null : null
 }
 
 /**

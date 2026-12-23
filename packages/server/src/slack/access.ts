@@ -1,14 +1,14 @@
 import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
 import { WebAPIPlatformError, type ConversationsInfoResponse, type WebClient } from "@slack/web-api"
-import type { Session } from "@moyai/shared"
+import type { Run, Session } from "@moyai/shared"
 import { z } from "zod"
 import { wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { steeringPending } from "../runtime/steering.js"
-import { activeCredentialGrant } from "../credentials/grants.js"
+import { activeCredentialGrant, automationCreator } from "../credentials/grants.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -95,9 +95,11 @@ function namedIn(text: string, room: Room) {
 }
 
 // Slack tools act as the person, so only their own conversation qualifies.
-async function slackToolsAllowed(store: Store, session: Session, principal: string | null | undefined) {
-  if (session.botId) return (await BotPolicy.load(store, session))?.canUseSlackTools(principal) === true
-  return !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
+// An automation's task turn acts for its creator and counts as their own.
+async function slackToolsAllowed(store: Store, session: Session, run: Run) {
+  if (session.botId) return (await BotPolicy.load(store, session))?.canUseSlackTools(run.initiatorUserId) === true
+  if (session.automationId) return !session.parentSessionId && !!await automationCreator(store, run, session)
+  return !session.isBotChat && !session.taskKey && !session.parentSessionId
 }
 
 export class SlackTools {
@@ -110,10 +112,10 @@ export class SlackTools {
   // An authenticated web request or a verified workspace event is required.
   // The prompt, user-chosen session title and operation key are never authority.
   private async authorize(...[session, run, actor, source]: Parameters<WorkspaceTools>): Promise<Grant | undefined> {
-    if (!run.initiatorUserId || !await slackToolsAllowed(this.store, session, run.initiatorUserId) || !session.sandboxId
+    if (!run.initiatorUserId || !await slackToolsAllowed(this.store, session, run) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
-    if (source !== undefined ? !sender.success : !actor.interactive) return
+    if (source !== undefined ? !sender.success : !actor.interactive && run.initiatorSource !== "automation") return
     const settings = await this.workspace.current()
     if (!settings?.botToken || !settings.workspaceId || !settings.botUserId) return
     const { installation, workspaceId, botUserId } = settings
@@ -242,8 +244,8 @@ export class SlackToolAccess {
       this.workspace.current(),
     ])
     if (!live) throw new SlackAccessDenied("turn_inactive", "Slack access is no longer available for this turn.")
-    const { session } = live
-    if (!await slackToolsAllowed(this.store, session, userId)
+    const { session, run } = live
+    if (!await slackToolsAllowed(this.store, session, run)
       || session.teamId !== (this.grant.sessionTeamId === undefined ? teamId : this.grant.sessionTeamId)
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()

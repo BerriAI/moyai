@@ -6,7 +6,7 @@ import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
-import { automationMcpCreator } from "../credentials/gateway.js"
+import { automationCreator } from "../credentials/grants.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
 import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
@@ -32,7 +32,7 @@ function failure(error: unknown) {
 async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string) {
   const principal = run.initiatorUserId
   if (!principal || session.userId !== principal || !gateway.login?.connectorRequest) return
-  if (run.initiatorSource === "automation" && !await automationMcpCreator(store, run, session)) return
+  if (run.initiatorSource === "automation" && !await automationCreator(store, run, session)) return
   if (session.botId && !await BotPolicy.load(store, session)) return
   const account = await gateway.login.account(principal, revision, "task")
   if (account.user.teamId !== session.teamId) return

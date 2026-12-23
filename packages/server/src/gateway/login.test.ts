@@ -582,9 +582,10 @@ describe("delegated LiteLLM sign-in", () => {
       }
       return turn
     }
+    // An automation without a bot acts as its creator; one that runs a bot keeps the bot's limits.
     const automate = async (botId?: string) => {
       const { automation } = await post("/api/automations", { botId, name: "Daily review", prompt: "Read", cronExpression: "0 9 * * *" })
-      return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId)
+      return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId, !botId)
     }
     const call = (turn: RunnerTurnRequest, name: string) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
@@ -595,7 +596,7 @@ describe("delegated LiteLLM sign-in", () => {
     return { app, store, orchestrator, scheduler, creator, userId, post, task, automate, call, bot }
   }
 
-  it("grants only MCP to automation and delegated task runs and rechecks the bot's selection", async t => {
+  it("grants only MCP to bot automation and delegated task runs and rechecks the bot's selection", async t => {
     const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
     const defaultTurn = await automate()
     assert.ok(defaultTurn.gatewayMcpToken)
@@ -609,7 +610,7 @@ describe("delegated LiteLLM sign-in", () => {
     const run = await store.getRun(scheduled.runId)
     assert.equal(run?.initiatorUserId, userId)
     assert.equal(run?.initiatorSource, "automation")
-    // The admitted automation task turn may orchestrate children, but gets no
+    // A bot's automation task turn may orchestrate children, but gets no
     // GitHub delegation, git relay, or personal secrets.
     assert.ok(scheduled.orchestration)
     assert.equal(scheduled.delegation, undefined)
@@ -701,11 +702,13 @@ describe("delegated LiteLLM sign-in", () => {
     const [webhook] = response.json().triggeredSessions
     assert.ok(webhook)
     for (const sessionId of [scheduled, webhook]) {
-      const turn = await task(sessionId)
+      const turn = await task(sessionId, true)
       const run = await store.getRun(turn.runId)
       assert.equal(run?.initiatorUserId, userId)
       assert.equal(run?.initiatorSource, "automation")
       assert.equal((await call(turn, "files-read")).statusCode, 200)
+      // Both triggers act as the stored creator, with the creator's own tools.
+      assert.ok(turn.skills?.token && turn.delegation && turn.sessionLookup)
     }
   })
 
@@ -725,6 +728,71 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(turn.delegation, undefined)
     assert.equal(turn.orchestration, undefined)
     assert.equal(await store.getRun(run.id).then(live => live?.initiatorUserId), null)
+  })
+
+  it("runs an automation's task turn with its creator's credentials and nothing after it", async t => {
+    const { app, store, orchestrator, creator, userId, post, task, bot } = await taskMcpFixture(t)
+    t.mock.method(orchestrator.credentials.personalSecrets, "read", async (principal: string) => {
+      assert.equal(principal, userId)
+      return { TEST: "test value" }
+    })
+    const skills = (token?: string) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/skills", headers: { authorization: `Bearer ${token}` },
+      payload: { action: "search", query: "", offset: 0 },
+    })
+    const finish = async (turn: Awaited<ReturnType<typeof task>>) => {
+      turn.finish()
+      for (let i = 0; i < 400 && !(await store.getRun(turn.runId))?.finishedAt; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      assert.ok((await store.getRun(turn.runId))?.finishedAt)
+    }
+    const { automation } = await post("/api/automations", { name: "Nightly", prompt: "Post", cronExpression: "0 9 * * *" })
+    const turn = await task((await post(`/api/automations/${automation.id}/run`, {})).sessionId, true)
+    const run = await store.getRun(turn.runId)
+    assert.equal(run?.initiatorSource, "automation")
+    assert.equal(run?.initiatorUserId, userId)
+    assert.deepEqual(turn.personalSecrets, { TEST: "test value" })
+    assert.ok(turn.gatewayMcpToken && turn.gatewayImageToken && turn.gatewayScriptToken)
+    assert.ok(turn.delegation && turn.sessionLookup && turn.computerKey && turn.orchestration)
+    assert.deepEqual(turn.skills?.selected, [])
+    // Inference stays on the service credential, apart from the creator's tokens.
+    for (const token of [turn.gatewayMcpToken, turn.gatewayImageToken, turn.gatewayScriptToken, turn.skills?.token]) {
+      assert.notEqual(token, turn.gatewayApiKey)
+    }
+    // The relay accepts the creator's skills token while the run is live. The hub is a stub here.
+    assert.notEqual((await skills(turn.skills?.token)).statusCode, 403)
+
+    // A later wake in the automation's session is not the task turn and gets nothing.
+    const session = await store.getSession(turn.sessionId)
+    assert.ok(session && run)
+    const wake = await orchestrator.wakes.schedule(session, run, "Check again", { delaySeconds: 60 })
+    assert.ok(wake.dueAt)
+    await finish(turn)
+    assert.equal((await skills(turn.skills?.token)).statusCode, 403)
+    await orchestrator.wakes.tick(new Date(wake.dueAt))
+    const woke = await task(turn.sessionId)
+    assert.equal(woke.gatewayMcpToken, undefined)
+    assert.equal(woke.delegation, undefined)
+    assert.deepEqual(woke.personalSecrets, {})
+    await finish(woke)
+
+    // An automation that runs a bot stays on the bot's policy.
+    const { automation: botAutomation } = await post("/api/automations", { botId: bot.id, name: "Bot nightly", prompt: "Read", cronExpression: "0 9 * * *" })
+    const botTurn = await task((await post(`/api/automations/${botAutomation.id}/run`, {})).sessionId)
+    assert.ok(botTurn.gatewayMcpToken)
+    assert.equal(botTurn.delegation, undefined)
+    assert.deepEqual(botTurn.personalSecrets, {})
+    await finish(botTurn)
+
+    // A disabled creator's automation runs with no personal credentials at all.
+    await store.updateUser(directoryId(creator), { disabled: true })
+    const stored = await store.getAutomation(automation.id)
+    assert.ok(stored)
+    const started = await orchestrator.startTask({ automation: stored, userId: "someone-else", prompt: stored.prompt })
+    assert.ok(started)
+    const orphan = await task(started.session.id)
+    assert.equal(orphan.gatewayMcpToken, undefined)
+    assert.equal(orphan.delegation, undefined)
+    assert.deepEqual(orphan.personalSecrets, {})
   })
 
   it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
