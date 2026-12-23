@@ -1,3 +1,4 @@
+import { dotSessionPrefix } from "@moyai/shared"
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
@@ -1006,7 +1007,7 @@ export class SessionOrchestrator {
     const blueprint = this.getBlueprint(params.blueprintId)
     const now = new Date().toISOString()
     return {
-      id: `sess-${randomUUID()}`,
+      id: `${params.conversation?.key.startsWith("dot:") ? dotSessionPrefix : "sess-"}${randomUUID()}`,
       title: params.title?.trim() || "New session",
       ...(params.titleEdited && params.title?.trim() && { titleEdited: true }),
       userId: params.userId,

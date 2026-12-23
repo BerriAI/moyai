@@ -51,6 +51,22 @@ function toolCaller(app: { inject: (opts: object) => Promise<{ statusCode: numbe
 }
 
 describe("session lookup MCP", () => {
+  it("opens one Dot across concurrent clicks and renames", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    async function open() {
+      const response = await app.inject({ method: "POST", url: "/api/dot" })
+      assert.equal(response.statusCode, 200, response.body)
+      return response.json().id
+    }
+    const [id, again] = await Promise.all([open(), open()])
+    assert.match(id, /^sess-dot-/)
+    assert.equal(again, id)
+    await store.updateSession(id, { title: "Atlas" })
+    assert.equal(await open(), id)
+    assert.equal((await store.getSession(id))?.title, "Atlas")
+  })
+
   it("requires the active run credential without a browser session in proxy mode", async t => {
     const { app, store, orchestrator, config, close } = await fixture("proxy")
     t.after(close)
@@ -68,6 +84,7 @@ describe("session lookup MCP", () => {
     const call = toolCaller(app, config, store)
 
     const mine = await orchestrator.createSession({ userId: "alex", title: "Fix kubernetes deploy" })
+    const dot = await orchestrator.createSession({ userId: "alex", conversation: { key: "dot:alex" }, title: "private" })
     const other = await orchestrator.createSession({ userId: "alex", title: "Investigate flaky tests" })
     const foreign = await orchestrator.createSession({ userId: "sam", title: "Secret kubernetes work" })
     await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky" })
@@ -111,7 +128,7 @@ describe("session lookup MCP", () => {
     assert.deepEqual(JSON.parse(paged.result!.content[0].text).messages.map((m: { role: string }) => m.role), ["user"])
 
     // Another user's session reads as missing, exactly like a nonexistent one.
-    for (const sessionId of [foreign.id, "sess-missing"]) {
+    for (const sessionId of [foreign.id, dot.id, "sess-missing"]) {
       const denied = await call("run-mine", undefined, "read_session", { sessionId })
       assert.notEqual(denied.result!.isError, true)
       assert.deepEqual(JSON.parse(denied.result!.content[0].text), {

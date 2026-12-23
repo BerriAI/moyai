@@ -1,7 +1,8 @@
+import { isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  CircleDot, PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -203,6 +204,16 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
+  const dot = sessions.find(isDotSession)
+  const [openingDot, setOpeningDot] = React.useState(false)
+  const [dotError, setDotError] = React.useState(false)
+  async function openDot() {
+    setOpeningDot(true)
+    setDotError(false)
+    try { open((await api.openDot()).id) }
+    catch { setDotError(true) }
+    finally { setOpeningDot(false) }
+  }
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
   const unopened = React.useContext(UnopenedSessions)
@@ -295,6 +306,11 @@ export function Sidebar({
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
       </button></div>}>
+      <button className="sidebar-link" disabled={openingDot} onClick={openDot}
+        aria-current={dot && activeSessionId === dot.id ? "page" : undefined}>
+        <CircleDot size={14} />{dot?.title || (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")}
+      </button>
+      {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
       <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
         <Search size={14} />
         <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}

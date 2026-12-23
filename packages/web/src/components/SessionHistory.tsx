@@ -1,3 +1,4 @@
+import { isDotSession } from "@moyai/shared"
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
@@ -95,7 +96,7 @@ export function goalSessions(sessions: Session[]) {
 }
 
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
-  return sessions.map(session => {
+  return sessions.filter(s => !isDotSession(s)).map(session => {
     const message = session.lastUserMessage
     const sent = new Date(message?.at ?? session.createdAt)
     const isSlack = Boolean(session.sharedBy) || slack.has(session.id)
