@@ -3500,6 +3500,8 @@ describe("ACP process reuse", () => {
           { type: "text", text: "Could not verify the outcome due to a network error. Check gateway state before retrying." },
         ] } } } },
       { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
+        action: "navigate", route: "grafana.example",
+        start: { rawInput: { action: "navigate", url: "https://grafana.example/d/abc?auth=" + secrets[0] } },
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
           { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
         ] } } } },
@@ -3534,8 +3536,16 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
-      { name: "slack_files: send_file", reason: "tool call failed",
+      { name: "slack_files: send_file", reason: "tool call failed", errorClass: "mcp.tool_failed",
         terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
+      { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "HTTP 404: not_found", errorClass: "mcp.not_found",
+        terminal: { rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
+          error: { code: "not_found", message: output("Issue #13777 was deleted on Dec 21."), status: 404, tool: "get_issue", request_id: randomUUID() },
+        }) }] } } } },
+      { name: "litellm: grafana-query_prometheus", reason: "request timed out",
+        terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32001: request timed out after 10000ms") }] } } } },
+      { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Unexpected response") }] } } } },
       { name: "images: generate_image", reason: "HTTP 400",
         terminal: { content: content(output("Moyai tool error: " + secrets[0] + "\nHTTP 400")) } },
       { name: "another tool", reason: "HTTP 400",
@@ -3559,11 +3569,18 @@ describe("ACP process reuse", () => {
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
     for (const [i, outcome] of cases.entries()) {
-      const { name, reason, errorClass, nonExecutionKind, decisionReasonType } = outcome
+      const { name, reason, errorClass, nonExecutionKind, decisionReasonType, action, route } = outcome
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
+      const mcpServer = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
+      assert.equal(span.attributes["moyai.tool.mcp.server"], reason ? mcpServer : undefined, name)
+      assert.equal(span.attributes["moyai.tool.action"], action, name)
+      assert.equal(span.attributes["moyai.tool.route"], route, name)
+      if (errorClass?.startsWith("mcp.") && reason?.startsWith("HTTP ")) {
+        assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)), name)
+      }
       assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
       assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
@@ -3654,8 +3671,8 @@ describe("ACP process reuse", () => {
       ["slack_files: download_profile_picture", "slack.avatar_interrupted", content("Moyai tool error: slack.avatar_interrupted")],
       ["mcp__computer__browser", "computer.browser_navigation_timeout", content("Moyai tool error: computer.browser_navigation_timeout")],
       ["Computer · browser", "computer.browser_navigation_network_error", raw("Moyai tool error: computer.browser_navigation_network_error")],
-      ["mcp__moyai__github_close_pr", undefined, raw("Moyai tool error: github.merge_pr_not_mergeable")],
-      ["moyai: github_workflow_runs", undefined, raw("Moyai tool error: github.workflow_runs_" + privateInput)],
+      ["mcp__moyai__github_close_pr", "mcp.tool_failed", raw("Moyai tool error: github.merge_pr_not_mergeable")],
+      ["moyai: github_workflow_runs", "mcp.tool_failed", raw("Moyai tool error: github.workflow_runs_" + privateInput)],
       ["mcp__computer__desktop", undefined, content("Moyai tool error: computer.browser_navigation_timeout")],
       ["Read", "read.not_found", { rawOutput: "ENOENT: /workspace/" + privateInput }],
       ["Read", "read.is_directory", content("EISDIR: illegal operation on a directory")],
@@ -3683,8 +3700,9 @@ describe("ACP process reuse", () => {
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, name)
       if (errorClass) {
-        assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: errorClass }, name)
-        assert.deepEqual(span.events.map(event => event.attributes?.["exception.message"]), [errorClass], name)
+        const message = errorClass === "mcp.tool_failed" ? "tool call failed" : errorClass
+        assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message }, name)
+        assert.deepEqual(span.events.map(event => event.attributes?.["exception.message"]), [message], name)
       }
       assert.ok(!JSON.stringify({ status: span.status, attributes: span.attributes, events: span.events }).includes(privateInput), name)
     }
@@ -3732,7 +3750,7 @@ describe("ACP process reuse", () => {
       ["Bash", undefined, undefined],
       ["Bash", undefined, "tool call failed"],
       ["Bash", "NonZeroExitCode", "command exited with a non-zero code"],
-      ["mcp__example__inspect", undefined, "tool call failed"],
+      ["mcp__example__inspect", "mcp.tool_failed", "tool call failed"],
     ])
   })
 

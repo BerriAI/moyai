@@ -195,7 +195,8 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     assert.ok(browser)
     assert.ok(spans.some(span => span.name === "POST /computer/mcp" && span.spanContext().spanId === browser.parentSpanId))
     const { "moyai.tool.error.type": _type, "moyai.tool.error.operation": _operation,
-      "http.response.status_code": _status, ...attributes } = browser.attributes
+      "http.response.status_code": _status, "moyai.tool.error.reason": _reason,
+      "moyai.tool.route": _route, ...attributes } = browser.attributes
     assert.deepEqual(attributes, { "moyai.tool.name": "browser", "moyai.tool.action": action })
     return { result, browser }
   }
@@ -322,10 +323,11 @@ it("traces browser actions and exports only safe failure reasons", async t => {
       failure = undefined
     }
   })
-  for (const [error, suffix, message] of [
-    [new errors.TimeoutError("page.goto: " + url), "timeout", "Browser operation timed out."],
-    [new Error("page.goto: net::ERR_NAME_NOT_RESOLVED at " + url), "network_error", "Browser operation failed."],
-    [new Error("page.goto: Unexpected response at " + url), "failed", "Browser operation failed."],
+  for (const [error, suffix, message, cause] of [
+    [new errors.TimeoutError("page.goto: " + url), "timeout", "Browser operation timed out.", "TimeoutError"],
+    [new Error("page.goto: net::ERR_NAME_NOT_RESOLVED at " + url), "network_error",
+      "Browser operation failed (net::ERR_NAME_NOT_RESOLVED).", "net::ERR_NAME_NOT_RESOLVED"],
+    [new Error("page.goto: Unexpected response at " + url), "failed", "Browser operation failed.", undefined],
   ] as const) {
     failure = error
     const { result, browser } = await call("navigate", { url })
@@ -335,6 +337,8 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     })
     assert.equal(browser.attributes["moyai.tool.error.type"], errorClass)
     assert.equal(browser.attributes["moyai.tool.error.operation"], "page.goto")
+    assert.equal(browser.attributes["moyai.tool.error.reason"], cause)
+    assert.equal(browser.attributes["moyai.tool.route"], "example.test")
     assert.deepEqual(browser.status, { code: SpanStatusCode.ERROR, message })
     assert.ok(!JSON.stringify([browser.attributes, browser.events, browser.status]).includes(url))
   }
