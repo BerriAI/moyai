@@ -696,9 +696,16 @@ export class GitHubAccess {
     }
   }
 
-  async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>,
+  async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, pushBranch: (token: string) => Promise<void>,
     assertActive?: () => Promise<void>, mode: GitHubWriteMode = "user-or-app") {
     const { link, repoPath, token, prUrl, owner, managedApp } = await this.repositoryCredential(userId, input.repository, "open-pr", mode)
+    // The relay resolves the same user/mode, so name the identity GitHub judged when it denies the push.
+    const push = (credential: string) => pushBranch(credential).catch((error: unknown) => {
+      // Only push denials from the runner; turn-expiry or rebase-fetch 403s didn't push as anyone.
+      if (!(error instanceof GitHubAccessError) || error.statusCode !== 403 || !error.message.startsWith("GitHub denied the push")) throw error
+      const identity = link ? `GitHub user ${link.login}` : "the GitHub App installation"
+      throw new GitHubAccessError(`${error.message} (pushed to ${input.repository} as ${identity})`, 403, error.reason)
+    })
     const response = await this.request(repoPath, token)
     if (!response.ok) throw await pullRequestError(response)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })

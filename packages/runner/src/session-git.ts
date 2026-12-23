@@ -569,8 +569,8 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
         throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404, "relay_not_found")
       }
       if (relayStatus === "403" || (!relayStatus && /permission|denied|protected branch|repository rule/i.test(output))) {
-        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules."
-          + (relayStatus ? "" : `\n${detail}`), 403, "relay_denied")
+        throw new GitPushError(pushDeniedMessage(
+          output.replaceAll(input.relay.url, "the remote").replaceAll(input.relay.capability, "[redacted]")), 403, "relay_denied")
       }
       const span = trace.getActiveSpan()
       if (relayStatus) span?.setAttribute("moyai.git.push.relay_status", Number(relayStatus))
@@ -588,6 +588,23 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
     })
   })
   return true
+}
+
+export function pushDeniedMessage(output: string) {
+  const cause = /repository rule|GH013/i.test(output) ? "a repository rule blocked the push"
+    : /protected branch|GH006/i.test(output) ? "the branch is protected"
+    : /permission to \S+ denied|write access to repository not granted|resource not accessible/i.test(output)
+      ? "the credential lacks Contents write (push) access to this repository"
+      : "the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired)"
+  const remote = output.split("\n").filter(line => /^remote:/.test(line.trim()))
+    .map(line => line.trim().replace(/^remote:\s*/, "")
+      .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+      .replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "<token>")
+      .replace(/\b(?:bearer|basic)\s+\S+|x-access-token:\S+/gi, "<token>")
+      .replace(/[^\x20-\x7e]/g, "").trim())
+    .filter(Boolean).join(" ")
+  const detail = remote.length > 300 ? `${remote.slice(0, 297)}...` : remote
+  return `GitHub denied the push: ${cause}.${detail ? ` GitHub said: ${detail}` : ""}`
 }
 
 function validateRelayUrl(relayUrl: string, repository: string) {

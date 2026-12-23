@@ -13,7 +13,7 @@ import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
-import { parseGitStatus, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { parseGitStatus, pushDeniedMessage, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
   assert.deepEqual(parseGitStatus([
@@ -22,6 +22,19 @@ it("reads porcelain branch and worktree status, including detached HEAD", () => 
   ].join("\0")), { branch: "feature/docs", upstream: "origin/feature/docs", ahead: 2, dirty: true })
   assert.deepEqual(parseGitStatus("# branch.head (detached)\0"),
     { branch: null, upstream: null, ahead: null, dirty: false })
+})
+
+it("explains push denials with the cause and sanitized GitHub remote lines", () => {
+  assert.equal(pushDeniedMessage("remote: Permission to BerriAI/litellm.git denied to octo.\nfatal: unable to access 'https://x-access-token:ghs_secret@relay/api/internal/git/BerriAI/litellm.git/': The requested URL returned error: 403"),
+    "GitHub denied the push: the credential lacks Contents write (push) access to this repository. GitHub said: Permission to BerriAI/litellm.git denied to octo.")
+  assert.equal(pushDeniedMessage("fatal: unable to access 'http://relay/': The requested URL returned error: 403"),
+    "GitHub denied the push: the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired).")
+  const protectedBranch = pushDeniedMessage("remote: error: GH006: Protected branch update failed for refs/heads/feature.\r\nremote: - Changes must be made through a pull request. See https://docs.github.com/x\n! refs/heads/feature [remote rejected] (protected branch hook declined)")
+  assert.match(protectedBranch, /^GitHub denied the push: the branch is protected\. GitHub said: error: GH006: Protected branch update failed for refs\/heads\/feature\. - Changes must be made through a pull request\. See <url>$/)
+  const rule = pushDeniedMessage(`remote: error: GH013: Repository rule violations found for refs/heads/feature.\nremote: token ghp_abcdef123 Bearer xyz x-access-token:abc\nremote: ${"a".repeat(400)}`)
+  assert.match(rule, /^GitHub denied the push: a repository rule blocked the push\. GitHub said: error: GH013/)
+  assert.doesNotMatch(rule, /ghp_|xyz|abc\b/)
+  assert.ok(rule.endsWith("...") && rule.length < 400)
 })
 
 it("pushes a new commit from a shallow checkout through the isolated object store", async t => {
