@@ -1,4 +1,4 @@
-import type { SessionFolder } from "@moyai/shared"
+import { BoardColumnColorSchema, type BoardColumn, type SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
@@ -215,6 +215,15 @@ export interface Store {
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
+  /** A user's own board columns, in board order. */
+  listBoardColumns(userId: string): Promise<BoardColumn[]>
+  /** A new column without a colour takes the next one in the palette. */
+  saveBoardColumn(userId: string, name: string, id?: string, color?: BoardColumn["color"]): Promise<BoardColumn | null>
+  colorBoardColumn(userId: string, id: string, color: BoardColumn["color"]): Promise<boolean>
+  /** Moves a column to a zero-based place among the user's own columns. */
+  moveBoardColumn(userId: string, id: string, position: number): Promise<boolean>
+  /** Sessions in a deleted column return to the stage their state implies. */
+  deleteBoardColumn(userId: string, id: string): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
   /**
    * Sessions `userId` has messaged or pinned but does not own, with their own pin: pinned first, then most recently updated.
@@ -1290,6 +1299,59 @@ export class PostgresStore implements Store {
       const result = await tx.execute(sql`UPDATE sessions SET folder_id = ${folderId} WHERE id = ${id} AND user_id = ${userId}`)
       if (result.rowCount) await this.notifyUserSessions(tx, userId)
       return !!result.rowCount
+    })
+  }
+
+  async listBoardColumns(userId: string) {
+    return (await this.db.execute<BoardColumn>(sql`SELECT id, name, color FROM board_columns
+      WHERE user_id = ${userId} ORDER BY position, id`)).rows
+  }
+
+  async colorBoardColumn(userId: string, id: string, color: BoardColumn["color"]) {
+    const result = await this.db.execute(sql`UPDATE board_columns SET color = ${color} WHERE id = ${id} AND user_id = ${userId}`)
+    if (result.rowCount) await this.notifyUserSessions(this.db, userId)
+    return !!result.rowCount
+  }
+
+  async saveBoardColumn(userId: string, name: string, id?: string, color?: BoardColumn["color"]) {
+    try {
+      const colors = BoardColumnColorSchema.options
+      const { rows } = await this.db.execute<BoardColumn>(id
+        ? sql`UPDATE board_columns SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name, color`
+        : sql`INSERT INTO board_columns (id, user_id, name, position, color)
+            SELECT ${randomUUID()}::text, ${userId}::text, ${name}::text, COALESCE(MAX(position), -1) + 1,
+              COALESCE(${color ?? null}::text, (${sql.raw(`ARRAY['${colors.join("','")}']`)})[(COUNT(*) % ${colors.length}::int + 1)::int])
+            FROM board_columns WHERE user_id = ${userId} RETURNING id, name, color`)
+      if (rows.length) await this.notifyUserSessions(this.db, userId)
+      return rows[0] ?? null
+    } catch (error) {
+      if ((error as { code?: string }).code === "23505") return null
+      throw error
+    }
+  }
+
+  async moveBoardColumn(userId: string, id: string, position: number) {
+    return this.db.transaction(async tx => {
+      const ids = (await tx.execute<{ id: string }>(sql`SELECT id FROM board_columns
+        WHERE user_id = ${userId} ORDER BY position, id FOR UPDATE`)).rows.map(row => row.id)
+      const from = ids.indexOf(id)
+      if (from < 0) return false
+      ids.splice(Math.min(position, ids.length - 1), 0, ...ids.splice(from, 1))
+      for (const [place, columnId] of ids.entries()) {
+        await tx.execute(sql`UPDATE board_columns SET position = ${place} WHERE id = ${columnId}`)
+      }
+      await this.notifyUserSessions(tx, userId)
+      return true
+    })
+  }
+
+  async deleteBoardColumn(userId: string, id: string) {
+    return this.db.transaction(async tx => {
+      const result = await tx.execute(sql`DELETE FROM board_columns WHERE id = ${id} AND user_id = ${userId}`)
+      if (!result.rowCount) return false
+      await tx.execute(sql`UPDATE sessions SET board_stage = NULL WHERE user_id = ${userId} AND board_stage = ${id}`)
+      await this.notifyUserSessions(tx, userId)
+      return true
     })
   }
 
@@ -2473,6 +2535,52 @@ export class MemoryStore implements Store {
     const session = this.sessions.get(id)
     if (session?.userId !== userId || (folderId !== null && this.folders.get(folderId)?.userId !== userId)) return false
     session.folderId = folderId
+    this.notifyUserSessions(userId)
+    return true
+  }
+
+  private boardColumns = new Map<string, (BoardColumn & { userId: string })[]>()
+
+  async listBoardColumns(userId: string) {
+    return (this.boardColumns.get(userId) ?? []).map(({ id, name, color }) => ({ id, name, color }))
+  }
+
+  async colorBoardColumn(userId: string, id: string, color: BoardColumn["color"]) {
+    const column = this.boardColumns.get(userId)?.find(item => item.id === id)
+    if (!column) return false
+    column.color = color
+    this.notifyUserSessions(userId)
+    return true
+  }
+
+  async saveBoardColumn(userId: string, name: string, id?: string, color?: BoardColumn["color"]) {
+    const columns = this.boardColumns.get(userId) ?? []
+    const current = id ? columns.find(column => column.id === id) : undefined
+    if ((id && !current) || columns.some(column => column.name === name && column.id !== id)) return null
+    const colors = BoardColumnColorSchema.options
+    const column = { id: id ?? randomUUID(), name, color: current?.color ?? color ?? colors[columns.length % colors.length] }
+    if (current) current.name = name
+    else this.boardColumns.set(userId, [...columns, { ...column, userId }])
+    this.notifyUserSessions(userId)
+    return column
+  }
+
+  async moveBoardColumn(userId: string, id: string, position: number) {
+    const columns = this.boardColumns.get(userId) ?? []
+    const from = columns.findIndex(column => column.id === id)
+    if (from < 0) return false
+    columns.splice(Math.min(position, columns.length - 1), 0, ...columns.splice(from, 1))
+    this.notifyUserSessions(userId)
+    return true
+  }
+
+  async deleteBoardColumn(userId: string, id: string) {
+    const columns = this.boardColumns.get(userId) ?? []
+    if (!columns.some(column => column.id === id)) return false
+    this.boardColumns.set(userId, columns.filter(column => column.id !== id))
+    for (const session of this.sessions.values()) {
+      if (session.userId === userId && session.boardStage === id) session.boardStage = null
+    }
     this.notifyUserSessions(userId)
     return true
   }

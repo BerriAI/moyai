@@ -17,18 +17,18 @@ export function keepPendingSessions<T extends { id: string }>(previous: T[], nex
   return pending.length ? [...next, ...previous.filter(session => pending.includes(session.id))] : next
 }
 
-export async function refreshRecentSessions<T, F = never>(
-  listSessions: () => Promise<{ sessions: T; folders?: F[]; sharedPending?: string[] }>,
+export async function refreshRecentSessions<T, F = never, C = never>(
+  listSessions: () => Promise<{ sessions: T; folders?: F[]; boardColumns?: C[]; sharedPending?: string[] }>,
   recentSessionsGeneration: { current: number },
   accept: () => boolean,
-  setSessions: (sessions: T, folders: F[], sharedPending: string[]) => void,
+  setSessions: (sessions: T, folders: F[], sharedPending: string[], boardColumns: C[]) => void,
   setRecentSessionsError: (message: string) => void,
 ) {
   const generation = ++recentSessionsGeneration.current
   try {
-    const { sessions, folders, sharedPending } = await listSessions()
+    const { sessions, folders, boardColumns, sharedPending } = await listSessions()
     if (!isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) return
-    setSessions(sessions, folders ?? [], sharedPending ?? [])
+    setSessions(sessions, folders ?? [], sharedPending ?? [], boardColumns ?? [])
     setRecentSessionsError("")
   } catch (error) {
     if (isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) {

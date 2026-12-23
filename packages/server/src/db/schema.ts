@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
+import type { Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -30,7 +30,7 @@ export const sessionsTable = pgTable("sessions", {
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
   permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("yolo"),
   status: text("status").notNull().default("idle"),
-  boardStage: text("board_stage").$type<BoardStage>(),
+  boardStage: text("board_stage").$type<NonNullable<Session["boardStage"]>>(),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
@@ -303,6 +303,14 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 )`,
 `ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
+`CREATE TABLE IF NOT EXISTS board_columns (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  color TEXT NOT NULL,
+  UNIQUE (user_id, name)
+)`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,

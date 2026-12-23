@@ -66,6 +66,65 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(saved.status, mine.status)
   })
 
+  it(`${backend} keeps board columns per user and frees their sessions on delete`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const { app, orchestrator, close } = await createServer({
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      store, sandboxes: new WarmEndpointPoolProvider([]),
+    })
+    const other = randomUUID()
+    const mine = await orchestrator.createSession({ userId: "user-dev", title: "Draft" })
+    const foreign = (await store.saveBoardColumn(other, "Theirs"))!
+    const columns = "/api/board-columns"
+    const add = async (name: string) => (await app.inject({ method: "POST", url: columns, payload: { name } })).json().column
+    const edit = (id: string, payload: object) => app.inject({ method: "PATCH", url: `${columns}/${id}`, payload })
+    const stage = (boardStage: string | null) => app.inject({ method: "PATCH", url: `/api/sessions/${mine.id}`, payload: { boardStage } })
+    const names = async () => (await app.inject({ method: "GET", url: "/api/sessions" })).json().boardColumns
+      .map((column: { name: string }) => column.name)
+    const [triage, qa, blocked] = [await add(`Triage ${other}`), await add(`QA ${other}`), await add(`Blocked ${other}`)]
+    t.after(async () => {
+      await store.deleteSession(mine.id)
+      for (const column of [triage, qa, blocked]) await store.deleteBoardColumn("user-dev", column.id)
+      await store.deleteBoardColumn(other, foreign.id)
+    })
+    t.after(close)
+
+    assert.equal((await app.inject({ method: "POST", url: columns, payload: { name: qa.name } })).statusCode, 409)
+    assert.equal((await app.inject({ method: "POST", url: columns, payload: { name: " " } })).statusCode, 400)
+    assert.deepEqual(await names(), [triage.name, qa.name, blocked.name])
+    assert.equal((await edit(blocked.id, { position: 0 })).statusCode, 200)
+    assert.deepEqual(await names(), [blocked.name, triage.name, qa.name])
+    assert.equal((await edit(blocked.id, { position: 99 })).statusCode, 200)
+    assert.deepEqual(await names(), [triage.name, qa.name, blocked.name])
+    assert.equal((await edit(blocked.id, { position: 1 })).statusCode, 200)
+    assert.equal((await edit(qa.id, { position: -1 })).statusCode, 400)
+    assert.equal((await edit(qa.id, { name: `Review ${other}` })).json().column.name, `Review ${other}`)
+    assert.deepEqual(await names(), [triage.name, blocked.name, `Review ${other}`])
+    assert.deepEqual([triage, qa, blocked].map(column => column.color), ["red", "pink", "plum"])
+    assert.equal((await edit(qa.id, { color: "teal" })).statusCode, 200)
+    assert.equal((await edit(qa.id, { color: "purple" })).statusCode, 400)
+    assert.equal((await edit(foreign.id, { color: "teal" })).statusCode, 404)
+    assert.equal((await store.listBoardColumns("user-dev")).find(column => column.id === qa.id)?.color, "teal")
+    assert.equal((await store.listBoardColumns(other))[0].color, "red")
+    assert.equal((await edit(foreign.id, { name: "Mine now" })).statusCode, 409)
+    assert.equal((await edit(foreign.id, { position: 1 })).statusCode, 404)
+    const picked = (await app.inject({ method: "POST", url: columns, payload: { name: `Picked ${other}`, color: "olive" } })).json().column
+    assert.equal(picked.color, "olive")
+    assert.equal((await app.inject({ method: "DELETE", url: `${columns}/${picked.id}` })).statusCode, 200)
+    assert.equal((await app.inject({ method: "POST", url: columns, payload: { name: `Bad ${other}`, color: "purple" } })).statusCode, 400)
+    assert.equal((await app.inject({ method: "DELETE", url: `${columns}/${foreign.id}` })).statusCode, 404)
+
+    assert.equal((await stage(foreign.id)).statusCode, 404)
+    assert.equal((await stage(randomUUID())).statusCode, 404)
+    assert.equal((await stage(qa.id)).json().session.boardStage, qa.id)
+    assert.equal((await app.inject({ method: "DELETE", url: `${columns}/${qa.id}` })).statusCode, 200)
+    assert.equal((await store.getSession(mine.id))?.boardStage ?? null, null)
+    assert.deepEqual(await names(), [triage.name, blocked.name])
+    assert.deepEqual(await store.listBoardColumns(other), [foreign])
+  })
+
   it(`${backend} persists project defaults, deferred prompts and board stage edits`, {
     skip: backend === "postgres" && !databaseUrl,
   }, async t => {

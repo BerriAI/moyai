@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, BoardColumn, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -101,6 +101,7 @@ function App({ account, onAccountChange }: {
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const [folders, setFolders] = React.useState<SessionFolder[]>([])
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
+  const [boardColumns, setBoardColumns] = React.useState<BoardColumn[]>([])
   const [homeProject, setHomeProject] = React.useState<string | null>()
   const defaultProject = folders.find(folder => folder.isDefault)?.id
   const homeFolderId = homeProject === null ? null
@@ -367,7 +368,8 @@ function App({ account, onAccountChange }: {
         () => api.listSessions(),
         recentSessionsGeneration,
         accept,
-        (nextSessions, nextFolders, pending) => {
+        (nextSessions, nextFolders, pending, nextBoardColumns) => {
+          setBoardColumns(nextBoardColumns)
           setFolders(nextFolders)
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
@@ -1039,6 +1041,7 @@ function App({ account, onAccountChange }: {
           <KanbanBoard
             sessions={sessions}
             folders={folders}
+            boardColumns={boardColumns}
             harnesses={harnesses}
             models={models}
             defaults={composerDefaults}

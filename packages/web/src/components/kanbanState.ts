@@ -1,11 +1,12 @@
-import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
+import type { BoardColumn, BoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
 import { historyRows } from "./SessionHistory"
 
 export type KanbanColumnId = BoardStage
 export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
 export type BoardLayout = "board" | "list"
-type ColumnId = KanbanColumnId | "archived"
+// A built-in stage, "archived", or the id of a column the user added.
+type ColumnId = string
 
 export type BoardScope =
   | { kind: "all" }
@@ -16,6 +17,8 @@ export interface KanbanColumnSpec<Id extends ColumnId = ColumnId> {
   id: Id
   label: string
   tone: KanbanTone
+  custom?: boolean
+  color?: BoardColumn["color"]
 }
 
 export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
@@ -25,6 +28,12 @@ export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
   { id: "in_review", label: "In review", tone: "ready" },
   { id: "done", label: "Done", tone: "done" },
 ]
+
+/** The user's own columns sit between the built-in stages and Done. */
+export function boardColumnSpecs(boardColumns: readonly BoardColumn[] = []): KanbanColumnSpec[] {
+  const custom = boardColumns.map(column => ({ id: column.id, label: column.name, tone: "muted" as const, custom: true, color: column.color }))
+  return [...PRIMARY_COLUMNS.slice(0, -1), ...custom, ...PRIMARY_COLUMNS.slice(-1)]
+}
 
 export const ARCHIVED_COLUMN: KanbanColumnSpec = {
   id: "archived",
@@ -60,7 +69,7 @@ export function isWorkingStatus(status: Session["status"]): boolean {
   return status === "running" || status === "allocating" || status === "checkpointing"
 }
 
-export function canMoveToStage(session: Session, stage: ManualBoardStage): boolean {
+export function canMoveToStage(session: Session, stage: string): boolean {
   const { status, pullRequests } = session
   if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval" || status === "failed") return false
   if (stage === "in_review" && pullRequests?.length &&
@@ -68,12 +77,14 @@ export function canMoveToStage(session: Session, stage: ManualBoardStage): boole
   return true
 }
 
-export function columnForSession(session: Session): KanbanColumnId | "archived" {
+export function columnForSession(session: Session, customColumnIds?: ReadonlySet<string>): ColumnId {
   const { status, boardStage, pullRequests } = session
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
   if (status === "waiting_approval" || status === "failed") return "needs_input"
   if (boardStage === "done" || boardStage === "backlog") return boardStage
+  // A stage naming a column that was since deleted falls through to the session's own state.
+  if (boardStage && customColumnIds?.has(boardStage)) return boardStage
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
@@ -86,12 +97,14 @@ export function boardTasks(
   sessions: Session[],
   folders: SessionFolder[],
   slack: ReadonlySet<string>,
+  boardColumns: readonly BoardColumn[] = [],
 ): KanbanTask[] {
+  const customColumnIds = new Set(boardColumns.map(column => column.id))
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
   const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
-    column: columnForSession(row.session),
+    column: columnForSession(row.session, customColumnIds),
     folderName: row.session.folderId ? (folderNames.get(row.session.folderId) ?? null) : null,
   }))
 }
@@ -151,16 +164,17 @@ export function filterBoardTasks(
   })
 }
 
-export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
+export function groupBoardColumns(tasks: KanbanTask[], boardColumns: readonly BoardColumn[] = []): KanbanColumnGroup[] {
+  const specs = boardColumnSpecs(boardColumns)
   const buckets = new Map<ColumnId, KanbanTask[]>()
-  for (const col of PRIMARY_COLUMNS) buckets.set(col.id, [])
+  for (const col of specs) buckets.set(col.id, [])
   buckets.set(ARCHIVED_COLUMN.id, [])
 
   for (const task of tasks) {
     buckets.get(task.column)!.push(task)
   }
 
-  const groups: KanbanColumnGroup[] = PRIMARY_COLUMNS.map(col => ({
+  const groups: KanbanColumnGroup[] = specs.map(col => ({
     ...col,
     tasks: sortProjectTasks(buckets.get(col.id)!),
   }))
@@ -239,8 +253,8 @@ export function groupBoardByProject(tasks: KanbanTask[], folders: SessionFolder[
     else unassigned.push(task)
   }
   function project(folderId: string | null, name: string, tasks: KanbanTask[]) {
-    const counts: Record<KanbanColumnId, number> = { backlog: 0, in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
-    for (const task of tasks) if (task.column !== "archived") counts[task.column]++
+    const counts: Record<ColumnId, number> = { backlog: 0, in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
+    for (const task of tasks) if (task.column !== "archived") counts[task.column] = (counts[task.column] ?? 0) + 1
     return { folderId, name, counts, tasks: sortProjectTasks(tasks) }
   }
   const projects = folders.map(folder => project(folder.id, folder.name, groups.get(folder.id)!))

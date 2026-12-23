@@ -2,7 +2,10 @@ import React from "react"
 import { DropdownMenu } from "radix-ui"
 import {
   Archive,
-  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Circle,
   CircleAlert,
   CircleCheck,
   CircleDot,
@@ -10,6 +13,7 @@ import {
   Ellipsis,
   Folder,
   FolderInput,
+  GripVertical,
   GitBranch,
   Inbox,
   Layers,
@@ -18,12 +22,12 @@ import {
   MessageSquare,
   Pencil,
   Plus,
-  Slack,
+  Settings2,
   Star,
   Trash2,
   X,
 } from "lucide-react"
-import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
+import { BoardColumnColorSchema, type BoardColumn, type HarnessEntry, type ManualBoardStage, type ReasoningEffort, type Session, type SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
 import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
@@ -33,6 +37,7 @@ import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMes
 import { SlackSyncAction, UnseenDot, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import {
+  boardColumnSpecs,
   boardTasks,
   canMoveToStage,
   defaultFolderForNewTask,
@@ -49,16 +54,13 @@ import {
   type BoardLayout,
   type BoardScope,
   type BoardSummary,
+  type KanbanColumnSpec,
   type KanbanTask,
 } from "./kanbanState"
 import "./kanban.css"
 
 const DRAG_MIME = "text/x-moyai-session-id"
-const stageActions = [
-  { stage: "done", label: "Mark done", Icon: CircleCheck },
-  { stage: "backlog", label: "Move to backlog", Icon: Inbox },
-  { stage: "in_review", label: "Move to review", Icon: CircleDot },
-] as const satisfies readonly { stage: ManualBoardStage; label: string; Icon: typeof CircleCheck }[]
+const manualStages: ReadonlySet<string> = new Set<ManualBoardStage>(["backlog", "in_review", "done"])
 
 function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): string {
   const entry = harnesses.find(h => h.id === harnessId)
@@ -71,21 +73,186 @@ function shortTaskKey(sessionId: string): string {
   return `MOY-${(cleaned.slice(0, 4) || sessionId.slice(0, 4)).toUpperCase()}`
 }
 
-function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
+function ColumnIcon({ id, color, size = 14 }: { id: KanbanTask["column"]; color?: BoardColumn["color"]; size?: number }) {
   switch (id) {
     case "backlog":
-      return <Inbox size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
+      return <Inbox size={size} className="kanban-col-icon" data-tone="muted" aria-hidden />
     case "in_progress":
-      return <CircleDot size={14} className="kanban-col-icon" data-tone="active" aria-hidden />
+      return <CircleDot size={size} className="kanban-col-icon" data-tone="active" aria-hidden />
     case "needs_input":
-      return <CircleAlert size={14} className="kanban-col-icon" data-tone="warning" aria-hidden />
+      return <CircleAlert size={size} className="kanban-col-icon" data-tone="warning" aria-hidden />
     case "in_review":
-      return <CircleDot size={14} className="kanban-col-icon" data-tone="ready" aria-hidden />
+      return <CircleDot size={size} className="kanban-col-icon" data-tone="ready" aria-hidden />
     case "done":
-      return <CircleCheck size={14} className="kanban-col-icon" data-tone="done" aria-hidden />
+      return <CircleCheck size={size} className="kanban-col-icon" data-tone="done" aria-hidden />
     case "archived":
-      return <Archive size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
+      return <Archive size={size} className="kanban-col-icon" data-tone="muted" aria-hidden />
+    default:
+      // A column the user added shows as a solid dot in its colour.
+      return <Circle size={size} fill="currentColor" className="kanban-col-icon" data-board-color={color} aria-hidden />
   }
+}
+
+function ColorMenu({ value, label, disabled, onChange }: {
+  value: BoardColumn["color"]
+  label: string
+  disabled: boolean
+  onChange: (color: BoardColumn["color"]) => void
+}) {
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger className="kanban-manage-color" aria-label={label} title="Change colour" disabled={disabled}>
+        <ColumnIcon id="custom" color={value} size={14} /><ChevronDown size={12} aria-hidden />
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="menu kanban-color-menu" align="start" sideOffset={4} collisionPadding={8}>
+          <DropdownMenu.RadioGroup value={value} onValueChange={color => onChange(color as BoardColumn["color"])}>
+            {BoardColumnColorSchema.options.map(color => (
+              <DropdownMenu.RadioItem key={color} value={color}>
+                <ColumnIcon id="custom" color={color} size={14} /><span>{color}</span>
+                {color === value && <Check size={13} className="kanban-menu-end" aria-hidden />}
+              </DropdownMenu.RadioItem>
+            ))}
+          </DropdownMenu.RadioGroup>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  )
+}
+
+function ManageColumnsDialog({ open, onOpenChange, boardColumns, onChanged }: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  boardColumns: BoardColumn[]
+  onChanged: () => Promise<void>
+}) {
+  const colors = BoardColumnColorSchema.options
+  const [name, setName] = React.useState("")
+  const [color, setColor] = React.useState<BoardColumn["color"]>()
+  const [names, setNames] = React.useState<Record<string, string>>({})
+  const [deleting, setDeleting] = React.useState<string | null>(null)
+  const [dragged, setDragged] = React.useState<string | null>(null)
+  const [dropOn, setDropOn] = React.useState<string | null>(null)
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  // Until the user picks one, a new column is offered the colour the server would give it.
+  const newColor = color ?? colors[boardColumns.length % colors.length]
+
+  React.useEffect(() => {
+    if (!open) return
+    setName("")
+    setColor(undefined)
+    setNames({})
+    setDeleting(null)
+    setDragged(null)
+    setDropOn(null)
+    setBusy(false)
+    setError("")
+  }, [open])
+
+  async function change(apply: () => Promise<unknown>) {
+    if (busy) return false
+    setBusy(true)
+    setError("")
+    try {
+      await apply()
+      await onChanged()
+      return true
+    } catch (err) {
+      setError(errorMessage(err))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function rename(column: BoardColumn) {
+    const next = names[column.id]?.trim()
+    if (next && next !== column.name) await change(() => api.saveBoardColumn(next, column.id))
+    setNames(({ [column.id]: _, ...rest }) => rest)
+  }
+
+  const builtIn = (column: KanbanColumnSpec) => (
+    <li className="kanban-manage-row" data-built-in key={column.id}>
+      <ColumnIcon id={column.id} /><span className="kanban-manage-name">{column.label}</span><small>Built in</small>
+    </li>
+  )
+
+  return (
+    <ManagementDialog open={open} onOpenChange={next => { if (!busy) onOpenChange(next) }} title="Manage columns"
+      description="Your own columns show on your board in every project, between In review and Done. Drag them to reorder."
+      footer={<Button onClick={() => onOpenChange(false)} disabled={busy}>Done</Button>}>
+      <ul className="kanban-manage-list">
+        {PRIMARY_COLUMNS.slice(0, -1).map(builtIn)}
+        {boardColumns.map((column, index) => (
+          <li className="kanban-manage-row" key={column.id}
+            data-dragging={dragged === column.id || undefined}
+            data-drop-target={dropOn === column.id && dragged !== column.id || undefined}
+            onDragOver={event => {
+              if (!dragged || dragged === column.id) return
+              event.preventDefault()
+              event.dataTransfer.dropEffect = "move"
+              setDropOn(column.id)
+            }}
+            onDragLeave={event => {
+              if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+                setDropOn(current => current === column.id ? null : current)
+              }
+            }}
+            onDrop={event => {
+              event.preventDefault()
+              const id = dragged
+              setDragged(null)
+              setDropOn(null)
+              if (id && id !== column.id) void change(() => api.moveBoardColumn(id, index))
+            }}>
+            <span className="kanban-manage-grip" draggable={!busy} title="Drag to reorder" aria-label={`Drag ${column.name} to reorder`}
+              onDragStart={event => {
+                setDragged(column.id)
+                event.dataTransfer.effectAllowed = "move"
+                event.dataTransfer.setData("text/plain", column.name)
+                if (event.currentTarget.parentElement) event.dataTransfer.setDragImage(event.currentTarget.parentElement, 12, 18)
+              }}
+              onDragEnd={() => { setDragged(null); setDropOn(null) }}>
+              <GripVertical size={14} aria-hidden />
+            </span>
+            <ColorMenu value={column.color} label={`Colour for ${column.name}`} disabled={busy}
+              onChange={next => { if (next !== column.color) void change(() => api.colorBoardColumn(column.id, next)) }} />
+            <input className="kanban-manage-name" aria-label={`Name for ${column.name}`} maxLength={80} disabled={busy}
+              value={names[column.id] ?? column.name}
+              onChange={event => setNames(current => ({ ...current, [column.id]: event.target.value }))}
+              onBlur={() => void rename(column)}
+              onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur() }} />
+            {deleting === column.id ? <>
+              <Button size="sm" variant="destructive" disabled={busy}
+                onClick={() => void change(() => api.deleteBoardColumn(column.id)).then(() => setDeleting(null))}>Delete</Button>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => setDeleting(null)}>Cancel</Button>
+            </> : (
+              <button type="button" className="kanban-column-add" aria-label={`Delete ${column.name}`} title="Delete column"
+                disabled={busy} onClick={() => setDeleting(column.id)}>
+                <Trash2 size={14} />
+              </button>
+            )}
+            {deleting === column.id && <p className="kanban-manage-note">Its sessions return to the stage their state implies.</p>}
+          </li>
+        ))}
+        {PRIMARY_COLUMNS.slice(-1).map(builtIn)}
+      </ul>
+      <form className="kanban-manage-add" onSubmit={event => {
+        event.preventDefault()
+        if (!name.trim()) return
+        void change(() => api.addBoardColumn(name.trim(), newColor)).then(saved => {
+          if (saved) { setName(""); setColor(undefined) }
+        })
+      }}>
+        <ColorMenu value={newColor} label="Colour for the new column" disabled={busy} onChange={setColor} />
+        <input aria-label="New column name" value={name} maxLength={80} disabled={busy} placeholder="New column, e.g. Waiting on customer"
+          onChange={event => setName(event.target.value)} />
+        <Button type="submit" variant="secondary" disabled={busy || !name.trim()}><Plus size={14} />Add column</Button>
+      </form>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+    </ManagementDialog>
+  )
 }
 
 export function BoardSidebarContent({
@@ -218,6 +385,7 @@ export function BoardSidebarContent({
 
 function KanbanCard({
   task,
+  columns,
   harnesses,
   showProjectTag,
   layout,
@@ -232,6 +400,7 @@ function KanbanCard({
   onStart,
 }: {
   task: KanbanTask
+  columns: readonly KanbanColumnSpec[]
   harnesses: HarnessEntry[]
   showProjectTag: boolean
   layout: BoardLayout
@@ -242,13 +411,10 @@ function KanbanCard({
   onSelectProject: (folderId: string) => void
   onAction: (action: OrganizationAction) => void
   onDelete: (session: Session) => void
-  onMoveStage: (session: Session, stage: ManualBoardStage) => void
+  onMoveStage: (session: Session, stage: string) => void
   onStart: (session: Session) => void
 }) {
   const { session, title, isSlack, folderName } = task
-  const isChild = Boolean(session.parentSessionId)
-  const isBotTask = Boolean(session.botId && !session.isBotChat)
-  const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : MessageSquare
   const agentName = harnessDisplayName(session.harnessId, harnesses)
   const working = isWorkingStatus(session.status)
   const statusLabel = working ? "Working" : session.status === "waiting_approval" ? "Approval" :
@@ -258,6 +424,19 @@ function KanbanCard({
     session.status === "failed" ? "danger" : "muted"
   const updated = new Date(session.updatedAt)
   const list = layout === "list"
+  const column = columns.find(item => item.id === task.column)
+  const columnLabel = column?.label ?? "Archived"
+  const [menuOpen, setMenuOpen] = React.useState(false)
+  const [statusOpen, setStatusOpen] = React.useState(false)
+  // Done has its own item. Each status keeps its number, so the current one is listed but not selectable.
+  const statusOptions = columns.filter(column =>
+    (column.custom || column.id === "backlog" || column.id === "in_review") && canMoveToStage(session, column.id))
+
+  function pickStatus(stage: string) {
+    setStatusOpen(false)
+    setMenuOpen(false)
+    if (stage !== task.column) onMoveStage(session, stage)
+  }
 
   return (
     <article
@@ -273,10 +452,9 @@ function KanbanCard({
       onDragEnd={() => onDragTask(null)}
     >
       <div className="kanban-card-meta">
-        {list ? <span aria-label={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}
-          title={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}><ColumnIcon id={task.column} /></span>
-        : <span className="kanban-card-key">
-          <SourceIcon size={11} aria-hidden />
+        {list ? <span aria-label={columnLabel} title={columnLabel}><ColumnIcon id={task.column} color={column?.color} /></span>
+        : <span className="kanban-card-key" title={columnLabel}>
+          <ColumnIcon id={task.column} color={column?.color} size={12} />
           <span>{shortTaskKey(session.id)}</span>
         </span>}
         <div className="kanban-card-meta-right">
@@ -326,20 +504,47 @@ function KanbanCard({
         </time>
         {task.column === "backlog" && <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>}
         <div className="kanban-task-actions">
-          <DropdownMenu.Root>
+          <DropdownMenu.Root open={menuOpen} onOpenChange={open => { setMenuOpen(open); if (!open) setStatusOpen(false) }}>
             <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
               <Ellipsis size={14} />
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
-              <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+              <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}
+                onKeyDown={event => {
+                  // While the status list is open, a digit picks the status with that number.
+                  if (!statusOpen || pending || event.metaKey || event.ctrlKey || event.altKey || !/^\d$/.test(event.key)) return
+                  const option = statusOptions[Number(event.key)]
+                  if (!option) return
+                  event.preventDefault()
+                  pickStatus(option.id)
+                }}>
                 <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
                   <MessageSquare size={15} />Open session
                 </DropdownMenu.Item>
-                {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
-                  <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
-                    <Icon size={15} />{label}
+                {task.column !== "done" && canMoveToStage(session, "done") && (
+                  <DropdownMenu.Item disabled={pending} onSelect={() => onMoveStage(session, "done")}>
+                    <CircleCheck size={15} />Mark done
                   </DropdownMenu.Item>
-                ))}
+                )}
+                {statusOptions.length > 0 && (
+                  <DropdownMenu.Sub open={statusOpen} onOpenChange={setStatusOpen}>
+                    <DropdownMenu.SubTrigger disabled={pending}>
+                      <CircleDot size={15} />Change status<ChevronRight size={14} className="kanban-menu-end" aria-hidden />
+                    </DropdownMenu.SubTrigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.SubContent className="menu kanban-status-menu" sideOffset={6} collisionPadding={8}>
+                        {statusOptions.map((column, index) => (
+                          <DropdownMenu.Item key={column.id} disabled={pending || column.id === task.column}
+                            onSelect={() => pickStatus(column.id)}>
+                            <ColumnIcon id={column.id} color={column.color} /><span>{column.label}</span>
+                            {column.id === task.column && <Check size={13} aria-label="Current status" />}
+                            {index < 10 && <kbd className="kanban-menu-end">{index}</kbd>}
+                          </DropdownMenu.Item>
+                        ))}
+                      </DropdownMenu.SubContent>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Sub>
+                )}
                 <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
                   <Pencil size={15} />Rename session
                 </DropdownMenu.Item>
@@ -582,6 +787,7 @@ function NewTaskDialog({
 export function KanbanBoard({
   sessions,
   folders,
+  boardColumns,
   harnesses,
   models,
   defaults,
@@ -607,6 +813,7 @@ export function KanbanBoard({
 }: {
   sessions: Session[]
   folders: SessionFolder[]
+  boardColumns: BoardColumn[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
@@ -636,7 +843,8 @@ export function KanbanBoard({
   const [creating, setCreating] = React.useState(false)
   const [notice, setNotice] = React.useState<{ session: Session; backlog: boolean } | null>(null)
   const [moveError, setMoveError] = React.useState("")
-  const [dropStage, setDropStage] = React.useState<ManualBoardStage | null>(null)
+  const [dropStage, setDropStage] = React.useState<string | null>(null)
+  const [managingColumns, setManagingColumns] = React.useState(false)
   const [draggedTaskId, setDraggedTaskId] = React.useState<string | null>(null)
   const pendingEdits = React.useRef(new Set<string>())
   const [pending, setPending] = React.useState<ReadonlySet<string>>(new Set())
@@ -658,7 +866,7 @@ export function KanbanBoard({
     }
   }
 
-  function moveStage(session: Session, stage: ManualBoardStage) {
+  function moveStage(session: Session, stage: string) {
     void changeTask(session, () => api.editSession(session.id, { boardStage: stage }))
   }
 
@@ -672,13 +880,14 @@ export function KanbanBoard({
   }
 
   const resolvedScope = React.useMemo(() => resolveBoardScope(scope, folders), [scope, folders])
-  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack), [sessions, folders, slack])
+  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack, boardColumns), [sessions, folders, slack, boardColumns])
+  const columnSpecs = React.useMemo(() => boardColumnSpecs(boardColumns), [boardColumns])
   const summary = React.useMemo(() => summarizeBoard(allTasks, folders), [allTasks, folders])
   const visibleTasks = React.useMemo(
     () => filterBoardTasks(allTasks, resolvedScope, search, harnessFilter, showArchived),
     [allTasks, resolvedScope, search, harnessFilter, showArchived],
   )
-  const columns = React.useMemo(() => groupBoardColumns(visibleTasks), [visibleTasks])
+  const columns = React.useMemo(() => groupBoardColumns(visibleTasks, boardColumns), [visibleTasks, boardColumns])
   const projectGroups = React.useMemo(() => groupBoardByProject(visibleTasks, folders), [visibleTasks, folders])
   const draggedTask = draggedTaskId ? visibleTasks.find(task => task.session.id === draggedTaskId) : undefined
 
@@ -710,7 +919,7 @@ export function KanbanBoard({
   }
 
   function renderTask(task: KanbanTask) {
-    return <KanbanCard key={task.session.id} task={task} harnesses={harnesses} layout={layout}
+    return <KanbanCard key={task.session.id} task={task} columns={columnSpecs} harnesses={harnesses} layout={layout}
       pending={pending.has(task.session.id)} showProjectTag={layout === "board" && resolvedScope.kind === "all"}
       dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
       onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
@@ -850,9 +1059,9 @@ export function KanbanBoard({
           {projectGroups.filter(group => group.tasks.length > 0).map(group => (
             <section className="kanban-list-group" key={group.folderId ?? "unassigned"} aria-label={group.name}>
               <header><h2>{group.name}</h2>
-                <div className="kanban-stage-pills">{PRIMARY_COLUMNS.map(column => (
+                <div className="kanban-stage-pills">{columnSpecs.map(column => (
                   <span key={column.id} className="kanban-status-tag" data-tone={column.tone}>
-                    <ColumnIcon id={column.id} />{column.label} {group.counts[column.id]}
+                    <ColumnIcon id={column.id} color={column.color} />{column.label} {group.counts[column.id] ?? 0}
                   </span>
                 ))}</div>
               </header>
@@ -864,22 +1073,22 @@ export function KanbanBoard({
         <div className="kanban-board-scroll">
           <div className="kanban-columns">
             {columns.map(column => {
-              const stage = stageActions.find(action => action.stage === column.id)?.stage
+              const stage = column.custom || manualStages.has(column.id) ? column.id : undefined
               return <section className="kanban-column" key={column.id} aria-label={column.label}
                 data-drop-target={stage != null && dropStage === stage && draggedTask && canMoveToStage(draggedTask.session, stage) || undefined}
-                onDragOver={stage && (event => {
+                onDragOver={!stage ? undefined : (event => {
                   if (!event.dataTransfer.types.includes(DRAG_MIME) || !draggedTask ||
                     draggedTask.column === stage || !canMoveToStage(draggedTask.session, stage)) return
                   event.preventDefault()
                   event.dataTransfer.dropEffect = "move"
                   setDropStage(stage)
                 })}
-                onDragLeave={stage && (event => {
+                onDragLeave={!stage ? undefined : (event => {
                   if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
                     setDropStage(current => current === stage ? null : current)
                   }
                 })}
-                onDrop={stage && (event => {
+                onDrop={!stage ? undefined : (event => {
                   setDropStage(null)
                   const id = event.dataTransfer.getData(DRAG_MIME)
                   const task = visibleTasks.find(item => item.session.id === id)
@@ -889,7 +1098,7 @@ export function KanbanBoard({
                 })}>
                 <header className="kanban-column-header">
                   <div className="kanban-column-title">
-                    <ColumnIcon id={column.id} />
+                    <ColumnIcon id={column.id} color={column.color} />
                     <h2>{column.label}</h2>
                     <span className="kanban-column-count">{column.tasks.length}</span>
                   </div>
@@ -913,9 +1122,14 @@ export function KanbanBoard({
                 </div>
               </section>
             })}
+            <button type="button" className="kanban-add-column" onClick={() => setManagingColumns(true)}>
+              <Settings2 size={14} aria-hidden />Manage columns
+            </button>
           </div>
         </div>
       )}
+
+      <ManageColumnsDialog open={managingColumns} onOpenChange={setManagingColumns} boardColumns={boardColumns} onChanged={onOrganized} />
 
       <NewTaskDialog
         open={creating}
