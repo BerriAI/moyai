@@ -203,14 +203,18 @@ test("a full refresh without a channel label keeps the known one until the threa
   assert.equal(latest?.channelName, undefined)
 })
 
-test("thread pages accumulate mention display names across reads", async () => {
+test("thread pages accumulate mention display names and pictures across reads", async () => {
   let latest: SlackThreadPage | undefined
+  let picture = "https://a.example/1.png"
   const refresh = slackHistory(async (cursor): Promise<SlackThreadPage> => {
-    if (!cursor) return { ...page, users: { U9: "Riley" }, nextCursor: "next" }
+    if (!cursor) return { ...page, users: { U9: "Riley" }, avatars: { U9: picture }, nextCursor: "next" }
     return { ...page, users: { U7: "Sam" } }
   }, result => { latest = result }, new AbortController().signal)
   await refresh()
   assert.deepEqual(latest?.users, { U9: "Riley", U7: "Sam" })
+  picture = "https://a.example/2.png"
+  await refresh()
+  assert.deepEqual(latest?.avatars, { U9: picture })
 })
 
 test("a delayed Slack direction stays between its grant and revocation across local updates", () => {
@@ -281,7 +285,7 @@ test("a channel member sees their own messages as theirs and everyone else by na
 test("a mentioned channel links to Slack by name, and code keeps the raw text", () => {
   const client = new QueryClient()
   client.setQueryData(["slack-channel", "C123"], { name: "team-eng" })
-  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text })))
+  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, channels: true })))
   assert.match(render("Posted in <#C123>, thanks"), /Posted in <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#team-eng<\/a>, thanks/)
   assert.match(render("**<#C123|>**"), /<strong><a [^>]*>#team-eng<\/a><\/strong>/)
   assert.match(render("in <#C999>"), />Slack channel<\/a>/)
@@ -290,6 +294,7 @@ test("a mentioned channel links to Slack by name, and code keeps the raw text", 
   assert.match(render(String(named[0].payload.text)), /see <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#release<\/a>/)
   assert.match(render("`<#C123|release>`"), /<code>&lt;#C123\|release&gt;<\/code>/)
   assert.match(render("see <#C123 not finished"), /see &lt;#C123 not finished/)
+  assert.match(renderToStaticMarkup(createElement(Markdown, { text: "a file with <#C123>" })), /a file with &lt;#C123&gt;/)
 })
 
 test("other people's messages carry their picture, and the reader's and bots' do not", () => {

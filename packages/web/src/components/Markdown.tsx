@@ -95,9 +95,9 @@ const primitives: Components = {
   ...{ "slack-channel": SlackChannel },
 }
 
-const plugins = [remarkGfm, slackChannels]
+const plugins = [remarkGfm]
+const replyPlugins = [remarkGfm, slackChannels]
 const chatPlugins = [remarkGfm, remarkBreaks, slackChannels]
-const documentPlugins = [remarkGfm]
 const documentSchema = { ...defaultSchema, tagNames: [...new Set([...(defaultSchema.tagNames ?? []), "details", "summary"])] }
 
 type HtmlNode = { type?: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HtmlNode[] }
@@ -118,16 +118,18 @@ function documentHeadings() {
 /**
  * Shared Markdown renderer: GFM (tables, task lists, strikethrough,
  * autolinks) plus the primitives above. `breaks` treats single newlines as
- * hard breaks for chat-style text such as Slack messages.
+ * hard breaks for chat-style text such as Slack messages. `channels` links
+ * Slack channel mentions in Moyai's replies, as `breaks` does.
  */
-export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, document = false }: {
+export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, channels = false, document = false }: {
   text: string
   urlTransform?: UrlTransform
   breaks?: boolean
+  channels?: boolean
   document?: boolean
 }) {
   return <div className="markdown">
-    <ReactMarkdown remarkPlugins={document ? documentPlugins : breaks ? chatPlugins : plugins} urlTransform={urlTransform}
+    <ReactMarkdown remarkPlugins={breaks ? chatPlugins : channels ? replyPlugins : plugins} urlTransform={urlTransform}
       rehypePlugins={document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] : undefined}
       components={primitives}>{text}</ReactMarkdown>
   </div>
