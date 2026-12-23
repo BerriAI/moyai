@@ -396,6 +396,20 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
   }
 }
 
+const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i
+const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
+
+function mcpHttpFailure(httpStatus: number) {
+  if (httpStatus === 408 || httpStatus === 504) {
+    return { reason: "request timed out", type: "mcp.upstream_timeout", httpStatus }
+  }
+  const code = httpStatus === 401 || httpStatus === 403 ? "upstream_auth"
+    : httpStatus === 429 ? "rate_limited"
+    : httpStatus >= 500 ? "upstream_error" : "http_error"
+  const reason = code === "http_error" ? `HTTP ${httpStatus}` : `HTTP ${httpStatus}: ${code}`
+  return { reason, type: "mcp." + code, httpStatus }
+}
+
 function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
   const attributes: Record<string, string> = {}
   const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
@@ -457,7 +471,8 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  const boundedSignals = signals.filter((signal): signal is string => !!signal).map(signal =>
+  const nonemptySignals = signals.filter((signal): signal is string => !!signal)
+  const boundedSignals = nonemptySignals.map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
@@ -489,24 +504,31 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const structured = structuredMcpFailure(signals)
     if (structured) return structured
   }
-  for (const text of boundedSignals) {
-    const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
-    if (httpStatus) return { reason: `HTTP ${httpStatus}` }
-    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return { reason: "permission denied" }
-    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
-    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return { reason: "request cancelled" }
+  const failure = (reason: string, code: string) => ({ reason, ...(mcpCall && { type: "mcp." + code }) })
+  for (const [index, text] of boundedSignals.entries()) {
+    const prefixStatus = mcpCall
+      ? MCP_FAILURE_STATUS_PREFIX.exec(nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1))?.[1] : undefined
+    const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1]
+    if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
+    if (mcpCall && /\brequires authori[sz]ation\b/i.test(text)) return failure("upstream_auth", "upstream_auth")
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return failure("permission denied", "permission_denied")
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) {
+      return tool.shell ? { reason: "request timed out", type: "TimeoutError" } : failure("request timed out", "upstream_timeout")
+    }
+    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return failure("request cancelled", "cancelled")
     // MCP input-schema rejections never carry a server-emitted error class, so
     // label them here; the call failed before the tool handler could classify it.
     if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) {
-      const mcpCall = !tool.shell && (tool.name.startsWith("mcp__") || /^[\w.-]+(?:: | · )/.test(tool.name) || tool.name === "Computer")
-      return { reason: "invalid arguments", ...(mcpCall && { type: "mcp.invalid_arguments" }) }
+      const mcpInput = mcpCall || (!tool.shell && (/^[\w.-]+(?:: | · )/.test(tool.name) || tool.name === "Computer"))
+      return { reason: "invalid arguments", ...(mcpInput && { type: "mcp.invalid_arguments" }) }
     }
-    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return { reason: "credential handoff required" }
-    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return { reason: "not found" }
-    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
-    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
+    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return failure("credential handoff required", "credential_handoff_required")
+    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return failure("not found", "not_found")
+    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return failure("rate or quota limit exceeded", "rate_limited")
+    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text) ||
+        (mcpCall && /\bECONN[A-Z]+\b/.test(text))) return failure("network error", "upstream_connection_error")
   }
-  return { reason: "tool call failed", ...(mcpCall && { type: "mcp.tool_failed" }) }
+  return failure("tool call failed", "tool_failed")
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()

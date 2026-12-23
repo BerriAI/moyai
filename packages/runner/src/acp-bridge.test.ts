@@ -3481,7 +3481,7 @@ describe("ACP process reuse", () => {
       })),
       { name: "unstructured-denial", reason: "permission denied",
         terminal: { content: content(output("Permission denied.")) } },
-      { name: "mcp__slack__read_thread", reason: "HTTP 429",
+      { name: "mcp__slack__read_thread", reason: "HTTP 429: rate_limited", errorClass: "mcp.rate_limited",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
       { name: "slack: read_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Moyai tool error: slack.access_denied\nSlack access unavailable") }] } } } },
@@ -3535,9 +3535,9 @@ describe("ACP process reuse", () => {
         progress: [{ stderr: "x".repeat(65_536) + "\nconnect ECONN" }, { stderr: output("REFUSED") }],
         terminal: { rawOutput: { stdout: "Source not found" } } },
       { name: "cancelled", reason: "request cancelled", terminal: { rawOutput: output("Request aborted") } },
-      { name: "mcp__litellm__litellm_share_artifact", reason: "request cancelled",
+      { name: "mcp__litellm__litellm_share_artifact", reason: "request cancelled", errorClass: "mcp.cancelled",
         terminal: { rawOutput: output("Request aborted") } },
-      { name: "mcp__litellm__litellm_publish_artifact", reason: "request timed out",
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { rawOutput: output("Deadline exceeded") } },
       { name: "limit", reason: "rate or quota limit exceeded",
         terminal: { content: content(output("This bot has reached its background task limit.")) } },
@@ -3546,7 +3546,7 @@ describe("ACP process reuse", () => {
         terminal: { content: content("```\n" + output("Moyai tool error: image.reference_unreadable\nUnreadable file") + "\n```") } },
       { name: "mcp__moyai__github_pr_checks", errorClass: "github.checks_access_denied", reason: "github.checks_access_denied",
         terminal: { content: content("```\n" + output("Moyai tool error: github.checks_access_denied\nGitHub API error (403): Forbidden") + "\n```") } },
-      { name: "mcp__moyai__github_pr_checks", reason: "request timed out",
+      { name: "mcp__moyai__github_pr_checks", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { content: content(output("Moyai tool error: github.checks_unknown\nGitHub request timed out")) } },
       { name: "mcp__moyai__github_pr_checks", reason: "permission denied", nonExecutionKind: "automode-blocked",
         terminal: { content: content(output("Moyai tool error: github.checks_unavailable\nGitHub request timed out")),
@@ -3559,7 +3559,7 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "not_found", message: output("Issue #13777 was deleted on Dec 21."), status: 404, tool: "get_issue", request_id: randomUUID() },
         }) }] } } } },
-      { name: "litellm: grafana-query_prometheus", reason: "request timed out",
+      { name: "litellm: grafana-query_prometheus", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32001: request timed out after 10000ms") }] } } } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Unexpected response") }] } } } },
@@ -3567,7 +3567,7 @@ describe("ACP process reuse", () => {
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "upstream_error", message: output("Loki query failed."), status: 502 },
         }) }] } } } },
-      { name: "images: generate_image", reason: "HTTP 400",
+      { name: "images: generate_image", reason: "HTTP 400", errorClass: "mcp.http_error",
         terminal: { content: content(output("Moyai tool error: " + secrets[0] + "\nHTTP 400")) } },
       { name: "another tool", reason: "HTTP 400",
         terminal: { content: content(output("Moyai tool error: image.denied\nHTTP 400")) } },
@@ -3624,6 +3624,57 @@ describe("ACP process reuse", () => {
         assert.ok(!exported.includes(value), `${name} exported sensitive output`)
       }
     }
+  })
+
+  it("classifies plain-text MCP tool failures without exporting their details", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const privateDetail = randomUUID()
+    const laterStatusLine = "500: ".padEnd(4096 - privateDetail.length - 1, "x")
+    const cases = [
+      ["PostComment", "401: MCP server 'linear' requires authorization before tool 'linear-PostComment' can be called (upstream HTTP 401)", "upstream_auth", "HTTP 401: upstream_auth", 401],
+      ["ListIssues", "MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "upstream_auth"],
+      ["ListIssues", "403: MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "HTTP 403: upstream_auth", 403],
+      ["Search", "Search timed out", "upstream_timeout", "request timed out"],
+      ["Search", "Search timed out", "upstream_timeout", "request timed out", undefined, "HTTP 500 Internal Server Error"],
+      ["Search", "HTTP 504 Gateway Timeout", "upstream_timeout", "request timed out", 504],
+      ["RetrieveEntities", "Invalid arguments for linear-RetrieveEntities", "invalid_arguments", "invalid arguments"],
+      ["RetrieveEntities", "Invalid arguments for linear-RetrieveEntities", "invalid_arguments", "invalid arguments", undefined, "HTTP 500 Internal Server Error"],
+      ["Search", "HTTP 502 Bad Gateway", "upstream_error", "HTTP 502: upstream_error", 502],
+      ["Search", "HTTP 429 Too Many Requests", "rate_limited", "HTTP 429: rate_limited", 429],
+      ["Search", "HTTP 404 Not Found", "http_error", "HTTP 404", 404],
+      ["Search", "Search failed\n500: result identifier", "tool_failed", "tool call failed"],
+      ["Search", "Search timed out\n404: result identifier", "upstream_timeout", "request timed out"],
+      ["Search", "Search failed\n".repeat(400) + laterStatusLine, "tool_failed", "tool call failed"],
+      ["Search", "Permission denied by tool policy", "permission_denied", "permission denied"],
+      ["Search", "fetch failed", "upstream_connection_error", "network error"],
+      ["Search", "MCP error -32601", "not_found", "not found"],
+      ["Search", "Request aborted", "cancelled", "request cancelled"],
+      ["Search", "", "tool_failed", "tool call failed"],
+    ] as const
+    const outcomes = cases.map(([tool, text, , , , laterText]) => ({
+      name: "mcp__litellm__linear-" + tool,
+      terminal: { status: "completed", rawOutput: { result: { isError: true, content: text
+        ? [{ type: "text", text: text + "\n" + privateDetail }, ...(laterText ? [{ type: "text", text: laterText }] : [])] : [] } } },
+    }))
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(outcomes) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    for (const [i, [, text, code, message, status]] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
+      assert.ok(span, text)
+      assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code, text)
+      assert.equal(span.attributes["http.response.status_code"], status, text)
+      assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message }, text)
+    }
+    assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
   })
 
   it("records desktop acquisition failures without exposing display details", async t => {

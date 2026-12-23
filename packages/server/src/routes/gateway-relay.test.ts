@@ -104,7 +104,10 @@ for (const serviceAccount of [true, false]) {
     const connector = await call(1)
     assert.equal(connector.status, 200)
     assert.deepEqual(await connector.json(), { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{
-      type: "text", text: '{"error":{"code":"upstream_auth","status":401}}',
+      type: "text", text: JSON.stringify({ error: {
+        code: "upstream_auth", status: 401,
+        message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+      } }),
     }] } })
     for (const id of [2, 3]) {
       const response = await call(id)
