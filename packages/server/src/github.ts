@@ -216,6 +216,7 @@ export interface RepositoryWorkspaceContext {
 }
 
 export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
+export const localHandoffInstructions = "When the session owner explicitly requests local-only code changes, do not push or open a PR. Commit the intended changes locally and call export_local_handoff on the moyai MCP server with the repository, checkout path, branch, exact base commit and full HEAD SHA. In your final response report the base, branch and full HEAD SHA and link the saved patch returned by the tool. Only export when the session owner explicitly requests local-only work; never use a public artifact host for this patch. If the export fails or is empty, say that no patch was delivered."
 
 /**
  * Published pull requests credit Moyai, whichever coding harness wrote the
@@ -1014,6 +1015,7 @@ export class GitHubAccess {
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
+        localHandoffInstructions,
         "To open a pull request from a local branch, use open_pull_request on the moyai MCP server. You also have structured github_* MCP tools (PRs, reviews, threads, checks, CI logs, issues, labels, repos, branch protection, releases, workflows) and an authenticated gh CLI backed by the server-side GitHub API relay.",
         "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
         "To attach that evidence to the PR itself, publish each capture with a configured artifact or file-sharing tool and embed the resulting public link in the PR description with a one-line caption; when no sharing tool is available, link the capture from the session's Computer panel instead. Do not commit screenshots to the branch.",

@@ -1840,7 +1840,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const metadata = (
         await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
       ).json()
-      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
+      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [], localHandoffs: [] })
 
       const box = new SecretBox(config.sessionSecret)
       const bindings: Record<string, object> = {
@@ -2542,10 +2542,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(call?.payload.details, { output: "[REDACTED]" })
   })
 
+  it("includes local handoff instructions for an owner with only a non-GitHub catalog", async t => {
+    const { server, runnerRequests, createSource } = await harnessSwitchFixture(t)
+    const catalogPrompt = "[GitLab repositories]"
+    t.mock.method(server.orchestrator.credentials.github, "context", async () => ({
+      promptPrefix: catalogPrompt,
+      repositories: ["gitlab.com/example/project"],
+      workspaceFiles: {},
+      env: {},
+    }))
+    const prompt = "Make local-only changes"
+    await createSource(prompt)
+    const submitted = runnerRequests.get(`${catalogPrompt}\n\n${prompt}`)
+    assert.ok(submitted?.delegation)
+    assert.match(submitted.workspaceInstructions ?? "", /export_local_handoff.*exact base commit and full HEAD SHA/)
+  })
+
   it("offers PR handoff to a linked participant without a repository catalog", async t => {
     const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
     const sessionId = await createSource("Start on the requester's account")
-    assert.equal(runnerRequests.get("Start on the requester's account")?.delegation, undefined)
+    const ownerTurn = runnerRequests.get("Start on the requester's account")
+    assert.ok(ownerTurn?.delegation)
+    assert.match(ownerTurn.workspaceInstructions ?? "", /export_local_handoff/)
     const owner = (await server.store.getSession(sessionId))!.userId
     const participant = crypto.randomUUID()
     const prompt = "Request approval from the original requester"
@@ -2557,6 +2575,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok(submitted)
     assert.equal(submitted.initiatorUserId, participant)
     assert.ok(submitted.delegation)
+    assert.doesNotMatch(submitted.workspaceInstructions ?? "", /export_local_handoff/)
     assert.equal(submitted.orchestration, undefined)
   })
 

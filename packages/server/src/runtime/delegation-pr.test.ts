@@ -301,9 +301,13 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
     return response.json().result
   }
   assert.deepEqual((await call(legacy, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
+  assert.ok((await call(current.token, true)).tools.some((tool: { name: string }) => tool.name === "export_local_handoff"))
   assert.match((await call(current.token)).content[0].text, /outside the run's GitHub grant/)
   const requestOnly = internalMcpAccess(config, "delegation", { ...binding, handoffOnly: true })
+  assert.deepEqual((await call(requestOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
   assert.match((await call(requestOnly.token)).content[0].text, /only request a handoff/)
+  const localOnly = internalMcpAccess(config, "delegation", { ...binding, localHandoffOnly: true })
+  assert.deepEqual((await call(localOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["export_local_handoff"])
   const rejectedHandoff = await call(legacy, false, { ...prInput, handoffId: "f".repeat(64) })
   assert.equal(rejectedHandoff.isError, true)
   assert.match(rejectedHandoff.content[0].text,

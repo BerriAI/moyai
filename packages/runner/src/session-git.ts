@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { trace } from "@opentelemetry/api"
-import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type LocalHandoffInput, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
@@ -427,6 +427,59 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
     return await use(bare, { ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.trimEnd() })
   } finally {
     await rm(bare, { recursive: true, force: true })
+  }
+}
+
+export async function exportLocalHandoff(root: string, input: LocalHandoffInput): Promise<Buffer> {
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.handoffMs)
+  const localEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }
+  const changed = () => new GitPatchError("The checkout changed. Confirm the current branch and full HEAD SHA and try again.", 409)
+  try {
+    const patch = await withCheckout(root, input.path, async cwd => {
+      const assertHead = async () => {
+        const missingRef = (error: { code?: unknown }) => {
+          if (error.code !== 1) throw error
+          return ""
+        }
+        const [branch, head] = await Promise.all([
+          git(cwd, ["symbolic-ref", "--quiet", "HEAD"], localEnv, undefined, signal).catch(missingRef),
+          git(cwd, ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"], localEnv, undefined, signal).catch(missingRef),
+        ])
+        if (branch.trimEnd() !== `refs/heads/${input.branch}` || head.trimEnd() !== input.commit) throw changed()
+      }
+      if ((await repositoryIdentity(root, cwd, signal))?.toLowerCase() !== input.repository.toLowerCase()) throw changed()
+      await assertHead()
+      const bytes = await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
+        const env = { ...localEnv, ...isolatedEnv }
+        const base = await git(bare, ["rev-parse", "--quiet", "--verify", `${input.base}^{commit}`], env, undefined, signal)
+          .then(output => output.trimEnd(), (error: { code?: unknown }) => {
+            if (error.code === 1) return undefined
+            throw error
+          })
+        if (base !== input.base || !await git(bare, ["merge-base", "--is-ancestor", base, input.commit], env, SESSION_GIT_TIMEOUTS.handoffMs, signal)
+          .then(() => true, (error: { code?: unknown }) => {
+            if (error.code === 1) return false
+            throw error
+          })) throw new GitPatchError("The base must be the full SHA of an available ancestor commit of HEAD.", 422)
+        const command = await gitCommand(bare, ["diff", ...PATCH_DIFF_FLAGS, "--full-index", input.base, input.commit, "--"])
+        const { stdout } = await exec(command.executable, command.args, {
+          cwd: bare, env, signal, timeout: SESSION_GIT_TIMEOUTS.handoffMs,
+          maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
+        })
+        return stdout
+      }, signal, "diff")
+      await assertHead()
+      if (!bytes.length) throw new GitPatchError("There are no committed changes between the base and HEAD.", 422)
+      return bytes
+    })
+    if (!patch) throw changed()
+    return patch
+  } catch (error) {
+    if (error instanceof GitPatchError) throw error
+    if ((error as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      throw new GitPatchError("The committed patch is larger than 1 MiB and was not exported.", 413)
+    }
+    throw new GitPatchError("Could not export the committed patch. Try again shortly.", 503)
   }
 }
 
