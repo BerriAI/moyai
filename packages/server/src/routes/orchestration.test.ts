@@ -1175,6 +1175,47 @@ describe("bot child sessions", () => {
     for (const finish of pending.values()) finish()
     await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
   })
+  it("does not hand the delegation principal to a bot delegated from a participant-steered turn", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    const userId = "user-dev"
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "Thread", systemPrompt: "Answer in the thread.", harnessId: "codex", maxChildSessions: 3,
+    } })).json().bot
+    const thread = await orchestrator.createSession({ userId, botId: bot.id })
+    const turns: RunnerTurnRequest[] = []
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 250; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.fail("Expected bot turn did not arrive")
+    }
+    const { run } = await orchestrator.startTurn({ userId, sessionId: thread.id, interactive: true, prompt: "Ship it",
+      initiator: { source: "slack", userId } })
+    await wait(() => pending.has(run.id))
+    // A teammate steered the owner's live Slack turn. The run keeps the
+    // owner as initiator, so only the per-request participant check catches it.
+    await store.updateGatewayGrant(`slack:turn:${run.id}:participant:1`, async () => "test-marker")
+    const delegated = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
+      { botId: bot.id, prompt: "Open a PR", operationKey: "steered" })
+    assert.ok(!delegated.result?.isError)
+    await wait(() => turns.length === 2)
+    const childRun = await store.getRun(turns[1].runId)
+    assert.equal(childRun?.initiatorSource, "system")
+    assert.equal(childRun?.initiatorUserId ?? null, null)
+    for (const finish of pending.values()) finish()
+    await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+  })
 
   it("lets workers started from the owner's scheduled wake in their bot thread keep the owner's access", async t => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
