@@ -105,7 +105,49 @@ export class ManagedApps {
     const app = await this.get(installation, botId)
     if (!app?.botToken) return
     const bot = await this.store.getBot(botId)
-    return { token: app.botToken, author: this.authorship(installation, bot, app) }
+    return { token: app.botToken, author: this.authorship(installation, bot, app), filesEnabled: !!app.filesEnabled }
+  }
+
+  // Slack refused a file call despite our flags. Record it so the next repair
+  // reinstalls and the owner UI shows the update prompt. A refusal from a token
+  // the app no longer uses is stale news from before a repair; leave it alone.
+  async fileScopesMissing(installation: string, botId: string, failedToken?: string) {
+    const app = await this.get(installation, botId)
+    if (!app?.botToken || (failedToken && app.botToken !== failedToken)) return
+    await this.updateInstalled(installation, botId, app.appId, current => {
+      if (failedToken && current.botToken !== failedToken) return
+      current.filesEnabled = false
+      current.reinstall = true
+    }).catch(() => {})
+  }
+
+  // Moyai created this app and holds the owner's authorization, so a bot that
+  // lacks the file scopes is upgraded in place instead of waiting for a manual
+  // update. True only when the app ends up fully installed with file scopes.
+  async repairFiles(installation: string, botId: string): Promise<boolean> {
+    const settings = await this.workspace.current()
+    if (settings?.installation !== installation || !settings.botToken || !settings.workspaceId
+      || !this.publicUrl.startsWith("https://")) return false
+    const bot = await this.store.getBot(botId)
+    if (!bot?.enabled) return false
+    const owner = await this.store.getUser(bot.ownerId)
+    if (!owner || owner.disabled) return false
+    const { grant, managerKey } = await this.manager(settings, { id: owner.id, teamId: owner.teamId })
+    if (!grant?.manifestRead) return false
+    const key = this.key(installation, botId)
+    // An in-flight migration may not add scopes. Wait it out, then run our own
+    // upgrade; install() returns without touching Slack when nothing is needed.
+    await this.migrations.get(key)?.then(() => {}, () => {})
+    let repair = this.migrations.get(key)
+    if (!repair) {
+      repair = this.install({ settings, bot, managerKey }, grant.token, { upgrade: true, waitForMigration: true })
+        .finally(() => this.migrations.delete(key))
+      this.migrations.set(key, repair)
+    }
+    const result = await repair.catch(() => null)
+    if (!result || "url" in result) return false
+    const app = await this.get(installation, botId)
+    return !!app?.botToken && upgraded(app) && !app.reinstall
   }
 
   async avatar(botId: string, signature: unknown) {

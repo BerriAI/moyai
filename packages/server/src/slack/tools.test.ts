@@ -381,10 +381,36 @@ test("signed Slack callbacks emit private-safe decision spans and matching logs"
   assert.equal(await send(callback({ ...mention, type: "reaction_added" }, "Ev2")), 200)
   assert.equal(await send(callback({ ...mention, type: "message" }, "Ev3")), 200)
   assert.equal(await send(callback({ ...mention, bot_id: "B1" }, "Ev4")), 200)
-  assert.equal(await send(callback(mention)), 200)
-  assert.equal(await send(callback(mention), 1), 200)
-  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
-  assert.equal(turns.length, 1)
+  const startTurn = sessions.startTurn.bind(sessions)
+  let releaseDispatch!: () => void
+  const dispatchGate = new Promise<void>(resolve => { releaseDispatch = resolve })
+  t.mock.method(sessions, "startTurn", async (...args: Parameters<typeof startTurn>) => {
+    const result = await startTurn(...args)
+    await dispatchGate
+    return result
+  })
+  try {
+    assert.equal(await send(callback(mention)), 200)
+    assert.equal(await send(callback(mention), 1), 200)
+    for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+    assert.equal(turns.length, 1)
+    const spans = exporter.getFinishedSpans()
+    const runStart = spans.find(s => s.name === "moyai.session.run.start")
+    assert.ok(runStart)
+    const sameTrace = spans.filter(s => s.spanContext().traceId === runStart.spanContext().traceId)
+    assert.ok(!sameTrace.some(s => s.name === "moyai.slack.inbox.dispatch"))
+    const dispatch = sameTrace.find(s => s.name === "moyai.slack.inbox.dispatch.start")
+    assert.ok(dispatch, "dispatch parent should be exported while dispatch is still running")
+    const webhook = sameTrace.find(s => s.name === "POST /hooks/slack/events.start")
+    assert.ok(webhook)
+    assert.equal(dispatch.parentSpanId, webhook.spanContext().spanId)
+    const acquired = sameTrace.find(s => s.name === "moyai.slack.inbox.decision" && s.attributes["slack.disposition"] === "lease_acquired")
+    assert.ok(acquired)
+    assert.equal(acquired.parentSpanId, dispatch.spanContext().spanId)
+    assert.equal(runStart.parentSpanId, dispatch.spanContext().spanId)
+  } finally {
+    releaseDispatch()
+  }
   await complete()
   assert.equal(await send(callback({ ...mention, user: "U3", ts: "1777.124" }, "Ev5")), 200)
   assert.equal(await send(callback({ ...mention, type: "message", user: "U4", ts: "1777.125", thread_ts: mention.ts, text: privateText }, "Ev6")), 200)
@@ -3669,6 +3695,10 @@ test("a managed bot shares files and channel posts through its own app, and stop
   const bot = await store.upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
+  await store.createUser({
+    id: owner.id, email: "owner@example.com", name: "Owner", role: "member", teamId: owner.teamId,
+    passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
   const auth = await workspace.managed.start(owner, bot.id, chat.id)
   assert.ok("url" in auth)
@@ -3731,6 +3761,24 @@ test("a managed bot shares files and channel posts through its own app, and stop
   // Adding the bot makes the same request safe to retry.
   controls.botAbsent.clear()
   assert.equal((await post(2)).isError, undefined)
+
+  // A bot predating file sharing is repaired from the owner's stored
+  // authorization instead of waiting for a manual update in Slack.
+  const { installation } = (await workspace.current())!
+  const key = `slack:managed:${installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  const { filesEnabled, ...older } = (await workspace.managed.get(installation, bot.id))!
+  assert.equal(filesEnabled, true)
+  await store.updateGatewayGrant(key, async () => box.seal(key, older))
+  const updates = controls.manifestUpdates.length
+  // Text posts never need the file scopes and must not trigger a repair.
+  assert.equal((await post(3)).isError, undefined)
+  assert.equal(controls.manifestUpdates.length, updates)
+  assert.equal((await upload({ topLevel: true })).statusCode, 200)
+  assert.ok(controls.manifestUpdates.length > updates, "the repair must update the app manifest")
+  assert.deepEqual((controls.manifestUpdates.at(-1) as { oauth_config: { scopes: { bot: string[] } } }).oauth_config.scopes.bot
+    .filter(scope => scope.startsWith("files:")), ["files:read", "files:write"])
+  assert.equal((await workspace.managed.get(installation, bot.id))!.filesEnabled, true)
 })
 
 test("ordinary sessions still post as Moyai", async t => {
