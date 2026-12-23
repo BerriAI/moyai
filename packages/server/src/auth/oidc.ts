@@ -2,7 +2,6 @@ import {
   constants, createCipheriv, createDecipheriv, createHash, createPublicKey,
   hkdfSync, randomBytes, verify, type JsonWebKey,
 } from "node:crypto"
-import { trace } from "@opentelemetry/api"
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
@@ -14,6 +13,7 @@ import {
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 import { SubjectIndex } from "../gateway/subject-index.js"
 import { withUpstreamRequest, type UpstreamRequestHook } from "../gateway/upstream.js"
+import { getActiveRecordingSpan } from "../telemetry.js"
 
 // A rejected refresh or an unusable bearer needs a fresh interactive login.
 // Failed signature, issuer, subject or team checks invalidate the whole grant.
@@ -117,7 +117,7 @@ type GrantRejection = NonNullable<ReturnType<typeof signInReason>> |
   "grant_missing" | "grant_unusable" | "revision_mismatch" | "revision_mismatch_other_subject" | "refresh_rejected"
 
 function rejectedGrant(reason: GrantRejection) {
-  trace.getActiveSpan()?.setAttribute("moyai.oidc.grant_rejection_reason", reason)
+  getActiveRecordingSpan()?.setAttribute("moyai.oidc.grant_rejection_reason", reason)
   console.warn("OIDC grant rejected", { reason })
   return new SignInRequired("Sign in with your organization identity provider again.")
 }
