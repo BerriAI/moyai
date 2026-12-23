@@ -83,15 +83,21 @@ spec:
       ports:
         - protocol: TCP
           port: 8787
-    {{- with dig "dns" (dict "namespaceSelector" (dict "kubernetes.io/metadata.name" "kube-system") "podSelector" (dict "k8s-app" "kube-dns")) .Values.networkPolicy.sandbox }}
+    {{- $dns := dig "dns" dict .Values.networkPolicy.sandbox | default dict }}
+    {{- /* The rule renders unless dns.enabled is explicitly false; `default` can't express
+          that because it treats false as empty. */}}
+    {{- $dnsEnabled := or (not (hasKey $dns "enabled")) $dns.enabled }}
+    {{- $dnsNamespaceSelector := $dns.namespaceSelector | default (dict "kubernetes.io/metadata.name" "kube-system") }}
+    {{- $dnsPodSelector := $dns.podSelector | default (dict "k8s-app" "kube-dns") }}
+    {{- if $dnsEnabled }}
     # Cluster DNS
     - to:
         - namespaceSelector:
             matchLabels:
-              {{- toYaml .namespaceSelector | nindent 14 }}
+              {{- toYaml $dnsNamespaceSelector | nindent 14 }}
           podSelector:
             matchLabels:
-              {{- toYaml .podSelector | nindent 14 }}
+              {{- toYaml $dnsPodSelector | nindent 14 }}
       ports:
         - protocol: UDP
           port: 53

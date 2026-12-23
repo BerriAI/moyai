@@ -147,6 +147,7 @@ describe("Moyai Helm chart image wiring", () => {
     const numericTag = renderDeployment(["image.tag=42"])
     assert.match(numericTag, /image: "ghcr\.io\/berriai\/moyai:42"/)
     assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
+    assert.match(renderDeployment(["image.tag=0"]), /image: "ghcr\.io\/berriai\/moyai:0"/)
   })
 
   it("keeps blueprint image overrides out of the server environment", () => {
@@ -1015,6 +1016,14 @@ describe("Moyai Helm chart network policies", () => {
     assert.match(egress(extended), /- ports:\n\s+- port: 443\n\s+protocol: TCP\n\s+to:\n\s+- ipBlock:\n\s+cidr: 10\.0\.0\.0\/16/)
   })
 
+  it("omits the DNS rule when dns.enabled is false", () => {
+    const [, sandbox] = policies([...enabled, "networkPolicy.sandbox.dns.enabled=false"])
+    assert.doesNotMatch(egress(sandbox), /port: 53/)
+    assert.doesNotMatch(egress(sandbox), /kube-dns/)
+    const [, kept] = policies(enabled)
+    assert.match(egress(kept), /k8s-app: kube-dns/)
+  })
+
   it("preserves open server egress by default and applies an override", () => {
     const [server] = policies(enabled)
     assert.match(egress(server), /^\n {2}egress:\n {4}- \{\}\n/)
@@ -1043,6 +1052,12 @@ describe("Moyai Helm chart dev auth guard", () => {
     assert.throws(() => renderTemplate(undefined, ingress), /auth\.mode=dev .* ingress\.enabled/)
     assert.throws(() => renderTemplate(undefined, ["replicaCount=2", "storage.s3Bucket=moyai-checkpoints"]), /auth\.mode=dev .* single replica/)
     assert.throws(() => renderTemplate(undefined, ["autoscaling.enabled=true", "storage.s3Bucket=moyai-checkpoints"]), /auth\.mode=dev .* single replica/)
+  })
+
+  it("rejects dev mode on an externally reachable service type", () => {
+    assert.throws(() => renderTemplate(undefined, ["service.type=LoadBalancer"]), /auth\.mode=dev .* service\.type=LoadBalancer/)
+    assert.throws(() => renderTemplate(undefined, ["service.type=NodePort"]), /auth\.mode=dev .* service\.type=NodePort/)
+    assert.match(renderTemplate("service", ["auth.mode=accounts", "service.type=LoadBalancer"]), /type: LoadBalancer/)
   })
 
   it("renders authenticated modes behind an ingress", () => {

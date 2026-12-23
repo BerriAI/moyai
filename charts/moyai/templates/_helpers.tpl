@@ -46,7 +46,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "moyai.image" -}}
 {{- $repository := include "moyai.imageReference" (dict "root" . "reference" .Values.image.repository "defaultReference" "ghcr.io/berriai/moyai") -}}
-{{- $tag := .Values.image.tag | default "" | toString -}}
+{{- $tag := "" -}}
+{{- if not (kindIs "invalid" .Values.image.tag) -}}
+{{- $tag = toString .Values.image.tag -}}
+{{- end -}}
 {{- $digest := .Values.image.digest | default "" -}}
 {{- if $digest -}}
   {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) -}}

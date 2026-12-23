@@ -294,9 +294,10 @@ networkPolicy:
     # Pod selector matching sandbox runner pods.
     podSelector: {}
     acpPort: 8788
-    # Cluster DNS pods that sandboxes may query on UDP/TCP 53. Set to {} to omit the rule, e.g.
-    # when DNS goes through a node-local cache that extraEgress allows instead.
+    # Cluster DNS pods that sandboxes may query on UDP/TCP 53. Set dns.enabled=false to omit the
+    # rule, e.g. when DNS goes through a node-local cache that extraEgress allows instead.
     dns:
+      enabled: true
       namespaceSelector:
         kubernetes.io/metadata.name: kube-system
       podSelector:
