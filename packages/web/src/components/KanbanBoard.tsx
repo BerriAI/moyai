@@ -88,8 +88,8 @@ function ColumnIcon({ id, color, size = 14 }: { id: KanbanTask["column"]; color?
     case "archived":
       return <Archive size={size} className="kanban-col-icon" data-tone="muted" aria-hidden />
     default:
-      // A column the user added shows as a solid dot in its colour.
-      return <Circle size={size} fill="currentColor" className="kanban-col-icon" data-board-color={color} aria-hidden />
+      // A column the user added shows as a ring in its colour.
+      return <Circle size={size} className="kanban-col-icon" data-board-color={color} aria-hidden />
   }
 }
 
