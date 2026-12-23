@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
@@ -128,9 +129,14 @@ export function registerCatalogRoutes(
     const allowed = await gatewayPermissions(send, { enabled: true, team: Boolean(user.teamId), personalKey: !user.subject })
     if (!allowed?.mcp.includes("update")) return reply.code(403).send({ error: "Only a gateway admin can set up this connector." })
 
-    // The gateway has no conditional update, so saves from Moyai take turns. The
-    // second one then sees the first one's client and stops.
-    return store.withSettingLock("connector-oauth-client:" + id, async () => {
+    // The gateway has no conditional update, so only one save per connector runs at
+    // a time. An expiring claim, unlike a lock, holds no database connection meanwhile.
+    const claim = "connector-oauth-client:" + id
+    const owner = randomUUID()
+    if (!await store.claimWebhookStart(claim, owner)) {
+      return reply.code(409).send({ error: "Someone else is setting up this connector. Refresh in a moment." })
+    }
+    try {
       const stored = await send("/v1/mcp/server/" + id)
       if (!stored.ok) {
         await stored.body?.cancel()
@@ -164,7 +170,9 @@ export function registerCatalogRoutes(
       const result = z.object({ server_id: z.literal(id), needs_oauth_client: z.null().optional() }).safeParse(await response.json())
       if (!result.success) return reply.code(502).send({ error: "Couldn’t confirm the saved client. Refresh before trying again." })
       return { saved: true }
-    })
+    } finally {
+      await store.releaseWebhookStart(claim, owner)
+    }
   })
 
   app.get("/api/skills", async (request, reply) => {
