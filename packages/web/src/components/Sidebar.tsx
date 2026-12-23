@@ -1,4 +1,4 @@
-import { isDotSession } from "@moyai/shared"
+import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
@@ -23,7 +23,6 @@ import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
-  ["sessions", "Sessions", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
   ["artifacts", "Artifacts", PanelsTopLeft],
@@ -208,6 +207,7 @@ export function Sidebar({
   const [openingDot, setOpeningDot] = React.useState(false)
   const [dotError, setDotError] = React.useState(false)
   async function openDot() {
+    if (openingDot) return
     setOpeningDot(true)
     setDotError(false)
     try { open((await api.openDot()).id) }
@@ -254,6 +254,8 @@ export function Sidebar({
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
+  const dotLabel = dot?.title || (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
+  const dotActive = activeTab === "sessions" && !!activeSessionId?.startsWith(dotSessionPrefix)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
@@ -263,12 +265,15 @@ export function Sidebar({
             : <MoyaiBrand compact onClick={() => open(null)} />}
         </div>
         <nav aria-label="Main navigation">
+          <RailButton label="Sessions" active={activeTab === "sessions" && !botChat && !dotActive} onClick={() => open(null)}>
+            <House size={18} />
+          </RailButton>
+          <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
+            <CircleDot size={18} />
+          </RailButton>
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
-              onClick={() => {
-                if (id === "sessions") return open(null)
-                onSelectTab(id)
-              }}>
+              onClick={() => onSelectTab(id)}>
               <Icon size={18} />
             </RailButton>)}
         </nav>
@@ -284,6 +289,7 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
+    {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
     {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
       <BoardSidebarContent
         folders={folders}
@@ -306,11 +312,6 @@ export function Sidebar({
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
       </button></div>}>
-      <button className="sidebar-link" disabled={openingDot} onClick={openDot}
-        aria-current={dot && activeSessionId === dot.id ? "page" : undefined}>
-        <CircleDot size={14} />{dot?.title || (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")}
-      </button>
-      {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
       <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
         <Search size={14} />
         <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
