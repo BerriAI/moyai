@@ -1,13 +1,3 @@
-.artifact-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
-  gap: 20px 14px; align-items: start; margin-top: 12px;
-}
-.artifact-card {
-  min-width: 0; display: block; width: 100%; padding: 0; border: 0; background: none;
-  font: inherit; color: inherit; text-align: left; cursor: pointer;
-}
-.artifact-card:hover .artifact-card-caption strong { text-decoration: underline; text-underline-offset: 3px; }
-.artifact-card:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 3px; border-radius: 8px; }
 .artifact-cover {
   position: relative; aspect-ratio: 3 / 2; overflow: hidden; isolation: isolate;
   border-radius: 8px; background: var(--ui-subtle); box-shadow: inset 0 0 0 1px var(--ui-border);
@@ -40,12 +30,6 @@
 .artifact-cover-sheet .markdown h1 { font-size: 2.25em; }
 .artifact-cover-sheet .markdown h2 { font-size: 1.45em; }
 .artifact-cover-sheet .markdown > :first-child { margin-top: 0; }
-.artifact-card-caption { display: block; padding-top: 8px; }
-.artifact-card-caption strong {
-  display: block; font-size: 14px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere;
-}
-.artifact-card-caption small { color: var(--ui-muted); font-size: 12px; }
-
 .inline-artifacts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; align-items: start; }
 .inline-artifact {
   position: relative; min-width: 0; overflow: hidden; border: 1px solid var(--ui-border); border-radius: 10px;

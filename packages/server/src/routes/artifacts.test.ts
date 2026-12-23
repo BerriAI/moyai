@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { publishedArtifact } from "./artifacts.js"
+import Fastify from "fastify"
+import { injectAsUser } from "../auth/auth.js"
+import { publishedArtifact, registerArtifacts } from "./artifacts.js"
 
 for (const stream of [true, false]) it("captures a completed gateway publish, stream=" + stream, async () => {
   const artifact_id = crypto.randomUUID()
@@ -20,4 +22,45 @@ for (const stream of [true, false]) it("captures a completed gateway publish, st
   assert.deepEqual(messages, [artifact_id])
   assert.ok(JSON.stringify(page).includes("https://example.com/artifacts/" + artifact_id))
   assert.ok(!JSON.stringify(page).includes(url))
+})
+
+it("lists each library view from the gateway scope that holds it", async () => {
+  const page = (title: string, owner: string, fields: object = {}) => ({
+    artifact_id: crypto.randomUUID(), title, updated_at: null, visibility: "private", can_edit: owner === "me",
+    owner_user_id: owner, owner_user_email: owner + "@example.com", in_explore: false, shared_via: null, shared_with: [], ...fields,
+  })
+  const own = [page("draft", "me"), page("invited", "me", { shared_with: [{ user_id: "ana", user_email: null }] }),
+    page("published", "me", { visibility: "everyone", in_explore: true })]
+  const received = [page("direct", "ana", { shared_via: { kind: "direct" } }),
+    page("team", "bo", { visibility: "team", shared_via: { kind: "team", team_id: "t", team_alias: "Core" } })]
+  const open = page("open", "ana", { visibility: "everyone", in_explore: true })
+  const scopes: Record<string, object[]> = { accessible: [...own, ...received, open], library: [...own, ...received], shared: received }
+  const requests: URLSearchParams[] = []
+  const app = Fastify()
+  registerArtifacts(app, { authMode: "accounts" } as never, { login: {
+    account: async () => ({ revision: "r1" }),
+    connectorRequest: async (_user: string, path: string) => {
+      const params = new URL(path, "https://gateway.example").searchParams
+      requests.push(params)
+      return Response.json({ artifacts: scopes[params.get("scope")!], next_offset: 100 })
+    },
+  } } as never)
+  const get = (query: string) => injectAsUser({ id: "reader" } as never, headers => app.inject({ url: "/api/artifacts?" + query, headers }))
+  const titles = async (query: string) => (await get(query)).json().artifacts.map((item: { title: string }) => item.title)
+
+  assert.deepEqual(await titles(""), ["draft", "invited", "published", "direct", "team", "open"])
+  assert.deepEqual(await titles("view=mine"), ["draft", "invited", "published"])
+  assert.deepEqual(await titles("view=shared-by-me"), ["invited", "published"])
+  assert.deepEqual(await titles("view=shared-with-me"), ["direct", "team"])
+  assert.deepEqual(await titles("view=everyone"), ["published", "open"])
+  assert.deepEqual(await titles("owner=ana"), ["direct", "open"])
+
+  // A page without matches still says where the next one starts.
+  const none = await get("owner=nobody&offset=200&search=plan")
+  assert.deepEqual(none.json(), { artifacts: [], next_offset: 100 })
+  assert.deepEqual([requests.at(-1)!.get("offset"), requests.at(-1)!.get("search")], ["200", "plan"])
+  const sent = requests.length
+  assert.notEqual((await get("view=manage")).statusCode, 200)
+  assert.equal(requests.length, sent, "an unknown view never reaches the gateway")
+  await app.close()
 })

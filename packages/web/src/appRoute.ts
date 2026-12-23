@@ -17,11 +17,16 @@ export type CustomizationRoute =
   | { tab: "customizations"; section: "knowledge" | "mcp"; q: string }
   | { tab: "customizations"; section: "skills"; skillName: string | null; q: string }
 
+export const artifactViews = ["all", "mine", "shared-by-me", "shared-with-me", "everyone"] as const
+export type ArtifactView = typeof artifactViews[number]
+/** `owner` narrows the library to one person's pages and applies only to the "all" view. */
+export type ArtifactRoute = { tab: "artifacts"; artifactId: string | null; q: string; view: ArtifactView; owner: string | null }
+
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
-  | { tab: "artifacts"; artifactId: string | null; q: string }
+  | ArtifactRoute
   | CustomizationRoute
   | SettingsRoute
 
@@ -32,7 +37,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", harnessId: null }
     case "bots": return { tab, q: "", outcomeId: null, archived: false }
-    case "artifacts": return { tab, artifactId: null, q: "" }
+    case "artifacts": return { tab, artifactId: null, q: "", view: "all", owner: null }
     case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
   }
@@ -115,7 +120,10 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
-    case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
+    case "artifacts": {
+      const view = artifactViews.find(value => value === params.get("view")) ?? "all"
+      return { tab: page, artifactId: decodeSegment(segment), q, view, owner: view === "all" ? params.get("owner") || null : null }
+    }
     // Outcomes used to have their own page; old links open them on the bots page.
     case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
     case "skills": return skillRoute(segment, q)
@@ -170,7 +178,11 @@ export function appRouteUrl(
       }
       if (route.section === "people-and-access" && route.peopleTab) params.set("tab", route.peopleTab)
       break
-    case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
+    case "artifacts":
+      if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId)
+      if (route.view !== "all") params.set("view", route.view)
+      else if (route.owner) params.set("owner", route.owner)
+      break
     case "bots":
       if (route.archived) params.set("view", "archived")
       if (route.outcomeId) params.set("outcome", route.outcomeId)
