@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { Markdown } from "../src/components/Markdown"
 import type { SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { slackTimeline } from "../src/components/slackTimeline"
@@ -262,4 +263,26 @@ test("a channel member sees their own messages as theirs and everyone else by na
   assert.deepEqual(authors(shared), ["Sam", "You"])
   // The owner sees a web message, which the bot posted, under its author's name.
   assert.deepEqual(authors({ ...shared, viewerId: undefined }), ["You", "Taylor"])
+})
+
+test("a mentioned channel links to Slack by name, and code keeps the raw text", () => {
+  const client = new QueryClient()
+  client.setQueryData(["slack-channel", "C123"], { name: "team-eng" })
+  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text })))
+  assert.match(render("Posted in <#C123>, thanks"), /Posted in <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#team-eng<\/a>, thanks/)
+  assert.match(render("**<#C123|>**"), /<strong><a [^>]*>#team-eng<\/a><\/strong>/)
+  assert.match(render("in <#C999>"), />Slack channel<\/a>/)
+  assert.match(render("`<#C123>`"), /<code>&lt;#C123&gt;<\/code>/)
+  const named = slackTimeline([], { ...page, messages: [{ ts: "10", senderId: "U3", author: "Jo", text: "see <#C123|release>" }] })
+  assert.equal(named[0].payload.text, "see [#release](https://slack.com/archives/C123)")
+})
+
+test("other people's messages carry their picture, and the reader's and bots' do not", () => {
+  const avatars = { U2: "https://a.example/2.png", U3: "https://a.example/3.png", B1: "https://a.example/b.png" }
+  const mine = event(13, "user_message", { text: "check", source })
+  const pictures = slackTimeline([mine], { ...page, avatars }).map(e => {
+    const { author, avatar } = e.payload.slack as { author: string; avatar?: string }
+    return [author, avatar]
+  })
+  assert.deepEqual(pictures.slice(0, 3), [["Jo", avatars.U3], ["CI", undefined], ["You", undefined]])
 })

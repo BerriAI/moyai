@@ -85,6 +85,14 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
   return room
 }
 
+// Anyone in the workspace can see a public channel's name. A private one is only for its members.
+export async function visibleRoom(bot: WebClient, channel: string, senders: [string, ...string[]]) {
+  const { channel: room } = await bot.conversations.info({ channel })
+  if (room?.id !== channel || room.is_im || room.is_mpim) throw roomDenied()
+  if (room.is_private !== false) await checkMembership(bot, channel, ...senders)
+  return room
+}
+
 // Match a standalone name with optional quotes and sentence punctuation.
 // A name embedded in a URL, path, email or mention is not a destination.
 function namedIn(text: string, room: Room) {

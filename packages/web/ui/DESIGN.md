@@ -107,7 +107,10 @@ Child sessions indent under their parent with a hairline guide on the left. Hove
 One centered 736px column, 20px top padding, 18px between turns.
 
 - **User prompt**: right-aligned bubble, `--ui-secondary`, max 80% of the column, padding `10px 14px`, no border or shadow.
-- **Activity**: one collapsed row per turn, 13px muted summary ("1 read, 2 commands, 2 edits") with a trailing chevron. No box.
+- **Activity**: 13px muted summary per group of steps ("1 read, 2 commands, 2 edits") with a trailing chevron that opens each command and its output. No box.
+- **Finished turn**: everything before the answer folds into one 13px muted row, "Worked for 2m 14s", with a trailing chevron. Files and images it shared stay in view. While it runs, the steps stay open under "Working for 12s". A turn that failed or stopped without an answer never folds.
+- **Shared thread**: once anyone but the reader speaks, each other speaker gets a 28px picture in a 40px gutter and a 14px name. People are round and use their Slack picture. Moyai is an 8px-radius square, on the same line as its "Worked for" row. The reader's own messages stay on the right.
+- **Slack channel**: `#name` in accent on a 14% accent tint, linked to Slack.
 - **Agent answer**: plain text on the canvas, no bubble. Inline code on `--ui-secondary` with a 4px radius. Lists keep 6px between items.
 - **Response actions**: copy and similar icons, 16px, muted, under the answer.
 

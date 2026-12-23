@@ -43,6 +43,7 @@ export function slackHistory(
           if (!cursor || initial) {
             current = { ...page, channelName, turns: page.turns ?? current?.turns,
               users: page.users || current?.users ? { ...current?.users, ...page.users } : undefined,
+              avatars: page.avatars || current?.avatars ? { ...current?.avatars, ...page.avatars } : undefined,
               messages: [...messages.values()] }
             publish(current, false)
           }

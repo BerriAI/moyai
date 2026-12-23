@@ -1,9 +1,10 @@
-import { slackVisibleText, stripBotMention, type SessionEvent, type SlackThreadMessage, type SlackThreadPage } from "@moyai/shared"
+import { slackChannelUrl, slackVisibleText, stripBotMention, type SessionEvent, type SlackThreadMessage, type SlackThreadPage } from "@moyai/shared"
 
 export interface SlackMessageView extends SlackThreadMessage {
   channel: string
   threadTs?: string
   mine: boolean
+  avatar?: string
 }
 
 function source(value: unknown) {
@@ -14,8 +15,10 @@ function source(value: unknown) {
 
 // Slack wraps links as <url|label>. The transcript renders Markdown, so keep
 // the URL as a Markdown link where slackVisibleText would keep only the label.
+// Markdown.tsx links channels that arrive without a name.
 export function slackMarkdown(text: string) {
   return text.replace(/<(https?:\/\/[^<>|]+)\|([^<>]+)>/g, (_, url: string, label: string) => `[${label}](${url})`)
+    .replace(/<#([CG][A-Z0-9]+)\|([^<>[\]]+)>/g, (_, id: string, name: string) => `[#${name}](${slackChannelUrl(id)})`)
 }
 
 function messageText(text: string, message?: SlackThreadMessage, page?: SlackThreadPage) {
@@ -74,7 +77,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     const body = remote?.edited ? remote.text : legacy ? authored(text) : text
     const slack: SlackMessageView = {
       channel: origin?.channel ?? page!.channel, threadTs: page?.threadTs, senderId, ts, mine, edited: remote?.edited,
-      author: mine ? "You" : senderId,
+      author: mine ? "You" : senderId, avatar: mine ? undefined : page?.avatars?.[senderId],
       text: deleted.has(ts) ? "Message deleted" : messageText(body, remote, page),
     }
     // A web message is posted for its author by the bot, under the author's name.
@@ -96,6 +99,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
       const message = shared[next++]
       const mine = !message.bot && message.senderId === reader(page!)
       const slack: SlackMessageView = { ...message, channel: page!.channel, threadTs: page!.threadTs, mine,
+        avatar: mine || message.bot ? undefined : page!.avatars?.[message.senderId],
         author: mine ? "You" : message.author === "You" ? message.senderId : message.author,
         text: messageText(message.text, message, page) }
       const id = `slack-${message.ts}`

@@ -45,7 +45,7 @@ Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Use uprigh
 
 ## Chat
 
-Keep the prompt and response readable during long runs. Group tool outcomes in one closed disclosure per turn. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
+Keep the prompt and response readable during long runs. Group tool outcomes in closed disclosures, and fold them into one "Worked for" row once the turn has an answer. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
 
 Use `/` for Skills and `@` for connectors. Opening a picker leaves the draft alone. Sending a message is always explicit, including after sign-in.
 

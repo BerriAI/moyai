@@ -6,6 +6,9 @@ import rehypeRaw from "rehype-raw"
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize"
 import GithubSlugger from "github-slugger"
 import { Check, Copy } from "lucide-react"
+import { useQuery } from "@tanstack/react-query"
+import { slackChannelUrl } from "@moyai/shared"
+import { api } from "../v2-api"
 
 function CopyCodeButton({ getText }: { getText: () => string }) {
   const [copied, setCopied] = React.useState(false)
@@ -54,14 +57,47 @@ export function MarkdownLink({ node: _, href, ...rest }: React.ComponentProps<"a
   return <a href={href} {...(external ? { target: "_blank", rel: "noreferrer" } : {})} {...rest} />
 }
 
+// Slack often sends a channel as a bare <#C123>. Resolve its name for this reader.
+function SlackChannel({ id }: { id: string }) {
+  const { data } = useQuery({
+    queryKey: ["slack-channel", id], queryFn: ({ signal }) => api.slackChannel(id, signal), staleTime: 5 * 60_000,
+  })
+  return <a className="slack-channel" href={slackChannelUrl(id)} target="_blank" rel="noreferrer" title="Open in Slack">
+    {data?.name ? `#${data.name}` : "Slack channel"}
+  </a>
+}
+
+type TextNode = { type: string; value?: string; children?: TextNode[]; data?: unknown }
+// Only text nodes, so code samples keep what they show.
+function slackChannels() {
+  return (tree: TextNode) => {
+    const visit = (node: TextNode) => {
+      node.children = node.children?.flatMap(child => {
+        if (child.type !== "text" || !child.value?.includes("<#")) {
+          if (child.type !== "link") visit(child)
+          return [child]
+        }
+        return child.value.split(/(<#[CG][A-Z0-9]+(?:\|[^<>]*)?>)/).filter(Boolean).map((value): TextNode => {
+          const id = /^<#([CG][A-Z0-9]+)/.exec(value)?.[1]
+          return id ? { type: "slackChannel", data: { hName: "slack-channel", hProperties: { id } } } : { type: "text", value }
+        })
+      })
+    }
+    visit(tree)
+  }
+}
+
 const primitives: Components = {
   pre: CodeBlock,
   table: ScrollableTable,
   a: MarkdownLink,
+  // A custom element only the plugin above creates.
+  ...{ "slack-channel": SlackChannel },
 }
 
-const plugins = [remarkGfm]
-const chatPlugins = [remarkGfm, remarkBreaks]
+const plugins = [remarkGfm, slackChannels]
+const chatPlugins = [remarkGfm, remarkBreaks, slackChannels]
+const documentPlugins = [remarkGfm]
 const documentSchema = { ...defaultSchema, tagNames: [...new Set([...(defaultSchema.tagNames ?? []), "details", "summary"])] }
 
 type HtmlNode = { type?: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HtmlNode[] }
@@ -91,7 +127,7 @@ export const Markdown = React.memo(function Markdown({ text, urlTransform, break
   document?: boolean
 }) {
   return <div className="markdown">
-    <ReactMarkdown remarkPlugins={breaks ? chatPlugins : plugins} urlTransform={urlTransform}
+    <ReactMarkdown remarkPlugins={document ? documentPlugins : breaks ? chatPlugins : plugins} urlTransform={urlTransform}
       rehypePlugins={document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] : undefined}
       components={primitives}>{text}</ReactMarkdown>
   </div>
