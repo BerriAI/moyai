@@ -16,8 +16,9 @@ the sampling, the detecting, and the recall.
   accumulating near-duplicates, and no voice or feedback entry may hold
   credentials, code, sensitive personal content, or private project details.
 - **Who it learns from.** Learning happens only on turns a person typed.
-  Wake, follow-up, automation, connector, and delegated task turns carry text
-  the requester didn't write, so they only apply saved entries.
+  Wake, follow-up, automation, and connector turns, and the opening turn of a
+  delegated task, carry text the requester didn't write, so they only apply
+  saved entries. Later messages a person sends to a task session still learn.
 - **Implicit feedback.** Corrections, complaints, frustration, and cursing
   about the agent's output count as feedback even when nobody says "feedback".
   The agent judges this from the meaning of the message — the detector is a
