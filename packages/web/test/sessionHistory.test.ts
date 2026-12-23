@@ -299,29 +299,38 @@ test("work in progress gets its own group between Pinned and Recent, and stays i
   assert.doesNotMatch(filed, /<summary>Recent/)
 })
 
-test("the Recent filter narrows only Recent and stays on its header when nothing matches", () => {
+test("the Recent filter narrows only Recent and is built from the rows Recent actually shows", () => {
   const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {} }
   const mine = { ...first, id: "mine", title: "My own work" }
   const theirs = { ...first, id: "theirs", title: "Their request", sharedBy: "Olivia Owner" }
   const theirsRunning = { ...first, id: "busy", title: "Their running work", sharedBy: "Olivia Owner", status: "running" as const }
   const rows = historyRows([mine, theirs, theirsRunning], new Set())
-  const control = (matches: (row: (typeof rows)[number]) => boolean) =>
-    ({ matches, label: "Mine", menu: createElement("button", { className: "session-filter" }), onClear() {} })
+  type FilterRow = Pick<(typeof rows)[number], "session" | "isSlack">
+  const control = (matches: (row: FilterRow) => boolean, label = "Mine") => (given: FilterRow[]) => {
+    seen = given.map(row => row.session.id)
+    return { matches, label, menu: createElement("button", { className: "session-filter" }), onClear() {} }
+  }
+  let seen: string[] = []
   const markup = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: control(row => !row.session.sharedBy) }))
   assert.match(markup, /<summary>Working<small>1<.*Their running work/s)
   assert.match(markup, /<summary>Recent<small>1<\/small>.*class="session-filter-label">Mine<\/span><\/summary><button class="session-filter">/s)
   assert.match(markup, /My own work/)
   assert.doesNotMatch(markup, /Their request/)
+  // The control sees the settled rows only, never the working one.
+  assert.deepEqual(seen.sort(), ["mine", "theirs"])
   const none = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: control(() => false) }))
   assert.match(none, /<summary>Recent<small>0<.*No sessions match this filter\..*Clear filter/s)
-  // When Recent is empty for another reason, the header stays so the filter can be changed, without blaming it.
-  const moved = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows: historyRows([theirsRunning], new Set()), recent: control(() => false) }))
-  assert.match(moved, /<summary>Recent<small>0</)
-  assert.doesNotMatch(moved, /No sessions match/)
   // With nothing filtered there is no label, and search ignores the filter.
-  const off = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: { ...control(() => true), label: "" } }))
+  const off = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: control(() => true, "") }))
   assert.doesNotMatch(off, /session-filter-label|No sessions match/)
   const search = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, flat: true, recent: control(() => false) }))
   assert.match(search, /Their request/)
   assert.doesNotMatch(search, /session-filter/)
+  // A child whose parent is filed in a folder stands alone in Recent, so it is offered to the filter; a nested child is not.
+  const filedParent = { ...first, id: "filed", title: "Filed parent", folderId: "work" }
+  const loose = { ...first, id: "loose", title: "Unfiled child", parentSessionId: "filed" }
+  const nested = { ...first, id: "nested", title: "Nested child", parentSessionId: "mine" }
+  renderToStaticMarkup(createElement(SessionHistory, { ...props, folders: [{ id: "work", name: "Work" }],
+    rows: historyRows([filedParent, loose, mine, nested], new Set()), recent: control(() => true, "") }))
+  assert.deepEqual(seen.sort(), ["loose", "mine"])
 })

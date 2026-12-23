@@ -71,20 +71,21 @@ export function RecentFilterMenu({ filter, options, teamName, onChange }: {
   </DropdownMenu.Root>
 }
 
-/** The Recent filter for a session list. Undefined when the list gives it nothing to separate. */
-export function useRecentFilter(rows: FilterRow[], team: { id: string | null; name?: string | null }): RecentFilterControl | undefined {
+/** Builds the control from the rows Recent is about to filter, so the menu offers exactly what they can separate. */
+export type RecentFilterFor = (rows: FilterRow[]) => RecentFilterControl | undefined
+
+/** The Recent filter for a session list. It yields nothing when the rows give it nothing to separate. */
+export function useRecentFilter(team: { id: string | null; name?: string | null }): RecentFilterFor {
   const [chosen, setChosen] = React.useState(noRecentFilter)
-  // Only the session that started a family is filtered, so only those decide what the menu offers.
-  const options = React.useMemo(() => {
-    const listed = new Set(rows.map(row => row.session.id))
-    return recentFilterOptions(rows.filter(({ session }) => !session.parentSessionId || !listed.has(session.parentSessionId)), team.id)
-  }, [rows, team.id])
-  if (!options.shared && !options.sources) return undefined
-  const filter = availableRecentFilter(chosen, options)
-  return {
-    matches: row => matchesRecentFilter(row, filter, team.id),
-    label: recentFilterLabel(filter, options),
-    menu: <RecentFilterMenu filter={filter} options={options} teamName={team.name} onChange={setChosen} />,
-    onClear: () => setChosen(noRecentFilter),
+  return rows => {
+    const options = recentFilterOptions(rows, team.id)
+    if (!options.shared && !options.sources) return undefined
+    const filter = availableRecentFilter(chosen, options)
+    return {
+      matches: row => matchesRecentFilter(row, filter, team.id),
+      label: recentFilterLabel(filter, options),
+      menu: <RecentFilterMenu filter={filter} options={options} teamName={team.name} onChange={setChosen} />,
+      onClear: () => setChosen(noRecentFilter),
+    }
   }
 }

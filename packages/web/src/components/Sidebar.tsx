@@ -204,7 +204,7 @@ export function Sidebar({
   const term = search.trim().toLowerCase()
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
-  const recentFilter = useRecentFilter(rows, { id: account?.teamId ?? null, name: account?.teamAlias })
+  const recentFilter = useRecentFilter({ id: account?.teamId ?? null, name: account?.teamAlias })
   const boardSummary = React.useMemo(
     () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
     [sessions, folders, slack],

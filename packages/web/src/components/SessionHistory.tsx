@@ -3,7 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
-import type { RecentFilterControl } from "./RecentFilter"
+import type { RecentFilterFor } from "./RecentFilter"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -217,7 +217,7 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
 export function SessionHistory({ rows, folders = [], flat, recent: recentFilter, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
   /** Narrows the Recent group and puts its control on that group's header. Search results ignore it. */
-  recent?: RecentFilterControl
+  recent?: RecentFilterFor
 }) {
   if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} recent={flat ? undefined : recentFilter} {...actions} />
   const byId = new Map(rows.map(row => [row.session.id, row]))
@@ -288,7 +288,7 @@ function ChildGroup({ parent, rows, ...rowProps }: Actions & { parent: Row; rows
 }
 
 function DayGroups({ rows, flat, unlabeled, recent: recentFilter, ...rowProps }: Actions & {
-  rows: Row[]; flat?: boolean; unlabeled?: boolean; recent?: RecentFilterControl
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; recent?: RecentFilterFor
 }) {
   // Group child sessions under their parent; a child whose parent is not listed stays top-level.
   // Search results stay flat so the displayed order matches the ranked order Enter opens.
@@ -323,12 +323,13 @@ function DayGroups({ rows, flat, unlabeled, recent: recentFilter, ...rowProps }:
     (!flat && [row, ...descendants(row.session.id, new Set())].some(isWorking) ? working : settled).push(row)
   }
   // A family is judged by the session that started it, so a child follows its parent in or out.
-  const shown = recentFilter ? settled.filter(recentFilter.matches) : settled
+  const filter = recentFilter?.(settled)
+  const shown = filter ? settled.filter(filter.matches) : settled
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
     ...(working.length ? [["Working", working] as [string, Row[]]] : []),
     // An active filter keeps the header, and its way out, on screen when nothing matches.
-    ...(shown.length || recentFilter?.label ? [["Recent", shown] as [string, Row[]]] : []),
+    ...(shown.length || filter?.label ? [["Recent", shown] as [string, Row[]]] : []),
   ]
   const list = (items: Row[]) => items.map(row => {
     const nested = descendants(row.session.id, new Set())
@@ -339,14 +340,14 @@ function DayGroups({ rows, flat, unlabeled, recent: recentFilter, ...rowProps }:
   })
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
   return <>{groups.map(([label, items]) => {
-    const filter = label === "Recent" ? recentFilter : undefined
+    const tools = label === "Recent" ? filter : undefined
     return <details className="session-day" key={label} open>
       <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden />
-        {filter?.label && <span className="session-filter-label">{filter.label}</span>}</summary>
-      {filter?.menu}
+        {tools?.label && <span className="session-filter-label">{tools.label}</span>}</summary>
+      {tools?.menu}
       {list(items)}
-      {filter && shown.length < settled.length && !items.length && <p role="status">No sessions match this filter.{" "}
-        <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
+      {tools && !items.length && <p role="status">No sessions match this filter.{" "}
+        <button className="session-filter-clear" onClick={tools.onClear}>Clear filter</button></p>}
     </details>
   })}</>
 }
