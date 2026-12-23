@@ -35,7 +35,7 @@ flowchart LR
 
 - **Work where your team works.** Mention Moyai in Slack or Teams, chat on the web, or trigger sessions from webhooks and scheduled automations. Sync a web session into a Slack thread and back.
 
-- **Isolated, durable sandboxes.** Each session gets its own sandbox with shell, git, and workspace checkpoints. Turns run through Temporal in the background: close the tab, lose a pod, and the work continues: a replacement worker reconnects and replays from the last committed event.
+- **Isolated, durable sandboxes.** Each session gets its own sandbox with shell, git, and workspace checkpoints. Turns run through Temporal in the background: close the tab or lose a server pod, and a replacement worker reconnects to the same sandbox and reads from the last committed event. See [recovery limits](docs/operations.md#recover-turns-after-a-worker-restart).
 
 - **Your models, your credentials.** Sign in through [LiteLLM](docs/connect-litellm.md), Moyai accounts, or [Okta](docs/connect-okta.md) / [Entra ID](docs/connect-entra.md) SSO. Every model call carries user, team, session, and trace attribution. [Workload identity](docs/workload-identity.md) mints short-lived cloud credentials per turn, with no static secrets in sandboxes.
 
@@ -47,7 +47,7 @@ flowchart LR
 
 ## Quick start
 
-Deploy Moyai, Temporal, and OpenSandbox on any Kubernetes cluster with one command:
+To evaluate Moyai, deploy it with Temporal, OpenSandbox, and a bundled PostgreSQL on any Kubernetes cluster with one command. The bundled PostgreSQL has one pod, one volume, and no backups; for production, use [external PostgreSQL](docs/deploy.md#deploy-for-production).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres
