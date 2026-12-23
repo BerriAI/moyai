@@ -80,9 +80,9 @@ export function suggestedModels<T extends { id: string; isAutoRouter?: boolean }
 export function modelAfterHarnessChange(
   models: readonly { id: string; isAutoRouter?: boolean }[], harness: string, current: string,
 ): string {
-  const offered = models.some(model => model.id === current)
-  if (offered && (!FAMILY_HARNESSES.has(harness) || preferredHarness(current) === harness)) return current
   const chat = models.filter(({ id, isAutoRouter }) => isAutoRouter || !isNonChat(id))
+  const offered = chat.some(model => model.id === current)
+  if (offered && (!FAMILY_HARNESSES.has(harness) || preferredHarness(current) === harness)) return current
   return modelForHarness(chat, harness) ?? suggestedModels(chat, harness)[0]?.id ?? (offered ? current : chat[0]?.id ?? current)
 }
 
