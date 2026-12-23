@@ -9,7 +9,7 @@ test("profile routes authenticate, validate, and isolate profile CRUD by user", 
   const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
   const { app, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
   t.after(close)
-  const request = (method: "GET" | "PUT" | "DELETE", name = "", user?: string, payload?: object) => app.inject({
+  const request = (method: "GET" | "POST" | "PUT" | "DELETE", name = "", user?: string, payload?: object) => app.inject({
     method, url: `/api/profiles${name ? `/${name}` : ""}`, payload,
     headers: user ? { authorization: `Bearer ${signSessionToken({
       id: user, email: `${user}@example.test`, name: user, role: "member", teamId: null,
@@ -18,6 +18,7 @@ test("profile routes authenticate, validate, and isolate profile CRUD by user", 
   const profile = { harnessId: "codex", modelId: "provider/one" }
   assert.equal((await request("GET")).statusCode, 401)
   assert.equal((await request("PUT", "fast", undefined, profile)).statusCode, 401)
+  assert.equal((await request("POST", "fast", undefined, profile)).statusCode, 401)
   assert.equal((await request("DELETE", "fast")).statusCode, 401)
   assert.deepEqual((await request("GET", "", "alice")).json(), { profiles: {} })
   for (const [name, body] of [
@@ -40,11 +41,11 @@ test("profile routes authenticate, validate, and isolate profile CRUD by user", 
   assert.deepEqual(listed.p11, profile)
   const updated = { ...profile, modelId: "provider/two" }
   assert.deepEqual((await request("PUT", "fast", "alice", updated)).json().profiles.fast, updated)
-  const taken = await request("PUT", "fast?create=true", "alice", profile)
+  const taken = await request("POST", "fast", "alice", profile)
   assert.equal(taken.statusCode, 409)
   assert.match(taken.json().error, /name is taken/)
   assert.deepEqual((await request("GET", "", "alice")).json().profiles.fast, updated)
-  const created = await Promise.all([1, 2].map(() => request("PUT", "new?create=true", "alice", profile)))
+  const created = await Promise.all([1, 2].map(() => request("POST", "new", "alice", profile)))
   assert.deepEqual(created.map(response => response.statusCode).sort(), [200, 409])
   assert.equal((await request("DELETE", "fast", "alice")).statusCode, 200)
   assert.equal((await request("GET", "", "alice")).json().profiles.fast, undefined)

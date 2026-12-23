@@ -232,8 +232,8 @@ export const api = {
   saveProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
     method: "PUT", body: JSON.stringify(profile),
   }),
-  createProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}?create=true`, {
-    method: "PUT", body: JSON.stringify(profile),
+  createProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
+    method: "POST", body: JSON.stringify(profile),
   }),
   deleteProfile: (name: string) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" }),
   changePassword: (currentPassword: string, password: string) =>
