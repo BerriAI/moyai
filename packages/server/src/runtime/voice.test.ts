@@ -5,7 +5,7 @@ import { voicePrompt } from "./voice.js"
 describe("voice prompt", () => {
   it("routes style and feedback through the knowledge tools under stable prefixes", () => {
     for (const bot of [false, true]) {
-      const prompt = voicePrompt(bot)
+      const prompt = voicePrompt(bot, true)
       assert.match(prompt, /search_knowledge/)
       assert.match(prompt, /"voice: /)
       assert.match(prompt, /"feedback: /)
@@ -13,11 +13,27 @@ describe("voice prompt", () => {
       assert.match(prompt, /not from keywords/)
       // Unlabeled frustration still counts as feedback.
       assert.match(prompt, /even when nobody calls it that/)
-      // Guardrails: no sensitive content saved, no mirrored insults.
-      assert.match(prompt, /never save credentials/)
+      // Guardrails cover both entry kinds, and insults are never mirrored.
+      assert.match(prompt, /In every voice or feedback entry, never save credentials/)
       assert.match(prompt, /don't echo insults/)
     }
-    assert.match(voicePrompt(true), /this bot's users/)
-    assert.match(voicePrompt(false), /this person/)
+    assert.match(voicePrompt(true, true), /this bot's users/)
+    assert.match(voicePrompt(false, true), /this person/)
+  })
+
+  it("keeps quotes out of bot-shared knowledge", () => {
+    const bot = voicePrompt(true, true)
+    assert.match(bot, /never quote the requester's messages/)
+    assert.doesNotMatch(bot, /verbatim/)
+    assert.doesNotMatch(bot, /what the requester said/)
+    assert.match(voicePrompt(false, true), /verbatim example/)
+  })
+
+  it("only applies saved entries on turns a person did not type", () => {
+    for (const bot of [false, true]) {
+      const prompt = voicePrompt(bot, false)
+      assert.match(prompt, /search_knowledge/)
+      assert.doesNotMatch(prompt, /save it as knowledge|then save/)
+    }
   })
 })

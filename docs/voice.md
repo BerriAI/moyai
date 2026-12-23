@@ -9,15 +9,21 @@ the sampling, the detecting, and the recall.
 ## How it works
 
 - **Sampling.** While working, the agent notices how the requester writes
-  (brevity, abbreviations, casing, slang, emoji) and saves a few short verbatim
-  messages as knowledge entries of the form `voice: <example> — <trait>`. It
-  updates existing entries instead of accumulating near-duplicates, and never
-  saves credentials, code, or sensitive personal content.
+  (brevity, abbreviations, casing, slang, emoji). In personal sessions it saves
+  a few short verbatim messages as `voice: <example> — <trait>`. Bot saves are
+  shared with every bot user, so bot sessions save only the trait in general
+  terms and never quote the requester. It updates existing entries instead of
+  accumulating near-duplicates, and no voice or feedback entry may hold
+  credentials, code, sensitive personal content, or private project details.
+- **Who it learns from.** Learning happens only on turns a person typed.
+  Wake, follow-up, automation, connector, and delegated task turns carry text
+  the requester didn't write, so they only apply saved entries.
 - **Implicit feedback.** Corrections, complaints, frustration, and cursing
   about the agent's output count as feedback even when nobody says "feedback".
   The agent judges this from the meaning of the message — the detector is a
   prompt, not keyword matching — fixes the work, then saves
-  `feedback: <what to do differently> — why: <what was expected>`.
+  `feedback: <what to do differently> — why: <what was expected>` (in bot
+  sessions, the why describes the kind of correction in general terms).
 - **Injection.** At the start of every later session, the agent searches
   knowledge for `voice:` and `feedback:` entries and applies them: replies in
   the team's register, guidance followed without a reminder.
