@@ -192,12 +192,11 @@
 .session-default-status button { color: var(--ui-accent); font-weight: 500; border-radius: 4px; }
 .session-default-status button:hover { text-decoration: underline; }
 .preset-list { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.preset-chip { display: inline-flex; align-items: center; max-width: 100%; padding-right: 4px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius); }
-.preset-chip:hover { background: var(--ui-hover); }
-.preset-chip[data-selected] { background: var(--ui-selection); border-color: var(--ui-accent); }
-.preset-use { display: inline-flex; align-items: center; gap: 8px; min-width: 0; min-height: var(--ui-control-height); padding: 0 8px 0 12px; border-radius: var(--ui-radius); font-weight: 500; }
+.preset-use { display: inline-flex; align-items: center; gap: 8px; min-width: 0; min-height: var(--ui-control-height); padding: 0 12px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius); font-weight: 500; }
 .preset-use > span { overflow-wrap: anywhere; }
-.preset-use > svg:last-child:not(.harness-logo) { flex: none; color: var(--ui-accent); }
 .preset-use:enabled { cursor: pointer; }
+.preset-use:enabled:hover { background: var(--ui-hover); }
+.preset-use[aria-pressed="true"] { background: var(--ui-selection); border-color: var(--ui-accent); }
+.preset-use > svg:last-child:not(.harness-logo) { flex: none; color: var(--ui-accent); }
 .preset-use:disabled { color: var(--ui-muted); }
 @media (max-width: 640px) { .session-pickers { grid-template-columns: minmax(0, 1fr); } }

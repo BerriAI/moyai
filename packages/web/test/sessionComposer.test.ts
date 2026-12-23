@@ -81,19 +81,13 @@ async function sessionView(t: TestContext, initialPath = "/") {
     React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop, onSelectOutcome: noop, onArchivedChange: noop }))))
   const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
     React.createElement(ProfilesSettings, {
-      profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", onUse: noop, ...props,
+      profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
     }),
   ))
-  const openPresetMenu = async (name: string, item: string) => {
-    const trigger = container.querySelector<HTMLButtonElement>(`button[aria-label="Edit or delete ${name}"]`)!
-    await act(async () => trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })))
-    const choice = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === item)!
-    await act(async () => choice.click())
-  }
   type PersonalDefaultsProps = React.ComponentProps<typeof PersonalSessionDefaults>
-  const renderPersonalDefault = async (props: Omit<PersonalDefaultsProps, "onProfilesChange" | "onRetryProfiles"> & Partial<PersonalDefaultsProps>) => {
+  const renderPersonalDefault = async (props: PersonalDefaultsProps) => {
     const { PersonalSessionDefaults } = await server.ssrLoadModule("/components/PersonalSessionDefaults.tsx") as typeof import("../src/components/PersonalSessionDefaults")
-    await act(() => root.render(React.createElement(PersonalSessionDefaults, { onProfilesChange: noop, onRetryProfiles: noop, ...props })))
+    await act(() => root.render(React.createElement(PersonalSessionDefaults, props)))
   }
   const renderScopedPersonalDefault = async (load: () => Promise<{ harnesses: HarnessEntry[]; defaults: NonNullable<PersonalDefaultsProps["defaults"]>; yoloAllowed?: boolean }>) => {
     const { harnessCatalogAllowsYolo, useScopedCatalog } = await server.ssrLoadModule("/catalogRefresh.ts") as typeof import("../src/catalogRefresh")
@@ -107,7 +101,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       React.useEffect(() => { void refresh().catch(markFailed) }, [refresh, markFailed, gatewayRevision])
       return React.createElement(React.Fragment, null,
         React.createElement(PersonalSessionDefaults, {
-          account, models, onAccountChange: noop, onProfilesChange: noop, onRetryProfiles: noop, harnesses: catalog?.harnesses ?? [], defaults: catalog?.defaults,
+          account, models, onAccountChange: noop, harnesses: catalog?.harnesses ?? [], defaults: catalog?.defaults,
           defaultLoading: !catalog && !failed, defaultError: failed,
         }),
         approval && React.createElement(ApprovalRequest, { approval, yoloAllowed: harnessCatalogAllowsYolo(catalog), onDecide: async () => {} }),
@@ -158,7 +152,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, openPresetMenu, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -367,19 +361,21 @@ test("a published artifact card opens the viewer and keeps the running tool live
 
 test("Session presets show empty and deletion feedback and allow creating more than ten presets", async t => {
   const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
-  const { renderProfiles, container, openPresetMenu } = await sessionView(t)
+  const { renderProfiles, container } = await sessionView(t)
   const button = (name: string, scope: ParentNode = container) => Array.from(scope.querySelectorAll("button"))
     .find(button => button.getAttribute("aria-label") === name || button.textContent?.trim() === name)!
   await renderProfiles()
-  assert.equal(container.querySelectorAll(".preset-chip").length, 0)
+  assert.match(container.textContent!, /No presets yet/)
   assert.equal(button("New preset").disabled, false)
   const item = { harnessId: "codex", modelId: "provider/model" }
+  await renderProfiles({ profiles: { "saved-0": item } })
+  assert.equal(container.querySelector("p.management-muted")?.textContent, "1 preset")
   const profiles = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`saved-${index}`, item]))
-  await renderProfiles({ profiles, selected: "saved-0" })
-  assert.equal(container.querySelectorAll(".preset-chip").length, 11)
+  await renderProfiles({ profiles })
+  assert.match(container.textContent!, /11 presets/)
+  assert.match(container.textContent!, /provider\/model/)
   assert.equal(button("New preset").disabled, false)
-  await openPresetMenu("saved-0", "Delete")
-  assert.match(document.body.textContent!, /new sessions will use the workspace default/)
+  await act(() => button("Delete saved-0").click())
   await act(async () => button("Delete preset", document).click())
   assert.match(document.body.textContent!, /Profile not found/)
   assert.equal(fetchProfile.mock.callCount(), 1)
@@ -510,6 +506,10 @@ test("Session preferences save each pick in order, undo it, and keep the saved d
   await settle(7)
   assert.equal(saves[7].choice, null)
   assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  // Undo returns to the save that finished after the page was reopened.
+  await clickButton(container, "Undo")
+  await settle(8)
+  assert.deepEqual(saves[8].choice, { kind: "profile", id: "fast" })
 })
 
 test("Session preferences don’t report a fallback when the saved preset could not be loaded", async t => {
@@ -2404,11 +2404,13 @@ test("hiding details preserves the repository, PR draft and newly opened PR", as
 })
 
 test("Session presets label the runtime as a harness", async t => {
-  const { renderProfiles, openPresetMenu, container } = await sessionView(t)
+  const { renderProfiles, container } = await sessionView(t)
   await renderProfiles()
-  assert.match(container.textContent!, /A saved harness and model/)
+  assert.match(container.textContent!, /Save a harness and model together/)
+  assert.match(container.textContent!, /reuse your favorite harness and model/)
   await renderProfiles({ profiles: { fast: { harnessId: "codex", modelId: "provider/model" } } })
-  await openPresetMenu("fast", "Edit")
+  assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
+  await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
 })
 
