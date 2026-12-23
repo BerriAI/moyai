@@ -6,6 +6,7 @@ import { z } from "zod"
 import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
+import { withSlackAuthorship } from "./avatar.js"
 import { dmSessionTag } from "./dm-metadata.js"
 import { result } from "./result.js"
 import { registerSearch } from "./search.js"
@@ -32,7 +33,7 @@ function connectorAuthBlocks(name: string, url: string) {
     },
     {
       type: "context",
-      elements: [{ type: "mrkdwn", text: "Opens your gateway's sign-in in the browser. The link is for the session owner's Commit account." }],
+      elements: [{ type: "mrkdwn", text: "Opens your gateway's sign-in in the browser. The link is for the session owner's Moyai account." }],
     },
   ]
 }
@@ -96,6 +97,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const input = message.extend({ requestTs })
   const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
     const { bot, channel, threadTs } = await access.postTarget(target)
+    const publisher = await access.publisher(channel)
     return access.once(extra.requestId, { channel, threadTs, text, requestTs }, async () => {
       // Only a leading address on a deliberate channel post is a broadcast.
       // Leave explanations, code, DMs and ordinary thread replies alone.
@@ -105,13 +107,16 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       const safeText = access.wake
         ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
         : formatted
-      const sent = await bot.chat.postMessage({
-        ...dmSessionTag(channel, threadTs, access.sessionId),
+      const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
+        ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
         channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, unfurl_links: false, unfurl_media: false,
-      })
+      }))
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
-    }, () => access.checkPost(bot, channel, requestTs))
+    }, async () => {
+      await access.checkPost(bot, channel, requestTs)
+      await publisher.check()
+    })
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe(
@@ -124,7 +129,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       inputSchema: z.object({ channel, text, requestTs }).strict(),
     }, send)
   } else if (!access.wake) {
-    server.registerTool(slackToolNames.sendMessage, { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
+    server.registerTool(slackToolNames.sendMessage, { description: "Send a Slack message to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
   }
   if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {
     server.registerTool(slackToolNames.startThread, {
@@ -151,7 +156,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       if (!prepared) throw new WorkspaceError(`No connector named ${JSON.stringify(connector)} is available to this account.`)
       const { server: match, completion } = prepared
       if (!mcpAuthTypeNeedsUserOAuth(match.authType) || !match.authStatus) {
-        throw new WorkspaceError("Per-user sign-in is unavailable for this connector or account. Check Integrations.")
+        throw new WorkspaceError("Per-user sign-in is unavailable for this connector or account. Check Connectors.")
       }
       if (match.authStatus === "connected") {
         return { connector: match.name, status: "connected", note: "Already authorized. Its tools attach on the next turn." }

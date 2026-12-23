@@ -4,6 +4,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { SpanStatusCode } from "@opentelemetry/api"
 import { errors, type Frame, type Page } from "playwright-core"
 import { z } from "zod"
+import { isNetworkError, isNetworkStatus, NetworkHttpError, retryNetworkRead } from "../network-errors.js"
 import { getRunnerTracer } from "../telemetry.js"
 import { failedTool, type BrowserErrorClass, type ComputerErrorClass } from "../tool-errors.js"
 import { RecordingError } from "./capture.js"
@@ -105,7 +106,11 @@ async function browser(
   } else if (target) {
     if (action === "new_tab") page = await step("context.newPage", () => ctx.newPage())
     await step("page.bringToFront", () => page.bringToFront())
-    await step("page.goto", () => page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 15_000, signal }))
+    await step("page.goto", async () => {
+      const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 15_000, signal })
+      const status = response?.status()
+      if (status !== undefined && isNetworkStatus(status)) throw new NetworkHttpError(status)
+    })
   } else if (action === "close_tab") {
     if (ctx.pages().length === 1) await step("context.newPage", () => ctx.newPage())
     await step("page.close", () => page.close())
@@ -126,20 +131,12 @@ async function browser(
     if (action === "select") await step("locator.selectOption", () => element.selectOption({ label: value ?? "" }, { signal }))
   }
   if (action !== "snapshot") completeAction()
-  const snapshot = async () => {
-    if (action === "close_tab") page = await step("display.page", () => display.page(signal))
-    await step("locator.evaluateAll", () => checkPasswordFields(page))
-    const tabs = await step("page.title", () => Promise.all(ctx.pages().map(async (p, i) =>
-      `${i + 1}${page === p ? "*" : ""} ${await p.title()}`)))
-    const tree = await step("page.ariaSnapshot", () => page.ariaSnapshot({ mode: "ai", signal }))
-    return text(`Tabs: ${tabs.join(" | ")}\n${tree}`)
-  }
-  try {
-    return await snapshot()
-  } catch (error) {
-    if (action !== "snapshot" || signal.aborted || !(error instanceof errors.TimeoutError)) throw error
-    return snapshot()
-  }
+  if (action === "close_tab") page = await step("display.page", () => display.page(signal))
+  await step("locator.evaluateAll", () => checkPasswordFields(page))
+  const tabs = await step("page.title", () => Promise.all(ctx.pages().map(async (p, i) =>
+    `${i + 1}${page === p ? "*" : ""} ${await p.title()}`)))
+  const tree = await step("page.ariaSnapshot", () => page.ariaSnapshot({ mode: "ai", signal }))
+  return text(`Tabs: ${tabs.join(" | ")}\n${tree}`)
 }
 
 function isDesktopControlError(error: unknown): error is Error & { statusCode: 409 } {
@@ -167,10 +164,29 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
 
+// Only identifier-like tokens (Chromium net error codes, Node error codes, error class
+// names), never raw messages: Playwright messages and stacks can include browser inputs.
+function browserFailureCause(error: unknown) {
+  if (error instanceof NetworkHttpError) return `HTTP ${error.status}`
+  let name: string | undefined
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++, error = error.cause) {
+    const net = /\bnet::(ERR_[A-Z0-9_]{1,64})\b/.exec(error.message)?.[1]
+    if (net) return "net::" + net
+    const code = field(error, "code")
+    if (typeof code === "string" && /^(?:ERR_)?[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code
+    if (!name && error.name !== "Error" && /^[A-Za-z0-9_$.]{1,64}$/.test(error.name)) name = error.name
+  }
+  return name
+}
+
+function field(value: unknown, key: string): unknown {
+  if (value && typeof value === "object" && key in value) return (value as Record<string, unknown>)[key]
+}
+
 function browserNavigationFailure(error: unknown, operation: string) {
   if (operation !== "page.goto") return
   if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) return "computer.browser_navigation_timeout"
-  if (error instanceof Error && /^(?:page\.goto: )?net::ERR_[A-Z0-9_]+\b/.test(error.message)) {
+  if (isNetworkError(error) || (error instanceof Error && /^(?:page\.goto: )?net::ERR_[A-Z0-9_]+\b/.test(error.message))) {
     return "computer.browser_navigation_network_error"
   }
   return "computer.browser_navigation_failed"
@@ -234,7 +250,8 @@ async function traceComputerCall<T>(
     span.setStatus({ code: SpanStatusCode.OK })
     return result
   } catch (error) {
-    const type = computerFailureType(error, signal)
+    const type = tool === "capture" && !signal.aborted && isNetworkError(error)
+      ? "computer.capture_network_error" : computerFailureType(error, signal)
     span.setAttributes({
       "moyai.tool.outcome": type === "AbortError" ? "cancelled" : "failed",
       "moyai.tool.error.type": type,
@@ -262,8 +279,12 @@ async function callDesktop(
       started = true
       return action(display, capture)
     })
-    return await (captureAction ? traceComputerCall("capture", captureAction, signal, run) : run())
+    return await (captureAction ? traceComputerCall("capture", captureAction, signal,
+      () => observe ? retryNetworkRead(signal, run) : run()) : run())
   } catch (error) {
+    if (captureAction && !signal.aborted && isNetworkError(error)) {
+      return failedTool("computer.capture_network_error", "Could not capture the desktop due to a network error.")
+    }
     return computerFailure(error, signal, started ? errorClass : "computer.desktop_acquire_failed",
       !started ? "Could not prepare the desktop."
         : errorClass === "computer.capture_failed" && error instanceof RecordingError ? error.message : message)
@@ -280,6 +301,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
   let started = false
   let actionCompleted = false
   let operation = "input.validate"
+  let target: URL | undefined
   let listener: ReturnType<typeof addAbortListener> | undefined
   const step: BrowserStep = async (name, work) => {
     active.throwIfAborted()
@@ -290,16 +312,23 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
   }
   try {
     active.throwIfAborted()
-    const target = validateBrowserInput(input)
-    operation = "desktop.acquire"
+    target = validateBrowserInput(input)
     const aborted = new Promise<never>((_, reject) => {
       listener = addAbortListener(active, () => reject(active.reason))
     })
     // Bound the reply, but keep desktop control until any in-flight command settles.
-    const task = computer.agent(input.action === "snapshot", active, display => {
-      started = true
-      return browser(display, input, target, active, step, () => { actionCompleted = true })
-    })
+    const run = () => {
+      started = false
+      operation = "desktop.acquire"
+      return computer.agent(input.action === "snapshot", active, display => {
+        started = true
+        return browser(display, input, target, active, step, () => { actionCompleted = true })
+      })
+    }
+    const task = input.action === "snapshot"
+      ? retryNetworkRead(active, run, error => isNetworkError(error) ||
+        (started && operation !== "display.page" && error instanceof errors.TimeoutError))
+      : run()
     const result = await Promise.race([task, aborted])
     span.setStatus({ code: SpanStatusCode.OK })
     return result
@@ -307,14 +336,27 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     const cancelled = signal.aborted && error === signal.reason
     const snapshotFailure = !cancelled && actionCompleted && !(error instanceof BrowserActionError)
     const locator = !cancelled && !snapshotFailure ? browserLocatorFailure(error, operation) : undefined
-    const classified = snapshotFailure
+    const network = !cancelled && isNetworkError(error)
+    const classified = network
+      ? operation === "page.goto" ? "computer.browser_navigation_network_error" : "computer.browser_network_error"
+      : snapshotFailure
       ? isBrowserTimeout(error) ? "computer.browser_snapshot_timeout" : "computer.browser_snapshot_failed"
       : locator?.errorClass ?? (cancelled ? undefined : browserNavigationFailure(error, operation))
-    const reason = snapshotFailure ? SNAPSHOT_RECOVERY : locator?.reason ?? browserFailureReason(error, signal, started, operation)
+    const cause = cancelled ? undefined : browserFailureCause(error)
+    let reason = snapshotFailure ? SNAPSHOT_RECOVERY
+      : error instanceof NetworkHttpError ? `Browser network error (HTTP ${error.status}).`
+      : network && operation !== "page.goto" ? "Browser operation failed due to a network error."
+      : locator?.reason ?? browserFailureReason(error, signal, started, operation)
+    if (cause && (reason === "Browser operation failed." || reason === "Could not prepare the desktop.")) {
+      reason = `${reason.slice(0, -1)} (${cause}).`
+    }
     span.setAttributes({
       "moyai.tool.error.type": computerFailureType(error, signal, classified),
       "moyai.tool.error.operation": operation,
+      ...(cause && { "moyai.tool.error.reason": cause }),
+      ...(target && target.href !== "about:blank" && { "moyai.tool.route": target.host }),
     })
+    if (error instanceof NetworkHttpError) span.setAttribute("http.response.status_code", error.status)
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
     span.recordException({ message: reason })
     if (classified) return failedTool(classified, reason)

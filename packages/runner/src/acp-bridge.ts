@@ -5,6 +5,7 @@ import { access, constants, lstat, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util"
 import { context, SpanKind, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api"
@@ -15,7 +16,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -28,6 +29,7 @@ import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -50,6 +52,9 @@ const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
 const DEFAULT_MAX_PROMPT_DURATION_MS = 4 * 60 * 60_000
 const THOUGHT_FLUSH_INTERVAL_MS = 250
+// Claude Code records a blank reply in its history as this text, so on later
+// turns the model can repeat it as an answer. It always means "nothing to say".
+const CLAUDE_BLANK_PLACEHOLDER = "No response requested."
 const MAX_RAW_THOUGHT_BYTES = THOUGHT_STREAM_LIMITS.maxBytes * 2
 
 function stripActivityControls(value: string) {
@@ -243,6 +248,24 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
+const CLAUDE_NON_EXECUTION_KINDS = new Set([
+  "automode-blocked", "automode-unavailable", "automode-parsing-error", "permission-rule", "user-rejected",
+])
+const CLAUDE_PERMISSION_REASON_TYPES = new Set([
+  "rule", "mode", "subcommandResults", "permissionPromptTool", "hook", "asyncAgent", "sandboxOverride",
+  "workingDir", "safetyCheck", "classifier", "other",
+])
+
+function claudePermissionSpanAttributes(update: ToolCall | ToolCallUpdate) {
+  const meta = update._meta?.claudeCode
+  const kind = textField(meta, "nonExecutionKind")
+  const reasonType = textField(field(meta, "toolResponse"), "decisionReasonType")
+  return {
+    ...(kind && CLAUDE_NON_EXECUTION_KINDS.has(kind) ? { "moyai.tool.permission.non_execution_kind": kind } : {}),
+    ...(reasonType && CLAUDE_PERMISSION_REASON_TYPES.has(reasonType) ? { "moyai.tool.permission.decision_reason_type": reasonType } : {}),
+  }
+}
+
 function terminalExit(update: ToolCall | ToolCallUpdate) {
   const exit = update._meta?.terminal_exit
   if (textField(exit, "terminal_id") === update.toolCallId) return exit
@@ -304,13 +327,18 @@ function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | 
 }
 
 function isSkillsManagementCall(update: ToolCall | ToolCallUpdate) {
-  const isCanonicalName = (name: unknown) => name === "mcp__skills__manage_skills" || name === "mcp__skills__manage_mcp"
+  const isCanonicalName = (name: unknown) => typeof name === "string" &&
+    /^(?:mcp__skills__|skills(?:: | · ))manage_(?:skills|mcp)$/i.test(name)
   if (isCanonicalName(update.name) || isCanonicalName(update.title) ||
       isCanonicalName(textField(update._meta?.claudeCode, "toolName"))) return true
   const input = update.rawInput
   const tool = textField(input, "tool")
   return update._meta?.is_mcp_tool_call === true && textField(input, "server") === "skills" &&
     (tool === "manage_skills" || tool === "manage_mcp")
+}
+
+function isBrowserCall(name: string) {
+  return name === "Computer · browser" || name === "mcp__computer__browser"
 }
 
 function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
@@ -326,13 +354,66 @@ function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
   for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
     if (block?.type === "content" && block.content?.type === "text") signals.push(textField(block.content, "text"))
   }
-  const rawContent = field(raw, "content")
-  if (Array.isArray(rawContent)) {
+  for (const container of [raw, field(raw, "result")]) {
+    const rawContent = field(container, "content")
+    if (!Array.isArray(rawContent)) continue
     for (const block of rawContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
   return signals
+}
+
+function isMcpToolCall(update: ToolCall | ToolCallUpdate, name: string) {
+  return name.startsWith("mcp__") || /^[\w-]{1,64}: \S/.test(name) || update._meta?.is_mcp_tool_call === true
+}
+
+const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
+
+// Connectors behind the gateway report failures as {"error":{"code","status",...}}. Export
+// only the identifier-like code and HTTP status; the free-text message can carry user data.
+const MAX_STRUCTURED_ERROR_LENGTH = 65_536
+
+function structuredMcpFailure(signals: (string | undefined)[]) {
+  for (const text of signals) {
+    if (!text || text.length > MAX_STRUCTURED_ERROR_LENGTH) continue
+    let body = text.trim()
+    const fence = /^`{3,}\w*\r?\n([\s\S]*?)\r?\n`{3,}$/.exec(body)
+    if (fence) body = fence[1].trim()
+    if (!body.startsWith("{")) continue
+    let parsed: unknown
+    try { parsed = JSON.parse(body) } catch { continue }
+    const error = field(parsed, "error")
+    const code = textField(error, "code")
+    if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) continue
+    const status = integerField(error, "status")
+    const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+    return {
+      reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
+      type: "mcp." + code,
+      ...(httpStatus !== undefined && { httpStatus }),
+    }
+  }
+}
+
+function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
+  const attributes: Record<string, string> = {}
+  const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
+  if (server) attributes["moyai.tool.mcp.server"] = server
+  if (name.startsWith("Computer · ") || name.startsWith("mcp__computer__") || name === "Computer") {
+    // Some harnesses wrap MCP input as { server, tool, arguments }.
+    const input = field(update.rawInput, "arguments") ?? update.rawInput
+    const action = textField(input, "action")
+    if (action && /^[a-z_]{1,32}$/.test(action)) attributes["moyai.tool.action"] = action
+    const url = textField(input, "url")
+    if (url && url !== "about:blank") {
+      try {
+        const { host } = new URL(url)
+        if (host && host.length <= 256) attributes["moyai.tool.route"] = host
+      } catch { /* not a URL: record no route */ }
+    }
+  }
+  return Object.keys(attributes).length ? attributes : undefined
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
@@ -357,21 +438,22 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
 
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
-}, permissionDenial?: string): { reason: string; type?: string } {
+}, permissionDenial?: string): { reason: string; type?: string; httpStatus?: number } {
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
   if (tool.skillsManagement) {
-    const resultContent = field(field(raw, "result"), "content")
-    if (Array.isArray(resultContent)) {
-      for (const block of resultContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
-        if (field(block, "type") === "text") signals.push(textField(block, "text"))
-      }
-    }
+    const type = "skills.management_network_error"
     for (const signal of signals) {
-      const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
+      const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
+      const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(text)
+      const status = Number(match?.[1])
       const detail = safeManagementErrorDetail(match?.[2])
-      if (match && detail) return { reason: `HTTP ${match[1]}: ${redactRunnerText(detail)}` }
+      const reason = detail ? `HTTP ${status}: ${redactRunnerText(detail)}` : `HTTP ${status}`
+      if (isNetworkStatus(status)) return { reason, type, httpStatus: status }
+      if (match && detail) return { reason }
+      if (text.startsWith("Could not verify the outcome due to a network error.") ||
+        isNetworkError(new Error(text))) return { reason: "network error", type }
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
@@ -379,10 +461,33 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
-  if (errorClass) return { reason: errorClass, type: errorClass }
+  if (errorClass) {
+    if (errorClass === "computer.browser_navigation_network_error") {
+      for (const text of boundedSignals) {
+        const status = Number(/^Browser network error \(HTTP (\d{3})\)\.$/m.exec(text)?.[1])
+        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status }
+      }
+    }
+    const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
+    if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
+    return { reason: errorClass, type: errorClass }
+  }
+  if (isBrowserCall(tool.name)) {
+    const type = "computer.browser_network_error"
+    for (const text of boundedSignals) {
+      const status = Number(/^(?:Error: )?HTTP (\d{3})\b/.exec(text)?.[1])
+      if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type, httpStatus: status }
+      if (isNetworkError(new Error(text))) return { reason: type, type }
+    }
+  }
   if (tool.shell) {
     const failure = shellToolFailure(update, tool.details?.exitCode, boundedSignals)
     if (failure) return failure
+  }
+  const mcpCall = !tool.shell && isMcpToolCall(update, tool.name)
+  if (mcpCall) {
+    const structured = structuredMcpFailure(signals)
+    if (structured) return structured
   }
   for (const text of boundedSignals) {
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
@@ -396,7 +501,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
   }
-  return { reason: "tool call failed" }
+  return { reason: "tool call failed", ...(mcpCall && { type: "mcp.tool_failed" }) }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -610,12 +715,17 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "agy": return { executable: "agy", args: ["acp"] }
     case "opencode": return { executable: "opencode", args: ["acp"] }
     case "pi-acp": return { executable: "pi-acp", args: [] }
+    case "copilot": return { executable: "copilot", args: ["--acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
 
+function isClaudeModel(model: string) {
+  return /^anthropic\/|(?:^|[/.])claude-/i.test(model)
+}
+
 function codexContextConfig(configJson: string | undefined, model: string) {
-  if (!/^anthropic\/|(?:^|[/.])claude-/i.test(model)) return configJson
+  if (!isClaudeModel(model)) return configJson
   const config = JSON.parse(configJson || "{}")
   if (config?.model_context_window != null && config?.model_auto_compact_token_limit != null) return configJson
   const window = config?.model_context_window ?? 200_000
@@ -626,36 +736,41 @@ function codexContextConfig(configJson: string | undefined, model: string) {
   })
 }
 
+function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
+  return (req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode) === "ask"
+}
+
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
-  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean,
+  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
   const env = { ...inherited, ...overrides }
+  // Catalog defaults (harnesses.json) apply only where neither the turn nor the runner sets a value,
+  // so prewarm and claim environments always match.
+  const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
+    .filter(([name]) => !overrides[name] && !process.env[name]))
+  const suppliedOpenCodeConfig = overrides.OPENCODE_CONFIG_CONTENT || process.env.OPENCODE_CONFIG_CONTENT
   const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
+    ...defaults,
     ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
-    // OpenSandbox still constrains egress; the adapter keeps its approval,
-    // reviewer and filesystem policies when applying this workspace-write default.
-    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
-      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
     // OpenCode runs on one gateway provider with exactly the selected model;
     // a caller-supplied config still takes precedence.
-    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
-      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model) } : {}),
-    // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
-    // uniformly for all claude-code turns so prewarm and claim envs always match.
-    ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
-      ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
-    ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
-      ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
+    // Asking for approval still applies to a caller's config.
+    ...(harness.command === "opencode" && (ask || !suppliedOpenCodeConfig)
+      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask, suppliedOpenCodeConfig) } : {}),
+    // Copilot CLI's bring-your-own-provider mode replaces GitHub's model routing with the
+    // gateway, so it needs no Copilot subscription or GitHub sign-in to run a model.
+    ...(harness.command === "copilot"
+      ? { COPILOT_PROVIDER_BASE_URL: gateway, COPILOT_PROVIDER_BEARER_TOKEN: gatewayKey, COPILOT_MODEL: model } : {}),
   }
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
@@ -679,8 +794,66 @@ function openCodeModelId(model: string) {
   return `${OPENCODE_PROVIDER}/${model}`
 }
 
-function openCodeConfig(model: string) {
-  return JSON.stringify({
+// A supplied config replaces ours and may not define the selected model.
+function usesOpenCodeConfig(command: string, overrides: NodeJS.ProcessEnv) {
+  return command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+}
+
+// On a busy CPU OpenCode can answer session setup before it loads our config, listing only its
+// built-in models. Those can include the bare model ID, so only the full ID is safe to select.
+async function selectOpenCodeModel(
+  agent: LiveProcess["connection"]["agent"], sessionId: string, model: string, limitMs: number, signal: AbortSignal,
+) {
+  const value = openCodeModelId(model)
+  const deadline = Date.now() + limitMs
+  let cause: unknown
+  do {
+    try {
+      const { configOptions } = await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: "model", value })
+      const selected = configOptions.find(option => option.category === "model")
+      if (selected?.type === "select" && selected.currentValue === value) return
+    } catch (error) {
+      cause = error
+    }
+    await delay(250, undefined, { signal })
+  } while (Date.now() < deadline)
+  throw new Error(`OpenCode started without loading the selected model '${model}'. Try again.`, { cause })
+}
+
+// OpenCode allows shell commands and edits by default, so ask mode has to require approval.
+// Later rules win: everything asks except reading and searching non-secret files.
+const OPENCODE_ASK_PERMISSIONS = [
+  { action: "*", resource: "*", effect: "ask" },
+  ...["read", "glob", "grep", "skill"].map(action => ({ action, resource: "*", effect: "allow" })),
+  ...["*.env", "*.env.*"].map(resource => ({ action: "read", resource, effect: "ask" })),
+]
+
+// Agent rules override global ones, and a repository's opencode.json can set them or pick its own
+// default agent. So each built-in agent gets the ask rules too, and the default agent is fixed here.
+// The caller's ask and deny rules go last so they still win.
+function withOpenCodeAskRules(config: Record<string, unknown>) {
+  const record = (value: unknown) => (value && typeof value === "object" && !Array.isArray(value) ? value : {}) as Record<string, unknown>
+  const stricter = (permissions: unknown) => [...OPENCODE_ASK_PERMISSIONS,
+    ...(Array.isArray(permissions) ? permissions : []).filter(rule => rule?.effect !== "allow")]
+  const defaultAgent = typeof config.default_agent === "string" && config.default_agent ? config.default_agent : "build"
+  const agents: Record<string, unknown> = { build: {}, plan: {}, general: {}, explore: {}, [defaultAgent]: {}, ...record(config.agents) }
+  return {
+    ...config, default_agent: defaultAgent, permissions: stricter(config.permissions),
+    agents: Object.fromEntries(Object.entries(agents).map(([name, agent]) =>
+      [name, { ...record(agent), permissions: stricter(record(agent).permissions) }])),
+  }
+}
+
+function openCodeConfig(model: string, ask: boolean, supplied?: string) {
+  if (supplied) {
+    let config: Record<string, unknown> | null
+    try { config = JSON.parse(supplied) } catch { config = null }
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new Error("OPENCODE_CONFIG_CONTENT must be a JSON object when tools require approval")
+    }
+    return JSON.stringify(withOpenCodeAskRules(config))
+  }
+  const config = {
     $schema: "https://opencode.ai/config.json",
     autoupdate: false,
     share: "disabled",
@@ -697,7 +870,8 @@ function openCodeConfig(model: string) {
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
     ],
-  })
+  }
+  return JSON.stringify(ask ? withOpenCodeAskRules(config) : config)
 }
 
 // Pi has no inline config, so each spawn reads one gateway provider with exactly the
@@ -739,10 +913,16 @@ function piAgentDirectory(model: string, gateway: string) {
   try {
     // Pi takes lock files beside its config, so the isolated agent group needs write access.
     chmodSync(directory, agentIsolation ? 0o770 : 0o700)
+    // Claude can think for minutes before its first visible token. Chat completions sends nothing
+    // until then, so a load balancer's idle timeout answers 504. Messages streams from the start.
+    // Pi's Anthropic client appends /v1/messages itself.
+    const endpoint = isClaudeModel(model)
+      ? { baseUrl: gateway.replace(/\/v1\/?$/, ""), api: "anthropic-messages" }
+      : { baseUrl: gateway, api: "openai-completions" }
     writeFileSync(join(directory, "models.json"), JSON.stringify({
       providers: {
         [PI_PROVIDER]: {
-          name: "Moyai", baseUrl: gateway, api: "openai-completions", apiKey: "$MOYAI_PI_API_KEY",
+          name: "Moyai", ...endpoint, apiKey: "$MOYAI_PI_API_KEY",
           models: [{ id: model, name: model }],
         },
       },
@@ -781,10 +961,11 @@ function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
+  ask = false,
 ): NodeJS.ProcessEnv {
   const gateway = relay.gatewayUrl
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
-    gateway.slice(0, -3), "<RUNNER_RELAY>", true)
+    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask)
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
@@ -815,7 +996,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -874,12 +1055,6 @@ export function turnMcpServers(
       headers: [{ name: "Authorization", value: `Bearer ${req.orchestration.token}` }, ...extraTraceHeaders],
     })
   }
-  if (req.hindsight) {
-    mcpServers.push({
-      name: "hindsight", type: "http", url: assertHttpUrl(req.hindsight.url).href,
-      headers: [{ name: "Authorization", value: `Bearer ${req.hindsight.token}` }, ...extraTraceHeaders],
-    })
-  }
   return mcpServers
 }
 
@@ -891,7 +1066,7 @@ function routeAdditions(early: McpServer[], admitted: McpServer[]) {
   return admitted.filter(route => !names.has(route.name))
 }
 
-export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
+export type ApprovalResolver = (decision: { approved: boolean; always?: boolean; reason?: string }) => void
 
 type TurnHandlers = {
   update: (params: SessionNotification) => void
@@ -1011,6 +1186,10 @@ function extractRpcDetail(error: unknown): string {
   return ""
 }
 
+export class ModelPermissionDeniedError extends Error {
+  readonly code = "model_permission_denied"
+}
+
 function formatAcpError(
   error: unknown,
   modelId: string,
@@ -1018,6 +1197,12 @@ function formatAcpError(
 ): Error {
   const baseMessage = error instanceof Error ? error.message : String(error)
   const isGeneric = /^(internal error|unknown error|request failed)$/i.test(baseMessage.trim())
+  if (gatewayError && (gatewayError.status === 401 || gatewayError.status === 403)) {
+    const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
+    return new ModelPermissionDeniedError(
+      `Model '${modelId}' was refused by the AI gateway (HTTP ${gatewayError.status}): ${detail}. This permission denial is permanent for the turn, so the request was not retried.`,
+    )
+  }
   if (gatewayError && isGeneric) {
     const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
     return new Error(`Model '${modelId}' request failed (HTTP ${gatewayError.status}): ${detail}`)
@@ -1475,6 +1660,7 @@ export class AcpBridge {
         const expectedEnvironment = () => {
           const expected = withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
+            asksPermission(req),
           ))
           if (req.harness.command === "codex-acp") {
             expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
@@ -1617,11 +1803,11 @@ export class AcpBridge {
     return entry
   }
 
-  resolveApproval(approvalId: string, approved: boolean, reason?: string): boolean {
+  resolveApproval(approvalId: string, approved: boolean, reason?: string, always = false): boolean {
     const resolve = this.pendingApprovals.get(approvalId)
     if (typeof resolve !== "function") return false
     this.pendingApprovals.delete(approvalId)
-    resolve({ approved, reason })
+    resolve({ approved, always: approved && always, reason })
     return true
   }
 
@@ -1794,9 +1980,9 @@ export class AcpBridge {
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
           const env = {
             ...(useGatewayRelay
-              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!)
+              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway)),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
@@ -1815,6 +2001,8 @@ export class AcpBridge {
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
           turnScoped ? req.runId : undefined,
+          // OpenCode reads its permission rules at startup.
+          req.harness.command === "opencode" && asksPermission(req),
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         let prewarmRejection: PrewarmRejection | undefined
@@ -1848,12 +2036,30 @@ export class AcpBridge {
           const seenToolCalls = new Set<string>()
           const isCodex = req.harness.command === "codex-acp"
           const codexGatewayCatalog = Boolean(isCodex && useGatewayRelay && process.env.MOYAI_CODEX_BUILTIN_CATALOG)
+          const isClaude = req.harness.command === "claude-agent-acp" || req.harness.command === "claude-code-acp"
           let currentSegment = ""
+          // Text not yet streamed because the segment may still be the placeholder.
+          let heldText = ""
+          let endedWithPlaceholder = false
           let messageId: string | undefined
+          const flushHeldText = () => {
+            const text = heldText
+            // Clear first: emitting can stop the turn, which flushes again.
+            heldText = ""
+            if (text) emit({ type: "delta", text })
+          }
+          const isPlaceholder = () => isClaude && currentSegment.trim() === CLAUDE_BLANK_PLACEHOLDER
           const finishSegment = () => {
+            if (isPlaceholder()) {
+              heldText = currentSegment = ""
+              endedWithPlaceholder = true
+            }
+            flushHeldText()
             if (hasVisibleText(currentSegment)) {
+              endedWithPlaceholder = false
               segments.push(currentSegment)
-              if (req.streamMessages) emit({ type: "message", text: currentSegment })
+              // The turn decides whether to forward it (see the runner's emit).
+              emit({ type: "message", text: currentSegment })
             }
             currentSegment = ""
             messageId = undefined
@@ -1881,7 +2087,26 @@ export class AcpBridge {
             lastEmittedAt: number
             progressTimer?: NodeJS.Timeout
             computer: boolean
+            failureAttributes?: Record<string, string>
           }>()
+          const pendingDenialSpans = new Map<string, {
+            span: Span
+            endTime: number
+            attributes: ReturnType<typeof claudePermissionSpanAttributes>
+          }>()
+          const endDenialSpan = (callId: string) => {
+            const denial = pendingDenialSpans.get(callId)
+            if (!denial) return
+            pendingDenialSpans.delete(callId)
+            denial.span.setAttributes(denial.attributes)
+            denial.span.end(denial.endTime)
+          }
+          const collectDenialAttributes = (callId: string, update: ToolCall | ToolCallUpdate) => {
+            const denial = pendingDenialSpans.get(callId)
+            if (!denial) return
+            Object.assign(denial.attributes, claudePermissionSpanAttributes(update))
+            if (Object.keys(denial.attributes).length === 2) endDenialSpan(callId)
+          }
           const flushUnfinishedTools = () => {
             for (const [callId, tool] of activeTools) {
               if (tool.progressTimer) clearTimeout(tool.progressTimer)
@@ -1895,6 +2120,7 @@ export class AcpBridge {
             }
           }
           const activeApprovalSpans = new Map<string, Span>()
+          let permissionMode = req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode
           const pending = new Set<string>()
           const hermesApprovals = new Map<string, { id: string; release?: () => void; expired?: boolean }>()
           const thoughtStream = { output: "", truncated: false }
@@ -1985,13 +2211,16 @@ export class AcpBridge {
                   firstTextRecorded = true
                   promptSpan?.addEvent("first_text")
                 }
-                emit({ type: "delta", text: update.content.text })
+                const nothingStreamed = heldText.length + update.content.text.length === currentSegment.length
+                heldText += update.content.text
+                if (!isClaude || !nothingStreamed || !CLAUDE_BLANK_PLACEHOLDER.startsWith(currentSegment.trim())) flushHeldText()
                 return
               }
               if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
               if (update.sessionUpdate === "tool_call") flushThought()
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
+              if (update.sessionUpdate === "tool_call_update") collectDenialAttributes(callId, update)
               if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
                 const approval = hermesApprovals.get(callId)
                 if (approval && this.resolveApproval(approval.id, false)) {
@@ -2011,7 +2240,8 @@ export class AcpBridge {
               )
               let tool = activeTools.get(callId)
               if (update.sessionUpdate === "tool_call" && !tool) {
-                if (!seenToolCalls.has(callId)) {
+                const firstAnnouncement = !seenToolCalls.has(callId)
+                if (firstAnnouncement) {
                   seenToolCalls.add(callId)
                   finishSegment()
                 }
@@ -2030,18 +2260,17 @@ export class AcpBridge {
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
                 const shell = !computerName && (isShellTool(update) || details?.kind === "execute")
-                const toolSpan = getRunnerTracer().startSpan(
-                  "moyai.runner.tool_call",
-                  {
-                    attributes: {
-                      "moyai.session_id": req.sessionId,
-                      "moyai.run_id": req.runId,
-                      "moyai.tool.call_id": callId,
-                      "moyai.tool.name": shell ? "Bash" : name,
-                    },
-                  },
-                  promptContext,
-                )
+                const tracer = getRunnerTracer()
+                const attributes = {
+                  "moyai.session_id": req.sessionId,
+                  "moyai.run_id": req.runId,
+                  "moyai.tool.call_id": callId,
+                  "moyai.tool.name": shell ? "Bash" : name,
+                }
+                const toolSpan = tracer.startSpan("moyai.runner.tool_call", { attributes }, promptContext)
+                if (firstAnnouncement) {
+                  tracer.startSpan("moyai.runner.tool_call.start", { attributes }, promptContext).end()
+                }
                 const serialized = details ? JSON.stringify(details) : undefined
                 tool = {
                   span: toolSpan,
@@ -2056,6 +2285,7 @@ export class AcpBridge {
                   lastEmittedDetails: serialized,
                   lastEmittedAt: Date.now(),
                   computer: !!computerName,
+                  failureAttributes: toolFailureAttributes(update, name),
                 }
                 activeTools.set(callId, tool)
                 emit({ type: "tool_call", callId, name, input: {}, details })
@@ -2068,6 +2298,11 @@ export class AcpBridge {
                   }
                 }
                 tool.skillsManagement ||= isSkillsManagementCall(update)
+                const updateFailureAttributes = toolFailureAttributes(update, tool.name)
+                if (updateFailureAttributes) {
+                  // Merge per key, keeping the earliest capture: inputs can arrive across updates.
+                  tool.failureAttributes = { ...updateFailureAttributes, ...tool.failureAttributes }
+                }
                 if (tool.computer) {
                   tool.terminal = undefined
                   tool.stderrBuffer = undefined
@@ -2108,7 +2343,8 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed" || (tool?.skillsManagement === true &&
+              const isError = update.status === "failed" || (!!tool &&
+                (tool.skillsManagement || isBrowserCall(tool.name) || (!tool.shell && isMcpToolCall(update, tool.name))) &&
                 update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
@@ -2118,15 +2354,24 @@ export class AcpBridge {
                   tool.progressTimer = undefined
                 }
                 activeTools.delete(callId)
+                let deferSpanEnd = false
                 if (isError) {
-                  const { reason, type } = toolCallFailure(update, tool, denial)
+                  const { reason, type, httpStatus } = toolCallFailure(update, tool, denial)
+                  if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
+                  if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
+                  if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
+                    deferSpanEnd = true
+                    if (pendingDenialSpans.size === MAX_ACTIVE_TOOLS) endDenialSpan(pendingDenialSpans.keys().next().value!)
+                    pendingDenialSpans.set(callId, { span: tool.span, endTime: performance.now(), attributes: {} })
+                    collectDenialAttributes(callId, update)
+                  }
                 } else {
                   tool.span.setStatus({ code: SpanStatusCode.OK })
                 }
-                tool.span.end()
+                if (!deferSpanEnd) tool.span.end()
               }
               const failureOutput = denial ?? (isError && tool && !tool.computer ? pullRequestFailureOutput(update, tool.name) : undefined)
               const details = failureOutput && !tool?.details?.output ? { ...tool?.details, output: failureOutput } : tool?.details
@@ -2137,6 +2382,9 @@ export class AcpBridge {
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
                 return { outcome: { outcome: "cancelled" } }
               }
+              // Yolo: every harness gets the same immediate one-time grant. Persistent-only
+              // requests stay refused, so an adapter never writes a lasting allow rule.
+              if (permissionMode === "yolo") return { outcome: { outcome: "selected", optionId: once.optionId } }
               finishSegment()
               const approvalId = randomUUID()
               const callId = params.toolCall.toolCallId
@@ -2151,31 +2399,34 @@ export class AcpBridge {
                 expired: false } : undefined
               if (tracked) hermesApprovals.set(callId, tracked)
               pausePromptTimeout()
-              const approvalSpan = getRunnerTracer().startSpan(
-                "moyai.runner.approval",
-                {
-                  attributes: {
-                    "moyai.session_id": req.sessionId,
-                    "moyai.run_id": req.runId,
-                    "moyai.approval_id": approvalId,
-                    "moyai.tool.name": redactRunnerText(toolName),
-                  },
-                },
-                promptContext,
-              )
+              const tracer = getRunnerTracer()
+              const attributes = {
+                "moyai.session_id": req.sessionId,
+                "moyai.run_id": req.runId,
+                "moyai.approval_id": approvalId,
+                "moyai.tool.name": redactRunnerText(toolName),
+              }
+              const approvalSpan = tracer.startSpan("moyai.runner.approval", { attributes }, promptContext)
+              tracer.startSpan("moyai.runner.approval.start", { attributes }, promptContext).end()
               activeApprovalSpans.set(approvalId, approvalSpan)
               try {
-                const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
+                const decision = new Promise<{ approved: boolean; always?: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
                 emit({ type: "approval_request", approvalId, toolName,
                   summary: params.toolCall.kind ?? "Harness requested tool permission", input })
-                const { approved } = await decision
+                const { approved, always: alwaysAllow } = await decision
+                // "Always allow" switches the rest of this turn to yolo; the server persists it for later turns.
+                if (approved && alwaysAllow) permissionMode = "yolo"
                 if (activeApprovalSpans.delete(approvalId)) {
                   approvalSpan.setAttribute("moyai.approval.approved", approved)
+                  approvalSpan.setAttribute("moyai.approval.always", Boolean(alwaysAllow))
                   approvalSpan.setStatus({ code: SpanStatusCode.OK })
                   approvalSpan.end()
                 }
-                return { outcome: approved && !signal.aborted
-                  ? { outcome: "selected", optionId: once.optionId }
+                // Hermes treats "cancelled" as unanswered and keeps waiting, so select the reject option for a denial.
+                const answered = streamingPrompt && !tracked?.expired
+                const option = approved ? once : answered && params.options.find(option => option.kind === "reject_once")
+                return { outcome: option && !signal.aborted
+                  ? { outcome: "selected", optionId: option.optionId }
                   : { outcome: "cancelled" } }
               } finally {
                 if (tracked) {
@@ -2195,6 +2446,7 @@ export class AcpBridge {
             requestTimer = undefined
             clearTimeout(promptDurationTimer)
             promptDurationTimer = undefined
+            if (!isPlaceholder()) flushHeldText()
             flushThought(true)
             cancelPermissions()
             if (!promptSent || !sessionId) {
@@ -2375,18 +2627,22 @@ export class AcpBridge {
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
+                const openCodeConfigured = usesOpenCodeConfig(req.harness.command, req.env)
                 const modelAlreadySelected =
                   !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
-                    : model.currentValue === req.modelId ||
+                    : (model.currentValue === req.modelId && !openCodeConfigured) ||
                       (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
                       (req.harness.command === "pi-acp" && model.currentValue === piModelId(req.modelId)) ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
-                      if (useCodexCatalog) {
+                      if (openCodeConfigured) {
+                        await selectOpenCodeModel(agent, sessionId!, req.modelId, this.setupTimeoutMs / 4,
+                          AbortSignal.any([signal, entry.connection.signal]))
+                      } else if (useCodexCatalog) {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: "model", value: req.modelId,
                         })
@@ -2416,6 +2672,17 @@ export class AcpBridge {
                 entry.preparedSession = undefined
                 entry.sessionId = sessionId
                 entry.cwd = cwd
+              }
+              // Claude's auto mode decides on its own: it can deny a tool, or run one without asking.
+              if (req.harness.command === "claude-code-acp") {
+                const ask = permissionMode === "ask"
+                await agent.request(methods.agent.session.setMode, {
+                  sessionId: sessionId!, modeId: ask ? "default" : "bypassPermissions",
+                }).catch((error: unknown) => {
+                  // Never run unasked when approval is required. Claude refuses bypass as root or when settings disable it.
+                  if (ask) throw error
+                  console.warn(`[moyai-runner] Claude Code kept its own permission mode run=${req.runId}: bypass is unavailable`)
+                })
               }
               if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
@@ -2513,8 +2780,8 @@ export class AcpBridge {
                 ? { thoughtTokens } : undefined
               flushThought(true)
               flushUnfinishedTools()
-              const hasFinalSegment = hasVisibleText(currentSegment)
-              const blankFinal = Boolean(currentSegment) && !hasFinalSegment
+              const hasFinalSegment = hasVisibleText(currentSegment) && !isPlaceholder()
+              const blankFinal = (Boolean(currentSegment) || endedWithPlaceholder) && !hasFinalSegment
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
               emit({
@@ -2552,6 +2819,8 @@ export class AcpBridge {
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
               if (streamingPrompt) {
+                // A failed turn never reaches finishSegment.
+                if (!isPlaceholder()) flushHeldText()
                 flushThought(true)
                 flushUnfinishedTools()
               }
@@ -2575,9 +2844,13 @@ export class AcpBridge {
                     cancelPermissions()
                     for (const { span: toolSpan, progressTimer } of activeTools.values()) {
                       if (progressTimer) clearTimeout(progressTimer)
+                      if (timedOutReason) {
+                        toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "ACP prompt timed out with tool pending" })
+                      }
                       toolSpan.end()
                     }
                     activeTools.clear()
+                    for (const callId of pendingDenialSpans.keys()) endDenialSpan(callId)
                     for (const approvalSpan of activeApprovalSpans.values()) {
                       approvalSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended while approval pending" })
                       approvalSpan.end()
@@ -2688,25 +2961,36 @@ export class AcpBridge {
           if (!trimmed.startsWith("data:")) continue
           const payload = trimmed.slice(5).trim()
           if (payload === "[DONE]") continue
+          let chunk: {
+            type?: string
+            error?: { message?: unknown }
+            choices?: Array<{ delta?: { content?: string } }>
+          } | null
           try {
-            const chunk = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>
-            }
-            const delta = chunk.choices?.[0]?.delta?.content
-            if (delta) {
-              if (!firstTokenRecorded) {
-                firstTokenRecorded = true
-                span?.addEvent("first_token")
-              }
-              fullText += delta
-              emit({ type: "delta", text: delta })
-            }
+            chunk = JSON.parse(payload)
           } catch {
-            // ignore malformed SSE keepalives
+            continue
+          }
+          if (chunk?.type === "error" || chunk?.error) {
+            const message = chunk.error?.message
+            const detail = typeof message === "string" && plainActivityText(message).trim().slice(0, 300)
+            throw new Error(detail ? `AI gateway error: ${detail}` : "AI gateway stream failed.")
+          }
+          const delta = chunk?.choices?.[0]?.delta?.content
+          if (typeof delta === "string" && delta) {
+            if (!firstTokenRecorded) {
+              firstTokenRecorded = true
+              span?.addEvent("first_token")
+            }
+            fullText += delta
+            emit({ type: "delta", text: delta })
           }
         }
       }
       signal.throwIfAborted()
+    } catch (err) {
+      void reader.cancel(err).catch(() => {})
+      throw err
     } finally {
       signal.removeEventListener("abort", cancel)
       reader.releaseLock()

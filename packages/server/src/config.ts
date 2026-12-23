@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -91,12 +91,6 @@ function sandboxTestServices(env: NodeJS.ProcessEnv) {
   return { blueprints, bots, databaseUrl, temporalAddress }
 }
 
-const HindsightEndpoint = McpEndpointSchema.extend({
-  url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
-    .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
-    .transform(url => `${url}/`),
-})
-
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
 const ConfigSchema = z.object({
@@ -135,7 +129,6 @@ const ConfigSchema = z.object({
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
-  hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
@@ -182,6 +175,8 @@ const ConfigSchema = z.object({
     clientSecret: z.string().min(1),
     webhookSecret: z.string().min(1),
   }).optional(),
+  /** Overrides the public client "Add to Microsoft Teams" signs in with. */
+  teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
   a2aSecret: z.string().min(1).optional(),
@@ -326,6 +321,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     linear: env.LINEAR_CLIENT_ID?.trim() && env.LINEAR_CLIENT_SECRET && env.LINEAR_WEBHOOK_SECRET
       ? { clientId: env.LINEAR_CLIENT_ID.trim(), clientSecret: env.LINEAR_CLIENT_SECRET, webhookSecret: env.LINEAR_WEBHOOK_SECRET }
       : undefined,
+    teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,

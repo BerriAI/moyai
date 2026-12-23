@@ -4,6 +4,7 @@ import type { Bot } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ApiError, api, type LinearInstallation, type LinearStatus } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import "./integrations.css"
 
 const RESULTS: Record<string, string> = {
   connected: "Moyai is installed in Linear. Assign an issue to it or @mention it in a comment.",
@@ -27,6 +28,7 @@ export function LinearAccess() {
   const [error, setError] = React.useState("")
   // The install callback lands on /integrations?linear=<result>; show it once, then drop it from the URL.
   const [notice] = React.useState(() => {
+    if (typeof window === "undefined") return ""
     const url = new URL(window.location.href)
     const result = url.searchParams.get("linear")
     if (!result) return ""

@@ -2,6 +2,8 @@ import { SlackFileRef, type SlackShareRef, type SlackThreadMessage } from "@moya
 import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, UsersInfoResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
+import { SlackAccessDenied } from "./denial.js"
+import { avatarOrigins } from "./files.js"
 
 export interface SlackThread {
   installation: string
@@ -9,6 +11,8 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
+  /** The message that opened the conversation. Unset when the session began elsewhere and was synced here. */
+  openingTs?: string
 }
 
 function threadKey(installation: string, channel: string, threadTs: string) {
@@ -95,9 +99,14 @@ export class SlackThreadEvents {
       if (!invalidate || !("user" in message) || typeof message.user !== "string") return
       const sender = await this.messages.profile(installation, message.user)
       if (!sender) return
-      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
-      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
-      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      const conversations = threadTs === ts ? [`${event.channel}:${threadTs}`, event.channel] : [`${event.channel}:${threadTs}`]
+      const seen = new Set<string>()
+      for (const conversation of conversations) {
+        const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+        if (!session || seen.has(session.id) || session.teamId !== sender.account.teamId) continue
+        seen.add(session.id)
+        await this.store.clearSlackPreview(session.id, ts)
+      }
       return
     }
     const key = threadKey(installation, event.channel, threadTs)
@@ -140,7 +149,7 @@ export async function checkMembership(client: WebClient, channel: string, ...sen
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
   }
-  throw new WorkspaceError("Slack channel access is unavailable.", 403)
+  throw new SlackAccessDenied("channel_access_denied", "Slack channel access is unavailable.")
 }
 
 type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]
@@ -214,6 +223,13 @@ export function threadMessage(message: SlackMessage, botUserId: string): SlackTh
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }
 
+// Anyone who can post through a bot picks its picture, so only show ones Slack hosts for a profile.
+function postedAvatar(message: SlackMessage) {
+  const icons = "icons" in message ? message.icons as Record<string, string | undefined> | undefined : undefined
+  const url = icons?.image_72 ?? icons?.image_64 ?? icons?.image_48 ?? icons?.image_36
+  return url && URL.canParse(url) && avatarOrigins.has(new URL(url).origin) ? url : undefined
+}
+
 export async function replyPage(
   client: WebClient, channel: string, threadTs: string, botUserId: string,
   cursor?: string, latest?: string, oldest?: string,
@@ -223,13 +239,17 @@ export async function replyPage(
   })
   if (!result.ok) throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
   const messages: SlackThreadMessage[] = []
+  // Kept apart from the messages, which also become the model's context.
+  const avatars = new Map<string, string>()
   for (const message of result.messages ?? []) {
     if (message.thread_ts && message.thread_ts !== threadTs) continue
     const item = threadMessage(message, botUserId)
     if (!item || (latest && Number(item.ts) >= Number(latest)) || (oldest && Number(item.ts) < Number(oldest))) continue
     messages.push(item)
+    const avatar = postedAvatar(message)
+    if (avatar) avatars.set(item.ts, avatar)
   }
-  return { messages, ...pageInfo(result) }
+  return { messages, avatars, ...pageInfo(result) }
 }
 
 // Return partial history and a continuation before one slow scan monopolizes a turn.

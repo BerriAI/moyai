@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import type { OrchestrationToolErrorClass, Run, Session } from "@moyai/shared"
+import type { OrchestrationToolErrorClass, Run, Session, SessionCheckIn } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
+import { wakePrefix } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
@@ -59,6 +60,15 @@ function nextTime(expression: string, timezone: string, now: Date) {
 
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
   return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
+}
+
+/** What the session list says about a quiet session that will resume by itself. Goal ticks have their own label. */
+export function sessionCheckIn(wakes: SessionWake[]): SessionCheckIn | undefined {
+  const own = wakes.filter(wake => !wake.goalId)
+  const timers = own.filter(wake => wake.dueAt).sort((a, b) => a.dueAt!.localeCompare(b.dueAt!))
+  if (timers.length) return { at: timers[0].dueAt, ...(timers.every(wake => wake.cron) && !own.some(wake => wake.watch) && { recurring: true }) }
+  const watch = own.find(wake => wake.watch)?.watch
+  return watch && { at: null, waitingOn: watch.event === "ci_completed" ? "ci" : "review" }
 }
 
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
@@ -122,9 +132,11 @@ export class SessionWakes {
       const slack = source ? {
         linkId: source.linkId, senderId: source.senderId, channel: source.channel, threadTs: source.threadTs,
       } : false
-      // Background wakes and delegated followups may schedule timers, but only a
-      // turn the owner started can mint a timer that keeps the owner's access.
-      const authorized = !!turn && !turn.background && !turn.taskOrigin
+      // Any background turn may schedule timers, but only the owner's own turn,
+      // or a timer wake that already runs with the owner's access, can mint one
+      // that keeps it. GitHub watch wakes and delegated results never do.
+      const ownerWake = live.operationKey.startsWith(wakePrefix) && turn?.interactive === true
+      const authorized = !!turn && (!turn.background || ownerWake) && !turn.taskOrigin
         && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false

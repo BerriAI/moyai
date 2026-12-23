@@ -56,6 +56,7 @@ RUN --mount=type=cache,target=/root/.npm \
     rm -rf node_modules packages/*/node_modules
 
 FROM node AS sandbox-tools
+ARG TARGETARCH
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
 # codex-acp 2.16.1 constructs the Codex turn sandbox policy from explicit
 # sandbox_workspace_write configuration; the runner relies on that to enable
@@ -71,11 +72,17 @@ RUN --mount=type=cache,target=/root/.npm \
       @opencode/cli@2.6.6 \
       @earendil-works/pi-coding-agent@1.10.0 \
       pi-acp@0.0.36 \
+      @github/copilot@1.0.129 \
       open-computer-use@1.1.7 && \
-    adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
+    tools="$(npm root -g)" && \
+    adapter="$tools/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
     cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
+    # OpenCode's postinstall materializes the selected executable in bin/opencode.exe. \
+    rm -rf "$tools/@opencode/cli/node_modules/@opencode"/cli-linux-* \
+        "$tools/open-computer-use/dist/Open Computer Use.app" "$tools/open-computer-use/dist/windows" && \
+    find "$tools/open-computer-use/dist/linux" -mindepth 1 -maxdepth 1 -type d ! -name "$TARGETARCH" -exec rm -rf -- {} + && \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
 ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
@@ -135,6 +142,7 @@ COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
 
 FROM moyai-base AS moyai-test
+RUN --network=none opencode --version && COPILOT_AUTO_UPDATE=false copilot --version && open-computer-use --version
 RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
     /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
 RUN --network=none python3 -m venv /tmp/venv-smoke && \

@@ -1,13 +1,17 @@
 import React from "react"
 import type { Automation, Bot, Session } from "@moyai/shared"
-import { CalendarClock, Check, Loader2, Pause, Pencil, Play, Plus, Webhook } from "lucide-react"
+import { CalendarClock, Check, GitPullRequest, Loader2, Pause, Pencil, Play, Plus, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 import "./automations.css"
 
-type Trigger = "schedule" | "webhook"
+type AutomationList = Awaited<ReturnType<typeof api.listAutomations>>
+const automationsKey = ["automations"]
+
+type Trigger = "schedule" | "webhook" | "github"
 type Frequency = "daily" | "weekdays" | "weekly" | "custom"
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
@@ -15,7 +19,11 @@ function timeLabel(hour: string, minute: string) {
   const h = Number(hour)
   return `${h % 12 || 12}:${minute.padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`
 }
-export function automationScheduleLabel(auto: Pick<Automation, "triggerType" | "webhookProvider" | "cronExpression">) {
+export function automationScheduleLabel(auto: Pick<Automation, "triggerType" | "webhookProvider" | "cronExpression"> & { triggerFilter?: Automation["triggerFilter"] }) {
+  if (auto.triggerType === "webhook" && auto.webhookProvider === "github") {
+    const repository = auto.triggerFilter?.repository ?? "a repository"
+    return auto.triggerFilter?.eventType ? `On ${auto.triggerFilter.eventType} in ${repository}` : `On GitHub events in ${repository}`
+  }
   if (auto.triggerType === "webhook") return auto.webhookProvider === "slack" ? "When mentioned in Slack" : "When a webhook arrives"
   const parts = auto.cronExpression?.trim().split(/\s+/) ?? []
   const [minute, hour, day, month, weekday] = parts
@@ -40,9 +48,9 @@ function initialSchedule(auto?: Automation) {
   }
   return { frequency: auto?.cronExpression ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
-// Bots own scheduled runs and dedicated-webhook one-shot tasks.
+// Bots own scheduled runs, dedicated-webhook one-shot tasks and GitHub event runs.
 function belongsToBot(item: Automation, botId: string) {
-  return item.botId === botId && (item.triggerType === "cron" || item.webhookProvider === "webhook")
+  return item.botId === botId && (item.triggerType === "cron" || item.webhookProvider === "webhook" || item.webhookProvider === "github")
 }
 
 const accountBrief = { name: "Weekly account brief", frequency: "weekly" as const, prompt: "Prepare a brief for my upcoming customer conversations. Summarize recent updates, open questions, commitments, and next steps. Link to the sources and call out missing context." }
@@ -52,13 +60,9 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
   sessions?: Session[]
   onOpenSession: (id: string) => void
 }) {
-  const [items, setItems] = React.useState<Automation[]>([])
-  const [timezone, setTimezone] = React.useState("")
-  const [nextRuns, setNextRuns] = React.useState<Record<string, string | null>>({})
-  const [loading, setLoading] = React.useState(true)
-  const [error, setError] = React.useState("")
+  const queryClient = useQueryClient()
+  const automations = useQuery({ queryKey: automationsKey, queryFn: ({ signal }) => api.listAutomations(signal) })
   const [notice, setNotice] = React.useState("")
-  const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" }>()
   const [open, setOpen] = React.useState(false)
   const [editing, setEditing] = React.useState<Automation | undefined>()
   const [name, setName] = React.useState("")
@@ -68,11 +72,10 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
   const [time, setTime] = React.useState("09:00")
   const [day, setDay] = React.useState("1")
   const [cron, setCron] = React.useState("0 9 * * 1-5")
-  const [saving, setSaving] = React.useState(false)
+  const [repository, setRepository] = React.useState("")
+  const [events, setEvents] = React.useState("")
   const [formError, setFormError] = React.useState("")
   const [removing, setRemoving] = React.useState<Automation>()
-  const [removeBusy, setRemoveBusy] = React.useState(false)
-  const [removeError, setRemoveError] = React.useState("")
   const [history, setHistory] = React.useState<Automation>()
   const [credentials, setCredentials] = React.useState<{ name: string; url: string; token: string }>()
   const errorRef = React.useRef<HTMLDivElement>(null)
@@ -84,25 +87,72 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     return () => clearTimeout(timer)
   }, [notice])
 
-  const load = React.useCallback(async () => {
-    try {
-      const result = await api.listAutomations()
-      setItems(result.automations.filter(item => belongsToBot(item, scopedBot.id)))
-      setTimezone(result.schedulerTimezone ?? "")
-      setNextRuns(result.nextRuns ?? {})
-      setError("")
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setLoading(false) }
-  }, [scopedBot.id])
-  React.useEffect(() => { void load() }, [load])
-  React.useEffect(() => { if (formError) errorRef.current?.scrollIntoView({ block: "nearest" }) }, [formError])
+  // Every write ends here: it shows its own response at once, even before the first list has loaded, then
+  // refetches the list. That refetch replaces a list request still in flight, so a response that started
+  // before the write never lands after it.
+  function applyWrite(change: (list: Automation[]) => Automation[]) {
+    queryClient.setQueryData<AutomationList>(automationsKey, list => ({ ...list, automations: change(list?.automations ?? []) }))
+    void queryClient.invalidateQueries({ queryKey: automationsKey })
+    if (rowAction.isError) rowAction.reset()
+  }
+  const loading = automations.isPending
+  const items = React.useMemo(
+    () => (automations.data?.automations ?? []).filter(item => belongsToBot(item, scopedBot.id)),
+    [automations.data, scopedBot.id],
+  )
+  const timezone = automations.data?.schedulerTimezone ?? ""
+  const nextRuns = automations.data?.nextRuns ?? {}
+
+  const rowAction = useMutation({
+    mutationFn: async ({ item, action }: { item: Automation; action: "run" | "toggle" }) => {
+      if (action === "run") {
+        const { sessionId } = await api.runAutomation(item.id)
+        if (!sessionId) throw new Error("Task limit reached. Try again when a session finishes.")
+        return onOpenSession(sessionId)
+      }
+      const { automation } = await api.updateAutomation(item.id, { enabled: !item.enabled })
+      applyWrite(list => list.map(value => value.id === item.id ? automation : value))
+      setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
+    },
+    onMutate: () => setNotice(""),
+  })
+  const busy = rowAction.isPending ? rowAction.variables : undefined
+  const failure = rowAction.error ?? automations.error
+  const error = failure ? errorMessage(failure) : ""
+  const saveMutation = useMutation({
+    mutationFn: (body: Partial<Automation>) =>
+      editing ? api.updateAutomation(editing.id, body) : api.createAutomation(body),
+    onSuccess: ({ automation, webhookUrl }) => {
+      // The server discloses a new webhook token once. Show it before it is gone.
+      if (automation.webhookToken && webhookUrl) setCredentials({ name: automation.name, url: webhookUrl, token: automation.webhookToken })
+      const saved = { ...automation, webhookToken: null }
+      applyWrite(list => editing ? list.map(item => item.id === saved.id ? saved : item) : [saved, ...list])
+      setOpen(false)
+      setNotice(`${saved.name} ${editing ? "updated" : "created"}.`)
+    },
+  })
+  const saving = saveMutation.isPending
+  const formIssue = formError || (saveMutation.error ? errorMessage(saveMutation.error) : "")
+  const removeMutation = useMutation({
+    mutationFn: (item: Automation) => api.deleteAutomation(item.id),
+    onSuccess: (_removed, item) => {
+      applyWrite(list => list.filter(value => value.id !== item.id))
+      setRemoving(undefined)
+    },
+  })
+  const removeBusy = removeMutation.isPending
+  const removeError = removeMutation.error ? errorMessage(removeMutation.error) : ""
+  React.useEffect(() => { if (formIssue) errorRef.current?.scrollIntoView({ block: "nearest" }) }, [formIssue])
 
   function openEditor(auto?: Automation) {
+    saveMutation.reset()
     const schedule = initialSchedule(auto)
     setEditing(auto)
     setName(auto?.name ?? "")
     setPrompt(auto?.prompt ?? "")
-    setTrigger(auto?.triggerType === "webhook" ? "webhook" : "schedule")
+    setTrigger(auto?.triggerType !== "webhook" ? "schedule" : auto.webhookProvider === "github" ? "github" : "webhook")
+    setRepository(auto?.triggerFilter?.repository ?? "")
+    setEvents(auto?.triggerFilter?.eventType ?? "")
     setFrequency(schedule.frequency)
     setTime(schedule.time)
     setDay(schedule.day)
@@ -121,69 +171,28 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     : time ? automationScheduleLabel({ triggerType: "cron", webhookProvider: null, cronExpression: scheduleExpression }) : "Choose a time for this schedule"
   const scheduleTimezone = editing?.triggerType === "cron" ? editing.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone
 
-  async function save(event: React.FormEvent) {
+  function save(event: React.FormEvent) {
     event.preventDefault()
     if (saving) return
     if (!name.trim() || !prompt.trim()) { setFormError("Add a name and instructions."); return }
     if (trigger === "schedule" && (frequency !== "custom" && !/^\d{2}:\d{2}$/.test(time) || frequency === "custom" && !cron.trim())) {
       setFormError("Choose a time or enter a custom cron expression."); return
     }
-    setSaving(true)
+    if (trigger === "github" && !/^[\w-]+\/[\w.-]+$/.test(repository.trim())) {
+      setFormError("Enter the GitHub repository as owner/name."); return
+    }
     setFormError("")
-    const body = {
+    saveMutation.mutate({
       name: name.trim(), prompt: prompt.trim(), botId: scopedBot.id,
-      triggerType: trigger === "schedule" ? "cron" as const : "webhook" as const,
+      triggerType: trigger === "schedule" ? "cron" : "webhook",
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
-      webhookProvider: trigger === "schedule" ? null : "webhook" as const,
+      webhookProvider: trigger === "schedule" ? null : trigger,
+      // Only GitHub triggers edit their filter here. Leaving it out keeps a webhook's
+      // API-set filter on ordinary edits; the server clears it when the kind changes.
+      ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
       enabled: editing?.enabled ?? true,
-    }
-    try {
-      const result = editing ? await api.updateAutomation(editing.id, body) : await api.createAutomation(body)
-      // The server discloses a new webhook token once. Show it before it is gone.
-      if (result.automation.webhookToken && result.webhookUrl) {
-        setCredentials({ name: result.automation.name, url: result.webhookUrl, token: result.automation.webhookToken })
-      }
-      const saved = { ...result.automation, webhookToken: null }
-      setItems(previous => editing ? previous.map(item => item.id === saved.id ? saved : item) : [saved, ...previous])
-      setOpen(false)
-      setNotice(`${saved.name} ${editing ? "updated" : "created"}.`)
-      void load()
-    } catch (cause) { setFormError(errorMessage(cause)) }
-    finally { setSaving(false) }
-  }
-  async function toggle(item: Automation) {
-    setBusy({ id: item.id, action: "toggle" })
-    setError("")
-    setNotice("")
-    try {
-      const { automation } = await api.updateAutomation(item.id, { enabled: !item.enabled })
-      setItems(previous => previous.map(value => value.id === item.id ? automation : value))
-      setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
-      void load()
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusy(undefined) }
-  }
-  async function remove() {
-    if (!removing || removeBusy) return
-    setRemoveBusy(true); setRemoveError("")
-    try {
-      await api.deleteAutomation(removing.id)
-      setItems(items => items.filter(item => item.id !== removing.id))
-      setRemoving(undefined)
-    } catch (cause) { setRemoveError(errorMessage(cause)) }
-    finally { setRemoveBusy(false) }
-  }
-  async function run(item: Automation) {
-    setBusy({ id: item.id, action: "run" })
-    setError("")
-    setNotice("")
-    try {
-      const result = await api.runAutomation(item.id)
-      if (result.sessionId) onOpenSession(result.sessionId)
-      else setError("Task limit reached. Try again when a session finishes.")
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusy(undefined) }
+    })
   }
 
   const exampleRequest = credentials && `curl --request POST '${credentials.url.replace(/'/g, "'\\''")}' \\\n  --header 'Content-Type: application/json' \\\n  --header 'Authorization: Bearer ${credentials.token}' \\\n  --header 'x-webhook-id: your-unique-event-id' \\\n  --data '{"prompt":"Summarize what changed in this deploy","event":"deployment.completed"}'`
@@ -191,14 +200,14 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
   return <div className="bot-scoped-automations">
     <div className="panel-content">
       <div className="bot-work-heading"><h2>Schedules and webhooks</h2><Button size="sm" disabled={!scopedBot.enabled} onClick={() => openEditor()}><Plus />New trigger</Button></div>
-      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
+      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { if (rowAction.isError) rowAction.reset(); void automations.refetch() }}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
-      {loading ? <p className="management-muted" role="status">Loading triggers…</p>
+      {loading ? <p className="management-muted loading-hint" role="status">Loading triggers…</p>
         : !items.length && !error ? <EmptyState icon={CalendarClock} title="No triggers yet"
-          description="Run this bot on a schedule or when a webhook arrives." />
+          description="Run this bot on a schedule, when a webhook arrives, or on a GitHub event." />
         : <div>{items.map(item => {
-          const Icon = item.triggerType === "cron" ? CalendarClock : Webhook
-          const action = busy?.id === item.id ? busy.action : undefined
+          const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "github" ? GitPullRequest : Webhook
+          const action = busy?.item.id === item.id ? busy.action : undefined
           const toggleLabel = item.enabled ? "Pause" : "Resume"
           return <article className="management-row automation-row" key={item.id}>
             <Icon size={20} aria-hidden />
@@ -214,17 +223,17 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
               </details>
             </div>
             <div className="management-actions">
-              <Button variant="ghost" size="sm" disabled={Boolean(busy) || !scopedBot.enabled} onClick={() => void run(item)}>
+              <Button variant="ghost" size="sm" disabled={Boolean(busy) || !scopedBot.enabled} onClick={() => rowAction.mutate({ item, action: "run" })}>
                 {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
               </Button>
               <Button size="icon" variant="ghost" disabled={Boolean(busy)} title={toggleLabel}
-                aria-label={`${toggleLabel} ${item.name}`} onClick={() => void toggle(item)}>
+                aria-label={`${toggleLabel} ${item.name}`} onClick={() => rowAction.mutate({ item, action: "toggle" })}>
                 {action === "toggle" ? <Loader2 className="spinning" /> : item.enabled ? <Pause /> : <Play />}
               </Button>
               <Button size="icon" variant="ghost" title="Edit trigger" aria-label={`Edit ${item.name}`}
                 onClick={() => openEditor(item)}><Pencil /></Button>
               <Button variant="ghost" size="sm" onClick={() => setHistory(item)}>View runs</Button>
-              <Button variant="ghost" size="sm" onClick={() => { setRemoveError(""); setRemoving(item) }}>Remove</Button>
+              <Button variant="ghost" size="sm" onClick={() => { removeMutation.reset(); setRemoving(item) }}>Remove</Button>
             </div>
           </article>
         })}</div>}
@@ -247,7 +256,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
           value={name} onChange={event => setName(event.target.value)} /></Field>
         <Field label="Trigger">
           <SearchSelect<Trigger> label="Trigger" value={trigger} onChange={setTrigger} options={[
-            { value: "schedule", label: "Schedule" }, { value: "webhook", label: "Webhook" },
+            { value: "schedule", label: "Schedule" }, { value: "webhook", label: "Webhook" }, { value: "github", label: "GitHub event" },
           ]} />
         </Field>
         {trigger === "schedule" ? <div className="automation-schedule">
@@ -267,13 +276,21 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
               : <Field label="Time"><input type="time" required value={time} onChange={e => setTime(e.target.value)} /></Field>}
           </div>
           <small role="status">{schedulePreview} · {scheduleTimezone ?? (timezone || "Server time")}</small>
+        </div> : trigger === "github" ? <div className="automation-schedule">
+          <div>
+            <Field label="Repository"><input required placeholder="owner/name" autoComplete="off" value={repository}
+              onChange={event => setRepository(event.target.value)} /></Field>
+            <Field label="Events"><input placeholder="pull_request.opened, pull_request_review.submitted" autoComplete="off" value={events}
+              onChange={event => setEvents(event.target.value)} /></Field>
+          </div>
+          <small>Runs when the Moyai GitHub App sends a matching event. Leave Events empty to run on every event. Events caused by the App itself are ignored.</small>
         </div> : <div className="automation-trigger-help">
           Each request runs one task with this bot. An optional <code>prompt</code> field adds the task for that run. The rest of the JSON body is passed as event context.
-          {!editing || editing.triggerType !== "webhook" ? " You get a dedicated URL and token after saving." : ""}
+          {editing?.webhookProvider !== "webhook" ? " You get a dedicated URL and token after saving." : ""}
         </div>}
         <Field label="What should run?"><textarea required rows={4} placeholder="What should run?"
           value={prompt} onChange={event => setPrompt(event.target.value)} /></Field>
-        {formError && <div ref={errorRef}><ErrorNotice>{formError}</ErrorNotice></div>}
+        {formIssue && <div ref={errorRef}><ErrorNotice>{formIssue}</ErrorNotice></div>}
         {editing && !editing.enabled && <small>Saving keeps this trigger paused.</small>}
       </form>
     </ManagementDialog>
@@ -296,7 +313,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     </ManagementDialog>}
     {removing && <ManagementDialog open title="Remove trigger?" onOpenChange={open => { if (!open && !removeBusy) setRemoving(undefined) }}
       footer={<><Button variant="ghost" disabled={removeBusy} onClick={() => setRemoving(undefined)}>Cancel</Button>
-        <Button variant="destructive" disabled={removeBusy} onClick={() => void remove()}>{removeBusy ? "Removing…" : "Remove trigger"}</Button></>}>
+        <Button variant="destructive" disabled={removeBusy} onClick={() => removing && removeMutation.mutate(removing)}>{removeBusy ? "Removing…" : "Remove trigger"}</Button></>}>
       <p>Existing runs will stay in your session history.</p>{removeError && <ErrorNotice>{removeError}</ErrorNotice>}
     </ManagementDialog>}
   </div>
