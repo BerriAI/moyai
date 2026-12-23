@@ -158,6 +158,35 @@ it("uses the deployment connection for native LiteLLM sign-in", async () => {
   assert.equal((await settings.botConnection())?.url, url)
 })
 
+it("withholds the knowledge connector from delegated bot task runs", async () => {
+  const store = new MemoryStore()
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: null }, revision: "one" }),
+    connectorRequest: async () => page([personal, team]),
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: async () => page([agent]),
+  }) } as unknown as BotKnowledge
+  await store.upsertBot(bot)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session-delegated", title: "", userId: "owner", botId: bot.id, taskKey: "task", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  // A delegated bot task records its creator for owner-checked grants only;
+  // the same run with a human source would receive the connector below.
+  const run = await store.createRun(RunSchema.parse({
+    id: "run-delegated", initiatorUserId: "owner", initiatorSource: "delegation", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "task", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  assert.equal(await knowledgeAccess(config, store, gateway, session, run), undefined)
+  const human = await store.createRun(RunSchema.parse({
+    id: "run-human", initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "task-2", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  assert.ok(await knowledgeAccess(config, store, gateway, session, human))
+})
+
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {
   const app = Fastify()
   t.after(() => app.close())
