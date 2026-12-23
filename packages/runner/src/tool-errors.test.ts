@@ -29,6 +29,11 @@ it("reads upstream error classes only for the matching MCP tool", () => {
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.sessions_id.404"],
     ["orchestration: moyai_api", "orchestration.moyai_api.post.bots.400"],
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.bots.failed"],
+    ["mcp__slack_files__send_file", "slack.file_invalid_metadata"],
+    ["slack_files: send_file", "slack.file_invalid_destination"],
+    ["mcp__slack_files__send_file", "slack.file_invalid_framing"],
+    ["mcp__slack_files__send_file", "slack.file_request_id_conflict"],
+    ["mcp__slack_files__send_file", "slack.file_slack_rejected"],
   ]
   for (const [tool, errorClass] of cases as [string, string][]) {
     const { text } = toolErrorContent(errorClass, "safe detail")

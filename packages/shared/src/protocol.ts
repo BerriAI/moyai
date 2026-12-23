@@ -151,6 +151,7 @@ export const RunnerTurnRequestSchema = z.object({
   skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
   slackToken: z.string().min(1).optional(),
   slackScope: z.enum(["wake"]).optional(),
+  slackOrigin: z.boolean().optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
   progressDeadline: z.number().int().positive().optional(),
