@@ -14,7 +14,8 @@ export async function readSandboxPoolsConfig(store: Store): Promise<SandboxPools
 
 export function resolveSandboxBlueprint(config: Pick<AppConfig, "sandboxImage">, blueprint: Blueprint, settings: SandboxPoolsConfig) {
   const override = Object.hasOwn(settings.blueprintOverrides, blueprint.id) ? settings.blueprintOverrides[blueprint.id] : undefined
-  const defaultImageRef = blueprint.pluginSource ? blueprint.imageRef : config.sandboxImage || blueprint.imageRef
+  const keepsPluginImage = blueprint.pluginSource === "custom" && !blueprint.inheritsDefaultImage
+  const defaultImageRef = keepsPluginImage ? blueprint.imageRef : config.sandboxImage || blueprint.imageRef
   const pool = settings.pools.find(({ id }) => id === override?.poolId)
   const placement = pool ? {
     nodePool: pool.nodePool,
