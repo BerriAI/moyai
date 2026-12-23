@@ -870,14 +870,14 @@ test("signed Slack DM binds native Claude Code to the owner and delivers only th
   assert.deepEqual(sends.map(post => post.text), ["pong"])
 })
 
-test("a shared Slack thread and another owner's DM cannot select native Claude Code", async t => {
-  for (const [origin, id] of [["channel", actor.userId], ["dm", "another"]] as const) {
+for (const [origin, id] of [["channel", actor.userId], ["dm", "another"]] as const) {
+  test("native Claude Code stays off for " + (origin === "channel" ? "a shared Slack thread" : "another owner's DM"), async t => {
     const { start, complete } = await fixture(t, undefined, origin, undefined, true, id)
     const turn = await start()
     assert.equal(turn.nativeClaude, undefined)
     await complete()
-  }
-})
+  })
+}
 
 test("a signed greeting gets just the model’s answer, including after recovery", async t => {
   const { start, complete, controls, workspace, notices } = await fixture(t)
