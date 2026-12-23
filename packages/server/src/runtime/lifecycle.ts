@@ -14,6 +14,7 @@ import {
   DEFAULT_HARNESSES,
   harnessDefaults,
   hasVisibleText,
+  toolFirstProgressMessage,
   joinTextSegments,
   redactRunnerEvent,
   RunnerStreamEventSchema,
@@ -242,7 +243,11 @@ const handoffKinds: readonly SessionEventKind[] = [
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
-const TOOL_FIRST_PROGRESS_DELAY_MS = 8_000
+// Exported for tests, which shrink the waits; production never mutates this.
+// serverGraceMs keeps a runner that honors progressDeadline the single author
+// of the tool-first notice: the server fallback waits it out before speaking
+// for runner builds that predate the deadline.
+export const toolFirstProgress = { deadlineMs: 8_000, serverGraceMs: 2_000 }
 const workspaceInstructions = [
   "Answer like a teammate speaking out loud. Start every reply with the TLDR: the verdict in 15 to 25 words, opening with yes or no when the question allows it. Plain words, no filler, em dashes, emoji or closing offers.",
   "Before your first tool call on a turn, write one short sentence of user-visible status text describing the concrete first step, not a generic acknowledgement. Do this even when calling several tools. Make the tool call in the same response without waiting. If you answer without tools, skip the status sentence.",
@@ -2208,6 +2213,12 @@ export class SessionOrchestrator {
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
     const reply = this.credentials.slack.reply(source)
+    // Early tool-first progress belongs to turns a person is watching: the web
+    // composer, or a chat conversation that streams messages (Slack and other
+    // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+    const progressDeadline = (run.initiatorSource === "web" || reply?.streamMessages)
+      && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
+      ? Date.parse(run.startedAt) + toolFirstProgress.deadlineMs : undefined
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
@@ -2367,9 +2378,7 @@ export class SessionOrchestrator {
       },
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
-      progressDeadline: (run.initiatorSource === "web" || (run.initiatorSource === "slack" && reply?.streamMessages))
-        && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
-        ? Date.parse(run.startedAt) + TOOL_FIRST_PROGRESS_DELAY_MS : undefined,
+      progressDeadline,
       workloadIdentity, workloadIdentityDenial,
       gatewayModelMetadata,
       gatewayMcpScope, attribution, restoreUrl,
@@ -2381,7 +2390,7 @@ export class SessionOrchestrator {
         ...testServices,
       },
     })
-    return { body, admissionScope, restoreUrl, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -2543,6 +2552,8 @@ export class SessionOrchestrator {
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
+      let progressDeadline: number | undefined
+      let toolFirstProgressTimer: NodeJS.Timeout | undefined
       let renewal: NodeJS.Timeout | undefined
       const heartbeat = !this.durable && this.store instanceof PostgresStore
         ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
@@ -2756,6 +2767,7 @@ export class SessionOrchestrator {
           turnBody = request.body
           admissionScope = request.admissionScope
           hasPersonalSecrets = request.hasPersonalSecrets
+          progressDeadline = request.progressDeadline
           if (recovery) {
             // A Stop can also be delivered after the claim while the request is being built.
             // Check again in the same transaction that would mark the turn submitted.
@@ -2842,6 +2854,7 @@ export class SessionOrchestrator {
                   return
                 }
                 hasPersonalSecrets = request.hasPersonalSecrets
+                progressDeadline = request.progressDeadline
                 response = await postTurn(request.body)
               } else if (response.ok) {
                 resumedStream = true
@@ -2916,8 +2929,35 @@ export class SessionOrchestrator {
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
             let firstRunnerOutput = false
+            let visibleReply = false
+            let waitReported = false
             for await (const event of runnerEvents(response.body, secrets)) {
               signal?.throwIfAborted()
+              if ((event.type === "delta" || event.type === "message" || event.type === "complete") && hasVisibleText(event.text)) {
+                visibleReply = true
+                clearTimeout(toolFirstProgressTimer)
+              } else if ((event.type === "status" && event.code === "long_wait") || event.type === "approval_request") {
+                // The runner spoke for itself, or an approval prompt is already visible.
+                waitReported = true
+                clearTimeout(toolFirstProgressTimer)
+              } else if (event.type === "tool_call" && event.name !== "ToolSearch" && progressDeadline !== undefined
+                  && !resumedStream && !visibleReply && !waitReported && toolFirstProgressTimer === undefined) {
+                // Fallback for runner builds that predate progressDeadline and never
+                // report tool-first progress themselves, leaving the user to watch a
+                // silent minute-long turn. Past the grace, say work started, once per run.
+                const message = toolFirstProgressMessage(event.name, event.details?.kind)
+                toolFirstProgressTimer = setTimeout(() => {
+                  void this.writeRun(run, recovery, async store => {
+                    if (visibleReply || waitReported) return
+                    const current = await store.getRun(run.id)
+                    if (!current || current.finishedAt) return
+                    if ((await store.listEvents(sessionId)).some(prior => prior.runId === run.id &&
+                      prior.kind === "status" && prior.payload.code === "long_wait")) return
+                    await this.record(store, sessionId, run.id, "status", { code: "long_wait", message })
+                  }).catch(() => {})
+                }, Math.max(0, progressDeadline + toolFirstProgress.serverGraceMs - Date.now()))
+                toolFirstProgressTimer.unref()
+              }
               if (!resumedStream && !firstRunnerOutput && (
                 (event.type === "delta" || event.type === "message" || event.type === "thought_delta" || event.type === "complete")
                   ? hasVisibleText(event.text)
@@ -3142,6 +3182,7 @@ export class SessionOrchestrator {
         recovery?.signal.removeEventListener("abort", cancelOnAbort)
         clearInterval(heartbeat)
         clearInterval(renewal)
+        clearTimeout(toolFirstProgressTimer)
         await response?.body?.cancel().catch(() => {})
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)

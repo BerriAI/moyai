@@ -31,6 +31,7 @@ import {
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
   hasVisibleText,
+  toolFirstProgressMessage,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
   type RunnerStreamEvent,
@@ -1014,13 +1015,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
       if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
       toolFirst = true
-      const name = event.name.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
-      const message = event.details?.kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
-        ? "I’m running a command."
-        : event.details?.kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
-          : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
-            : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
-              : "I’m using tools to work on this."
+      const message = toolFirstProgressMessage(event.name, event.details?.kind)
       const send = () => {
         if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
       }
