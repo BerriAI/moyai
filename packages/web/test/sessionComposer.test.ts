@@ -416,8 +416,34 @@ test("Session preferences show what new sessions use and where it comes from", a
   assert.equal(status(), "No harness and model are available.")
 })
 
-test("Session preferences save each pick in order, undo it, and keep the saved default when a save fails", async t => {
+test("Session preferences stay usable when the default's model or the model catalog is missing", async t => {
   const { container, renderPersonalDefault } = await sessionView(t)
+  const save = t.mock.method(globalThis, "fetch", async (_path: string, init: RequestInit) =>
+    Response.json({ sessionPreference: JSON.parse(String(init.body)).choice }))
+  const props = {
+    account: signedIn, defaultLoading: false, onAccountChange: () => {},
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
+    models: [{ id: "openai/gpt-5.4", provider: "openai" }],
+    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } },
+  }
+  await renderPersonalDefault(props)
+  assert.deepEqual(pickerValues(container), ["claude-code", "Model"])
+  assert.match(container.querySelector('[role="status"]')!.textContent!, /No model is available for this harness/)
+  await clickButton(container, "claude-code")
+  await clickButton(document.body, "codex")
+  assert.deepEqual(JSON.parse(String(save.mock.calls[0].arguments[1]!.body)).choice, { kind: "pair", harnessId: "codex", modelId: "openai/gpt-5.4" })
+
+  const preset = () => container.querySelector<HTMLButtonElement>(".preset-use")!
+  await renderPersonalDefault({ ...props, models: [], modelLoadFailed: true })
+  assert.equal(preset().disabled, false)
+  await renderPersonalDefault({ ...props, models: [{ id: "anthropic/claude-fable-5", provider: "anthropic" }] })
+  assert.equal(preset().disabled, true)
+  assert.match(preset().title, /unavailable/)
+})
+
+test("Session preferences save each pick in order, undo it, and keep the saved default when a save fails", async t => {
+  const { container, renderPersonalDefault, renderProfiles } = await sessionView(t)
   const saves: { choice: unknown; respond: (response: Response) => void }[] = []
   t.mock.method(globalThis, "fetch", (_path: string, init: RequestInit) => new Promise<Response>(resolve => {
     saves.push({ choice: JSON.parse(String(init.body)).choice, respond: resolve })
@@ -467,6 +493,22 @@ test("Session preferences save each pick in order, undo it, and keep the saved d
   assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4"])
   await settle(4, Response.json({ error: "Account changed." }, { status: 409 }))
   assert.match(container.querySelector('[role="alert"]')!.textContent!, /Account changed/)
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  // The failed save leaves the earlier one undoable.
+  await clickButton(container, "Undo")
+  await settle(5)
+  assert.deepEqual(saves[5].choice, saves[0].choice)
+
+  // Leaving the page with saves in flight still sends them in order.
+  await clickButton(container, "fast")
+  await renderProfiles()
+  await show()
+  await clickButton(container, "Use workspace default")
+  assert.equal(saves.length, 7)
+  await settle(6)
+  assert.equal(saves.length, 8)
+  await settle(7)
+  assert.equal(saves[7].choice, null)
   assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
 })
 

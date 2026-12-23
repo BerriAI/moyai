@@ -61,20 +61,24 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
   return undefined
 }
 
+// Harnesses that preferredHarness ties to one model family. The rest run any model.
+const FAMILY_HARNESSES = new Set(["claude-code", "codex", "antigravity"])
+
 /** Up to four models to offer first for a harness, from a catalog already in sortModels order. */
 export function suggestedModels<T extends { id: string; isAutoRouter?: boolean }>(models: readonly T[], harness: string): T[] {
-  const hasFamily = ["claude-code", "codex", "antigravity"].includes(harness)
   const fits = models.filter(({ id, isAutoRouter }) => !isAutoRouter && !looksLikeAutoRouterModel(id)
-    && rankModel(id) < 50 && (!hasFamily || preferredHarness(id) === harness))
+    && rankModel(id) < 50 && (!FAMILY_HARNESSES.has(harness) || preferredHarness(id) === harness))
   const isLatest = (model: T) => /-latest$/i.test(model.id)
   return [...fits.filter(isLatest), ...fits.filter(model => !isLatest(model))].slice(0, 4)
 }
 
-/** The model to pair with a newly picked harness: the current one when it suits, else the harness's own. */
+/** The model to pair with a newly picked harness: the current one when offered and suitable, else the harness's own. */
 export function modelAfterHarnessChange(
   models: readonly { id: string; isAutoRouter?: boolean }[], harness: string, current: string,
 ): string {
-  return preferredHarness(current) === harness ? current : modelForHarness(models, harness) ?? current
+  const offered = models.some(model => model.id === current)
+  if (offered && (!FAMILY_HARNESSES.has(harness) || preferredHarness(current) === harness)) return current
+  return modelForHarness(models, harness) ?? suggestedModels(models, harness)[0]?.id ?? (offered ? current : models[0]?.id ?? current)
 }
 
 /** A draft's choices, with a model the gateway offers: its own pick, else its chosen harness's model. */

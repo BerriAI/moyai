@@ -8,6 +8,9 @@ import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { SearchSelect } from "./SearchSelect"
 
+// Saves run in order per account, even after leaving and reopening the page, so an older pick can't replace a newer one.
+const saveQueues = new Map<string, Promise<unknown>>()
+
 export function PersonalSessionDefaults({
   account, onAccountChange, harnesses, defaults, defaultLoading, defaultError, models, modelLoadFailed, modelsError = "",
   profiles, profileError = "", onProfilesChange, onRetryProfiles,
@@ -30,7 +33,7 @@ export function PersonalSessionDefaults({
   const [pending, setPending] = React.useState<{ choice: SessionPreference | null }>()
   const [undo, setUndo] = React.useState<{ choice: SessionPreference | null }>()
   const [error, setError] = React.useState("")
-  const queue = React.useRef<Promise<unknown>>(Promise.resolve())
+  const lastSaved = React.useRef<SessionPreference | null>(null)
   const latest = React.useRef(0)
 
   const current = pending ? pending.choice : account.sessionPreference ?? null
@@ -43,20 +46,23 @@ export function PersonalSessionDefaults({
     : modelLoadFailed ? "Couldn’t load models, so your default can’t be shown."
     : waitingForPreset && profileError ? "Couldn’t load presets, so your default can’t be shown."
     : defaultLoading || waitingForPreset ? "Loading your default…"
-    : !effective?.modelId ? "No harness and model are available."
+    : !effective || !harnesses.length || !models.length ? "No harness and model are available."
     : ""
+  // modelId is empty when the catalog has nothing for this harness. The pickers stay so the user can choose another.
   const pair = !problem && effective ? effective : undefined
 
   async function choose(choice: SessionPreference | null) {
     const request = ++latest.current
     const isLatest = () => request === latest.current
-    setPending({ choice }); setUndo(undefined); setError("")
-    // Saves run in order so quick picks can't leave an older one stored.
-    const save = queue.current.then(() => api.saveSessionPreference(account.directoryId ?? account.subject ?? account.id, choice))
-    queue.current = save.catch(() => {})
+    if (!pending) lastSaved.current = current
+    setPending({ choice }); setError("")
+    const accountId = account.directoryId ?? account.subject ?? account.id
+    const save = (saveQueues.get(accountId) ?? Promise.resolve()).then(() => api.saveSessionPreference(accountId, choice))
+    saveQueues.set(accountId, save.catch(() => {}))
     try {
       onAccountChange(await save)
-      if (isLatest()) setUndo({ choice: current })
+      setUndo({ choice: lastSaved.current })
+      lastSaved.current = choice
     } catch (err) {
       if (isLatest()) setError(errorMessage(err))
     } finally {
@@ -92,6 +98,8 @@ export function PersonalSessionDefaults({
         <span role="status" className="management-muted">
           {problem || (pending ? "Saving…"
             : current && !personal ? "Your saved default isn’t available, so new sessions use the workspace default."
+            : !pair?.modelId ? "No model is available for this harness. Pick another."
+            : error ? ""
             : undo ? "Saved."
             : current ? "" : "Using the workspace default.")}
         </span>
@@ -100,7 +108,7 @@ export function PersonalSessionDefaults({
       </div>
     </section>
     <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange} onRetry={onRetryProfiles}
-      harnesses={harnesses} models={models} modelsError={modelsError} pair={pair}
+      harnesses={harnesses} models={models} modelsError={modelsError} pair={pair?.modelId ? pair : undefined}
       selected={current?.kind === "profile" ? current.id : undefined} onUse={id => void choose({ kind: "profile", id })} />
   </>
 }

@@ -95,7 +95,8 @@ function PresetChip({ name, profile, harnesses, models, selected, busy, onUse, o
 }) {
   const trigger = React.useRef<HTMLButtonElement>(null)
   const harness = harnesses.find(({ id }) => id === profile.harnessId)
-  const available = harness && models.some(({ id }) => id === profile.modelId)
+  // An empty catalog is still loading or failed to load, which says nothing about this preset.
+  const available = (!harnesses.length || harness) && (!models.length || models.some(({ id }) => id === profile.modelId))
   const summary = `${harness?.name ?? profile.harnessId} · ${profile.modelId}${available ? "" : " (unavailable)"}`
   return <div className="preset-chip" data-selected={selected || undefined}>
     <button type="button" className="preset-use" aria-pressed={selected} title={summary}

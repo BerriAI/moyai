@@ -292,7 +292,9 @@ test("suggested models lead with the harness's own latest aliases and skip route
 })
 
 test("changing harness keeps a model that suits it and otherwise picks one that does", () => {
-  const models = [{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.4" }]
+  const models = ["anthropic/claude-fable-5", "anthropic/claude-opus-latest", "openai/gpt-5.4", "gemini-4-neon"].map(id => ({ id }))
+  assert.equal(modelAfterHarnessChange(models, "antigravity", "openai/gpt-5.4"), "gemini-4-neon")
+  assert.equal(modelAfterHarnessChange(models, "opencode", ""), "anthropic/claude-opus-latest")
   assert.equal(modelAfterHarnessChange(models, "claude-code", "anthropic/claude-opus-latest"), "anthropic/claude-opus-latest")
   assert.equal(modelAfterHarnessChange(models, "codex", "anthropic/claude-fable-5"), "openai/gpt-5.4")
   assert.equal(modelAfterHarnessChange(models, "opencode", "openai/gpt-5.4"), "openai/gpt-5.4")
