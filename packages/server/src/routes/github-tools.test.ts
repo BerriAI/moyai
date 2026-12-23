@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { z } from "zod"
 import { githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
@@ -514,6 +516,68 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     t.after(() => app.close())
     await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1", action: "rerun", runId: 301 },
       /^Moyai tool error: github\.workflow_runs_http_403_access_denied\n/)
+  })
+
+  it("records the upstream 403 detail on the tool span without credentials", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    const leaked = "ghs_" + randomBytes(18).toString("hex")
+    const cases = [
+      { message: "Resource not accessible by integration", accepted: "actions=read", reason: "app_permission_missing",
+        attributes: { "moyai.github.upstream_403_detail": "Resource not accessible by integration", "moyai.github.accepted_permissions": "actions=read" } },
+      { message: `Must have admin rights\nto Repository. token ${leaked} Bearer ${leaked}`, reason: "access_denied",
+        attributes: { "moyai.github.upstream_403_detail": "Must have admin rights to Repository. token [redacted] [redacted]" } },
+    ]
+    let current = cases[0]!
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.endsWith("/actions/runs")) return
+      const response = json({ message: current.message }, 403)
+      if (current.accepted) response.headers.set("x-accepted-github-permissions", current.accepted)
+      return response
+    })
+    t.after(() => app.close())
+    for (const [index, entry] of cases.entries()) {
+      current = entry
+      span = tracer.getTracer("test").startSpan("tool")
+      await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1" },
+        new RegExp(`^Moyai tool error: github\\.workflow_runs_http_403_${entry.reason}\\n`))
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans()[index]?.attributes, entry.attributes)
+    }
+  })
+
+  it("keeps a swallowed 403 off the span and records two denials as one matching pair", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.includes("/check-runs")) {
+        const response = json({ message: "Resource not accessible by integration" }, 403)
+        response.headers.set("x-accepted-github-permissions", "checks=read")
+        return response
+      }
+      if (path.endsWith("/status")) return json({ message: "Must have admin rights to Repository." }, 403)
+    })
+    t.after(() => app.close())
+    const pull = { repository: "Example/repo-1", prNumber: 10 }
+    const view = await callMcpTool(app, run.id, mcpToken, "github_view_pr", pull)
+    assert.deepEqual(view.unavailable, ["checks"])
+    span.end()
+    assert.deepEqual(exporter.getFinishedSpans()[0]?.attributes, {})
+
+    span = tracer.getTracer("test").startSpan("tool")
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", pull, /^Moyai tool error: github\.pr_checks_http_403_/)
+    span.end()
+    const attributes = exporter.getFinishedSpans()[1]?.attributes
+    assert.ok([
+      { "moyai.github.upstream_403_detail": "Resource not accessible by integration", "moyai.github.accepted_permissions": "checks=read" },
+      { "moyai.github.upstream_403_detail": "Must have admin rights to Repository." },
+    ].some(pair => { try { assert.deepEqual(attributes, pair); return true } catch { return false } }), JSON.stringify(attributes))
   })
 
   it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {

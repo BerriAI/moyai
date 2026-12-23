@@ -1,6 +1,7 @@
 import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { trace } from "@opentelemetry/api"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, GitHubToolGuidanceError, githubAppPermissionError, githubAppPermissionLabel, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
@@ -139,6 +140,21 @@ function formatAcceptedPermissions(header: string | null): string | undefined {
   return alternatives.join(" or ") || undefined
 }
 
+// GitHub words its 403s differently for a missing App permission, a user without access and
+// a policy block. The wording travels with the error, so only the denial that fails the tool
+// reaches the span, as one matching pair and with anything shaped like a credential removed.
+const upstreamDenials = new WeakMap<object, { detail: string; accepted: string | null }>()
+
+function recordUpstreamDenial(error: unknown) {
+  const denial = error instanceof Error ? upstreamDenials.get(error) : undefined
+  const span = denial && trace.getActiveSpan()
+  if (!span) return
+  span.setAttribute("moyai.github.upstream_403_detail", denial.detail
+    .replace(/\b(?:gh[pousr]_|github_pat_)\w+|\bBearer\s+\S+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi, "[redacted]")
+    .replace(/\s+/g, " ").trim().slice(0, 200))
+  if (denial.accepted) span.setAttribute("moyai.github.accepted_permissions", denial.accepted.slice(0, 200))
+}
+
 export async function readApiJson<T = unknown>(response: Response, requiredPermission?: string): Promise<T> {
   const text = response.ok ? await response.text() : await response.text().catch(() => "")
   let parsed: unknown
@@ -152,12 +168,13 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
     const failureStatus = githubHttpFailureStatus(response, detail)
-    if (response.status === 403 && failureStatus === 403 && /resource not accessible by integration/i.test(detail)) {
-      const permission = formatAcceptedPermissions(response.headers.get("x-accepted-github-permissions")) ?? requiredPermission
-      throw githubAppPermissionError(permission, { errorClass: "http", statusCode: 403 })
-    }
-    throw new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
-      response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
+    const accepted = response.headers.get("x-accepted-github-permissions")
+    const error = response.status === 403 && failureStatus === 403 && /resource not accessible by integration/i.test(detail)
+      ? githubAppPermissionError(formatAcceptedPermissions(accepted) ?? requiredPermission, { errorClass: "http", statusCode: 403 })
+      : new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
+        response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
+    if (response.status === 403) upstreamDenials.set(error, { detail, accepted })
+    throw error
   }
   return parsed as T
 }
@@ -304,7 +321,7 @@ async function requireReviewThread(
 // Owner write checks, shared across the separate tool calls of one run. Each
 // entry expires so a changed GitHub permission takes effect within minutes.
 const OWNER_WRITE_TTL_MS = 5 * 60_000
-const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean> }>()
+const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean | undefined> }>()
 
 export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: string): GitHubAccess {
   const canWrite = (repository: string) => {
@@ -315,11 +332,11 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
     if (cached) return cached.allowed
     // Cache a definite answer only. A failed lookup denies every caller waiting
     // on it, then drops out of the cache so the next call retries.
-    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve(false) }
+    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve<boolean | undefined>(false) }
     entry.allowed = github.linkedUserPermissions(ownerId, repository)
       .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => {
         if (ownerWriteChecks.get(key) === entry) ownerWriteChecks.delete(key)
-        return false
+        return undefined
       })
     ownerWriteChecks.set(key, entry)
     return entry.allowed
@@ -327,8 +344,13 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
     const method = (options.method ?? "GET").toUpperCase()
     const write = path === "/graphql" ? !!options.graphqlMutation : method !== "GET" && method !== "HEAD"
-    if (write && !await canWrite(options.repository)) {
-      throw new GitHubAccessError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App.", 403)
+    const allowed = write ? await canWrite(options.repository) : true
+    // A failed lookup is not a denial: the next call checks again, so the agent may retry.
+    if (allowed === undefined) {
+      throw new GitHubToolGuidanceError("The bot owner's write access to this repository could not be checked. Try again shortly.", 503)
+    }
+    if (!allowed) {
+      throw new GitHubToolGuidanceError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App. Ask a repository maintainer to grant the owner write access. Do not retry until access changes.", 403, "repo_write_denied")
     }
     return github.apiRequest(undefined, path, options)
   }
@@ -350,6 +372,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
         }
         return ok(await fn(input as z.output<z.ZodObject<T>>))
       } catch (error) {
+        recordUpstreamDenial(error)
         return githubToolFailure(action, error)
       }
     })
