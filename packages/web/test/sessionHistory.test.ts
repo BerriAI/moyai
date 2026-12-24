@@ -12,7 +12,8 @@ const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
 const first = SessionSchema.parse({
   id: "first", title: "Slack · can we fix this", userId: "person", modelId: "test", harnessId: "test", blueprintId: "test",
-  createdAt: original, updatedAt: "2026-11-25T12:00:00Z", lastActiveAt: "2026-11-25T12:00:00Z",
+  // Active recently: quiet fixtures should exercise Recent, not the auto-archive of long-inactive families.
+  createdAt: original, updatedAt: "2026-11-25T12:00:00Z", lastActiveAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
   lastUserMessage: { at: original, text: "The recording will not open" },
 })
 
@@ -383,4 +384,28 @@ test("a quiet family opens on its own when nested work turns live, and the user'
     reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     dom.window.close()
   }
+})
+
+test("a family inactive for over a week archives itself, children and all, behind a closed Archive section", () => {
+  const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
+  const parent = { ...first, id: "parent", title: "Old fan out", lastActiveAt: stale }
+  const kid = { ...first, id: "kid", title: "Old kid", parentSessionId: "parent", lastActiveAt: stale }
+  const fresh = { ...first, id: "fresh", title: "Fresh question" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, kid, fresh], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // The stale family leaves Recent for an Archive that renders closed; the fresh session stays in Recent.
+  assert.match(markup, /<summary>Recent<small>1<.*Fresh question/s)
+  assert.match(markup, /<details class="session-day"(?![^>]*open)[^>]*><summary>Archive<small>1<.*Old fan out/s)
+  // One recently active child keeps the whole family out of the Archive.
+  const liveKid = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, { ...kid, lastActiveAt: first.lastActiveAt }, fresh], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.doesNotMatch(liveKid, /<summary>Archive/)
+  // The open session never archives out from under the user.
+  const selected = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, kid, fresh], new Set()), selected: "kid", onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.doesNotMatch(selected, /<summary>Archive/)
 })
