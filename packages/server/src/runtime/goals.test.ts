@@ -218,10 +218,12 @@ it("pauses a goal whose checks keep ending without goal_update, and a resume sta
   await goals.sweep()
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [], "and stays quiet until the owner acts")
 
-  // The owner's resume gives the goal a full new allowance.
+  // The owner's resume gives the goal a full new allowance and drops the notice from the next check's prompt.
   const resumed = await goals.resume(session)
   assert.equal(typeof resumed === "object" && resumed?.state, "active")
   assert.equal((await store.sessionGoal(session.id))?.missedUpdates, undefined)
+  assert.equal((await store.sessionGoal(session.id))?.note, "waiting on review")
+  assert.doesNotMatch((await store.sessionWakes({ sessionId: session.id }))[0].prompt, /Paused by Moyai/)
   await missedCheck()
   assert.equal((await store.sessionGoal(session.id))?.state, "active")
 
@@ -230,6 +232,50 @@ it("pauses a goal whose checks keep ending without goal_update, and a resume sta
   assert.equal((await store.sessionGoal(session.id))?.missedUpdates, undefined)
   for (let rearm = 1; rearm <= MAX_MISSED_UPDATES; rearm++) await missedCheck()
   assert.equal((await store.sessionGoal(session.id))?.state, "active")
+
+  // A second stall carries one notice, not two.
+  await missedCheck()
+  assert.equal((await store.sessionGoal(session.id))?.note.match(/Paused by Moyai/g)?.length, 1)
+  await goals.resume(session)
+  await store.saveGoal({ ...(await store.sessionGoal(session.id))!, missedUpdates: MAX_MISSED_UPDATES, note: (await store.sessionGoal(session.id))!.note })
+  await missedCheck()
+  const again = await store.sessionGoal(session.id)
+  assert.equal(again?.state, "paused")
+  assert.equal(again?.note.match(/Paused by Moyai/g)?.length, 1)
+  assert.match(again?.note ?? "", /reported$/)
+})
+
+it("pauses a blocked goal whose daily rechecks keep ending without goal_update", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, params)
+  await goals.update(session, run, { status: "blocked", note: "need repo admin approval" })
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  async function missedRecheck() {
+    await store.removeWake(session.id, goalWakeId(session.id))
+    clock.advance(60_000)
+    await goals.sweep()
+  }
+  for (let rearm = 1; rearm <= MAX_MISSED_UPDATES; rearm++) {
+    await missedRecheck()
+    const [recheck] = await store.sessionWakes({ sessionId: session.id })
+    assert.equal(Date.parse(recheck.dueAt) - clock.now().getTime(), 24 * 60 * 60_000, `recheck ${rearm} keeps the daily schedule`)
+    assert.equal((await store.sessionGoal(session.id))?.state, "blocked")
+  }
+  await missedRecheck()
+  const stalled = await store.sessionGoal(session.id)
+  assert.equal(stalled?.state, "paused")
+  assert.match(stalled?.note ?? "", /^Paused by Moyai[\s\S]*need repo admin approval$/)
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+
+  // A recheck that does report blocked again starts the count over.
+  await goals.resume(session)
+  await missedRecheck()
+  await goals.update(session, run, { status: "blocked", note: "still waiting" })
+  assert.equal((await store.sessionGoal(session.id))?.missedUpdates, undefined)
+  assert.equal((await store.sessionGoal(session.id))?.state, "blocked")
 })
 
 it("pause removes the pending check; cancel closes the goal for good", async () => {

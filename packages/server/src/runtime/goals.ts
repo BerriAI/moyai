@@ -74,10 +74,18 @@ const MIN_GRACE_MS = 10 * 60_000
  */
 export const MAX_MISSED_UPDATES = 3
 
-export function stalledGoalNote(note: string) {
-  const reason = `Paused by Moyai: ${MAX_MISSED_UPDATES + 1} checks in a row ended without goal_update, so no progress could be recorded. Send !goal resume to try again, or !goal cancel.`
-  return [reason, note].filter(Boolean).join("\n\n").slice(0, 4000)
+const STALLED_NOTE = `Paused by Moyai: ${MAX_MISSED_UPDATES + 1} checks in a row ended without goal_update, so no progress could be recorded. Send !goal resume to try again, or !goal cancel.`
+
+/** The note without the stall notice, so a resumed check is not told the goal is paused and a second stall adds no second copy. */
+function withoutStalledNote(note: string) {
+  return note.startsWith(STALLED_NOTE) ? note.slice(STALLED_NOTE.length).trimStart() : note
 }
+
+export function stalledGoalNote(note: string) {
+  return [STALLED_NOTE, withoutStalledNote(note)].filter(Boolean).join("\n\n").slice(0, 4000)
+}
+
+const grace = (goal: Goal) => Math.max(2 * goal.intervalSeconds * 1000, MIN_GRACE_MS)
 
 export const goalWakeId = (sessionId: string) => `goal:${sessionId}`
 
@@ -365,7 +373,7 @@ export class GoalManager {
   async resume(session: Session) {
     return this.transition(session, goal => {
       if (goal.state !== "paused" && goal.state !== "blocked") return `This goal is ${goal.state}; only a paused or blocked goal can be resumed.`
-      return { ...goal, state: "active" as const, missedUpdates: undefined }
+      return { ...goal, state: "active" as const, missedUpdates: undefined, note: withoutStalledNote(goal.note) }
     }, { armNow: true })
   }
 
@@ -441,27 +449,27 @@ export class GoalManager {
           const pending = (await tx.sessionWakes({ sessionId: current.id }))
             .some(wake => wake.goalId === current.id)
           if (pending || await tx.hasUnfinishedRun(current.id)) return
-          if (live.state === "blocked") {
-            if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
-              return this.expireWithWrapUp(tx, live, now)
-            }
-            const next: Goal = { ...live, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
-            await tx.saveGoal(next)
-            await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
-            return
-          }
-          const grace = Math.max(2 * live.intervalSeconds * 1000, MIN_GRACE_MS)
-          if (now.getTime() - Date.parse(live.lastTickAt) < grace) return
-          if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
-            return this.expireWithWrapUp(tx, live, now)
-          }
           const missedUpdates = (live.missedUpdates ?? 0) + 1
-          if (missedUpdates > MAX_MISSED_UPDATES) {
+          if (missedUpdates > MAX_MISSED_UPDATES && (live.state === "blocked" || now.getTime() - Date.parse(live.lastTickAt) >= grace(live))) {
             // Every re-armed check also ended without goal_update. Stop waking the
             // session; the owner sees why in the goal's note and can resume it.
             const stalled: Goal = { ...live, state: "paused", verificationRunId: undefined, note: stalledGoalNote(live.note), updatedAt: now.toISOString() }
             await tx.saveGoal(stalled)
             return stalled
+          }
+          if (live.state === "blocked") {
+            if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
+              return this.expireWithWrapUp(tx, live, now)
+            }
+            // A blocked goal's daily recheck that ends without goal_update counts as a miss too.
+            const next: Goal = { ...live, missedUpdates, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+            await tx.saveGoal(next)
+            await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
+            return
+          }
+          if (now.getTime() - Date.parse(live.lastTickAt) < grace(live)) return
+          if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
+            return this.expireWithWrapUp(tx, live, now)
           }
           // Restart the grace clock so a turn that keeps dying before goal_update
           // costs one re-arm per grace period, not one per sweep.
