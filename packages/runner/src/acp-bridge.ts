@@ -543,6 +543,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
     if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
     if (mcpCall && /^(?:Error:\s*)?query parse error\b/i.test(head.trimStart())) return failure("invalid arguments", "invalid_arguments")
+    // The connector answered, but its reply was over the size it will relay.
+    // The caller has to narrow the request; retrying the same call cannot work.
+    if (mcpCall && /\bresponse(?: body)? exceeds (?:the )?maximum size\b/i.test(text)) return failure("response too large", "response_too_large")
     if (mcpCall && /\brequires authori[sz]ation\b/i.test(text)) return failure("upstream_auth", "upstream_auth")
     if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return failure("permission denied", "permission_denied")
     if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) {
