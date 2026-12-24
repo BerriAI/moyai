@@ -21,7 +21,7 @@ Moyai is a thin orchestration layer for coding agents. The model and its harness
 
 - **Bring your harness** — Claude Code, Codex, Hermes, OpenCode, Pi, GitHub Copilot, or any ACP v1 adapter, switchable per session.
 - **Isolated sandboxes** — warm Kubernetes Pod pools (any EKS/GKE/AKS cluster) or Firecracker microVMs, with workspace checkpointing.
-- **Work from anywhere** — web app, [macOS desktop app](docs/desktop.md), [Slack and Microsoft Teams](docs/chat-apps.md), webhooks, bots, and scheduled automations.
+- **Work from anywhere** — web app, [macOS desktop app](docs/desktop.md), [Slack](docs/connect-slack.md) and Microsoft Teams, webhooks, bots, and scheduled automations.
 - **100+ models** — sessions authenticate through [LiteLLM](docs/connect-litellm.md); every model call carries user, team, session, and trace attribution.
 - **Durable turns** — runs execute in the background via Temporal, survive browser disconnects and worker restarts, and replay over SSE.
 - **Enterprise access** — [Okta](docs/connect-okta.md) / [Entra ID](docs/connect-entra.md) SSO, [GitHub](docs/connect-github.md) and [GitLab](docs/connect-gitlab.md) org access, and [workload identity (OIDC)](docs/workload-identity.md) instead of static cloud credentials.
@@ -49,10 +49,10 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 | Topic | Guides |
 | --- | --- |
-| **Install** | [Deploy on Kubernetes](docs/deploy.md) · [Operations](docs/operations.md) (scaling, sizing, checkpoints, recovery) |
+| **Install** | [Deploy on Kubernetes](docs/deploy.md) |
 | **Connect** | [LiteLLM](docs/connect-litellm.md) · [GitHub](docs/connect-github.md) · [GitLab](docs/connect-gitlab.md) · [Slack](docs/connect-slack.md) · [Okta](docs/connect-okta.md) · [Entra ID](docs/connect-entra.md) |
-| **Auth & access** | [Authentication modes, SSO, roles](docs/auth.md) · [Users and teams](docs/users-and-teams.md) · [Custom roles](docs/custom-roles.md) · [Workload identity](docs/workload-identity.md) · [Credential broker](docs/credential-broker.md) |
-| **Use** | [Skills, sessions, bots & automations](docs/using-moyai.md) · [Slack & Teams](docs/chat-apps.md) · [Computer](docs/computer.md) · [Desktop app](docs/desktop.md) · [Voice](docs/voice.md) |
+| **Auth & access** | [Users and teams](docs/users-and-teams.md) · [Custom roles](docs/custom-roles.md) · [Workload identity](docs/workload-identity.md) · [Credential broker](docs/credential-broker.md) |
+| **Use** | [Computer](docs/computer.md) · [Desktop app](docs/desktop.md) · [Voice](docs/voice.md) |
 | **Extend** | [Sandbox plugins](docs/sandbox-plugins.md) · [A2A](docs/a2a.md) · [Vision](VISION.md) |
 
 ## Architecture
