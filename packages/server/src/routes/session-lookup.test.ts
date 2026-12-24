@@ -100,6 +100,46 @@ describe("session lookup MCP", () => {
     assert.equal((await call("run-protected", undefined, "search_sessions", {})).statusCode, 200)
   })
 
+  it("lists by last activity, keeps to a recency window and pages past the limit", async t => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const at = (hoursAgo: number) => new Date(Date.parse("2026-12-24T05:00:00Z") - hoursAgo * 3_600_000).toISOString()
+    const caller = await orchestrator.createSession({ userId: "alex", title: "Nightly review" })
+    const stale = await orchestrator.createSession({ userId: "alex", title: "Deploy fix from two days ago" })
+    const recent = await orchestrator.createSession({ userId: "alex", title: "Deploy fix from this morning" })
+    const runs = await Promise.all([1, 2, 3].map(n => orchestrator.createSession({ userId: "alex", title: `[Auto] deploy check ${n}` })))
+    await store.updateSession(caller.id, { lastActiveAt: at(0) })
+    await store.updateSession(recent.id, { lastActiveAt: at(20) })
+    for (const [index, run] of runs.entries()) await store.updateSession(run.id, { lastActiveAt: at(index + 1) })
+    // A checkpoint is the stale session's latest write, so the store lists it first.
+    await store.updateSession(stale.id, { lastActiveAt: at(50), updatedAt: new Date(Date.now() + 60_000).toISOString() })
+    await activeRun(store, caller.id, "run-window")
+    const list = async (args: Record<string, unknown>) => {
+      const response = await call("run-window", undefined, "search_sessions", args)
+      assert.notEqual(response.result!.isError, true)
+      const body = JSON.parse(response.result!.content[0].text) as { sessions: Array<{ id: string }>; hasMore: boolean }
+      return { ids: body.sessions.map(session => session.id), hasMore: body.hasMore }
+    }
+
+    const everything = await list({})
+    assert.deepEqual(everything, { ids: [caller.id, ...runs.map(run => run.id), recent.id, stale.id], hasMore: false })
+
+    // Frequent automation runs fill the first page; the window drops the stale session and paging reaches the rest.
+    const window = { activeSince: at(24), limit: 3 }
+    const first = await list(window)
+    assert.deepEqual(first, { ids: [caller.id, runs[0].id, runs[1].id], hasMore: true })
+    assert.deepEqual(await list({ ...window, offset: 3 }), { ids: [runs[2].id, recent.id], hasMore: false })
+
+    // The window and paging apply to text search too.
+    assert.deepEqual(await list({ query: "deploy", activeSince: at(24), limit: 2 }), { ids: [runs[0].id, runs[1].id], hasMore: true })
+    assert.deepEqual(await list({ query: "deploy", activeSince: at(24), limit: 2, offset: 2 }), { ids: [runs[2].id, recent.id], hasMore: false })
+    assert.deepEqual((await list({ query: "deploy fix" })).ids, [recent.id, stale.id])
+
+    const invalid = await call("run-window", undefined, "search_sessions", { activeSince: "yesterday" })
+    assert.equal(invalid.result!.isError, true)
+  })
+
   it("scopes search and reads to the calling session's owner and requires an active interactive run", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
