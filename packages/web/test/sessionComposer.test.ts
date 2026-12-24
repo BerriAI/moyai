@@ -2761,7 +2761,7 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
   const expectedGroups = [
     ["Personal", "Profile", "Session preferences", "Personal credentials"],
     ["Workspace", "People & access", "Usage", "Connections"],
-    ["Administration", "Session execution", "Harnesses", "AI Gateway", "Security & privacy"],
+    ["Administration", "Session execution", "Local sessions", "Harnesses", "AI Gateway", "Security & privacy"],
   ]
   const sidebarGroups = () => [...container.querySelectorAll('.settings-nav [role="group"]')].map(group => [
     group.getAttribute("aria-label"), ...[...group.querySelectorAll("button")].map(button => button.textContent),

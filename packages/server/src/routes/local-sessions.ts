@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify"
 import { LocalSessionSettingsSchema, type ComputerView } from "@moyai/shared"
-import { applicationOrigin, getRequestUser, type Authenticator } from "../auth/auth.js"
+import { actingUser, applicationOrigin, getRequestUser, type Authenticator } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { COMPUTER_STREAM_PATH, LOCAL_SESSIONS_KEY, readLocalSessionSettings, type LocalSessions } from "../runtime/local-sessions.js"
@@ -37,6 +37,8 @@ export function registerLocalSessionRoutes(
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
       if (user.role !== "admin") return reply.code(403).send({ error: "Only admins can manage local sessions." })
       if (request.method === "GET") return readLocalSessionSettings(store)
+      // Otherwise an admin's cloud session could give itself more room on people's computers.
+      if (actingUser(request)) return reply.code(403).send({ error: "An admin has to change this in Settings." })
       const settings = LocalSessionSettingsSchema.parse(request.body)
       await store.putSetting(LOCAL_SESSIONS_KEY, settings)
       return settings

@@ -415,6 +415,9 @@ export const api = {
     operationKey?: string
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computers: (signal?: AbortSignal) => req<{ settings: LocalSessionSettings; computers: ComputerView[] }>("/api/computers", { signal }),
+  localSessionSettings: () => req<LocalSessionSettings>("/api/admin/settings/local-sessions"),
+  saveLocalSessionSettings: (settings: LocalSessionSettings) =>
+    req<LocalSessionSettings>("/api/admin/settings/local-sessions", { method: "PUT", body: JSON.stringify(settings) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),

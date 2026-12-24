@@ -1,4 +1,4 @@
-import { readLocalSessionSettings, sessionYoloAllowed } from "../runtime/local-sessions.js"
+import { OWNER_ONLY, readLocalSessionSettings, sessionYoloAllowed } from "../runtime/local-sessions.js"
 import { randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
@@ -185,6 +185,10 @@ export function registerSessionRoutes(
     const session = sessionId && await store.getSession(sessionId)
     if (session && isDotSession(session) && (actingUser(request) || session.userId !== user.id)) {
       return reply.status(404).send({ error: "Session not found" })
+    }
+    // An agent acting as the owner may read the conversation, but not the files, and may not work there or approve.
+    if (session && session.computerId && actingUser(request) && !(request.method === "GET" && ["/api/sessions/:id", "/api/sessions/:id/events"].includes(path))) {
+      return reply.status(403).send({ error: OWNER_ONLY })
     }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
       && await isParticipant(user, session)) return

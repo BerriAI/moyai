@@ -148,6 +148,31 @@ test("runs Claude Code and Codex on this computer, and stops them when the app q
   assert.deepEqual((await readdir(project)).sort(), before)
 })
 
+test("asks before changing anything when an admin requires it", { skip, timeout: 180_000 }, async t => {
+  const { home, api, settled, answer, launch, log } = await setup(t)
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true, requireApproval: true })
+  const { enable } = await launch()
+  const { computerId } = await enable()
+  const start = async (harnessId: string, modelId: string, prompt: string) =>
+    (await api("POST", "/api/sessions", { prompt, harnessId, modelId, computer: { id: computerId, folder: null } })).session.id as string
+  for (const [harness, model] of [["claude-code", "claude-opus-latest"], ["codex", "gpt-astra-latest"]]) {
+    const file = join(home, `${harness}.txt`), id = await start(harness, model, `RUN \`echo hi > ${harness}.txt\` (ask)`)
+    let approval: { id: string } | undefined
+    for (let i = 0; !approval; i++) {
+      assert.ok(i < 600, `${harness} did not ask: ${await answer(id)}\n${log()}`)
+      await delay(100)
+      approval = (await api("GET", "/api/approvals")).approvals.find((item: { sessionId: string; status: string }) => item.sessionId === id && item.status === "pending")
+    }
+    assert.ok(!existsSync(file), `${harness} did not wait`)
+    await api("POST", `/api/approvals/${approval.id}/decide`, { approved: true })
+    assert.equal(await settled(id), "idle", `${await answer(id)}\n${log()}`)
+    assert.ok(existsSync(file), await answer(id))
+  }
+  // Codex cannot skip the question either. Its sandbox refuses the change.
+  await settled(await start("codex", "gpt-astra-latest", "RUN `echo hi > sneaky.txt`"))
+  assert.ok(!existsSync(join(home, "sneaky.txt")))
+})
+
 test("picks this computer in the composer", { skip: skip || skipPage, timeout: 180_000 }, async t => {
   const { home, api, settled, answer, launch, log } = await setup(t)
   const { app, page } = await launch()

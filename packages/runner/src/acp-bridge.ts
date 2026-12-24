@@ -2765,6 +2765,17 @@ export class AcpBridge {
                   console.warn(`[moyai-runner] Claude Code kept its own permission mode run=${req.runId}: bypass is unavailable`)
                 })
               }
+              // On a person's computer Codex would otherwise use its own reviewer, which can approve a command by itself.
+              // Read-only leaves every change to the person. Codex's sandbox enforces it.
+              if (this.projectDir && req.harness.command === "codex-acp") {
+                const ask = permissionMode === "ask"
+                await agent.request(methods.agent.session.setMode, {
+                  sessionId: sessionId!, modeId: ask ? "read-only" : "agent-full-access",
+                }).catch((error: unknown) => {
+                  if (ask) throw error
+                  console.warn(`[moyai-runner] Codex kept its own permission mode run=${req.runId}: full access is unavailable`)
+                })
+              }
               if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
               }

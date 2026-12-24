@@ -7,7 +7,7 @@ const texts = (content: unknown): string => typeof content === "string" ? conten
 
 /**
  * A gateway whose model follows the prompt literally: `RUN <command>` runs that command once, then it answers with
- * what the command printed. Claude Code and Codex are real, so this tests everything but the model.
+ * what the command printed. With `(ask)`, Codex asks to run it outside its sandbox. Claude Code and Codex are real, so this tests everything but the model.
  */
 export async function scriptedModel() {
   const event = (response: ServerResponse, type: string, data: object) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
@@ -35,8 +35,10 @@ export async function scriptedModel() {
       const run = at >= 0 ? command(texts(items[at].content)) : undefined
       const tools = (body.tools ?? []) as Array<{ name?: string; type: string }>
       const tool = tools.find(({ name }) => name === "exec_command" || name === "shell_command" || name === "shell")?.name
+      // As the real model does for a command that its sandbox would refuse.
+      const escalate = at >= 0 && texts(items[at].content).includes("(ask)") ? { sandbox_permissions: "require_escalated", justification: "It changes a file" } : {}
       const item = run && !output && tool
-        ? { type: "function_call", id, call_id: id, name: tool, arguments: JSON.stringify(tool === "exec_command" ? { cmd: run } : tool === "shell" ? { command: ["sh", "-c", run] } : { command: run }) }
+        ? { type: "function_call", id, call_id: id, name: tool, arguments: JSON.stringify(tool === "exec_command" ? { cmd: run, ...escalate } : tool === "shell" ? { command: ["sh", "-c", run] } : { command: run }) }
         : { type: "message", id, role: "assistant", status: "completed", content: [{ type: "output_text", text: `Printed: ${JSON.stringify(output?.output ?? "nothing")}`, annotations: [] }] }
       event(response, "response.created", { response: { id, status: "in_progress", output: [] } })
       event(response, "response.output_item.added", { output_index: 0, item })

@@ -1,6 +1,7 @@
 import type { Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SessionWake } from "./session-wakes.js"
+import { OWNER_ONLY } from "./local-sessions.js"
 
 export type GoalState = "active" | "verifying" | "paused" | "blocked" | "done" | "cancelled" | "expired"
 
@@ -201,6 +202,7 @@ export class GoalManager {
     maxTicks?: number
     maxHours?: number
   }) {
+    if (caller.computerId) throw new Error(OWNER_ONLY)
     const created = await this.store.withSession(caller.id, async (tx, current) => {
       const existing = await tx.sessionGoal(current.id)
       if (existing && LIVE_GOAL_STATES.includes(existing.state)) {

@@ -48,7 +48,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
     "personal-credentials", "usage", "people-and-access",
-    "security-privacy", "gateway", "harnesses", "session-execution", "session-preferences",
+    "security-privacy", "gateway", "harnesses", "session-execution", "local-sessions", "session-preferences",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
