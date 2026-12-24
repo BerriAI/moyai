@@ -19,6 +19,7 @@ import {
   type SandboxPoolsConfig,
   type SandboxPoolsView,
   type WarmPoolOverflow,
+  memoryRequestExceedsLimit,
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ApiError, api } from "../v2-api"
@@ -89,6 +90,7 @@ function hasBlueprintRuntimeOverride(bp?: BlueprintSettingsView): boolean {
   return overrides.cpu !== null
     || overrides.cpuRequest !== null
     || overrides.memory !== null
+    || overrides.memoryRequest != null
     || overrides.idleTimeoutSeconds !== null
     || overrides.prepareCommands !== null
 }
@@ -974,12 +976,14 @@ function BlueprintConfigDialog({
   const initialCpu = runtimeBlueprint?.effective.cpu ?? ""
   const initialCpuRequest = runtimeBlueprint?.effective.cpuRequest ?? ""
   const initialMemory = runtimeBlueprint?.effective.memory ?? ""
+  const initialMemoryRequest = runtimeBlueprint?.overrides.memoryRequest ?? ""
   const initialIdleTimeout = runtimeBlueprint ? String(runtimeBlueprint.effective.idleTimeoutSeconds) : ""
   const initialPrepare = runtimeBlueprint ? runtimeBlueprint.effective.prepareCommands.join("\n") : ""
 
   const [cpu, setCpu] = React.useState(initialCpu)
   const [cpuRequest, setCpuRequest] = React.useState(initialCpuRequest)
   const [memory, setMemory] = React.useState(initialMemory)
+  const [memoryRequest, setMemoryRequest] = React.useState(initialMemoryRequest)
   const [idleTimeout, setIdleTimeout] = React.useState(initialIdleTimeout)
   const [prepareText, setPrepareText] = React.useState(initialPrepare)
 
@@ -1001,6 +1005,7 @@ function BlueprintConfigDialog({
     const trimmedCpu = cpu.trim()
     const trimmedCpuRequest = cpuRequest.trim()
     const trimmedMemory = memory.trim()
+    const trimmedMemoryRequest = memoryRequest.trim()
     const trimmedIdle = idleTimeout.trim()
 
     const defaultReq = runtimeBlueprint.defaults.cpuRequest ?? ""
@@ -1022,6 +1027,17 @@ function BlueprintConfigDialog({
     }
     if (trimmedMemory !== initialMemory.trim()) {
       patch.memory = !trimmedMemory || trimmedMemory === runtimeBlueprint.defaults.memory ? null : trimmedMemory
+    }
+    if (trimmedMemoryRequest !== initialMemoryRequest.trim()) {
+      patch.memoryRequest = trimmedMemoryRequest || null
+    } else if (patch.memory !== undefined) {
+      // A memory limit edit must not leave a stored request override above the
+      // new limit, or the save is rejected server-side.
+      const storedRequest = runtimeBlueprint.overrides.memoryRequest
+      const newLimit = patch.memory ?? runtimeBlueprint.defaults.memory
+      if (storedRequest !== null && memoryRequestExceedsLimit(storedRequest, newLimit)) {
+        patch.memoryRequest = newLimit
+      }
     }
     if (trimmedIdle !== initialIdleTimeout.trim()) {
       if (!trimmedIdle) {
@@ -1110,6 +1126,7 @@ function BlueprintConfigDialog({
           setCpu(updatedBp.effective.cpu)
           setCpuRequest(updatedBp.effective.cpuRequest ?? "")
           setMemory(updatedBp.effective.memory)
+          setMemoryRequest(updatedBp.overrides.memoryRequest ?? "")
           setIdleTimeout(String(updatedBp.effective.idleTimeoutSeconds))
           setPrepareText(updatedBp.effective.prepareCommands.join("\n"))
         }
@@ -1146,6 +1163,14 @@ function BlueprintConfigDialog({
       setBusy(false)
     }
   }
+
+  const pendingMemoryLimit = memory.trim() || runtimeBlueprint?.defaults.memory || ""
+  const memoryEditClampsStoredRequest = Boolean(
+    runtimeBlueprint
+    && runtimeBlueprint.overrides.memoryRequest !== null
+    && memoryRequest.trim() === initialMemoryRequest.trim()
+    && memoryRequestExceedsLimit(runtimeBlueprint.overrides.memoryRequest, pendingMemoryLimit),
+  )
 
   return <ManagementDialog
     open
@@ -1226,6 +1251,17 @@ function BlueprintConfigDialog({
           >
             <input className="management-input" value={memory} placeholder={runtimeBlueprint.defaults.memory}
               onChange={e => setMemory(e.target.value)} />
+          </Field>
+          <Field
+            label="Memory request (optional, e.g. 4Gi)"
+            hint={memoryEditClampsStoredRequest
+              ? `Overridden · Saving lowers this request to the ${pendingMemoryLimit} memory limit`
+              : runtimeBlueprint.overrides.memoryRequest != null
+                ? fieldHint(true, runtimeBlueprint.defaults.memoryRequest ?? "memory limit")
+                : `Currently inherited: ${runtimeBlueprint.effective.memoryRequest ?? runtimeBlueprint.effective.memory}`}
+          >
+            <input className="management-input" value={memoryRequest} placeholder="Leave blank to inherit"
+              onChange={e => setMemoryRequest(e.target.value)} />
           </Field>
           <Field
             label="Idle timeout (seconds, 0 = release after turn)"

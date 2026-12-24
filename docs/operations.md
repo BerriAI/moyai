@@ -60,13 +60,17 @@ opensandbox:
 
 Specify CPU in cores or millicores (`500m`) and memory with a unit (`512Mi`, `16Gi`).
 Omitted fields inherit the blueprint defaults of `1` CPU and `4Gi` for `portable-default`,
-or `2` CPUs and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit`, `cpuRequest`
-and `memoryLimit` with `GET /api/blueprints`. Existing sandboxes pick up the new size on their
+or `2` CPUs and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit`, `cpuRequest`,
+`memoryLimit`, and `memoryRequest` with `GET /api/blueprints`. Existing sandboxes pick up the new size on their
 next allocation.
 
 Kubernetes schedules on CPU requests and throttles at CPU limits. By default `portable-default`
-still requests `500m` and can burst up to `1` CPU when node capacity is available. Memory always
-requests its full limit, and `fast-sandbox-kvm` requests its full CPU limit by default.
+still requests `500m` and can burst up to `1` CPU when node capacity is available.
+`portable-default` reserves `4Gi` of memory by default, or its memory limit if lower, and can burst
+up to that limit when node memory is available. `fast-sandbox-kvm` requests its full CPU and memory
+limits by default. Set a blueprint's Memory request in the admin blueprint dialog or
+`memoryRequest` in the runtime settings API (`PUT /api/admin/settings/runtime`) to override
+its reservation without changing the limit.
 Setting `cpu` keeps the legacy sizing: the sandbox then reserves the explicit limit you set.
 Add `cpuRequest` (at most `cpu`) to reserve less than the limit and keep bursting:
 
