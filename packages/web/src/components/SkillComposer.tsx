@@ -47,7 +47,11 @@ export function SkillComposer({ hubUrl, onSaved, onCancel, importModes, onImport
   const titleMount = restore(titleRef, (element, draft) => { element.textContent = draft.title })
   const descriptionMount = restore(descriptionRef, (element, draft) => { element.textContent = draft.description })
   // The user's own blocks, read back from this same editor before it closed.
-  const bodyMount = restore(bodyRef, (element, draft) => { element.innerHTML = draft.body })
+  const bodyMount = restore(bodyRef, (element, draft) => {
+    element.innerHTML = draft.body
+    // A cleared body still needs the starter block that shortcuts and the slash menu act on.
+    if (!element.textContent && !element.querySelector("p, h1, h2, ul, pre, hr")) element.innerHTML = "<p></p>"
+  })
 
   const save = async () => {
     const title = titleRef.current?.textContent?.trim() ?? ""
@@ -119,7 +123,17 @@ export function SkillComposer({ hubUrl, onSaved, onCancel, importModes, onImport
 
   return <ManagementDialog open onOpenChange={next => { if (!next) onCancel() }} wide
     title="Add skill" description="Write it like a doc. Type / for blocks."
-    onOpenAutoFocus={event => { event.preventDefault(); titleRef.current?.focus() }}
+    onOpenAutoFocus={event => {
+      event.preventDefault()
+      const title = titleRef.current
+      title?.focus()
+      // Typing continues after a restored title instead of in front of it.
+      const selection = window.getSelection()
+      if (title?.textContent && selection) {
+        selection.selectAllChildren(title)
+        selection.collapseToEnd()
+      }
+    }}
     onEscapeKeyDown={event => { if (menu) { event.preventDefault(); setMenu(null) } }}
     footer={<>
       <small className="skill-composer-footnote">{name ? <>Saves as <code>{name}</code></> : "Saved to your account"}</small>
