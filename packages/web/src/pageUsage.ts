@@ -40,9 +40,18 @@ function pagesOn(day: string, storage: VisitStorage): string[] {
   return []
 }
 
-// One tab at a time, so two tabs can't both report the first visit. Browsers only offer locks on HTTPS and localhost.
-async function oneTabAtATime(work: () => Promise<void>): Promise<void> {
-  await (globalThis.navigator?.locks ? navigator.locks.request(STORAGE_KEY, work) : work())
+/** Marks `page` as opened today, or undoes that. Returns whether anything changed. */
+function markVisit(page: Page, visited: boolean, storage: VisitStorage, now: Date): boolean {
+  const day = now.toISOString().slice(0, 10)
+  const pages = pagesOn(day, storage)
+  if (pages.includes(page) === visited) return false
+  storage.setItem(STORAGE_KEY, JSON.stringify({ day, pages: visited ? [...pages, page] : pages.filter(saved => saved !== page) }))
+  return true
+}
+
+// Keeps two tabs from both claiming the first visit. Browsers only offer locks on HTTPS and localhost.
+async function oneTabAtATime(work: () => boolean): Promise<boolean> {
+  return globalThis.navigator?.locks ? await navigator.locks.request(STORAGE_KEY, work) : work()
 }
 
 async function postView(page: Page, firstToday: boolean): Promise<boolean> {
@@ -58,16 +67,17 @@ async function postView(page: Page, firstToday: boolean): Promise<boolean> {
 
 /**
  * Reports a view and whether it is this browser's first to `page` this UTC day. That is remembered here so the server
- * never needs to know who visited, and only once the server has counted the view.
+ * never needs to know who visited. It is saved before sending, because the browser may close the page before the
+ * answer arrives, and undone if the server didn't count the view.
  */
-export async function reportView(page: Page, post = postView, storage = browserStorage, now = new Date(), exclusive = oneTabAtATime): Promise<void> {
-  const day = now.toISOString().slice(0, 10)
-  await exclusive(async () => {
-    const firstToday = !pagesOn(day, storage).includes(page)
-    if (await post(page, firstToday) && firstToday) {
-      storage.setItem(STORAGE_KEY, JSON.stringify({ day, pages: [...pagesOn(day, storage), page] }))
-    }
-  })
+export async function reportView(page: Page, post = postView, storage = browserStorage, now = () => new Date(), exclusive = oneTabAtATime): Promise<void> {
+  const firstToday = await exclusive(() => markVisit(page, true, storage, now()))
+  let counted = false
+  try {
+    counted = await post(page, firstToday)
+  } finally {
+    if (firstToday && !counted) await exclusive(() => markVisit(page, false, storage, now()))
+  }
 }
 
 /** Counts a view each time the page changes. Sends only the page name; failures are ignored. */
