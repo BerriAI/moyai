@@ -1,0 +1,56 @@
+import assert from "node:assert/strict"
+import { PassThrough } from "node:stream"
+import { test } from "node:test"
+import { Screen } from "../src/screen"
+import { createTheme, stripAnsi } from "../src/theme"
+
+function terminal() {
+  const stdin = Object.assign(new PassThrough(), { setRawMode: () => stdin }) as unknown as NodeJS.ReadStream
+  const stdout = Object.assign(new PassThrough(), { columns: 80 }) as unknown as NodeJS.WriteStream
+  let written = ""
+  stdout.on("data", chunk => { written += chunk })
+  const screen = new Screen(stdin, stdout, createTheme(false), { submit() {}, interrupt() {}, exit() {}, commands: () => [] })
+  screen.start()
+  return {
+    screen,
+    /** Sends keys, then returns what was drawn since. */
+    async press(keys: string) {
+      written = ""
+      stdin.write(keys)
+      await new Promise(resolve => setImmediate(resolve))
+      return stripAnsi(written)
+    },
+  }
+}
+
+test("a searchable list offers every option and narrows as you type", async () => {
+  const { screen, press } = terminal()
+  const models = Array.from({ length: 40 }, (_, index) => `provider/model-${index + 1}`)
+  const picked = screen.ask("Choose a model", [], models, true)
+  // Down past the first page scrolls the list instead of stopping at nine.
+  assert.match(await press("\x1b[B".repeat(20)), /❯ provider\/model-21\b/)
+  const narrowed = await press("del-3")
+  assert.match(narrowed, /Search: del-3/)
+  assert.match(narrowed, /❯ provider\/model-3\b/)
+  assert.doesNotMatch(narrowed, /model-21\b/)
+  await press("\x1b[B\r")
+  assert.equal(await picked, 29)
+  screen.close()
+})
+
+test("a filter that matches nothing can be undone", async () => {
+  const { screen, press } = terminal()
+  const picked = screen.ask("Choose a harness", [], ["Claude Code", "Codex"], true)
+  assert.match(await press("zz\r"), /Nothing matches/)
+  await press("\x7f\x7fdex\r")
+  assert.equal(await picked, 1)
+  screen.close()
+})
+
+test("a short dialog is still answered by number", async () => {
+  const { screen, press } = terminal()
+  const picked = screen.ask("Tool use", ["Bash"], ["Yes", "Always", "No"])
+  await press("3")
+  assert.equal(await picked, 2)
+  screen.close()
+})

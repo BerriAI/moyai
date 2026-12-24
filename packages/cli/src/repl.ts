@@ -9,6 +9,7 @@ const COMMANDS = [
   { name: "/resume", description: "Pick up one of your sessions" },
   { name: "/rename", description: "Give this session a title" },
   { name: "/model", description: "Choose the model for your next messages" },
+  { name: "/harness", description: "Choose the harness that runs this session" },
   { name: "/open", description: "Open this session in the browser" },
   { name: "/status", description: "Show the server, account and session" },
   { name: "/exit", description: "Quit" },
@@ -83,6 +84,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   let transcript = new Transcript(theme)
   let session: Session | undefined
   let modelId = options.modelId
+  let harnessId = options.harnessId
   let stream: AbortController | undefined
   let asking: string | undefined
 
@@ -99,7 +101,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
 
   function refresh() {
     screen.pending = transcript.pending
-    screen.status = [session?.harnessId, modelId ?? session?.modelId].filter(Boolean).join(" · ")
+    screen.status = [session?.harnessId ?? harnessId, modelId ?? session?.modelId].filter(Boolean).join(" · ")
     screen.label = session?.title ?? "New session"
     screen.title(session ? `✳ ${session.title}` : "Moyai")
     screen.setBusy(transcript.busy ? transcript.activity : null)
@@ -158,9 +160,9 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
 
   async function pickSession() {
     const sessions = (await client.sessions()).filter(item => item.status !== "archived")
-      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt)).slice(0, 9)
+      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
     if (!sessions.length) return say("You have no sessions yet.")
-    const choice = await screen.ask("Resume a session", [], sessions.map(item => `${truncate(item.title, 48)} ${theme.muted(`${item.status} · ${item.lastActiveAt.slice(0, 16).replace("T", " ")}`)}`))
+    const choice = await screen.ask("Resume a session", [], sessions.map(item => `${truncate(item.title, 48)} ${theme.muted(`${item.status} · ${item.lastActiveAt.slice(0, 16).replace("T", " ")}`)}`), true)
     if (choice !== null) await resume(sessions[choice].id)
   }
 
@@ -189,16 +191,35 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     if (resolved === "/open") return session ? (openInBrowser(client.sessionUrl(session.id)), say(client.sessionUrl(session.id))) : say("Send a message first.")
     if (resolved === "/status") {
       return say(`Server: ${client.host}`, `Account: ${options.email}`, `Session: ${session ? client.sessionUrl(session.id) : "none yet"}`,
-        `Model: ${modelId ?? session?.modelId ?? "the server default"}`)
+        `Harness: ${session?.harnessId ?? harnessId ?? "the server default"}`, `Model: ${modelId ?? session?.modelId ?? "the server default"}`)
     }
     if (resolved === "/model") {
       const models = await client.models()
-      const choice = argument ? models.indexOf(argument) : await screen.ask("Choose a model", [], models.slice(0, 9))
+      const choice = argument ? models.indexOf(argument) : await screen.ask("Choose a model", [], models, true)
       if (choice === null) return
       if (choice < 0) return say(`No model named ${argument}. Try /model on its own.`)
       modelId = models[choice]
       refresh()
       return say(`Your next messages use ${modelId}.`)
+    }
+    if (resolved === "/harness") {
+      const harnesses = await client.harnesses()
+      const wanted = argument.toLowerCase()
+      const choice = argument ? harnesses.findIndex(item => item.id === wanted || item.name.toLowerCase() === wanted)
+        : await screen.ask("Choose a harness", [], harnesses.map(item => `${item.name} ${theme.muted(item.id)}`), true)
+      if (choice === null) return
+      if (choice < 0) return say(`No harness named ${argument}. Try /harness on its own.`)
+      const chosen = harnesses[choice]
+      if (!session) {
+        harnessId = chosen.id
+        refresh()
+        return say(`Your new session runs on ${chosen.name}.`)
+      }
+      if (session.harnessId === chosen.id) return say(`This session already runs on ${chosen.name}.`)
+      // The server continues the conversation in a session of its own for the new harness.
+      const switched = await client.switchHarness(session.id, { harnessId: chosen.id, modelId })
+      await resume(switched.id)
+      return say(`Switched to ${chosen.name}.`)
     }
     say(`Unknown command ${name}. Try /help.`)
   }
@@ -215,7 +236,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
 
   async function deliver(text: string) {
     if (!session) {
-      const created = await client.create({ prompt: text, modelId, harnessId: options.harnessId })
+      const created = await client.create({ prompt: text, modelId, harnessId })
       session = created.session
       if (created.run) transcript.liveRuns.add(created.run.id)
       follow(session.id)
