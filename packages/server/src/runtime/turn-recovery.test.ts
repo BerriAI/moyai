@@ -560,7 +560,7 @@ for (const [scenario, competing, staleReplay] of [
   })
 }
 
-it("what an agent wanted to type into an app is kept only until its turn ends", async t => {
+it("what an agent wanted to type into an app is kept only until its turn ends", { skip: !databaseUrl }, async t => {
   const { store, session, run } = await fixture(t, (_req, respond) => respond(200, { type: "complete", text: "" }))
   const input = { rawInput: { text: "private" } }
   for (const toolName of ["Computer · type_text", "Bash"]) {
