@@ -45,6 +45,7 @@ import {
   groupBoardByProject,
   isStaleNeedsInput,
   isWorkingStatus,
+  liveBoardTask,
   PRIMARY_COLUMNS,
   resolveBoardScope,
   scopeHeading,
@@ -132,11 +133,10 @@ function KanbanCard({
   const isBotTask = Boolean(session.botId && !session.isBotChat)
   const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : MessageSquare
   const agentName = harnessDisplayName(session.harnessId, harnesses)
-  const goalState = session.goal?.state
-  // A live goal keeps a session working between turns, matching its In progress placement and the sidebar's labels.
-  const working = isWorkingStatus(session.status)
-    || (session.status !== "waiting_approval" && session.status !== "failed" && (goalState === "active" || goalState === "verifying"))
-  const statusLabel = working ? (goalState === "verifying" && !isWorkingStatus(session.status) ? "Verifying" : "Working") :
+  // A card reads as live exactly when its placement says so: a goal or an awaited child holds it in
+  // In progress between turns, while hand stages, approval, failure and the archive keep their own labels.
+  const working = liveBoardTask(task)
+  const statusLabel = working ? (!isWorkingStatus(session.status) && session.goal?.state === "verifying" ? "Verifying" : "Working") :
     session.status === "waiting_approval" ? "Approval" :
     session.status === "failed" ? "Failed" : session.status === "paused" ? "Paused" :
     task.column === "archived" ? "Archived" : "Idle"

@@ -37,6 +37,8 @@ export type HistoryRow = ReturnType<typeof historyRows>[number]
 export interface KanbanTask extends HistoryRow {
   column: ColumnId
   folderName: string | null
+  /** A running child of this session will report back and wake it. */
+  awaitingChild: boolean
 }
 
 export interface KanbanColumnGroup extends KanbanColumnSpec {
@@ -79,6 +81,10 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (boardStage === "done") return "done"
   // There is no Backlog column: a saved draft waits on the user to start it, which is "Needs input".
   if (boardStage === "backlog") return "needs_input"
+  // A goal still being worked or verified, or a running child whose result will wake this session, is the
+  // agent's move between turns: such work stays live instead of archiving or following its pull requests.
+  if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
+  if (awaitingChild) return "in_progress"
   // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
   if (boardStage !== "in_review" && !unseen.has(session.id)
     && autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt), now)) return "archived"
@@ -87,11 +93,8 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
   if (boardStage === "in_review") return "in_review"
   if (session.latestEventSeq === 0 && !session.lastUserMessage) return "needs_input"
-  // A scheduled check-back, a goal still being worked or verified, or a running child whose result will
-  // wake this session means the agent owns the next move even between turns; otherwise an idle session is
+  // A scheduled check-back also means the agent owns the next move; otherwise an idle session is
   // waiting on the user, so "In progress" holds only live work.
-  if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
-  if (awaitingChild) return "in_progress"
   if (session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
   return "needs_input"
 }
@@ -105,12 +108,16 @@ export function boardTasks(
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
   // A parent that delegated work and ended its turn wakes when the running child reports back.
+  // Bot and task children run on their own cadence and do not report into the parent's thread.
   const awaiting = new Set<string>()
-  for (const session of sessions) if (session.parentSessionId && isWorkingStatus(session.status)) awaiting.add(session.parentSessionId)
+  for (const session of sessions) {
+    if (session.parentSessionId && isWorkingStatus(session.status) && !session.botId) awaiting.add(session.parentSessionId)
+  }
   const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
     column: columnForSession(row.session, now, unseen, awaiting.has(row.session.id)),
+    awaitingChild: awaiting.has(row.session.id),
     folderName: row.session.folderId ? (folderNames.get(row.session.folderId) ?? null) : null,
   }))
 }
@@ -191,6 +198,15 @@ export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
   return groups
 }
 
+/** Live work, for the header count and card label: the session's own running turn, or a card the goal or an
+    awaited child holds in In progress. Placement rules (hand stages, approval, failure) exclude the rest. */
+export function liveBoardTask(task: Pick<KanbanTask, "column" | "session" | "awaitingChild">): boolean {
+  if (isWorkingStatus(task.session.status)) return true
+  if (task.column !== "in_progress") return false
+  const goal = task.session.goal?.state
+  return goal === "active" || goal === "verifying" || task.awaitingChild
+}
+
 export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): BoardSummary {
   const byFolder: Record<string, number> = Object.fromEntries(folders.map(folder => [folder.id, 0]))
   const needsInputByFolder: Record<string, number> = Object.fromEntries(folders.map(folder => [folder.id, 0]))
@@ -207,8 +223,7 @@ export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): B
       archived++
       continue
     }
-    const goalState = task.session.goal?.state
-    if (isWorkingStatus(task.session.status) || goalState === "active" || goalState === "verifying") {
+    if (liveBoardTask(task)) {
       workingCount++
       workingHarnesses.add(task.session.harnessId)
     }
