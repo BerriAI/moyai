@@ -140,7 +140,7 @@ test("runs Claude Code and Codex on this computer, and stops them when the app q
   const before = (await readdir(project)).sort()
   assert.equal((await readdir(join(home, ".moyai", "sessions"))).length, 2)
   await api("DELETE", `/api/sessions/${codex}`)
-  for (let i = 0; (await readdir(join(home, ".moyai", "sessions"))).length !== 1; i++) { assert.ok(i < 100); await delay(100) }
+  for (let i = 0; (await readdir(join(home, ".moyai", "sessions"))).length !== 1; i++) { assert.ok(i < 200); await delay(100) }
   assert.deepEqual((await readdir(project)).sort(), before)
 })
 

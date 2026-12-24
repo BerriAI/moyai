@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { createServer, request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http"
 import { networkInterfaces } from "node:os"
 import type { AddressInfo } from "node:net"
@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { createWebSocketStream, WebSocket, type RawData } from "ws"
 import {
   CALLBACK_TARGET, COMPUTER_CLOSE, ComputerHello, LocalRunnerTarget, LocalSessionSettingsSchema, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER,
-  type Blueprint, type LocalSessionSettings, type RunnerActivity, type Session,
+  type Blueprint, type ComputerCommand, type LocalSessionSettings, type RunnerActivity, type Session,
 } from "@moyai/shared"
 import { Tunnel } from "@moyai/shared/tunnel"
 import { checkpointSecret } from "./checkpoint-auth.js"
@@ -38,6 +38,12 @@ const TERMINAL = new Set(["complete", "error", "interrupted"])
 
 export const isLocalSandbox = (sandboxId: string) => sandboxId.startsWith(LOCAL_PREFIX)
 export const localSandboxId = (sessionId: string) => LOCAL_PREFIX + sessionId
+
+/** Several people can sign in on one computer, and each of them needs it as their own. */
+export function accountComputerId(userId: string, computerId: string): string {
+  const hex = createHash("sha256").update(JSON.stringify([userId, computerId])).digest("hex")
+  return [hex.slice(0, 8), hex.slice(8, 12), `8${hex.slice(13, 16)}`, `8${hex.slice(17, 20)}`, hex.slice(20, 32)].join("-")
+}
 
 export async function readLocalSessionSettings(store: Pick<Store, "getSetting">): Promise<LocalSessionSettings> {
   return LocalSessionSettingsSchema.catch({ enabled: false, requireApproval: false })
@@ -142,8 +148,9 @@ export class LocalSessions {
         void register(hello.data).catch(() => end(1011, "Could not register"))
       },
     })
-    const register = async (computer: ComputerHello) => {
-      const { computerId, name, platform, callbackUrl } = computer
+    const register = async (hello: ComputerHello) => {
+      const computerId = accountComputerId(userId, hello.computerId), computer = { ...hello, computerId }
+      const { name, platform, callbackUrl } = computer
       if (!(await readLocalSessionSettings(this.store)).enabled) return end(COMPUTER_CLOSE.disabled, "Local sessions are turned off")
       const created: Connection = { id: randomUUID(), computer, userId, tunnel, delivering: new Set(), end }
       const saved = await this.store.connectComputer({
@@ -154,7 +161,7 @@ export class LocalSessions {
       this.connections.get(computerId)?.end(COMPUTER_CLOSE.replaced, "Connected again")
       connection = created
       this.connections.set(computerId, created)
-      tunnel.message({ type: "ready" })
+      tunnel.message({ type: "ready", computerId } satisfies ComputerCommand)
       await this.deliverStops(created).catch(() => {})
     }
     socket.on("message", (data: RawData, binary) => {
@@ -373,12 +380,17 @@ export class LocalSessions {
    * them, so they survive a restart of any replica, and whether or not the turn has already reconnected.
    * A runner answers once its work has stopped, which can take a while, so each Stop is delivered on its own.
    */
-  private async deliverStops({ computer, delivering }: Connection) {
+  private async deliverStops({ computer, delivering, tunnel }: Connection) {
     const stops = (await this.store.listLocalStops(computer.computerId)).filter(stop => !delivering.has(stop.runId))
     await Promise.allSettled(stops.map(async ({ runId, sandboxId }) => {
       delivering.add(runId)
       try {
-        if (await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length))) {
+        const exists = Boolean(await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length)))
+        if (runId === sandboxId) {
+          // Its files go only once the session is gone. Until then this waits.
+          if (exists) return
+          tunnel.message({ type: "release", sandboxId } satisfies ComputerCommand)
+        } else if (exists) {
           const reply = await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, {}, Buffer.alloc(0))
           reply.on("error", () => {}).resume()
           if (reply.statusCode !== 200) return
@@ -475,10 +487,13 @@ export class LocalSessions {
     return computer
   }
 
-  /** Best effort: the app also removes files of sessions it no longer knows. */
+  /**
+   * Has the computer clean up after a session once it is deleted. This is saved like a Stop for the whole session,
+   * because the computer may be away or connected to another replica.
+   */
   async release(sandboxId: string) {
     const session = await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length))
-    if (session?.computerId) this.connections.get(session.computerId)?.tunnel.message({ type: "release", sandboxId })
+    if (session?.computerId) await this.store.requestLocalStop({ runId: sandboxId, sandboxId, computerId: session.computerId })
   }
 
   async close() {

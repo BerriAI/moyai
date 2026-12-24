@@ -32,7 +32,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if git diff --quiet "$BASE"...HEAD -- packages/desktop packages/runner packages/shared packages/server/src/runtime/local-sessions.ts .github/workflows/ci.yml; then
+          if git diff --quiet "$BASE"...HEAD -- packages/desktop packages/runner packages/shared packages/server/src/runtime/local-sessions.ts packages/server/src/routes/local-sessions.ts packages/server/src/auth package-lock.json .github/workflows/ci.yml; then
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"

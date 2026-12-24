@@ -7,7 +7,7 @@ export interface AppState {
   maximized?: boolean
   /** The UI's last background color, so the next launch paints it before the page loads. */
   background?: string
-  /** Identifies this computer to Moyai, so its sessions find it again. */
+  /** Identifies this computer to Moyai, which derives one id from it for each account. */
   computerId?: string
   /** Servers the person has allowed to run sessions here. */
   localServers?: string[]

@@ -15,7 +15,7 @@ export type ConnectionState = "connecting" | "online" | "disabled" | "signed-out
 
 export interface ConnectionOptions {
   origin: string
-  identity: Pick<ComputerHello, "computerId" | "name" | "platform" | "version">
+  identity: () => Promise<Pick<ComputerHello, "computerId" | "name" | "platform" | "version">>
   /** The app's signed-in cookies for the server, including an access proxy's. */
   cookies: () => Promise<string>
   runners: LocalRunners
@@ -30,6 +30,8 @@ export class ComputerConnection {
   private delay = FIRST_RETRY_MS
   private closed = false
   private attempt = 0
+  /** Moyai's id for this computer, once it has been online. */
+  computerId?: string
   private readonly waiters = new Set<(state: ConnectionState) => void>()
   /** Runners call Moyai back here. Their calls travel over the same connection. */
   private readonly callbacks = createServer(socket => {
@@ -46,13 +48,14 @@ export class ComputerConnection {
 
   async start() {
     await new Promise<void>((resolve, reject) => this.callbacks.once("error", reject).listen(0, "127.0.0.1", resolve))
+    if (this.closed) return void this.callbacks.close()
     this.callbackUrl = `http://127.0.0.1:${(this.callbacks.address() as AddressInfo).port}`
     void this.connect()
   }
 
   /** Tries again now, for example after signing in or waking up. */
   refresh() {
-    if (this.closed || this.state === "online" && this.socket?.readyState === WebSocket.OPEN) return
+    if (this.closed || !this.callbackUrl || this.state === "online" && this.socket?.readyState === WebSocket.OPEN) return
     this.delay = FIRST_RETRY_MS
     void this.connect()
   }
@@ -61,7 +64,7 @@ export class ComputerConnection {
   reconnect() {
     this.socket?.terminate()
     this.delay = FIRST_RETRY_MS
-    if (!this.closed) void this.connect()
+    if (!this.closed && this.callbackUrl) void this.connect()
   }
 
   /** Resolves once the server has accepted or refused this computer. */
@@ -87,10 +90,10 @@ export class ComputerConnection {
     this.socket = undefined
     previous?.terminate()
     this.become("connecting")
-    const { origin, identity, runners } = this.options
+    const { origin, runners } = this.options
     const url = new URL("/api/computers/connect", origin)
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
-    const cookie = await this.options.cookies()
+    const [cookie, identity] = await Promise.all([this.options.cookies(), this.options.identity()])
     if (this.closed || attempt !== this.attempt) return
     const socket = this.socket = new WebSocket(url, { origin, headers: cookie ? { cookie } : {}, handshakeTimeout: 15_000, perMessageDeflate: false, maxPayload: 1024 * 1024 })
     let silence: NodeJS.Timeout | undefined
@@ -104,7 +107,7 @@ export class ComputerConnection {
       message: value => {
         // A newer server may send commands this version does not know.
         const { data: command } = ComputerCommand.safeParse(value)
-        if (command?.type === "ready") { this.delay = FIRST_RETRY_MS; this.become("online") }
+        if (command?.type === "ready") { this.delay = FIRST_RETRY_MS; this.computerId = command.computerId; this.become("online") }
         if (command?.type === "release") void runners.release(command.sandboxId).catch(error => console.warn("Could not clean up a session:", error?.message))
       },
     })
@@ -138,6 +141,7 @@ export class ComputerConnection {
   close() {
     this.closed = true
     clearTimeout(this.retry)
+    this.tunnel?.close()
     this.socket?.close()
     this.callbacks.close()
   }

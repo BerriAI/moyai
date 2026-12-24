@@ -11,12 +11,12 @@ import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { it, type TestContext } from "node:test"
 import { WebSocket } from "ws"
-import { CALLBACK_TARGET, LocalRunnerTarget, type SessionEvent } from "@moyai/shared"
+import { CALLBACK_TARGET, ComputerCommand, ComputerId, LocalRunnerTarget, type SessionEvent } from "@moyai/shared"
 import { Tunnel } from "@moyai/shared/tunnel"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
-import { localizeRunnerRequest } from "./local-sessions.js"
+import { accountComputerId, localizeRunnerRequest } from "./local-sessions.js"
 
 const runnerEntry = fileURLToPath(new URL("../../../runner/dist/index.js", import.meta.url))
 
@@ -46,7 +46,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", as
 
 /** Stands in for the desktop app: dials out, starts real runner processes and carries bytes. */
 class TestComputer {
-  readonly id = randomUUID()
+  readonly installId = randomUUID()
+  /** Moyai's id for it, known once connected. */
+  id: string = randomUUID()
+  readonly released: string[] = []
   readonly runners = new Map<string, Promise<{ port: number; process: ChildProcess }>>()
   socket?: WebSocket
   tunnel?: Tunnel
@@ -73,10 +76,15 @@ class TestComputer {
     const ready = new Promise<void>((resolve, reject) => { accepted = resolve; socket.once("close", () => reject(new Error("closed"))) })
     const tunnel = this.tunnel = new Tunnel({ send: data => { if (socket.readyState === 1) socket.send(data) }, close: () => socket.close() }, "computer", {
       open: (target, stream) => void this.serve(LocalRunnerTarget.parse(JSON.parse(target)), stream).catch(() => stream.destroy()),
-      message: value => { if ((value as { type: string }).type === "ready") accepted() },
+      message: value => {
+        const command = ComputerCommand.parse(value)
+        if (command.type === "release") return void this.released.push(command.sandboxId)
+        this.id = command.computerId
+        accepted()
+      },
     })
     socket.on("message", (data, binary) => { if (binary) tunnel.receive(data as Buffer) })
-    tunnel.message({ type: "hello", computerId: this.id, name: "Test Mac", platform: "darwin", version: "1", callbackUrl: `http://127.0.0.1:${this.callbackPort}` })
+    tunnel.message({ type: "hello", computerId: this.installId, name: "Test Mac", platform: "darwin", version: "1", callbackUrl: `http://127.0.0.1:${this.callbackPort}` })
     await ready
   }
 
@@ -397,6 +405,30 @@ it("keeps a computer with its owner and drops a replaced connection", async t =>
   const other = { id: computer.id, userId: "someone-else", name: "x", platform: "x", callbackUrl: "http://127.0.0.1:1", connectionId: "c", replicaUrl: null }
   assert.equal(await store.connectComputer(other), false)
   assert.equal(await store.touchComputer(computer.id, "stale", true), false)
+})
+
+it("knows one computer as a separate one for each account", () => {
+  const install = randomUUID(), [first, second] = ["ada", "grace"].map(user => accountComputerId(user, install))
+  assert.notEqual(first, second)
+  assert.equal(accountComputerId("ada", install), first)
+  assert.ok(ComputerId.safeParse(first).success)
+})
+
+it("cleans up on the computer only after a session is deleted, even if it was away", async t => {
+  const { store, computer, api, enable, start, settled, until } = await setup(t)
+  await enable()
+  await computer.connect()
+  const kept = (await start("hello")).body.session.id as string, deleted = (await start("hello")).body.session.id as string
+  await settled(kept)
+  await settled(deleted)
+  await computer.drop()
+  // A release that did not come from a deletion, such as one for a sandbox binding that went stale.
+  await store.requestLocalStop({ runId: `local-${kept}`, sandboxId: `local-${kept}`, computerId: computer.id })
+  assert.equal((await api("DELETE", `/api/sessions/${deleted}`)).status, 200)
+  await computer.connect()
+  await until(async () => computer.released.length > 0)
+  assert.deepEqual(computer.released, [`local-${deleted}`])
+  assert.deepEqual((await store.listLocalStops(computer.id)).map(stop => stop.sandboxId), [`local-${kept}`])
 })
 
 it("removes sandbox-only parts of a turn and rewrites callback addresses", () => {

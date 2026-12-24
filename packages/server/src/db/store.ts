@@ -382,6 +382,7 @@ export interface Store {
   completeLocalStop(runId: string): Promise<void>
 }
 
+/** A Stop for one run. When `runId` is the sandbox's own id, the whole session was released. */
 export interface LocalStop { runId: string; sandboxId: string; computerId: string }
 
 /** A connection that stops without closing counts as offline after this long. */

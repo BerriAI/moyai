@@ -28,7 +28,6 @@ async function computerName(): Promise<string> {
 /** Lets Moyai run sessions on this computer, once the person has agreed to it. */
 export class LocalComputer {
   private current?: { origin: string; connection: ComputerConnection; runners: LocalRunners }
-  private starting?: Promise<void>
   private blocker?: number
   private readonly runtime = app.isPackaged ? join(process.resourcesPath, "runtime") : join(__dirname, "../runtime")
   private readonly root = process.env.MOYAI_DESKTOP_LOCAL_ROOT || join(homedir(), ".moyai")
@@ -39,14 +38,14 @@ export class LocalComputer {
 
   get supported() { return existsSync(join(this.runtime, "bin", "moyai-runner")) && existsSync(join(this.runtime, "node_modules", ".moyai-runtime")) }
 
-  get running() { return Boolean(this.current ?? this.starting) }
+  get running() { return Boolean(this.current) }
 
   /** Connects to this server if the person allowed it before. Call it whenever the app reaches a signed-in page. */
   async refresh(origin: string | undefined) {
     if (this.current && this.current.origin !== origin) await this.stop()
     if (!origin || !this.supported || !this.state.current.localServers?.includes(origin)) return
     if (this.current) return this.current.connection.refresh()
-    await (this.starting ??= this.start(origin).finally(() => { this.starting = undefined }))
+    await this.start(origin)
   }
 
   async enable(origin: string): Promise<LocalSessionsResult> {
@@ -63,8 +62,9 @@ export class LocalComputer {
       this.state.update({ localServers: [...this.state.current.localServers ?? [], origin] })
     }
     await this.refresh(origin)
-    const result = await this.current?.connection.settled() ?? "offline"
-    return result === "online" ? { ok: true, computerId: this.state.current.computerId! } : { ok: false, error: refusals[result] }
+    const connection = this.current?.connection
+    const result = await connection?.settled() ?? "offline"
+    return result === "online" ? { ok: true, computerId: connection!.computerId! } : { ok: false, error: refusals[result] }
   }
 
   async chooseFolder(): Promise<string | null> {
@@ -83,11 +83,12 @@ export class LocalComputer {
     })
     connection = new ComputerConnection({
       origin, runners,
-      identity: { computerId: this.state.current.computerId!, name: await computerName(), platform: process.platform, version: app.getVersion() },
+      identity: async () => ({ computerId: this.state.current.computerId!, name: await computerName(), platform: process.platform, version: app.getVersion() }),
       cookies: async () => (await session.defaultSession.cookies.get({ url: origin })).map(({ name, value }) => `${name}=${value}`).join("; "),
     })
-    await connection.start()
+    // Set before anything is awaited, so stop() always finds it.
     this.current = { origin, connection, runners }
+    await connection.start()
   }
 
   /** The screen can still turn off. Without this, a long task stops when the computer idles to sleep. */

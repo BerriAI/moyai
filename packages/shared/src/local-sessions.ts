@@ -35,7 +35,8 @@ export type LocalRunnerTarget = z.infer<typeof LocalRunnerTarget>
 export const CALLBACK_TARGET = "callback"
 
 export const ComputerCommand = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("ready") }),
+  /** The id Moyai knows this computer by. It differs for each account that signs in here. */
+  z.object({ type: z.literal("ready"), computerId: ComputerId }),
   /** The session was deleted: stop its runner and remove the runner's own files. */
   z.object({ type: z.literal("release"), sandboxId: LocalRunnerTarget.shape.sandboxId }),
 ])

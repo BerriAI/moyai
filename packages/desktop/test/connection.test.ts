@@ -16,13 +16,13 @@ test("waking up replaces the connection once", async t => {
     connections++
     const tunnel = new Tunnel({ send: data => socket.send(data), close: () => socket.close() }, "server", {
       open: (_target, stream) => stream.destroy(),
-      message: () => tunnel.message({ type: "ready" }),
+      message: () => tunnel.message({ type: "ready", computerId: "0b8d3f0e-6c0b-8a55-8d53-0f1a2b3c4d5e" }),
     })
     socket.on("message", data => tunnel.receive(data as Buffer))
   })
   const connection = new ComputerConnection({
     origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, runners: {} as LocalRunners,
-    identity: { computerId: "7f1f8a4e-6c0b-4a55-9d53-0f1a2b3c4d5e", name: "Test Mac", platform: "darwin", version: "1" },
+    identity: async () => ({ computerId: "7f1f8a4e-6c0b-4a55-9d53-0f1a2b3c4d5e", name: "Test Mac", platform: "darwin", version: "1" }),
     // Reading them takes a moment, so the old socket has closed by the time the new one opens.
     cookies: () => delay(100, ""),
   })

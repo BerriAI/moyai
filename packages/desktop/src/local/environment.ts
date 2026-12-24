@@ -11,11 +11,15 @@ let cached: Promise<NodeJS.ProcessEnv> | undefined
 
 /** The environment a terminal would have. An app opened from the Dock starts with almost none of it. */
 export function shellEnvironment(): Promise<NodeJS.ProcessEnv> {
-  return cached ??= read().then(env => Object.fromEntries(Object.entries(env)
-    .filter(([name]) => !PROVIDER.test(name) && !name.startsWith("ELECTRON_") && !name.startsWith("MOYAI_"))))
+  return cached ??= read().then(env => {
+    // Try again next time. A slow shell should not leave every later session without its PATH.
+    if (!env) cached = undefined
+    return Object.fromEntries(Object.entries(env ?? process.env)
+      .filter(([name]) => !PROVIDER.test(name) && !name.startsWith("ELECTRON_") && !name.startsWith("MOYAI_")))
+  })
 }
 
-async function read(): Promise<NodeJS.ProcessEnv> {
+async function read(): Promise<NodeJS.ProcessEnv | undefined> {
   const shell = process.env.SHELL || userInfo().shell || "/bin/sh"
   try {
     const { stdout } = await run(shell, ["-ilc", `printf %s ${MARK}; env -0; printf %s ${MARK}`], {
@@ -27,5 +31,4 @@ async function read(): Promise<NodeJS.ProcessEnv> {
   } catch (error) {
     console.warn("Could not read the login shell's environment:", error instanceof Error ? error.message : error)
   }
-  return process.env
 }

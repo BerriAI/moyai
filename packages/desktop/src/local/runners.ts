@@ -15,7 +15,7 @@ const SWEEP_MS = 5 * 60_000
 const ACCESS_KEY_HEADER = "x-moyai-runner-key"
 const SANDBOX_ID = /^local-[\w-]{1,80}$/
 
-interface Runner { process: ChildProcess; port: number; accessKey: string; streams: number; lastUsed: number }
+interface Runner { process: ChildProcess; port: number; accessKey: string; streams: number; lastUsed: number; stopping?: Promise<void> }
 
 export interface RunnersOptions {
   /** Holds the runner, the harnesses and Node.js. See runtime/prepare.mjs. */
@@ -33,6 +33,7 @@ export class LocalRunners {
   private readonly runners = new Map<string, Promise<Runner>>()
   private readonly sweep = setInterval(() => void this.stopIdle(), SWEEP_MS)
   private streams = 0
+  private closed = false
 
   constructor(private readonly options: RunnersOptions) { this.sweep.unref() }
 
@@ -47,6 +48,8 @@ export class LocalRunners {
       stream.end(`HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`)
       return
     }
+    // The connection may have dropped while the runner started.
+    if (stream.destroyed) return
     const socket = connect(runner.port, "127.0.0.1")
     this.count(runner, 1)
     let open = true
@@ -69,12 +72,16 @@ export class LocalRunners {
   }
 
   private async ensure(target: LocalRunnerTarget): Promise<Runner> {
+    if (this.closed) throw new Error("The Moyai app on your computer is closing.")
     const current = this.runners.get(target.sandboxId)
     if (current) {
       const runner = await current.catch(() => undefined)
-      if (runner?.accessKey === target.accessKey) return runner
-      // The server changed its secret, for example a development server that restarted.
-      if (this.runners.get(target.sandboxId) === current) await this.stop(target.sandboxId)
+      if (runner && !runner.stopping && runner.accessKey === target.accessKey) {
+        runner.lastUsed = Date.now()
+        return runner
+      }
+      // It is stopping, or the server changed its secret, for example a development server that restarted.
+      await this.stop(target.sandboxId, current)
       return this.ensure(target)
     }
     const started = this.start(target)
@@ -108,6 +115,7 @@ export class LocalRunners {
     log.on("error", () => {})
     child.stdout.pipe(log, { end: false })
     child.stderr.pipe(log, { end: false })
+    child.once("error", () => log.end()).once("close", () => log.end())
     const port = await new Promise<number>((resolve, reject) => {
       let output = "", errors = ""
       const timer = setTimeout(() => fail("The session took too long to start on this computer."), START_MS)
@@ -125,18 +133,21 @@ export class LocalRunners {
     })
     const runner: Runner = { process: child, port, accessKey, streams: 0, lastUsed: Date.now() }
     child.once("exit", () => {
-      log.end()
       const current = this.runners.get(sandboxId)
       void current?.then(live => { if (live === runner && this.runners.get(sandboxId) === current) this.runners.delete(sandboxId) }, () => {})
     })
     return runner
   }
 
-  private async stop(sandboxId: string) {
-    const runner = await this.runners.get(sandboxId)?.catch(() => undefined)
-    this.runners.delete(sandboxId)
-    const child = runner?.process
-    if (!child || child.exitCode !== null || child.signalCode !== null) return
+  /** Stops one particular runner, never the one that replaced it. */
+  private async stop(sandboxId: string, started = this.runners.get(sandboxId)) {
+    const runner = await started?.catch(() => undefined)
+    if (runner) await (runner.stopping ??= this.kill(runner.process))
+    if (this.runners.get(sandboxId) === started) this.runners.delete(sandboxId)
+  }
+
+  private async kill(child: ChildProcess) {
+    if (child.exitCode !== null || child.signalCode !== null) return
     await new Promise<void>(resolve => {
       const timer = setTimeout(() => child.kill("SIGKILL"), STOP_MS)
       child.once("exit", () => { clearTimeout(timer); resolve() })
@@ -158,14 +169,17 @@ export class LocalRunners {
     for (const [sandboxId, started] of this.runners) {
       const runner = await started.catch(() => undefined)
       if (!runner || runner.streams || Date.now() - runner.lastUsed < IDLE_MS) continue
+      const { lastUsed } = runner
       const activity = await fetch(`http://127.0.0.1:${runner.port}/activity`, {
         headers: { [ACCESS_KEY_HEADER]: runner.accessKey, "x-moyai-runner-sandbox-id": sandboxId }, signal: AbortSignal.timeout(5000),
       }).then(response => response.json() as Promise<{ canRelease?: boolean }>).catch(() => undefined)
-      if (activity?.canRelease) await this.stop(sandboxId)
+      // A message may have arrived while this asked.
+      if (activity?.canRelease && runner.lastUsed === lastUsed) await this.stop(sandboxId, started)
     }
   }
 
   async close() {
+    this.closed = true
     clearInterval(this.sweep)
     await Promise.all([...this.runners.keys()].map(id => this.stop(id)))
   }
