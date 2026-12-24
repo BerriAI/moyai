@@ -1,10 +1,12 @@
-import { ATTACHMENT_PROMPT, hasVisibleText, type Run, type Session, type SessionEvent } from "@moyai/shared"
-import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
+import { ATTACHMENT_PROMPT, hasVisibleText, Upload, type Run, type Session, type SessionEvent } from "@moyai/shared"
+import { WebAPIPlatformError, WebAPIRateLimitedError, type WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
-import { DeliveryError, deliverOnce } from "./delivery.js"
-import { canSyncTo, postWebMessage, slackConversationId } from "./sync.js"
+import { DeliveryError, deliverOnce, UnpublishedDeliveryError } from "./delivery.js"
+import { SlackAccessDenied } from "./denial.js"
+import { postWebFiles } from "./files.js"
+import { canSyncTo, postWebMessage, slackConversationId, webFilesComment } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 import { recordRunTiming } from "../telemetry.js"
@@ -242,34 +244,49 @@ export async function shareWebMessages(
 ) {
   const { target, installation } = watch
   const { channel, threadTs, senderId } = target
-  // Returns what to tell the owner, or nothing once the message is posted.
-  const share = async (seq: number, text: string) => {
+  const withheld = async (bot: WebClient) => {
+    const workspaceId = (await workspace.current())?.workspaceId
+    if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)
+      || (!channel.startsWith("D") && !await canSyncTo(bot, workspaceId, senderId, channel))) {
+      return "Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."
+    }
+    if (await workspace.steering.asleep(installation, channel, threadTs)) {
+      return "Your web message stayed in Moyai. Replies are paused in the Slack thread. Mention Moyai there to resume."
+    }
+  }
+  const mirrored = async ({ ts }: { ts?: string }) => {
+    if (ts) await store.appendEvent(session.id, run.id, "conversation_changed", { ts, mirrored: true })
+  }
+  // Returns what to tell the owner, or nothing once the message and its files are posted.
+  const share = async (seq: number, text: string, uploads: Upload[]) => {
+    const key = `slack:turn:${run.id}:web:${seq}`
+    let failed = "Slack did not accept or confirm your web message. It may be missing from the Slack thread."
     try {
       const bot = await workspace.botClient(installation)
-      const workspaceId = (await workspace.current())?.workspaceId
-      if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)
-        || (!channel.startsWith("D") && !await canSyncTo(bot, workspaceId, senderId, channel))) {
-        return "Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."
-      }
-      if (await workspace.steering.asleep(installation, channel, threadTs)) {
-        return "Your web message stayed in Moyai. Replies are paused in the Slack thread. Mention Moyai there to resume."
-      }
+      const kept = await withheld(bot)
+      if (kept) return kept
       await renew()
-      const sent = await deliverOnce(store, box, `slack:turn:${run.id}:web:${seq}`, { target, text },
-        () => postWebMessage(bot, target, text, session.id))
-      if (sent.ts) {
-        await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
-      }
+      if (text) await mirrored(await deliverOnce(store, box, key, { target, text }, () => postWebMessage(bot, target, text, session.id)))
+      if (!uploads.length) return
+      failed = "Slack did not accept or confirm the files on your web message. They may be missing from the Slack thread."
+      const comment = text ? undefined : await webFilesComment(bot, senderId)
+      await mirrored(await deliverOnce(store, box, `${key}:files`, { target, uploads }, () =>
+        postWebFiles(bot, target, uploads, comment, id => store.attachments.read(session.id, id), async () => {
+          if (await withheld(bot)) throw new UnpublishedDeliveryError("The Slack thread is no longer available.", 403)
+          await renew()
+        })))
     } catch (error) {
-      if (!(error instanceof DeliveryError || error instanceof WebAPIPlatformError)) throw error
-      return "Slack did not accept or confirm your web message. It may be missing from the Slack thread."
+      if (!(error instanceof DeliveryError || error instanceof UnpublishedDeliveryError || error instanceof SlackAccessDenied
+        || error instanceof WebAPIPlatformError)) throw error
+      return failed
     }
   }
   for (const seq of watch.webMessages?.filter(seq => seq > (watch.webThrough ?? watch.through ?? 0)) ?? []) {
-    const { text, uploads } = (await store.listEvents(session.id, seq - 1, 1, seq))[0]?.payload ?? {}
-    // Attachments stay in Moyai. So does the text the composer fills in for a message with nothing else.
-    const typed = typeof text === "string" && !(uploads && text === ATTACHMENT_PROMPT) && text.trim()
-    const kept = typed && await share(seq, typed)
+    const payload = (await store.listEvents(session.id, seq - 1, 1, seq))[0]?.payload ?? {}
+    const uploads = Upload.array().parse(payload.uploads ?? [])
+    // The composer fills in this text for a message that has only files. Nobody typed it, so it stays in Moyai.
+    const typed = typeof payload.text === "string" && !(uploads.length && payload.text === ATTACHMENT_PROMPT) ? payload.text.trim() : ""
+    const kept = (typed || uploads.length) && await share(seq, typed, uploads)
     if (kept) await store.appendEvent(session.id, run.id, "status", { code: "web_message_kept", message: kept })
     watch.webThrough = seq
   }
