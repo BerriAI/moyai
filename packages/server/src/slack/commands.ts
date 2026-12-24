@@ -587,27 +587,11 @@ export class SlackSessionCommands {
     return "Couldn’t send feedback to PostHog. Try again."
   }
 
-  // Warm the menu on !model and share one lookup across keystrokes. Each
-  // suggestion still checks the current Slack link and conversation owner.
-  private readonly catalogs = new Map<string, { until: number; models: Promise<Map<string, string>> }>()
-
-  private pickerModels(sender: SenderProfile) {
-    const { userId, teamId, revision } = sender.account
-    const key = JSON.stringify([sender.linkId, userId, teamId, revision])
-    const cached = this.catalogs.get(key)
-    if (cached && cached.until > Date.now()) return cached.models
-    if (this.catalogs.size >= 128) this.catalogs.delete(this.catalogs.keys().next().value!)
-    const models = this.loadPickerModels(userId, revision)
-    this.catalogs.set(key, { until: Date.now() + 30_000, models })
-    void models.then(catalog => {
-      if (!catalog.size && this.catalogs.get(key)?.models === models) this.catalogs.delete(key)
-    })
-    return models
-  }
-
-  private async loadPickerModels(userId: string, revision?: string) {
+  // The gateway shares and caches complete lists across keystrokes. Keeping a copy here would hold on to one
+  // still missing its model info.
+  private async pickerModels(sender: SenderProfile) {
     try {
-      const catalog = await this.listModels?.(userId, revision, slackLookup)
+      const catalog = await this.listModels?.(sender.account.userId, sender.account.revision, slackLookup)
       const entries = (catalog ?? []).map(({ id, provider }) => [id, provider] as const)
       return new Map(entries.sort(([a], [b]) => a.localeCompare(b, "en")))
     } catch {
