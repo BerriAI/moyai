@@ -492,6 +492,32 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     })
   }
 
+  for (const { action, path, args, accepted } of [
+    { action: "comment_on_issue", path: "/issues/21/comments", args: { issueNumber: 21, body: "Comment" }, accepted: "issues=write; pull_requests=write" },
+    { action: "comment_on_issue", path: "/issues/21/comments", args: { issueNumber: 21, body: "Comment" } },
+    { action: "update_issue", path: "/issues/21", args: { issueNumber: 21, state: "closed" }, accepted: "issues=write; pull_requests=write" },
+    { action: "create_issue", path: "/issues", args: { title: "Title" } },
+    { action: "add_labels", path: "/issues/21/labels", args: { number: 21, labels: ["bug"] }, accepted: "issues=write; pull_requests=write" },
+    { action: "remove_labels", path: "/issues/21/labels/bug", args: { number: 21, labels: ["bug"] } },
+    { action: "add_assignees", path: "/issues/21/assignees", args: { number: 21, assignees: ["octocat"] }, accepted: "issues=write; pull_requests=write" },
+    { action: "remove_assignees", path: "/issues/21/assignees", args: { number: 21, assignees: ["octocat"] } },
+    { action: "create_label", path: "/labels", args: { name: "bug", color: "ff0000" }, accepted: "issues=write; pull_requests=write" },
+  ]) {
+    const permission = accepted ? "Issues: write or Pull requests: write" : "Issues: write"
+    it(`names Issues: write and stops retries when ${action} is denied ${accepted ? "with" : "without"} accepted permissions`, async t => {
+      const { app, run, mcpToken, requests } = await createLiveFixture(requestPath => {
+        if (!requestPath.endsWith(path)) return
+        const response = json({ message: "Resource not accessible by integration" }, 403)
+        if (accepted) response.headers.set("x-accepted-github-permissions", accepted)
+        return response
+      })
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, `github_${action}`, { repository: "Example/repo-1", ...args },
+        new RegExp(`^Moyai tool error: github\\.${action}_http_403_app_permission_missing\\n[^\\n]*GitHub requires ${permission} for this operation\\. Do not retry until that permission is granted\\. Ask a GitHub organization owner[^\\n]*$`))
+      assert.equal(requests.filter(request => request.path.endsWith(path)).length, 1)
+    })
+  }
+
   it("names the missing GitHub App permission before minting a workflow write token", async t => {
     const { app, run, mcpToken, requests } = await createLiveFixture(path => {
       if (!path.endsWith("/repo-1/installation")) return
@@ -504,6 +530,20 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1", action: "rerun", runId: 301 },
       /^Moyai tool error: github\.workflow_runs_app_permission_missing\n[^\n]*Actions: write[^\n]*Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
     assert.ok(!requests.some(request => request.path.endsWith("/actions/runs/301/rerun")))
+  })
+
+  it("names Issues: write and stops retries before minting an issue comment token", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+      if (!path.endsWith("/repo-1/installation")) return
+      return json({
+        id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+        permissions: { contents: "write" },
+      })
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_issue", { repository: "Example/repo-1", issueNumber: 21, body: "Comment" },
+      /^Moyai tool error: github\.comment_on_issue_app_permission_missing\n[^\n]*GitHub requires Issues: write or Pull requests: write for this operation\. Do not retry until that permission is granted\./)
+    assert.ok(!requests.some(request => request.path.endsWith("/issues/21/comments")))
   })
 
   it("does not infer a missing GitHub App permission from other 403 denials", async t => {

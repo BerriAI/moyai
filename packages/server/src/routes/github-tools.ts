@@ -752,7 +752,7 @@ export function registerGitHubTools(
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/labels`, {
       repository, method: "POST", body: JSON.stringify({ labels }),
     })
-    const result = await readApiJson<Array<{ name: string }>>(res)
+    const result = await readApiJson<Array<{ name: string }>>(res, "Issues: write")
     return { number, labels: result.map(l => l.name) }
   })
 
@@ -768,7 +768,7 @@ export function registerGitHubTools(
       const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/labels/${encodeURIComponent(label)}`, {
         repository, method: "DELETE",
       })
-      if (res.status !== 404 && !res.ok) await readApiJson(res)
+      if (res.status !== 404 && !res.ok) await readApiJson(res, "Issues: write")
     }
     return { number, removed: labels }
   })
@@ -804,7 +804,7 @@ export function registerGitHubTools(
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/assignees`, {
       repository, method: "POST", body: JSON.stringify({ assignees }),
     })
-    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res)
+    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res, "Issues: write")
     return { number, assignees: (data.assignees ?? []).map(a => a.login) }
   })
 
@@ -819,7 +819,7 @@ export function registerGitHubTools(
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/assignees`, {
       repository, method: "DELETE", body: JSON.stringify({ assignees }),
     })
-    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res)
+    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res, "Issues: write")
     return { number, assignees: (data.assignees ?? []).map(a => a.login) }
   })
 
@@ -1121,7 +1121,7 @@ export function registerGitHubTools(
       method: "POST",
       body: JSON.stringify({ title, ...(body !== undefined ? { body } : {}), ...(labels ? { labels } : {}), ...(assignees ? { assignees } : {}) }),
     })
-    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res)
+    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res, "Issues: write")
     return { number: i.number, title: i.title, state: i.state, htmlUrl: i.html_url }
   })
 
@@ -1148,7 +1148,7 @@ export function registerGitHubTools(
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${issueNumber}`, {
       repository, method: "PATCH", body: JSON.stringify(payload),
     })
-    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res)
+    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res, "Issues: write")
     return { number: i.number, title: i.title, state: i.state, htmlUrl: i.html_url }
   })
 
@@ -1163,7 +1163,7 @@ export function registerGitHubTools(
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${issueNumber}/comments`, {
       repository, method: "POST", body: JSON.stringify({ body }),
     })
-    const c = await readApiJson<{ id: number; html_url: string }>(res)
+    const c = await readApiJson<{ id: number; html_url: string }>(res, "Issues: write")
     return { id: c.id, htmlUrl: c.html_url }
   })
 
@@ -1191,7 +1191,7 @@ export function registerGitHubTools(
     const res = await github.apiRequest(userId, `${repoPath(repository)}/labels`, {
       repository, method: "POST", body: JSON.stringify({ name, color, ...(description ? { description } : {}) }),
     })
-    const l = await readApiJson<{ name: string; color: string; description: string | null }>(res)
+    const l = await readApiJson<{ name: string; color: string; description: string | null }>(res, "Issues: write")
     return { name: l.name, color: l.color, description: l.description ?? "" }
   })
 
