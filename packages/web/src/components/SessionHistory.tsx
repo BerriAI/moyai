@@ -205,7 +205,7 @@ export function UnseenDot({ id }: { id: string }) {
 }
 
 // Mirrors GitHub: an open PR wins, then merged, then closed.
-const prStates = {
+export const prStates = {
   open: { Icon: GitPullRequest, label: "open" },
   merged: { Icon: GitMerge, label: "merged" },
   closed: { Icon: GitPullRequestClosed, label: "closed" },

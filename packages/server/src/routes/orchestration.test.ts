@@ -592,6 +592,21 @@ describe("control plane orchestration MCP", () => {
     assert.equal(retried.session.id, child.session.id)
   })
 
+  it("lets a session say what it needs from the user and take it back", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const session = await orchestrator.createSession({ userId: "alex", title: "Rename the region" })
+    await activeRun(store, session.id, "run-needs")
+    const set = (reason: string) => call("run-needs", undefined, "set_needs_you", { reason })
+    assert.deepEqual(parseJson((await set(" Pick a region ")).result), { needsYou: "Pick a region" })
+    assert.equal((await store.getSession(session.id))!.needsYou, "Pick a region")
+    assert.equal((await set("a".repeat(141))).result?.isError, true)
+    assert.equal((await store.getSession(session.id))!.needsYou, "Pick a region")
+    assert.deepEqual(parseJson((await set("")).result), { needsYou: null })
+    assert.equal((await store.getSession(session.id))!.needsYou, null)
+  })
+
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
     const turns: RunnerTurnRequest[] = []
     const steeredTexts: string[] = []

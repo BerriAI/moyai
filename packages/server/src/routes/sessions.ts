@@ -147,7 +147,7 @@ export function registerSessionRoutes(
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -263,7 +263,8 @@ export function registerSessionRoutes(
       if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
         return reply.code(403).send({ error: new YoloDisabledError().message })
       }
-      const session = await store.updateSession(id, input)
+      // Placing a card by hand answers whatever it was waiting on.
+      const session = await store.updateSession(id, "boardStage" in input ? { ...input, needsYou: null } : input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
     } else if (!await store.moveSession(user.id, id, input.folderId)) {

@@ -137,7 +137,10 @@ for (const backend of ["memory", "postgres"]) {
     for (const boardStage of ["in_progress", "needs_input"]) {
       assert.equal((await patchStage(draft.session.id, boardStage)).statusCode, 400)
     }
-    assert.equal((await patchStage(draft.session.id, "done")).json().session.boardStage, "done")
+    await store.updateSession(draft.session.id, { needsYou: "Pick a region" })
+    const placed = (await patchStage(draft.session.id, "done")).json().session
+    assert.equal(placed.boardStage, "done")
+    assert.equal(placed.needsYou, null)
     assert.equal((await patchStage(draft.session.id, null)).json().session.boardStage, null)
     assert.equal((await patchStage(draft.session.id, "backlog")).statusCode, 200)
     const start = () => app.inject({

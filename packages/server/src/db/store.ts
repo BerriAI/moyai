@@ -1623,7 +1623,7 @@ export class PostgresStore implements Store {
     const id = `evt-${randomUUID()}`
     const message = sidebarMessage(kind, payload, options)
     const preview = message
-      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
+      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL` : sql``
     const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
@@ -2990,6 +2990,7 @@ export class MemoryStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
+      session.needsYou = null
       this.notifyUserSessions(session.userId)
     }
     return evt
