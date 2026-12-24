@@ -9,7 +9,7 @@
     "pretypecheck": "tsc -b ../runner",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test src/*.test.ts src/**/*.test.ts",
-    "dev": "tsx watch src/index.ts",
+    "dev": "MOYAI_AUTH_MODE=${MOYAI_AUTH_MODE:-dev} tsx watch src/index.ts",
     "start": "node dist/index.js"
   },
   "dependencies": {

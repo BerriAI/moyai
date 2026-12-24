@@ -11,11 +11,13 @@ import { promisify } from "node:util"
 
 const chartDir = fileURLToPath(new URL(".", import.meta.url))
 const gatewayUrl = "https://gateway.example.test"
+const accounts = ["auth.mode=accounts", "auth.sessionSecretExistingSecret=moyai-session", "database.existingSecret=moyai-database"]
 
+// Most tests cover settings unrelated to sign-in, so they render the mode that needs no Secrets.
 function renderTemplate(template, sets = [], flags = []) {
   return execFileSync(
     "helm",
-    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s]), ...flags],
+    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...["auth.mode=dev", ...sets].flatMap((s) => ["--set", s]), ...flags],
     { encoding: "utf8" },
   )
 }
@@ -30,6 +32,14 @@ it("references chart-wide registry pull secrets in the server pod spec only when
   assert.match(deployment, /^ {6}imagePullSecrets:\n {8}- name: regcred\n {8}- name: other-regcred$/m)
 })
 
+it("requires a database and session secret unless dev mode is chosen", () => {
+  const render = (...sets) => execFileSync("helm", ["template", "moyai", chartDir, ...sets.flatMap((s) => ["--set", s])], { encoding: "utf8", stdio: "pipe" })
+  const [, secret, database] = accounts
+  for (const sets of [[], [secret], [database]]) assert.throws(() => render(...sets), /auth\.mode=accounts requires .*set auth\.mode=dev/)
+  assert.match(render(secret, database), /name: MOYAI_AUTH_MODE\n\s+value: "accounts"/)
+  assert.match(render("auth.mode=dev"), /name: MOYAI_AUTH_MODE\n\s+value: "dev"/)
+})
+
 it("renders the advertised A2A base URL only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
   assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
@@ -38,7 +48,7 @@ it("renders the advertised A2A base URL only when configured", () => {
 })
 
 it("keeps app-level settings out of the Deployment env so the admin UI owns them", () => {
-  const deployment = renderDeployment(["auth.mode=accounts"])
+  const deployment = renderDeployment(accounts)
   for (const name of [
     "MOYAI_DEFAULT_MODEL",
     "MOYAI_GATEWAY_REQUEST_TAGS_ENABLED",
@@ -81,7 +91,7 @@ it("makes strict OpenSandbox runner identity opt-in", () => {
 
 it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
   assert.doesNotMatch(renderDeployment([]), /database-tls/)
-  const sets = ["auth.mode=accounts", "database.existingSecret=moyai-db", "database.caSecretName=moyai-db"]
+  const sets = [...accounts, "database.existingSecret=moyai-db", "database.caSecretName=moyai-db"]
   assert.match(renderDeployment(sets), /items:\n\s+- key: "ca\.pem"\n\s+path: ca\.pem/)
   const deployment = renderDeployment([...sets, "database.caSecretKey=global-bundle.pem"])
   assert.match(deployment, /volumes:\n\s+- name: database-tls\n\s+secret:\n\s+secretName: "moyai-db"\n\s+items:\n\s+- key: "global-bundle\.pem"\n\s+path: ca\.pem/)
@@ -580,7 +590,7 @@ describe("Moyai Helm chart rolling availability", () => {
   })
 
   it("keeps the old replica serving while its replacement starts and allows time to drain", () => {
-    const deployment = renderDeployment(["auth.mode=accounts", "database.existingSecret=moyai-database"])
+    const deployment = renderDeployment(accounts)
     assert.match(deployment, /type: RollingUpdate\s+rollingUpdate:\s+maxSurge: 1\s+maxUnavailable: 0/)
     assert.match(deployment, /minReadySeconds: 10/)
     assert.match(deployment, /terminationGracePeriodSeconds: 100/)
@@ -709,7 +719,7 @@ describe("Moyai Helm chart autoscaling", () => {
         "template", "moyai", chartDir, "--show-only", "templates/deployment.yaml",
         "--dry-run=server", "--disable-openapi-validation", "--namespace", "default", "--kubeconfig", "/dev/null",
         "--kube-apiserver", `http://127.0.0.1:${server.address().port}`,
-        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=moyai-checkpoints",
+        "--set", "auth.mode=dev,autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=moyai-checkpoints",
       ])
       assert.match(stdout, new RegExp(`^  replicas: ${expected}$`, "m"), `live replica count: ${live}`)
     }
@@ -722,7 +732,7 @@ describe("Moyai Helm chart autoscaling", () => {
 describe("Moyai Helm chart gateway env wiring", () => {
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([
-      "auth.mode=accounts",
+      ...accounts,
       `gateway.apiBase=${gatewayUrl}`,
       "gateway.existingSecret=litellm-gateway-secret",
     ])
@@ -731,7 +741,7 @@ describe("Moyai Helm chart gateway env wiring", () => {
     assert.match(accountsWithGatewayAndSecret, /name: LITELLM_API_KEY\b/)
     assert.doesNotMatch(accountsWithGatewayAndSecret, /OIDC/)
 
-    const accountsStandalone = renderDeployment(["auth.mode=accounts"])
+    const accountsStandalone = renderDeployment(accounts)
     assert.doesNotMatch(accountsStandalone, /name: LITELLM_API_URL\b/)
     assert.doesNotMatch(accountsStandalone, /name: LITELLM_API_KEY\b/)
 
@@ -762,28 +772,28 @@ describe("Moyai Helm chart single sign-on", () => {
       "auth.sso.clientSecretKey=MOYAI_OIDC_CLIENT_SECRET",
       "auth.sso.teamClaim=teams",
     ]
-    const accounts = renderDeployment(["auth.mode=accounts", ...sso])
-    assert.match(accounts, /name: MOYAI_SSO_ISSUER\n\s+value: "https:\/\/example\.okta\.com"/)
-    assert.match(accounts, /name: MOYAI_SSO_CLIENT_ID\n\s+value: "moyai-web"/)
-    assert.match(accounts, /name: MOYAI_SSO_CLIENT_SECRET\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "okta-client"\n\s+key: "MOYAI_OIDC_CLIENT_SECRET"/)
-    assert.match(accounts, /name: MOYAI_SSO_TEAM_CLAIM\n\s+value: "teams"/)
-    assert.doesNotMatch(accounts, /MOYAI_SSO_SCOPES|MOYAI_SSO_AUDIENCE/)
+    const rendered = renderDeployment([...accounts, ...sso])
+    assert.match(rendered, /name: MOYAI_SSO_ISSUER\n\s+value: "https:\/\/example\.okta\.com"/)
+    assert.match(rendered, /name: MOYAI_SSO_CLIENT_ID\n\s+value: "moyai-web"/)
+    assert.match(rendered, /name: MOYAI_SSO_CLIENT_SECRET\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "okta-client"\n\s+key: "MOYAI_OIDC_CLIENT_SECRET"/)
+    assert.match(rendered, /name: MOYAI_SSO_TEAM_CLAIM\n\s+value: "teams"/)
+    assert.doesNotMatch(rendered, /MOYAI_SSO_SCOPES|MOYAI_SSO_AUDIENCE/)
 
-    assert.doesNotMatch(renderDeployment(["auth.mode=accounts"]), /MOYAI_SSO_/)
+    assert.doesNotMatch(renderDeployment(accounts), /MOYAI_SSO_/)
     assert.doesNotMatch(renderDeployment(["auth.mode=litellm", `gateway.apiBase=${gatewayUrl}`, ...sso]), /MOYAI_SSO_/)
-    assert.throws(() => renderDeployment(["auth.mode=accounts", "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
+    assert.throws(() => renderDeployment([...accounts, "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
   })
 })
 
 describe("Moyai Helm chart checkpoint storage", () => {
   const backend = (sets = []) => renderDeployment(sets).match(/name: MOYAI_CHECKPOINT_STORAGE\n\s+value: "([^"]+)"/)?.[1]
-  const database = ["auth.mode=accounts", "database.existingSecret=moyai-database"]
+  const database = accounts
 
   it("selects local for a default install, PostgreSQL with a database, and S3 with a bucket", () => {
     assert.equal(backend(), "local")
     assert.doesNotMatch(renderDeployment([]), /MOYAI_S3_BUCKET/)
     assert.equal(backend(database), "postgres")
-    assert.equal(backend(["auth.mode=accounts", "database.url=postgresql://database.example.test/moyai"]), "postgres")
+    assert.equal(backend([...accounts, "database.url=postgresql://database.example.test/moyai"]), "postgres")
     assert.equal(backend([...database, "storage.s3Bucket=moyai-checkpoints"]), "s3")
     assert.match(renderDeployment(["storage.s3Bucket=moyai-checkpoints"]), /name: MOYAI_S3_BUCKET\n\s+value: "moyai-checkpoints"/)
     assert.equal(backend([...database, "storage.backend=postgres", "replicaCount=2"]), "postgres")

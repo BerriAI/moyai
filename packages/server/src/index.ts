@@ -11,7 +11,7 @@ import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
 import pg from "pg"
 import { ZodError } from "zod"
-import { loadConfig, type AppConfig } from "./config.js"
+import { loadServerConfig, type AppConfig } from "./config.js"
 import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
@@ -109,14 +109,14 @@ export interface MoyaiServer {
 }
 
 export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> {
-  const config = deps.config ?? loadConfig()
+  const config = deps.config ?? loadServerConfig()
   validateDeploymentAuth(config)
+  if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
+    throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts. For local development without sign-in, set MOYAI_AUTH_MODE=dev.")
+  }
   const checkpointBackend = deps.storage ? undefined : assertCheckpointStorage(config)
   initTelemetry(config)
 
-  if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
-    throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
-  }
   const mainPool = !deps.store && config.databaseUrl ? new pg.Pool({
     connectionString: config.databaseUrl,
     max: config.databasePoolMax,

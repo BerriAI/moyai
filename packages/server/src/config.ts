@@ -247,6 +247,15 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
   }
 }
 
+/**
+ * Config for a running server. An unset MOYAI_AUTH_MODE means accounts, so dev mode, which treats
+ * every request as an admin, has to be asked for. Stale v1 settings still reach loadConfig's error.
+ */
+export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const useAccounts = !env.MOYAI_AUTH_MODE && env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() !== "true"
+  return loadConfig(useAccounts ? { ...env, MOYAI_AUTH_MODE: "accounts" } : env)
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined

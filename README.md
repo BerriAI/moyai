@@ -74,6 +74,8 @@ npm run dev       # Control plane + built UI on http://127.0.0.1:8787
 npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 ```
 
+`npm run dev` turns sign-in off (`MOYAI_AUTH_MODE=dev`), so anyone who can reach the port is an admin. Everywhere else the server defaults to `accounts`.
+
 For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
 </details>
