@@ -7,8 +7,10 @@ import { SessionOrchestrator } from "./lifecycle.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-for (const background of [false, true]) {
-  it(`${background ? "a queued wake keeps" : "a queued reply clears"} what the turn before it still needed`, { skip: !databaseUrl }, async t => {
+for (const [sender, options] of Object.entries({
+  user: { userAuthored: true }, wake: { background: true }, agent: {},
+})) {
+  it(`a message queued by the ${sender} ${sender === "user" ? "clears" : "keeps"} what the turn before it still needed`, { skip: !databaseUrl }, async t => {
     const store = new PostgresStore(databaseUrl!)
     let sessionId: string | undefined
     t.after(async () => {
@@ -30,12 +32,12 @@ for (const background of [false, true]) {
     const { id } = await orchestrator.createSession({ userId: "user-test" })
     sessionId = id
     const { run } = await orchestrator.startTurn({
-      sessionId: id, userId: "user-test", prompt: "us-east", userAuthored: !background, background,
+      sessionId: id, userId: "user-test", prompt: "us-east", ...options,
       initiator: { source: "web", userId: "user-test" },
     })
     await store.updateSession(id, { needsYou: "Pick a region" })
     await orchestrator.recoverTurn({ id: run.id, kind: "turn", sessionId: id, runId: run.id }, new AbortController().signal).catch(() => {})
     assert.ok((await store.getRun(run.id))?.executingAt)
-    assert.equal((await store.getSession(id))?.needsYou, background ? "Pick a region" : null)
+    assert.equal((await store.getSession(id))?.needsYou, sender === "user" ? null : "Pick a region")
   })
 }
