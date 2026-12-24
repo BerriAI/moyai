@@ -11,7 +11,7 @@ type Computer = ReturnType<typeof useComputer>
 
 // The card, its toggle and the chat layout must agree on whether there are any rows.
 export function sessionDetailRows(session: Session, sessions: Session[], computer: Computer, files: string[]) {
-  const children = session.isBotChat ? [] : sessions.filter(item => item.parentSessionId === session.id)
+  const children = session.isBotChat ? [] : sessions.filter(item => item.parentSessionId === session.id && !item.archived)
     .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const desktop = computer.supported && computer.state?.available
   const showWorkspace = !session.isBotChat || session.botPersonalTools === true

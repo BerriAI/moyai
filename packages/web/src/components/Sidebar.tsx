@@ -44,6 +44,7 @@ interface SidebarProps {
   onSelectSession: (id: string | null) => void
   onDeleteSession: (id: string) => Promise<void>
   onTogglePinSession: (session: Session) => Promise<void>
+  onArchiveSession: (session: Session) => Promise<void>
   boardScope: BoardScope
   onSelectBoardScope: (scope: BoardScope) => void
   onMoveSessionToFolder: (sessionId: string, folderId: string | null) => Promise<void>
@@ -189,7 +190,7 @@ export function showsBotPane(session: Session): boolean {
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
-  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession, onArchiveSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
@@ -326,7 +327,7 @@ export function Sidebar({
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)} matches={filter?.matches}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
-          onTogglePin={session => void onTogglePinSession(session)} />
+          onTogglePin={session => void onTogglePinSession(session)} onArchive={session => void onArchiveSession(session)} />
       </div>
     </SidebarPane>}
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}

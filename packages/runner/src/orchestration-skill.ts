@@ -16,6 +16,7 @@ Every session can coordinate work within its permissions. Bot sessions manage th
 - \`read_session\`: Read bounded conversation messages (\`limit\`, \`beforeSeq\`) from a session in your scope. If it returns \`not_found_or_inaccessible\`, do not retry or poll that session ID.
 - \`read_attached_file\`: List or read files a session in your scope attached with \`attach_file\`. Attached files outlive its sandbox, so this works while the session is paused.
 - \`interrupt_session\`: Stop an active turn in another session.
+- \`archive_session\`: Put away a session that has finished its work. It leaves the sidebar's Recent list and its parent's child sessions but stays readable; \`archived: false\` restores it. \`list_sessions\` marks archived sessions.
 - \`delete_session\`: Remove an idle session you no longer need.
 - \`set_session_title\`: Name this session in the sidebar with 2 to 6 words that say what the work is. Call it once after you understand the task, for example after reading a linked issue. A title the user chose is kept.
 - \`list_bots\` / \`delegate_to_bot\`: Discover enabled bots and delegate background tasks whose results report back to your session.

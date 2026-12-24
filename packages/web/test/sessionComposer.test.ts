@@ -130,7 +130,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
-      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, boardScope: { kind: "all" },
+      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onArchiveSession: async () => {}, boardScope: { kind: "all" },
       onSelectBoardScope: noop, onMoveSessionToFolder: async () => {}, ...props,
     }))))
   }

@@ -885,6 +885,19 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
+        onArchiveSession={async (session) => {
+          const archived = !session.archived
+          // Optimistic: the row moves at once; the refresh settles the server state.
+          setSessions(prev => prev.map(s => s.id === session.id ? { ...s, archived } : s))
+          try {
+            await api.editSession(session.id, { archived })
+            setSessionError("")
+            await refreshSessions().catch(() => {})
+          } catch (error) {
+            setSessions(prev => prev.map(s => s.id === session.id ? { ...s, archived: session.archived } : s))
+            setSessionError(error instanceof Error ? error.message : "Could not update this session.")
+          }
+        }}
         boardScope={boardScope}
         onSelectBoardScope={selectBoardScope}
         onMoveSessionToFolder={async (sessionId, folderId) => {

@@ -1,7 +1,7 @@
 import { isDotSession } from "@moyai/shared"
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { sessionPath } from "../sessionRoute"
@@ -153,6 +153,7 @@ type Actions = {
   onOpen(id: string): void
   onDelete(session: Session): void
   onTogglePin(session: Session): void
+  onArchive(session: Session): void
   onAction(action: OrganizationAction): void
 }
 
@@ -186,7 +187,7 @@ function pullRequestState(pullRequests: Session["pullRequests"]) {
   return pullRequests.some(pr => pr.status === "merged") ? "merged" : "closed"
 }
 
-function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
+function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onArchive, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
   const showSlackSource = isSlack && !child
@@ -226,6 +227,9 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
         <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
         <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
         <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+        <DropdownMenu.Item onSelect={() => onArchive(session)}>
+          {session.archived ? <ArchiveRestore size={15} /> : <Archive size={15} />}{session.archived ? "Unarchive session" : "Archive session"}
+        </DropdownMenu.Item>
         <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
       </>}
     </ActionsMenu>
@@ -314,8 +318,28 @@ function splitFolders(rows: Row[], folders: SessionFolder[]) {
   return { pinned, groups, recent }
 }
 
+/** Archived sessions and everything they started leave the list for the Archived group. */
+function splitArchived(rows: Row[]) {
+  const byId = new Map(rows.map(row => [row.session.id, row]))
+  const isArchivedBranch = (row: Row): boolean => {
+    const seen = new Set<string>()
+    let current: Row | undefined = row
+    while (current && !seen.has(current.session.id)) {
+      if (current.session.archived) return true
+      seen.add(current.session.id)
+      current = current.session.parentSessionId ? byId.get(current.session.parentSessionId) : undefined
+    }
+    return false
+  }
+  const active: Row[] = []
+  const archived: Row[] = []
+  for (const row of rows) (isArchivedBranch(row) ? archived : active).push(row)
+  return { active, archived }
+}
+
 /** The sessions the sidebar filter narrows: every family under Recent, named by the session that started it. */
-export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
+export function filterableRows(all: Row[], folders: SessionFolder[]): Row[] {
+  const rows = splitArchived(all).active
   return groupFamilies(folders.length ? splitFolders(rows, folders).recent : rows).recent
 }
 
@@ -324,12 +348,15 @@ export function SessionHistory({ rows, folders = [], flat, matches, ...actions }
   /** Narrows Recent to the families it accepts. Search results ignore it. */
   matches?(row: Row): boolean
 }) {
-  if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} matches={flat ? undefined : matches} {...actions} />
-  const { pinned, groups, recent } = splitFolders(rows, folders)
+  // Search looks through everything, archived sessions included.
+  if (flat) return <DayGroups rows={rows} flat {...actions} />
+  const { active, archived } = splitArchived(rows)
+  const { pinned, groups, recent } = splitFolders(active, folders)
   return <>
     {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} {...actions} />)}
     <DayGroups rows={recent} matches={matches} {...actions} />
+    {archived.length > 0 && <DayGroups rows={archived} archived {...actions} />}
   </>
 }
 
@@ -358,13 +385,15 @@ function ChildGroup({ parent, rows, ...rowProps }: Actions & { parent: Row; rows
   </div>
 }
 
-function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
+function DayGroups({ rows, flat, unlabeled, archived, matches, ...rowProps }: Actions & {
   rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
+  /** One closed group for sessions that were put away, pinned or not. */
+  archived?: boolean
 }) {
   const { pinned, recent: families, descendants } = groupFamilies(rows, flat)
   // A family is judged by the session that started it, so a child follows its parent in or out.
   const recent = matches ? families.filter(matches) : families
-  const groups: [string, Row[]][] = [
+  const groups: [string, Row[]][] = archived ? [["Archived", [...pinned, ...recent]]] : [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
     ...(recent.length ? [["Recent", recent] as [string, Row[]]] : []),
   ]
@@ -376,8 +405,10 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     </React.Fragment>
   })
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
+  // The Archived group starts closed unless the open session is inside it.
+  const isOpen = (row: Row) => row.session.id === rowProps.selected || descendants(row.session.id).some(child => child.session.id === rowProps.selected)
   return <>{groups.map(([label, items]) => (
-    <details className="session-day" key={label} open>
+    <details className="session-day" key={label} open={!archived || items.some(isOpen)}>
       <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
       {list(items)}
     </details>

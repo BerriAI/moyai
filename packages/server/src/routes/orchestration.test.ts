@@ -435,6 +435,16 @@ describe("control plane orchestration MCP", () => {
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })
     assert.equal(selfMsg.result?.isError, true)
 
+    // archive_session puts a child away and restores it; list_sessions marks it
+    const archivedChild = parseJson((await call("run-parent", undefined, "archive_session", { sessionId: childId })).result)
+    assert.deepEqual(archivedChild, { sessionId: childId, archived: true })
+    assert.equal((await store.getSession(childId))!.archived, true)
+    const listedArchived = parseJson((await call("run-parent", undefined, "list_sessions", {})).result)
+    assert.equal(listedArchived.sessions.find((s: { id: string }) => s.id === childId).archived, true)
+    assert.equal((await call("run-parent", undefined, "archive_session", { sessionId: parent.id })).result?.isError, true)
+    await call("run-parent", undefined, "archive_session", { sessionId: childId, archived: false })
+    assert.equal((await store.getSession(childId))!.archived, false)
+
     // delete_session removes idle child
     await store.updateSession(childId, { sandboxId: null, sandboxEndpoint: null })
     const deleted = parseJson((await call("run-parent", undefined, "delete_session", { sessionId: childId })).result)

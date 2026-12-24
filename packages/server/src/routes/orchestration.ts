@@ -41,7 +41,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
   "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
   "You can manage child sessions. A turn you start in a child reports its result back to this session automatically when it finishes, so you can end your turn and resume then. Bot children inherit their bot’s instructions and report their first result.",
-  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, read_attached_file to read files it attached with attach_file (even after its sandbox paused; apply an attached git format-patch with git am instead of redoing the work), interrupt_session to stop an active turn, and delete_session to remove an idle child.",
+  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, read_attached_file to read files it attached with attach_file (even after its sandbox paused; apply an attached git format-patch with git am instead of redoing the work), interrupt_session to stop an active turn, archive_session to put away a child that has finished so it leaves the sidebar and the child sessions list, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
   "Unlike turn-local shell monitors, schedule_task and watch (when available) survive sandbox restarts. Use schedule_task to check external review bots: pr_comment watches only match registered Moyai collaborators.",
@@ -69,6 +69,7 @@ function summarizeSession(session: Session) {
     title: session.title,
     status: session.status,
     parentSessionId: session.parentSessionId,
+    ...(session.archived && { archived: true }),
     botId: session.botId,
     harnessId: session.harnessId,
     blueprintId: session.blueprintId,
@@ -924,6 +925,27 @@ export function registerOrchestration(
       }
       const interrupted = await orchestrator.interruptSession(target.id)
       return textResult({ sessionId: target.id, interrupted })
+    })
+
+    registerTool("archive_session", {
+      title: "Archive session",
+      description: "Archive a session in your scope that has finished its work: it leaves the sidebar's Recent list and its parent's child sessions, and stays readable. Pass archived: false to restore it.",
+      inputSchema: {
+        sessionId: z.string().trim().min(1).describe("Target session id (cannot be this session)."),
+        archived: z.boolean().optional().describe("Defaults to true. Pass false to restore the session."),
+      },
+    }, async ({ sessionId, archived = true }) => {
+      if (sessionId === caller.id) {
+        return textResult({ error: "Cannot archive the calling session itself." }, "orchestration.invalid_target")
+      }
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const target = owned.find((s) => s.id === sessionId)
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      }
+      const updated = await store.updateSession(target.id, { archived })
+      if (!updated) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      return textResult({ sessionId: target.id, archived })
     })
 
     registerTool("delete_session", {

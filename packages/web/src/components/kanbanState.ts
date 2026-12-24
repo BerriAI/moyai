@@ -88,7 +88,7 @@ export function boardTasks(
   slack: ReadonlySet<string>,
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
-  const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
+  const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy && !session.archived)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
     column: columnForSession(row.session),

@@ -1129,6 +1129,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(unpin.statusCode, 200, unpin.body)
       assert.equal(unpin.json().session.pinned, false)
 
+      const archive = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { archived: true } })
+      assert.equal(archive.statusCode, 200, archive.body)
+      assert.equal(archive.json().session.archived, true)
+      assert.equal((await server.app.inject("/api/sessions")).json().sessions.find((s: Session) => s.id === session.id)?.archived, true)
+      const restore = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { archived: false } })
+      assert.equal(restore.json().session.archived, false)
+
       assert.equal((await server.app.inject({
         method: "PATCH", url: `/api/sessions/${session.id}`, payload: { pinned: "yes" },
       })).statusCode, 400)

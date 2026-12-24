@@ -71,6 +71,8 @@ export const SessionSchema = z.object({
   teamId: z.string().nullable().default(null),
   folderId: z.string().nullable().default(null),
   pinned: z.boolean().optional(),
+  // The owner put it away: it leaves Recent and its parent's child list. Unrelated to the `archived` status.
+  archived: z.boolean().optional(),
   parentSessionId: z.string().nullable().default(null),
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),

@@ -119,6 +119,11 @@
           "description": "Interrupt an active turn in another session."
         },
         {
+          "name": "archive_session",
+          "access": "write",
+          "description": "Archive or restore a session in scope so it leaves the sidebar's Recent list and its parent's child sessions."
+        },
+        {
           "name": "delete_session",
           "access": "write",
           "description": "Delete an idle session in scope."

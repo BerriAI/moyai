@@ -233,6 +233,7 @@ export function registerSessionRoutes(
       z.object({ title: z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f]+$/) }).strict(),
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
+      z.object({ archived: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
       z.object({ permissionMode: PermissionModeSchema }).strict(),
       z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
@@ -241,7 +242,7 @@ export function registerSessionRoutes(
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
         return reply.code(404).send({ error: "Session not found" })
       }
-    } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input || "permissionMode" in input) {
+    } else if ("pinned" in input || "archived" in input || "boardStage" in input || "reasoningEffort" in input || "permissionMode" in input) {
       if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
         return reply.code(403).send({ error: new YoloDisabledError().message })
       }
