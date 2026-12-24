@@ -332,9 +332,14 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .prompt-menu strong { max-width: 100%; }
 }
 
-/* Persistent goal: one line joined to the top of the composer. The checklist opens upward and scrolls inside itself. */
+/* Persistent goal: one line joined to the top of the composer. The checklist opens upward and takes only
+   the space the composer leaves, so Send stays on screen in short windows. */
+.chat .composer-wrap:has(> .session-goal) { display: flex; flex-direction: column; min-height: 0; }
+/* The transcript never gets shorter than its own padding, which would otherwise cover the bar and take its clicks. */
+.chat:has(.session-goal) > .transcript-wrap { min-height: 36px; }
+.composer-wrap > :not(.session-goal), .goal-bar, .goal-error { flex: none; }
 .session-goal {
-  margin-inline: 12px; min-width: 0; overflow: hidden;
+  display: flex; flex-direction: column; margin-inline: 12px; min-width: 0; min-height: 0;
   border: 1px solid var(--ui-border); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--ui-secondary);
   font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
 }
@@ -342,6 +347,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .goal-toggle { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; align-self: stretch; padding: 0 8px 0 12px; text-align: left; }
 .goal-toggle > svg { flex: none; color: var(--ui-muted); }
 .goal-toggle:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -3px; border-radius: 10px; }
+.goal-bar > button:not(.goal-toggle):focus-visible { outline-offset: -2px; }
 .goal-state { flex: none; font-weight: 520; }
 .goal-objective { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-muted); }
 .goal-progress { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -350,7 +356,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .session-goal[data-open] .goal-chevron { transform: rotate(180deg); }
 .session-goal[data-state=blocked] .goal-icon { color: var(--ui-warning); }
 .session-goal[data-state=done] .goal-icon { color: var(--ui-success); }
-.goal-body { max-height: min(420px, 45dvh); overflow-y: auto; overscroll-behavior: contain; padding: 12px 12px 8px; border-bottom: 1px solid var(--ui-border); }
+.goal-body { min-height: 0; max-height: min(420px, 45dvh); border-radius: 11px 11px 0 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px 12px 8px; border-bottom: 1px solid var(--ui-border); }
 .goal-full { margin: 0; padding-bottom: 8px; color: var(--ui-muted); }
 .goal-criteria { list-style: none; margin: 0; padding: 0; }
 .goal-criteria summary { display: flex; align-items: center; gap: 8px; min-height: 30px; cursor: pointer; list-style: none; }
@@ -369,7 +375,7 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
 .goal-notes summary { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; list-style: none; }
 .goal-notes[open] summary svg { transform: rotate(90deg); }
 .goal-notes p { margin: 0; padding: 0 0 8px 21px; white-space: pre-wrap; }
-.goal-needs { max-height: 120px; overflow-y: auto; margin: 0; padding: 0 12px 10px 34px; white-space: pre-wrap; }
+.goal-needs { min-height: 0; max-height: 120px; overflow-y: auto; margin: 0; padding: 0 12px 10px 34px; white-space: pre-wrap; }
 .goal-error { padding: 8px 12px 0; color: var(--ui-danger); }
 @container chat (max-width: 560px) {
   .goal-objective { visibility: hidden; }
