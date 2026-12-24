@@ -2952,9 +2952,10 @@ export class SessionOrchestrator {
             // Fallback for runner builds that predate progressDeadline and never
             // report tool-first progress themselves, leaving the user to watch a
             // silent minute-long turn. Past the grace, say work started, once per run.
-            // The clock only runs while this worker waits on the runner: events
-            // still queued behind a slow commit or a resumed stream's replay
-            // backlog are read before the notice can fire.
+            // A fresh turn keeps a wall-clock deadline: a busy tool or slow commits
+            // must not push the notice back. On a resumed stream the clock only
+            // runs while this worker waits on the runner, so the replay backlog
+            // is read before the notice can fire.
             let toolFirstNotice: { message: string; remainingMs: number; since: number } | undefined
             let toolFirstArmed = false
             const spoke = (prior: SessionEvent) => prior.runId === run.id &&
@@ -3001,6 +3002,7 @@ export class SessionOrchestrator {
                 message: toolFirstProgressMessage(toolName, detailsKind), since: Date.now(),
                 remainingMs: Math.max(toolFirstProgress.serverGraceMs, progressDeadline! + toolFirstProgress.serverGraceMs - Date.now()),
               }
+              if (!resumedStream) awaitToolFirstProgress()
             }
             const toolFirstWatched = progressDeadline !== undefined && !(resumedStream && resumedWithSecrets)
             if (resumedStream && toolFirstWatched) {
@@ -3017,7 +3019,7 @@ export class SessionOrchestrator {
             }
             for await (const event of runnerEvents(response.body, secrets, awaitToolFirstProgress)) {
               signal?.throwIfAborted()
-              pauseToolFirstProgress()
+              if (resumedStream) pauseToolFirstProgress()
               if ((event.type === "delta" || event.type === "message" || event.type === "complete") && hasVisibleText(event.text)) {
                 visibleReply = true
                 standDownToolFirstProgress()

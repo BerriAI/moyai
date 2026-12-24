@@ -717,6 +717,34 @@ test("the server reports tool-first progress once when the runner never does", a
   assert.deepEqual(notices, ["I’m running a command.", "Done."])
 })
 
+test("a busy silent tool with slow commits still gets tool-first progress on time", async t => {
+  shrinkToolFirstProgress(t)
+  const { store, controls, start, complete } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const { runId, sessionId } = await start()
+  const appendEvent = store.appendEvent.bind(store)
+  t.mock.method(store, "appendEvent", async (...args: Parameters<typeof store.appendEvent>) => {
+    if (args[2] === "tool_call") await delay(20)
+    return appendEvent(...args)
+  })
+  // One burst of tool calls that takes far longer to save than the deadline.
+  const calls = Array.from({ length: 40 }, (_, index): RunnerStreamEvent =>
+    ({ type: "tool_call", callId: `run-${index}`, name: "Bash", input: {} }))
+  stream.enqueue(Buffer.from(calls.map(event => JSON.stringify(event) + "\n").join("")))
+  const events = () => store.listEvents(sessionId)
+  const waits = async () => (await events()).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  for (let i = 0; !(await waits()).length && i < 400; i++) await delay(5)
+  assert.equal((await waits()).length, 1)
+  const saved = async () => (await events()).filter(event => event.runId === runId && event.kind === "tool_call").length
+  assert.ok(await saved() < calls.length, "the notice must not wait for the burst to be saved")
+  for (let i = 0; await saved() < calls.length && i < 400; i++) await delay(5)
+  stream.enqueue(Buffer.from(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+  stream.close()
+  await complete()
+})
+
 test("a turn that speaks before its tools never gets server tool-first progress", async t => {
   shrinkToolFirstProgress(t)
   const { store, controls, start, complete } = await fixture(t)
