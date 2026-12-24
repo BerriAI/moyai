@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
+import { RunSchema, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
@@ -40,4 +41,41 @@ it("the session list tells the owner when a quiet session will check back", asyn
   const { sessions } = (await app.inject({ method: "GET", url: "/api/sessions" })).json() as { sessions: { id: string; checkInAt?: string }[] }
   assert.equal(sessions.find(session => session.id === waiting.id)?.checkInAt, soon)
   assert.equal(sessions.find(session => session.id === settled.id)?.checkInAt, undefined)
+})
+
+it("the session list says which working children have a turn that reports back to their parent", async t => {
+  const store = new MemoryStore()
+  const { app, orchestrator, close } = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    store, sandboxes: new WarmEndpointPoolProvider([]),
+  })
+  const parent = await orchestrator.createSession({ userId: "user-dev", title: "Parent" })
+  const made: string[] = [parent.id]
+  t.after(async () => {
+    for (const id of made) await store.deleteSession(id).catch(() => {})
+    await close()
+  })
+  // Each child is working on one unfinished turn; what differs is who started that turn.
+  const child = async (patch: Partial<Session>, operationKey: string, start: Record<string, unknown> = {}) => {
+    const created = await orchestrator.createSession({ userId: "user-dev", title: "Child", parentSessionId: parent.id })
+    made.push(created.id)
+    const session = (await store.updateSession(created.id, { ...patch, status: "running" }))!
+    const run = await store.createRun(RunSchema.parse({
+      ...session, id: randomUUID(), sessionId: session.id, operationKey, startedAt: session.createdAt, prompt: "work",
+    }))
+    await store.appendEvent(session.id, run.id, "user_message", { text: "work", ...start })
+    return session.id
+  }
+  const delegated = await child({}, "turn-1", { reportToParent: { parentRunId: null } })
+  const direct = await child({}, "turn-2")
+  const task = await child({ botId: "bot", taskKey: "task-key" }, "task-key")
+  const continuedTask = await child({ botId: "bot", taskKey: "task-key-2" }, "web-followup")
+  const { sessions } = (await app.inject({ method: "GET", url: "/api/sessions" })).json() as { sessions: { id: string; reportsToParent?: boolean }[] }
+  const reports = (id: string) => sessions.find(session => session.id === id)?.reportsToParent
+  assert.equal(reports(delegated), true)
+  assert.equal(reports(task), true)
+  // A turn someone sent the child directly, and a finished task continued by hand, wake no parent.
+  assert.equal(reports(direct), undefined)
+  assert.equal(reports(continuedTask), undefined)
+  assert.equal(reports(parent.id), undefined)
 })

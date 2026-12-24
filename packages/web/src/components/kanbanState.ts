@@ -111,11 +111,11 @@ export function boardTasks(
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
   // A parent that delegated work and ended its turn wakes when the running child reports back.
-  // The server reports a delegated bot task's admitted turn (it carries a taskKey) and a plain
-  // child's parent-started turns; only a bot session without a task runs on its own cadence.
+  // The server says which working children have a turn that reports back: a delegated task's admitted
+  // turn and a plain child's parent-started turns do; a turn someone sent the child directly does not.
   const awaiting = new Set<string>()
   for (const session of sessions) {
-    if (session.parentSessionId && isWorkingStatus(session.status) && (!session.botId || session.taskKey)) {
+    if (session.parentSessionId && isWorkingStatus(session.status) && session.reportsToParent) {
       awaiting.add(session.parentSessionId)
     }
   }

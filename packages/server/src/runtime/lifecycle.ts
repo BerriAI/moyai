@@ -81,7 +81,7 @@ import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
-import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt } from "../routes/knowledge.js"
 import { responsePreferencePrompt } from "../response-preferences.js"
@@ -2626,10 +2626,7 @@ export class SessionOrchestrator {
   private async reportFinishedTask(store: Store, task: Session, run: Run, status: Run["status"], text: string) {
     let report: SessionEvent | undefined
     let followup: QueuedFollowup | undefined
-    // A bot or automation task reports its admitted turn. A plain child reports each turn its parent started.
-    const reports = !!task.parentSessionId && task.parentSessionId !== task.id && (task.taskKey
-      ? task.taskKey === run.operationKey
-      : !task.botId && !!(await store.turnStart(task.id, run.id))?.reportToParent)
+    const reports = await runReportsToParent(store, task, run)
     if (reports && task.parentSessionId) {
       const notify = async (tx: Store, parent: Session | null) => {
         if (!parent || parent.userId !== task.userId) return

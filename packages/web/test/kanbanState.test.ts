@@ -270,23 +270,26 @@ test("live work follows placement: goals and awaited children count only in In p
   const goal = (state: "active" | "verifying") => ({
     state, objective: "Ship it", updatedAt: base.updatedAt, criteria: [], note: "", ticks: 0, maxTicks: null, expiresAt: null,
   })
-  const child = { ...base, id: "kid", parentSessionId: "s-1", status: "running" as const }
+  const child = { ...base, id: "kid", parentSessionId: "s-1", status: "running" as const, reportsToParent: true }
   const botChild = { ...base, id: "bot-kid", parentSessionId: "s-other", status: "running" as const, botId: "b-1" }
-  const botTask = { ...base, id: "task-kid", parentSessionId: "s-task", status: "running" as const, botId: "b-1", taskKey: "tk-9" }
+  const botTask = { ...base, id: "task-kid", parentSessionId: "s-task", status: "running" as const, botId: "b-1", taskKey: "tk-9", reportsToParent: true }
+  // A finished task someone messaged directly keeps its taskKey, but this turn reports to nobody.
+  const continuedTask = { ...base, id: "continued-kid", parentSessionId: "s-continued", status: "running" as const, botId: "b-1", taskKey: "tk-8" }
   const tasks = boardTasks([
     { ...between, goal: goal("active") },
     { ...between, id: "s-apr", status: "waiting_approval", goal: goal("active") },
     { ...between, id: "s-other" },
     { ...between, id: "s-task" },
-    child, botChild, botTask,
+    { ...between, id: "s-continued" },
+    child, botChild, botTask, continuedTask,
   ], [], new Set())
   const column = (id: string) => tasks.find(task => task.session.id === id)?.column
-  // The delegating parent stays live while its child runs; a delegated bot task reports its admitted
-  // turn back, so its parent stays live too. Only a bot child without a task leaves its parent idle.
+  // A parent stays live only while a child's turn will report back to it, as the server says.
   assert.equal(column("s-1"), "in_progress")
   assert.equal(column("s-task"), "in_progress")
   assert.equal(column("s-other"), "needs_input")
+  assert.equal(column("s-continued"), "needs_input")
   // A blocked goal's session is in Needs input and must not count as working.
   assert.equal(column("s-apr"), "needs_input")
-  assert.equal(summarizeBoard(tasks, []).workingCount, 5)
+  assert.equal(summarizeBoard(tasks, []).workingCount, 6)
 })

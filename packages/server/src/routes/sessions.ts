@@ -27,7 +27,7 @@ import {
 import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { runReportsToParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -124,6 +124,20 @@ export function registerSessionRoutes(
       const checkInAt = session.userId === user.id && nextCheckIn(wakes.filter(wake => wake.sessionId === session.id))
       return checkInAt ? { ...session, checkInAt } : session
     })
+  }
+  // A working child says whether its parent is waiting on it: only a turn that reports back wakes the parent.
+  // A list without this is still worth sending.
+  async function attachReports(sessions: Session[]): Promise<Session[]> {
+    return Promise.all(sessions.map(async session => {
+      if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
+      const reports = await Promise.resolve().then(async () => {
+        for (const run of await store.listRuns(session.id, { unfinishedOnly: true })) {
+          if (await runReportsToParent(store, session, run)) return true
+        }
+        return false
+      }).catch(() => false)
+      return reports ? { ...session, reportsToParent: true } : session
+    }))
   }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
@@ -260,7 +274,7 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id))))
+    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id)))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -328,8 +342,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          // A snapshot without goals or check-ins is still worth sending.
-          sendSse({ sessions: await attachCheckIns(user, await attachGoals(next).catch(() => next)) })
+          // A snapshot without goals, check-ins or report-back flags is still worth sending.
+          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
         }
       } finally {
         flushing = false

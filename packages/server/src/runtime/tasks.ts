@@ -114,6 +114,13 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
   return "admitted"
 }
 
+// A bot or automation task reports its admitted turn. A plain child reports each turn its parent started.
+export async function runReportsToParent(store: Pick<Store, "turnStart">, task: Session, run: Pick<Run, "id" | "operationKey">): Promise<boolean> {
+  if (!task.parentSessionId || task.parentSessionId === task.id) return false
+  if (task.taskKey) return task.taskKey === run.operationKey
+  return !task.botId && !!(await store.turnStart(task.id, run.id))?.reportToParent
+}
+
 export async function reportTask(store: Store, task: Session, parent: Session, run: Run, status: Run["status"], text: string) {
   const start = await store.turnStart(task.id, run.id)
   const origin = (start?.taskOrigin ?? start?.reportToParent) as { parentRunId: string | null } | undefined
