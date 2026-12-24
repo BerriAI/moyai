@@ -24,6 +24,7 @@ import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
 import { currentAppearance, setAppearance, subscribeAppearance, type Appearance } from "../appearance"
+import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
 import "./settings.css"
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
@@ -370,12 +371,25 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
 
 function AppearanceSettings() {
   const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
   return <section className="settings-section">
     <PanelHeader as="h2" title="Appearance" />
     <Field label="Theme">
       <Select aria-label="Theme" value={theme} onChange={event => setAppearance(event.currentTarget.value as Appearance)}>
         <option value="light">Light</option>
         <option value="dark">Dark</option>
+      </Select>
+    </Field>
+    <Field label="Auto-archive sessions after" hint="Quiet sessions and their children leave the list and board for the Archive.">
+      <Select aria-label="Auto-archive sessions after" value={String(archiveAfter)}
+        onChange={event => setArchiveAfterDays(Number(event.currentTarget.value) as ArchiveAfterDays)}>
+        <option value="1">1 day</option>
+        <option value="2">2 days</option>
+        <option value="3">3 days</option>
+        <option value="7">1 week</option>
+        <option value="14">2 weeks</option>
+        <option value="30">30 days</option>
+        <option value="0">Never</option>
       </Select>
     </Field>
   </section>

@@ -1,8 +1,9 @@
 import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
-import { historyRows } from "./SessionHistory"
+import { autoArchived, historyRows } from "./SessionHistory"
 
-export type KanbanColumnId = BoardStage
+// The board has no Backlog column: saved drafts surface in "Needs input" with a Start action.
+export type KanbanColumnId = Exclude<BoardStage, "backlog">
 export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
 export type BoardLayout = "board" | "list"
 type ColumnId = KanbanColumnId | "archived"
@@ -19,7 +20,6 @@ export interface KanbanColumnSpec<Id extends ColumnId = ColumnId> {
 }
 
 export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
-  { id: "backlog", label: "Backlog", tone: "muted" },
   { id: "in_progress", label: "In progress", tone: "active" },
   { id: "needs_input", label: "Needs input", tone: "warning" },
   { id: "in_review", label: "In review", tone: "ready" },
@@ -37,6 +37,8 @@ export type HistoryRow = ReturnType<typeof historyRows>[number]
 export interface KanbanTask extends HistoryRow {
   column: ColumnId
   folderName: string | null
+  /** A running child of this session will report back and wake it. */
+  awaitingChild: boolean
 }
 
 export interface KanbanColumnGroup extends KanbanColumnSpec {
@@ -68,30 +70,60 @@ export function canMoveToStage(session: Session, stage: ManualBoardStage): boole
   return true
 }
 
-export function columnForSession(session: Session): KanbanColumnId | "archived" {
+const NO_UNSEEN: ReadonlySet<string> = new Set()
+
+export function columnForSession(session: Session, now = Date.now(), unseen: ReadonlySet<string> = NO_UNSEEN, awaitingChild = false): KanbanColumnId | "archived" {
   const { status, boardStage, pullRequests } = session
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
   if (status === "waiting_approval" || status === "failed") return "needs_input"
-  if (boardStage === "done" || boardStage === "backlog") return boardStage
+  // A stage someone set by hand is a placement to respect: it never auto-archives out from under them.
+  if (boardStage === "done") return "done"
+  // There is no Backlog column: a saved draft waits on the user to start it, which is "Needs input".
+  if (boardStage === "backlog") return "needs_input"
+  // A goal still being worked or verified, or a running child whose result will wake this session, is the
+  // agent's move between turns: such work stays live instead of archiving or following its pull requests.
+  // A hand-set review stage wins over both — the user placed the card there knowing the work continues.
+  if (boardStage !== "in_review") {
+    if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
+    if (awaitingChild) return "in_progress"
+    // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
+    if (!unseen.has(session.id)
+      && autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt), now)) return "archived"
+  }
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
   if (boardStage === "in_review") return "in_review"
-  if (session.latestEventSeq === 0 && !session.lastUserMessage) return "backlog"
-  return "in_progress"
+  if (session.latestEventSeq === 0 && !session.lastUserMessage) return "needs_input"
+  // A scheduled check-back also means the agent owns the next move; otherwise an idle session is
+  // waiting on the user, so "In progress" holds only live work.
+  if (session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
+  return "needs_input"
 }
 
 export function boardTasks(
   sessions: Session[],
   folders: SessionFolder[],
   slack: ReadonlySet<string>,
+  now = Date.now(),
+  unseen: ReadonlySet<string> = NO_UNSEEN,
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
+  // A parent that delegated work and ended its turn wakes when the running child reports back.
+  // The server says which working children have a turn whose result wakes the parent: a delegated task's
+  // admitted turn and a plain child's parent-started turns do; a turn someone sent the child directly does not.
+  const awaiting = new Set<string>()
+  for (const session of sessions) {
+    if (session.parentSessionId && isWorkingStatus(session.status) && session.wakesParent) {
+      awaiting.add(session.parentSessionId)
+    }
+  }
   const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
-    column: columnForSession(row.session),
+    column: columnForSession(row.session, now, unseen, awaiting.has(row.session.id)),
+    awaitingChild: awaiting.has(row.session.id),
     folderName: row.session.folderId ? (folderNames.get(row.session.folderId) ?? null) : null,
   }))
 }
@@ -136,7 +168,8 @@ export function filterBoardTasks(
   const term = search.trim().toLowerCase()
   return tasks.filter(task => {
     if (!matchesBoardScope(task, scope)) return false
-    if (!showArchived && task.column === "archived") return false
+    // Search looks through everything, like the sidebar's: an archived match must not silently vanish from results.
+    if (!showArchived && !term && task.column === "archived") return false
     if (harnessId && task.session.harnessId !== harnessId) return false
     if (!term) return true
     return [
@@ -171,6 +204,15 @@ export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
   return groups
 }
 
+/** Live work, for the header count and card label: the session's own running turn, or a card the goal or an
+    awaited child holds in In progress. Placement rules (hand stages, approval, failure) exclude the rest. */
+export function liveBoardTask(task: Pick<KanbanTask, "column" | "session" | "awaitingChild">): boolean {
+  if (isWorkingStatus(task.session.status)) return true
+  if (task.column !== "in_progress") return false
+  const goal = task.session.goal?.state
+  return goal === "active" || goal === "verifying" || task.awaitingChild
+}
+
 export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): BoardSummary {
   const byFolder: Record<string, number> = Object.fromEntries(folders.map(folder => [folder.id, 0]))
   const needsInputByFolder: Record<string, number> = Object.fromEntries(folders.map(folder => [folder.id, 0]))
@@ -187,7 +229,7 @@ export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): B
       archived++
       continue
     }
-    if (isWorkingStatus(task.session.status)) {
+    if (liveBoardTask(task)) {
       workingCount++
       workingHarnesses.add(task.session.harnessId)
     }
@@ -239,7 +281,7 @@ export function groupBoardByProject(tasks: KanbanTask[], folders: SessionFolder[
     else unassigned.push(task)
   }
   function project(folderId: string | null, name: string, tasks: KanbanTask[]) {
-    const counts: Record<KanbanColumnId, number> = { backlog: 0, in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
+    const counts: Record<KanbanColumnId, number> = { in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
     for (const task of tasks) if (task.column !== "archived") counts[task.column]++
     return { folderId, name, counts, tasks: sortProjectTasks(tasks) }
   }

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
 import { RunSchema, SessionSchema } from "@moyai/shared"
-import { MemoryStore, PostgresStore } from "./store.js"
+import { MemoryStore, PostgresStore, groupPullRequestSummaries } from "./store.js"
 import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
@@ -73,6 +73,32 @@ for (const backend of ["memory", "postgres"]) {
     const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
     assert.equal(next.closeCheckAt, first)
     assert.deepEqual((await due(later)).map(row => [row.prNumber, row.headSha]), [[2, next.headSha]])
+  })
+
+  it(`keeps every publisher linked to a shared pull request (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/shared-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const pr = { repository, prNumber: 7, branch: "feature", headSha: "a".repeat(40), status: "open" as const }
+    await store.upsertSessionPullRequest({ ...pr, sessionId: "sess-first" })
+    const taken = await store.upsertSessionPullRequest({ ...pr, sessionId: "sess-follow-up", headSha: "b".repeat(40) })
+    // The follow-up owns the watch, but the first session keeps its link so the sidebar can cluster them.
+    assert.equal(taken.sessionId, "sess-follow-up")
+    assert.deepEqual(taken.sessionIds, ["sess-first", "sess-follow-up"])
+    for (const id of ["sess-first", "sess-follow-up"]) {
+      assert.deepEqual((await store.listSessionPullRequests([id])).map(row => row.prNumber), [7])
+    }
+    const summaries = groupPullRequestSummaries(await store.listSessionPullRequests(["sess-first", "sess-follow-up"]))
+    assert.deepEqual(summaries.get("sess-first"), summaries.get("sess-follow-up"))
+    assert.equal(summaries.get("sess-first")?.[0]?.prNumber, 7)
   })
 
   it(`verifies individual watches after a close races a delayed reopen (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {

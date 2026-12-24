@@ -3,7 +3,7 @@ import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  CircleDot, PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  CircleDot, PanelsTopLeft, Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -12,18 +12,36 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterableRows, filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { filterableRows, filterHistoryRows, historyRows, holdClock, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
-import { BoardSidebarContent } from "./KanbanBoard"
-import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
 import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
+/* Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
+   The hold lives with the list itself: swapping the list out (bot pane, collapse) releases it even without a leave event. */
+function SessionList({ children }: { children: React.ReactNode }) {
+  const release = React.useRef<(() => void) | null>(null)
+  React.useEffect(() => () => { release.current?.(); release.current = null }, [])
+  return <div className="session-list"
+    onPointerEnter={() => { release.current ??= holdClock() }}
+    onPointerLeave={() => { release.current?.(); release.current = null }}>
+    {children}
+  </div>
+}
+
+/* The full-screen sessions view is the docked list expanded; its own Columns/Rows switch picks the layout there
+   and its Dock button comes back. The docked list keeps a single labeled action (New session), so Expand is icon-only. */
+function ExpandToggle({ onExpand }: { onExpand: () => void }) {
+  return <button type="button" className="new-folder" onClick={onExpand}
+    title="Expand sessions to full screen" aria-label="Expand sessions to full screen">
+    <Maximize2 size={16} aria-hidden />
+  </button>
+}
+
 const destinations = [
-  ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
   ["artifacts", "Artifacts", PanelsTopLeft],
 ] as const
@@ -44,8 +62,6 @@ interface SidebarProps {
   onSelectSession: (id: string | null) => void
   onDeleteSession: (id: string) => Promise<void>
   onTogglePinSession: (session: Session) => Promise<void>
-  boardScope: BoardScope
-  onSelectBoardScope: (scope: BoardScope) => void
   onMoveSessionToFolder: (sessionId: string, folderId: string | null) => Promise<void>
   externalAction?: OrganizationAction
   onExternalActionHandled?: () => void
@@ -190,7 +206,7 @@ export function showsBotPane(session: Session): boolean {
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
-  boardScope, onSelectBoardScope, onMoveSessionToFolder,
+  onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
@@ -219,16 +235,23 @@ export function Sidebar({
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
   const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
-  const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias })
-  const boardSummary = React.useMemo(
-    () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
-    [sessions, folders, slack],
-  )
-  const resolvedBoardScope = React.useMemo(() => resolveBoardScope(boardScope, folders), [boardScope, folders])
+  const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias }, folders)
 
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)
+  }
+
+  // Setting or clearing the default project is a one-click toggle in each project's menu.
+  const [folderError, setFolderError] = React.useState("")
+  async function toggleDefaultFolder(folder: SessionFolder) {
+    setFolderError("")
+    try {
+      await api.setDefaultFolder(folder.id, !folder.isDefault)
+      await onOrganized()
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : "Couldn’t change the default project. Try again.")
+    }
   }
 
   async function remove() {
@@ -249,8 +272,8 @@ export function Sidebar({
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" && selected && showsBotPane(selected) ? selected : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
-  const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
-  const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
+  // The full-screen board has no side pane, so it offers nothing to collapse; its Dock button is the way back.
+  const canTogglePane = activeTab === "sessions" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
   const dotLabel = dot ? dotTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
@@ -286,28 +309,20 @@ export function Sidebar({
       </div>
     </Tooltip.Provider>
     {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
-    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
-      <BoardSidebarContent
-        folders={folders}
-        summary={boardSummary}
-        scope={resolvedBoardScope}
-        onSelectScope={next => { onSelectBoardScope(next); if (mobileOpen) onCloseMobile() }}
-        onAction={setAction}
-        onMoveToFolder={onMoveSessionToFolder}
-        onOrganized={onOrganized}
-      />
-    </SidebarPane>}
+    {/* Full screen has no side pane: the board's own project select and filters cover scoping, so the width goes to cards. */}
     {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
       <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
-      header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
+      header={<div className="recent-sessions-toolbar">
+      <button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
       </button>
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
-      </button></div>}>
+      </button>
+      <ExpandToggle onExpand={() => onSelectTab("board")} /></div>}>
       <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
         <Search size={14} />
         <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
@@ -320,16 +335,26 @@ export function Sidebar({
       {/* Search looks through everything, so the filter steps aside while it is in use. */}
       {!term && filter?.label && <span className="session-filter-label">{filter.label}</span>}
       {!term && filter?.menu}</div>
-      <div className="session-list">
+      {folderError && <p role="alert">{folderError}</p>}
+      <SessionList>
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Recent matches this filter.{" "}
+        {/* The notice tracks what the list displays: the project facet narrows rows first (promoting children
+            whose parent it removed), then matching family heads or a remaining pinned row count as shown. */}
+        {!term && filter?.label && (() => {
+          const visible = filter.inProject ? rows.filter(filter.inProject) : rows
+          return !filterableRows(visible, filter.folders).some(filter.matches) && !visible.some(row => row.session.pinned)
+        })() && <p role="status">Nothing matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
-        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)} matches={filter?.matches}
+        {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
+        <SessionHistory folders={filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+          matches={filter?.label ? filter.matches : undefined}
+          inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
-          onTogglePin={session => void onTogglePinSession(session)} />
-      </div>
+          onTogglePin={session => void onTogglePinSession(session)}
+          onToggleDefault={folder => void toggleDefaultFolder(folder)} />
+      </SessionList>
     </SidebarPane>}
-    {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
+    {showList && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />

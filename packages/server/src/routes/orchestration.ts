@@ -49,7 +49,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
-const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after reading any linked issue or PR, call set_session_title once with a 2 to 6 word title that says what the work is, such as \"Fix Slack session titles\". Do not rename it again as work progresses."
+const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after reading any linked issue or PR, call set_session_title with a 2 to 6 word title that says what the work is, such as \"Fix Slack session titles\". Keep it current: call it again when the goal of the work changes, for example when a question turns into a fix or the user redirects the session. Do not rename for progress updates, and never more than once per turn."
 
 const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
@@ -715,7 +715,7 @@ export function registerOrchestration(
 
     registerTool("set_session_title", {
       title: "Set session title",
-      description: "Set this session's sidebar title to a short summary of the work (2 to 6 words). Works once, after reading any linked issue or PR, and never replaces a title the user chose.",
+      description: "Set this session's sidebar title to a short summary of the work (2 to 6 words). Call it again when the goal of the work changes so the title stays current. Never replaces a title the user chose.",
       inputSchema: {
         title: z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]+$/).describe("Short title, for example \"Fix Slack session titles\"."),
       },
@@ -728,8 +728,9 @@ export function registerOrchestration(
       if (current.parentSessionId || current.taskKey || current.isBotChat) return textResult({ updated: false, title: current.title, reason: "This session's title is set by whoever started it." })
       const clean = readableTitle(title, 80)
       if (!clean) return textResult({ error: "Title has no readable text." }, true)
-      // A chosen title is shown as stored and is set once; a later rename by the user still wins.
-      await store.updateSession(caller.id, { title: clean, titleEdited: true })
+      // Agent titles leave titleEdited unset so a later call can keep the title current;
+      // a rename by the user sets it and wins from then on.
+      await store.updateSession(caller.id, { title: clean })
       return textResult({ updated: true, title: clean })
     })
 

@@ -27,7 +27,7 @@ import {
 import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -124,6 +124,24 @@ export function registerSessionRoutes(
       const checkInAt = session.userId === user.id && nextCheckIn(wakes.filter(wake => wake.sessionId === session.id))
       return checkInAt ? { ...session, checkInAt } : session
     })
+  }
+  // A working child says whether its parent is waiting on it: only a turn whose result wakes the parent counts.
+  // Only children that can report are looked up: a task by its one admitted turn, a plain child by its
+  // unfinished turns. A list without this is still worth sending.
+  async function attachReports(sessions: Session[]): Promise<Session[]> {
+    return Promise.all(sessions.map(async session => {
+      if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
+      if (session.botId && !session.taskKey) return session
+      const wakes = await Promise.resolve().then(async () => {
+        const admitted = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
+        const runs = session.taskKey ? (admitted && !admitted.finishedAt ? [admitted] : []) : await store.listRuns(session.id, { unfinishedOnly: true })
+        for (const run of runs) {
+          if (await runWakesParent(store, session, run)) return true
+        }
+        return false
+      }).catch(() => false)
+      return wakes ? { ...session, wakesParent: true } : session
+    }))
   }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
@@ -260,7 +278,7 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id))))
+    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id)))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -328,8 +346,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          // A snapshot without goals or check-ins is still worth sending.
-          sendSse({ sessions: await attachCheckIns(user, await attachGoals(next).catch(() => next)) })
+          // A snapshot without goals, check-ins or report-back flags is still worth sending.
+          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
         }
       } finally {
         flushing = false
@@ -622,10 +640,11 @@ export function registerSessionRoutes(
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
-  // Owner only: these act on the Git host as the caller, and only for pull requests this session opened.
+  // Owner only: these act on the Git host as the caller, and only for pull requests this session published,
+  // including one a follow-up session has since taken over.
   const trackedChange = async (id: string, ref: PullRequestRef) => {
     const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
-    if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
+    if (!tracked || (tracked.sessionId !== id && !tracked.sessionIds.includes(id))) throw new GitHubAccessError("This session has no such pull request.", 404)
     const { provider, repo } = await orchestrator.git.registry.route(ref.repository)
     return { provider, ref: { repo, number: ref.number } }
   }

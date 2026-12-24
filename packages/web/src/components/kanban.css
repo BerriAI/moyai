@@ -80,6 +80,7 @@
 }
 
 .kanban-layout button {
+  min-height: 24px;
   padding: 3px 8px;
   border-radius: 5px;
   color: var(--ui-muted);
@@ -225,6 +226,9 @@
   gap: 8px;
 }
 
+/* Switching from the list fades the board in; the global reduced-motion rule disables it. */
+.kanban-board-scroll { animation: appear 160ms ease-out; }
+
 .kanban-board-scroll {
   flex: 1;
   min-height: 0;
@@ -308,20 +312,6 @@
   color: var(--ui-accent);
 }
 
-.kanban-column-add {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  color: var(--ui-muted);
-  transition: background-color 140ms, color 140ms;
-}
-
-.kanban-column-add:hover {
-  background: var(--ui-hover);
-  color: var(--ui-foreground);
-}
 
 .kanban-column-body {
   flex: 1;
@@ -351,12 +341,15 @@
   background: var(--ui-background);
   border: 1px solid color-mix(in srgb, var(--ui-border) 55%, transparent);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-  transition: border-color 140ms, box-shadow 140ms;
+  /* The whole card is a click target that opens the session. */
+  cursor: pointer;
+  transition: border-color 140ms, box-shadow 140ms, transform 140ms;
 }
 
 .kanban-card:hover {
   border-color: color-mix(in srgb, var(--ui-border) 95%, transparent);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.045);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  transform: translateY(-1px);
 }
 
 .kanban-card[data-dragging="true"] {
@@ -415,8 +408,9 @@
 .kanban-card-menu {
   display: inline-grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  /* WCAG 2.5.8 asks for 24x24 minimum on pointer targets. */
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   background: var(--ui-background);
   color: var(--ui-muted);
@@ -439,6 +433,7 @@
   letter-spacing: -0.01em;
   color: var(--ui-foreground);
   overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .kanban-card-title > span:first-child {
@@ -450,6 +445,13 @@
 
 .kanban-card-title:hover {
   color: var(--ui-accent);
+}
+
+/* A press on these disarms card dragging, so selection has to be allowed here too. */
+.kanban-pr,
+.kanban-card-agent,
+.kanban-card-key {
+  user-select: text;
 }
 
 .kanban-card-content {
@@ -586,6 +588,7 @@
 /* Board sidebar pane */
 
 .board-sidebar {
+  animation: appear 140ms ease-out;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -818,4 +821,12 @@
   .board-nav-item.has-menu:hover .sidebar-link small {
     opacity: 1;
   }
+}
+
+/* Touch sizing, mirroring sidebar.css: the board's small controls grow to comfortable targets on coarse pointers. */
+@media (pointer: coarse), (max-width: 720px) {
+  .kanban-card-menu { width: 40px; height: 40px; }
+  .kanban-filter-toggle { width: 44px; height: 44px; }
+  .kanban-layout button { min-height: 40px; padding-inline: 12px; }
+  .board-nav-item.has-menu .board-project-menu { width: 40px; height: 40px; }
 }

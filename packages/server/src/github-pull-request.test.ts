@@ -232,4 +232,8 @@ it("serves only the owner's own pull requests from that session", async t => {
   assert.equal(response.headers["cache-control"], "private, no-store")
   assert.equal((await close(mine.id, 7)).statusCode, 200)
   assert.equal(calls.at(-1)!.method, "PATCH")
+  // A follow-up session that publishes the same pull request takes it over; the earlier publisher still lists it and can read it.
+  await track(other.id, "example/project", 7)
+  assert.equal((await get(other.id, "example/project", 7)).statusCode, 200)
+  assert.equal((await get(mine.id, "example/project", 7)).statusCode, 200)
 })

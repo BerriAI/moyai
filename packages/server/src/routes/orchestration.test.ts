@@ -559,7 +559,7 @@ describe("control plane orchestration MCP", () => {
     }
   })
 
-  it("lets a session name itself once and keeps a title the user chose", async (t) => {
+  it("lets a session keep its title current and keeps a title the user chose", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     const call = toolCaller(app, config, store)
@@ -572,9 +572,10 @@ describe("control plane orchestration MCP", () => {
     const named = parseJson((await call("run-title", undefined, "set_session_title", { title: " Fix `SSO` login " })).result)
     assert.deepEqual(named, { updated: true, title: "Fix SSO login" })
     assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
-    // It names the session once.
-    assert.equal(parseJson((await call("run-title", undefined, "set_session_title", { title: "Second try" })).result).updated, false)
-    assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
+    // A later call keeps the title current while the user has not renamed the session.
+    assert.deepEqual(parseJson((await call("run-title", undefined, "set_session_title", { title: "Fix SSO login and sessions" })).result),
+      { updated: true, title: "Fix SSO login and sessions" })
+    assert.equal((await store.getSession(session.id))!.title, "Fix SSO login and sessions")
     assert.equal((await call("run-title", undefined, "set_session_title", { title: "bad\ntitle" })).result?.isError, true)
 
     await store.updateSession(session.id, { title: "My name", titleEdited: true })

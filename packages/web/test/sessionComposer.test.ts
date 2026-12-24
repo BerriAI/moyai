@@ -131,8 +131,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
-      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, boardScope: { kind: "all" },
-      onSelectBoardScope: noop, onMoveSessionToFolder: async () => {}, ...props,
+      onDeleteSession: async () => {}, onTogglePinSession: async () => {},
+      onMoveSessionToFolder: async () => {}, ...props,
     }))))
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
@@ -147,7 +147,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
       sessions: [], folders: [], harnesses: [], models: [], modelsLoading: false, modelError: "", signedIn: true,
-      scope: { kind: "all" }, search: "", harnessFilter: null, layout: "board", sidebarCollapsed: false,
+      scope: { kind: "all" }, search: "", harnessFilter: null, layout: "board",
       onSelectScope: noop, onSearchChange: noop, onHarnessFilterChange: noop, onLayoutChange: noop, onClearFilters: noop,
       onOpenSession: noop, onOrganized: async () => {}, onFolderCreated: noop, onAction: noop, onDeleteSession: noop,
       ...props,
@@ -177,7 +177,7 @@ test("Customizations opens from the sidebar footer, not the main navigation", as
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "alex-dot", "Board", "All Bots"])
+    ["Sessions", "alex-dot", "All Bots"])
   assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
     ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
@@ -1621,7 +1621,7 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
     boardStage: "backlog", backlogDraft: draft,
   })
   const { container, render, startBacklog, submit } = await sessionView(t)
-  const banner = () => container.querySelector('section[aria-label="Backlog draft"]')
+  const banner = () => container.querySelector('section[aria-label="Saved draft"]')
   const start = () => banner()?.querySelector<HTMLButtonElement>("button")
   await render(false, { ...session, backlogDraft: null })
   assert.equal(banner(), null)

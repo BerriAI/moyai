@@ -94,7 +94,6 @@ function App({ account, onAccountChange }: {
   if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
   if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
-  const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
@@ -856,8 +855,8 @@ function App({ account, onAccountChange }: {
     <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><div className="app">
       <Sidebar
         account={account}
-        collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
-        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : activeTab === "board" ? setBoardCollapsed : setSessionsCollapsed)(value => !value)}
+        collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
+        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
@@ -885,8 +884,6 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
-        boardScope={boardScope}
-        onSelectBoardScope={selectBoardScope}
         onMoveSessionToFolder={async (sessionId, folderId) => {
           try {
             await api.editSession(sessionId, { folderId })
@@ -944,9 +941,11 @@ function App({ account, onAccountChange }: {
             slackReplies={repliesShared}
             session={activeSession && listed ? {
               ...activeSession,
-              // Only the sidebar response includes pull request summaries.
+              // Only the sidebar response includes pull request summaries, and it is also the
+              // live source for titles: agent renames update it without setting titleEdited.
               pullRequests: listed.pullRequests,
-              ...(listed.titleEdited && { title: listed.title, titleEdited: true }),
+              title: listed.title,
+              titleEdited: listed.titleEdited,
             } : activeSession}
             sessions={sessions}
             timeline={timeline}
@@ -1055,7 +1054,15 @@ function App({ account, onAccountChange }: {
             modelError={modelError}
             signedIn={Boolean(account)}
             scope={boardScope}
-            sidebarCollapsed={boardCollapsed}
+            onDock={() => {
+              // Dock means "back to the docked list", so a previously collapsed pane reopens with it.
+              setSessionsCollapsed(false)
+              selectSession(activeSessionId)
+            }}
+            onNewSession={() => {
+              setSessionsCollapsed(false)
+              selectSession(null)
+            }}
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}

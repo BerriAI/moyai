@@ -116,10 +116,31 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
   return "admitted"
 }
 
-export async function reportTask(store: Store, task: Session, parent: Session, run: Run, status: Run["status"], text: string) {
+// A bot or automation task reports its admitted turn. A plain child reports each turn its parent started.
+export async function runReportsToParent(store: Pick<Store, "turnStart">, task: Session, run: Pick<Run, "id" | "operationKey">): Promise<boolean> {
+  if (!task.parentSessionId || task.parentSessionId === task.id) return false
+  if (task.taskKey) return task.taskKey === run.operationKey
+  return !task.botId && !!(await store.turnStart(task.id, run.id))?.reportToParent
+}
+
+// Who asked for this turn. A result for a parent turn that was interrupted is dropped.
+async function turnOrigin(store: Pick<Store, "turnStart" | "getRun">, task: Session, run: Pick<Run, "id">) {
   const start = await store.turnStart(task.id, run.id)
   const origin = (start?.taskOrigin ?? start?.reportToParent) as { parentRunId: string | null } | undefined
-  if (origin?.parentRunId && (await store.getRun(origin.parentRunId))?.status === "interrupted") return
+  const dropped = !!origin?.parentRunId && (await store.getRun(origin.parentRunId))?.status === "interrupted"
+  return { start, origin, dropped }
+}
+
+// Whether the parent is waiting on this unfinished turn: its result will reach the parent and start its next turn.
+export async function runWakesParent(store: Pick<Store, "turnStart" | "getRun">, task: Session, run: Pick<Run, "id" | "operationKey">): Promise<boolean> {
+  if (!(await runReportsToParent(store, task, run))) return false
+  const { origin, dropped } = await turnOrigin(store, task, run)
+  return !!origin && !dropped
+}
+
+export async function reportTask(store: Store, task: Session, parent: Session, run: Run, status: Run["status"], text: string) {
+  const { start, origin, dropped } = await turnOrigin(store, task, run)
+  if (dropped) return
   // A parent waiting on a plain child also wakes when the child's turn is interrupted.
   const wakes = status === "completed" || status === "failed" || (status === "interrupted" && !!start?.reportToParent)
   const followup = origin && wakes
