@@ -246,6 +246,11 @@ export class Screen {
     if (name === "right") return this.edit(input, cursor + 1)
     if (name === "home" || (key.ctrl && name === "a")) return this.edit(input, 0)
     if (name === "end" || (key.ctrl && name === "e")) return this.edit(input, input.length)
+    if (name === "backspace" && key.meta) {
+      // Option+Backspace: the word before the cursor, or the run of punctuation, with any spaces after it.
+      const kept = input.slice(0, cursor).replace(/(?:[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+)?\s*$/u, "")
+      return this.edit(kept + input.slice(cursor), kept.length)
+    }
     if (name === "backspace") return cursor ? this.edit(input.slice(0, cursor - 1) + input.slice(cursor), cursor - 1) : undefined
     if (name === "delete") return this.edit(input.slice(0, cursor) + input.slice(cursor + 1), cursor)
     if (key.ctrl && name === "u") return this.edit(input.slice(cursor), 0)
