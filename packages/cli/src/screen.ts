@@ -248,7 +248,12 @@ export class Screen {
     if (name === "end" || (key.ctrl && name === "e")) return this.edit(input, input.length)
     if (name === "backspace" && key.meta) {
       // Option+Backspace: the word before the cursor, or the run of punctuation, with any spaces after it.
-      const kept = input.slice(0, cursor).replace(/(?:[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+)?\s*$/u, "")
+      const before = Array.from(input.slice(0, cursor))
+      const kind = (character: string) => /\s/u.test(character) ? "space" : /[\p{L}\p{N}\p{M}_]/u.test(character) ? "word" : "other"
+      while (before.length && kind(before.at(-1)!) === "space") before.pop()
+      const run = before.length ? kind(before.at(-1)!) : ""
+      while (before.length && kind(before.at(-1)!) === run) before.pop()
+      const kept = before.join("")
       return this.edit(kept + input.slice(cursor), kept.length)
     }
     if (name === "backspace") return cursor ? this.edit(input.slice(0, cursor - 1) + input.slice(cursor), cursor - 1) : undefined

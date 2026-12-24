@@ -131,9 +131,7 @@ test("Option+Backspace deletes the word before the cursor, stopping at punctuati
   }
 
   await press("resume session 6dd4b0ea-efaa-45b0-9878-2d1aa6b42b1e and take")
-  const steps: string[] = []
-  while (screen.input) steps.push(await press("\x1b\x7f"))
-  assert.deepEqual(steps, [
+  for (const step of [
     "resume session 6dd4b0ea-efaa-45b0-9878-2d1aa6b42b1e and ",
     "resume session 6dd4b0ea-efaa-45b0-9878-2d1aa6b42b1e ",
     "resume session 6dd4b0ea-efaa-45b0-9878-",
@@ -147,9 +145,21 @@ test("Option+Backspace deletes the word before the cursor, stopping at punctuati
     "resume session ",
     "resume ",
     "",
-  ])
+  ]) assert.equal(await press("\x1b\x7f"), step)
 
   await press("fix the bug")
   assert.equal(await press("\x1b[D\x1b[D\x1b[D\x1b\x7f"), "fix bug", "only the text before the cursor is deleted")
   assert.equal(await press("\x7f"), "fixbug", "a plain Backspace still deletes one character")
+
+  screen.input = ""
+  screen.cursor = 0
+  assert.equal(await press("un cafe\u0301\x1b\x7f"), "un ", "a combining accent goes with its word")
+
+  const long = "a".repeat(50_000)
+  screen.input = `${long}!`
+  screen.cursor = screen.input.length
+  const started = Date.now()
+  assert.equal(await press("\x1b\x7f"), long)
+  assert.equal(await press("\x1b\x7f"), "")
+  assert.ok(Date.now() - started < 2_000, "a long pasted word is deleted without stalling")
 })
