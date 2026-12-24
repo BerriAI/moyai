@@ -195,6 +195,51 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
   </>
 }
 
+/** Pinned rows, then the top-level rows below them, with child and related sessions grouped under their family head. */
+function groupFamilies(rows: Row[], flat?: boolean) {
+  // A child whose parent is not listed stays top-level.
+  // Search results stay flat so the displayed order matches the ranked order Enter opens.
+  const listed = new Set(rows.map(row => row.session.id))
+  const children = new Map<string, Row[]>()
+  const recent: Row[] = []
+  // Pinned sessions surface in their own group, above the recent list and outside child nesting.
+  const pinned: Row[] = []
+  // Sessions that touch the same pull request belong together: the most recent one leads the cluster.
+  const prHeads = new Map<string, string>()
+  const related = new Set<string>()
+  for (const row of rows) {
+    if (!flat && row.session.pinned) {
+      pinned.push(row)
+      continue
+    }
+    const parentId = row.session.parentSessionId
+    if (!flat && parentId && parentId !== row.session.id && listed.has(parentId)) {
+      if (!children.has(parentId)) children.set(parentId, [])
+      children.get(parentId)!.push(row)
+      continue
+    }
+    const keys = flat ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
+    const headId = keys.map(key => prHeads.get(key)).find(id => id && id !== row.session.id)
+    if (headId) {
+      if (!children.has(headId)) children.set(headId, [])
+      children.get(headId)!.push(row)
+      related.add(row.session.id)
+      // Later sessions on any of this row's pull requests join the same cluster.
+      for (const key of keys) if (!prHeads.has(key)) prHeads.set(key, headId)
+      continue
+    }
+    for (const key of keys) if (!prHeads.has(key)) prHeads.set(key, row.session.id)
+    recent.push(row)
+  }
+  // Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
+  const descendants = (id: string, seen = new Set<string>()): Row[] => {
+    if (seen.has(id)) return []
+    seen.add(id)
+    return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
+  }
+  return { pinned, recent, descendants, related }
+}
+
 export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
 }) {
@@ -234,15 +279,22 @@ const AUTO_OPEN_CHILDREN = 3
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
 const CHILD_PAGE = 20
 
-function ChildGroup({ parent, rows, ...rowProps }: Actions & { parent: Row; rows: Row[] }) {
+function ChildGroup({ parent, rows, kind = "child", ...rowProps }: Actions & { parent: Row; rows: Row[]; kind?: "child" | "related" }) {
+  useMinuteClock() // The toggle summary and auto-expansion follow each row's live state.
   const active = rows.some(row => row.session.id === rowProps.selected)
-  const [open, setOpen] = React.useState(active || rows.length <= AUTO_OPEN_CHILDREN)
+  // Finished and idle families tuck away so a big fan-out doesn't flood the list;
+  // a small family with live or blocked work stays visible.
+  const tones = rows.map(row => rowState(row.session, row.sent).tone)
+  const working = tones.filter(tone => tone === "working").length
+  const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
+  const [open, setOpen] = React.useState(active || (working + blocked > 0 && rows.length <= AUTO_OPEN_CHILDREN))
   const [limit, setLimit] = React.useState(CHILD_PAGE)
   React.useEffect(() => { if (active) setOpen(true) }, [active, rowProps.selected])
   const activeIndex = rows.findIndex(row => row.session.id === rowProps.selected)
   const shown = rows.slice(0, Math.max(limit, activeIndex + 1))
-  const label = `${rows.length} child session${rows.length === 1 ? "" : "s"}`
-  return <div className="session-children" role="group" aria-label={`Child sessions of ${parent.session.title}`}>
+  const label = `${rows.length} ${kind} session${rows.length === 1 ? "" : "s"}`
+    + (working ? ` · ${working} working` : "") + (blocked ? ` · ${blocked} need${blocked === 1 ? "s" : ""} you` : "")
+  return <div className="session-children" role="group" aria-label={`${kind === "related" ? "Related" : "Child"} sessions of ${parent.session.title}`}>
     <button className="session-children-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}{label}
     </button>
@@ -254,42 +306,33 @@ function ChildGroup({ parent, rows, ...rowProps }: Actions & { parent: Row; rows
   </div>
 }
 
-function DayGroups({ rows, flat, unlabeled, ...rowProps }: Actions & { rows: Row[]; flat?: boolean; unlabeled?: boolean }) {
-  // Group child sessions under their parent; a child whose parent is not listed stays top-level.
-  // Search results stay flat so the displayed order matches the ranked order Enter opens.
-  const listed = new Set(rows.map(row => row.session.id))
-  const children = new Map<string, Row[]>()
-  const recent: Row[] = []
-  // Pinned sessions surface in their own group, above the recent list and outside child nesting.
-  const pinned: Row[] = []
-  for (const row of rows) {
-    if (!flat && row.session.pinned) {
-      pinned.push(row)
-      continue
-    }
-    const parentId = row.session.parentSessionId
-    if (!flat && parentId && parentId !== row.session.id && listed.has(parentId)) {
-      if (!children.has(parentId)) children.set(parentId, [])
-      children.get(parentId)!.push(row)
-      continue
-    }
-    recent.push(row)
-  }
-  // Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
-  const descendants = (id: string, seen: Set<string>): Row[] => {
-    if (seen.has(id)) return []
-    seen.add(id)
-    return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
+function DayGroups({ rows, flat, unlabeled, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean
+}) {
+  useMinuteClock() // A family moves between groups as its state changes; rowState reads the current time itself.
+  const { pinned, recent, descendants, related } = groupFamilies(rows, flat)
+  // Blocked and live families lead so the list answers "what needs me?" before "what happened?".
+  const needsYou: Row[] = []
+  const working: Row[] = []
+  const rest: Row[] = []
+  for (const row of recent) {
+    const { tone } = flat || unlabeled ? { tone: "quiet" as RowTone } : rowState(row.session, row.sent)
+    if (tone === "attention" || tone === "failed") needsYou.push(row)
+    else if (tone === "working") working.push(row)
+    else rest.push(row)
   }
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
-    ...(recent.length ? [["Recent", recent] as [string, Row[]]] : []),
+    ...(needsYou.length ? [["Needs you", needsYou] as [string, Row[]]] : []),
+    ...(working.length ? [["Working", working] as [string, Row[]]] : []),
+    ...(rest.length ? [["Recent", rest] as [string, Row[]]] : []),
   ]
   const list = (items: Row[]) => items.map(row => {
     const nested = descendants(row.session.id, new Set())
     return <React.Fragment key={row.session.id}>
       <SessionRow row={row} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
-      {nested.length > 0 && <ChildGroup parent={row} rows={nested} {...rowProps} />}
+      {nested.length > 0 && <ChildGroup parent={row} rows={nested}
+        kind={nested.every(item => related.has(item.session.id)) ? "related" : "child"} {...rowProps} />}
     </React.Fragment>
   })
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
