@@ -411,6 +411,17 @@ test("a collapsed family shows the unread dot for updates tucked inside", () => 
   assert.match(markup, /aria-expanded="false"[^>]*>.*4 child sessions.*session-unseen/s)
 })
 
+test("a pull-request cluster never mixes this person's sessions with a teammate's", () => {
+  const pr = { repository: "o/r", prNumber: 7, branch: "b", status: "open" as const }
+  const mine = { ...first, id: "mine", title: "My fix", pullRequests: [pr], lastUserMessage: { at: later, text: "My fix" } }
+  const theirs = { ...first, id: "theirs", title: "Their review", pullRequests: [pr], sharedBy: "Olivia Owner" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([mine, theirs], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Participated<small>1<.*Their review.*<summary>Recent<small>1<.*My fix/s)
+  assert.doesNotMatch(markup, /related session/)
+})
+
 test("an older session linked to two pull-request clusters joins them into one family", () => {
   const pr = { repository: "o/r", prNumber: 7, branch: "fix", status: "open" }
   const head = { ...first, id: "head", title: "Fix the retry loop", pullRequests: [pr], lastUserMessage: { at: later, text: "Fix the retry loop" } }

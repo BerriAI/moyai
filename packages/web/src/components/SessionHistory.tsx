@@ -327,7 +327,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
       children.get(parentId)!.push(row)
       continue
     }
-    const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
+    // A cluster never mixes this person's sessions with a teammate's, so each stays under Recent or Participated.
+    const owner = row.session.sharedBy ? "joined" : "own"
+    const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${owner}:${pr.repository}#${pr.prNumber}`)
     // The most recent head leads: rows arrive newest first, whatever order the pull requests are listed in.
     const heads = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
     const [headId, ...otherHeads] = heads.size ? recent.flatMap(head => heads.has(head.session.id) ? [head.session.id] : []) : []
