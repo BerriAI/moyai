@@ -640,10 +640,11 @@ export function registerSessionRoutes(
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
-  // Owner only: these act on the Git host as the caller, and only for pull requests this session opened.
+  // Owner only: these act on the Git host as the caller, and only for pull requests this session published,
+  // including one a follow-up session has since taken over.
   const trackedChange = async (id: string, ref: PullRequestRef) => {
     const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
-    if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
+    if (!tracked || (tracked.sessionId !== id && !tracked.sessionIds.includes(id))) throw new GitHubAccessError("This session has no such pull request.", 404)
     const { provider, repo } = await orchestrator.git.registry.route(ref.repository)
     return { provider, ref: { repo, number: ref.number } }
   }

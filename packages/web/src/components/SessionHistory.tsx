@@ -328,9 +328,17 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
       continue
     }
     const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
-    const headId = keys.map(key => prHeads.get(key)).find(id => id && id !== row.session.id)
+    const [headId, ...otherHeads] = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
     if (headId) {
       if (!children.has(headId)) children.set(headId, [])
+      // A row linked to several clusters joins them: the other heads, with their rows, move under the first.
+      for (const other of otherHeads) {
+        const at = recent.findIndex(head => head.session.id === other)
+        if (at < 0) continue
+        children.get(headId)!.push(...recent.splice(at, 1))
+        related.add(other)
+        for (const [key, id] of prHeads) if (id === other) prHeads.set(key, headId)
+      }
       children.get(headId)!.push(row)
       related.add(row.session.id)
       // Later sessions on any of this row's pull requests join the same cluster.

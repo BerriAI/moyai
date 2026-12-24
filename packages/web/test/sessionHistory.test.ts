@@ -400,6 +400,21 @@ test("a collapsed family shows the unread dot for updates tucked inside", () => 
   assert.match(markup, /aria-expanded="false"[^>]*>.*4 child sessions.*session-unseen/s)
 })
 
+test("an older session linked to two pull-request clusters joins them into one family", () => {
+  const pr = { repository: "o/r", prNumber: 7, branch: "fix", status: "open" }
+  const head = { ...first, id: "head", title: "Fix the retry loop", pullRequests: [pr], lastUserMessage: { at: later, text: "Fix the retry loop" } }
+  const other = { ...first, id: "other", title: "Tune the backoff", pullRequests: [{ ...pr, prNumber: 8 }] }
+  const bridge = { ...first, id: "bridge", title: "Start the retry work", pullRequests: [pr, { ...pr, prNumber: 8 }],
+    lastUserMessage: { at: new Date(Date.parse(first.createdAt) - 86_400_000).toISOString(), text: "Start the retry work" } }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([head, other, bridge], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // Both newer heads and the session that links them show as one family under the most recent.
+  assert.match(markup, /<summary>Recent<small>1</)
+  assert.match(markup, /2 related sessions · linked PRs</)
+  assert.doesNotMatch(markup.split('class="session-children"')[0], /Tune the backoff|Start the retry work/)
+})
+
 test("while a filter is active, a related pull-request session stands on its own and is filterable", () => {
   const pr = { repository: "o/r", prNumber: 7, branch: "fix", status: "open" }
   const head = { ...first, id: "head", title: "Fix the retry loop", pullRequests: [pr], lastUserMessage: { at: later, text: "Fix the retry loop" } }
