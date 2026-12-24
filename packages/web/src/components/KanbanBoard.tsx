@@ -13,6 +13,7 @@ import {
   GitBranch,
   Inbox,
   Layers,
+  Minimize2,
   ListFilter,
   LoaderCircle,
   MessageSquare,
@@ -600,7 +601,7 @@ export function KanbanBoard({
   search,
   harnessFilter,
   layout,
-  sidebarCollapsed,
+  onDock,
   onSelectScope,
   onSearchChange,
   onHarnessFilterChange,
@@ -625,7 +626,8 @@ export function KanbanBoard({
   search: string
   harnessFilter: string | null
   layout: BoardLayout
-  sidebarCollapsed: boolean
+  /** Returns to the docked sessions list, restoring the session that was open. */
+  onDock?: () => void
   onSelectScope: (scope: BoardScope) => void
   onSearchChange: (search: string) => void
   onHarnessFilterChange: (agent: string | null) => void
@@ -728,11 +730,17 @@ export function KanbanBoard({
     <section className="kanban-panel" aria-label="Sessions">
       <header className="kanban-header">
         <div className="kanban-heading">
+          {/* Same corner as the list's Expand control, so full screen and docked toggle in one spot. */}
+          {onDock && <div className="view-toggle">
+            <button type="button" onClick={onDock} title="Back to the docked list">
+              <Minimize2 size={13} aria-hidden />Dock
+            </button>
+          </div>}
           {resolvedScope.kind === "project" ? <Folder size={15} aria-hidden /> : <Layers size={15} aria-hidden />}
           <h1>{title}</h1>
           <select
             aria-label="Filter by project"
-            className={`kanban-scope-select ${sidebarCollapsed ? "visible" : ""}`}
+            className="kanban-scope-select visible"
             value={scopeSelectValue(resolvedScope)}
             onChange={event => handleScopeSelect(event.target.value)}
           >
@@ -758,7 +766,7 @@ export function KanbanBoard({
         </div>
 
         <div className="kanban-header-actions">
-          {/* "Columns/Rows" so this layout switch can't be confused with the sidebar's List/Board view toggle. */}
+          {/* "Columns/Rows" picks the layout of the full-screen view; the sidebar's Expand/Dock control gets here. */}
           <div className="kanban-layout" role="group" aria-label="Board layout">
             <button type="button" aria-pressed={layout === "board"} onClick={() => onLayoutChange("board")}>Columns</button>
             <button type="button" aria-pressed={layout === "list"} onClick={() => onLayoutChange("list")}>Rows</button>

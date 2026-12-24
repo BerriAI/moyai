@@ -429,6 +429,9 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   </div>
 }
 
+/** A quiet family this old leaves Recent for the collapsed Archive section at the bottom. */
+const ARCHIVE_AFTER_MS = 7 * 24 * 3600_000
+
 function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
 }) {
@@ -443,12 +446,19 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   const needsYou: Row[] = []
   const working: Row[] = []
   const rest: Row[] = []
+  const archived: Row[] = []
   for (const row of recent) {
     // Nested work counts too: a quiet head whose child is blocked or running surfaces with it.
-    const tones = flat || unlabeled ? []
-      : [row, ...descendants(row.session.id)].map(member => rowState(member.session, member.sent).tone)
+    const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
+    const tones = family.map(member => rowState(member.session, member.sent).tone)
     if (tones.includes("attention") || tones.includes("failed")) needsYou.push(row)
     else if (tones.includes("working")) working.push(row)
+    // A family whose work ended long ago archives itself, children and all, so Recent stays short.
+    // Quiet alone isn't enough: a timer ("waiting") or the open session keeps a family out of the Archive.
+    else if (family.length && !tones.includes("waiting") && !tones.includes("finished")
+      && !family.some(member => member.session.id === rowProps.selected)
+      && family.every(member => member.session.status === "archived"
+        || Date.now() - Date.parse(member.session.lastActiveAt) > ARCHIVE_AFTER_MS)) archived.push(row)
     else rest.push(row)
   }
   const groups: [string, Row[]][] = [
@@ -456,6 +466,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     ...(needsYou.length ? [["Needs you", needsYou] as [string, Row[]]] : []),
     ...(working.length ? [["Working", working] as [string, Row[]]] : []),
     ...(rest.length ? [["Recent", rest] as [string, Row[]]] : []),
+    ...(archived.length ? [["Archive", archived] as [string, Row[]]] : []),
   ]
   const list = (items: Row[]) => items.map(row => {
     const nested = descendants(row.session.id)
@@ -467,7 +478,8 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   })
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
   return <>{groups.map(([label, items]) => (
-    <details className="session-day" key={label} open>
+    // The Archive starts closed: long-inactive families are kept, not shown.
+    <details className="session-day" key={label} open={label !== "Archive" || undefined}>
       <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
       {list(items)}
     </details>
