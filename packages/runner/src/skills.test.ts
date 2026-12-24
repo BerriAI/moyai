@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { readFile, stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { zipSync, strToU8 } from "fflate"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -10,6 +12,7 @@ import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { registerSkills } from "./skills.js"
+import { registerRunnerHttpTelemetry } from "./telemetry.js"
 
 const ref = { name: "handoff", id: "one", version: "1", updatedAt: null }
 const archive = Buffer.from(zipSync({ "SKILL.md": strToU8("Use notes.txt"), "notes.txt": strToU8("Test notes") }))
@@ -314,4 +317,68 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.equal(await schema(), undefined)
   await skills.end()
   await assert.rejects(stat(path), { code: "ENOENT" })
+})
+
+it("records sanitized relay status and transport error attributes on the active span", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+
+  const app = Fastify()
+  let mode: "502" | "reset" = "502"
+  app.post("/api/internal/gateway/v1/skills", async (_request, reply) => {
+    if (mode === "502") return reply.code(502).send("sensitive upstream detail")
+    reply.hijack()
+    reply.raw.destroy()
+    return reply
+  })
+  const root = await app.listen({ port: 0, host: "localhost" })
+  t.after(() => app.close())
+
+  const runner = Fastify()
+  registerRunnerHttpTelemetry(runner)
+  const previous = process.env.MOYAI_INTERNAL_URL
+  process.env.MOYAI_INTERNAL_URL = root + "/"
+  const skills = registerSkills(runner)
+  if (previous === undefined) delete process.env.MOYAI_INTERNAL_URL
+  else process.env.MOYAI_INTERNAL_URL = previous
+  t.after(async () => { await skills.end(); await runner.close() })
+  await runner.listen({ port: 0, host: "localhost" })
+
+  const request = RunnerTurnRequestSchema.parse({
+    sessionId: "diag", runId: "r1", writerEpoch: 1, prompt: "Check skills",
+    harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
+    gatewayBaseUrl: root + "/api/internal/gateway/v1",
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "diag", "x-moyai-run-id": "r1", "x-moyai-harness-id": "claude-code" },
+    skills: { token: "example-skills", selected: [] },
+  })
+  const started = await skills.begin(request, new AbortController().signal)
+  const local = started!.skillServer!
+  const client = new Client({ name: "test", version: "1" })
+  t.after(() => client.close())
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {
+    requestInit: { headers: { authorization: "Bearer " + local.token } },
+  }))
+
+  exporter.reset()
+  await client.callTool({ name: "search_skills", arguments: { query: "ydrive" } })
+  const statusSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(statusSpan?.attributes["moyai.skills.relay_status"], 502)
+
+  exporter.reset()
+  const browseResult = await client.callTool({ name: "search_skills", arguments: { query: "" } })
+  assert.notEqual(browseResult.isError, true)
+  const browseSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(browseSpan?.attributes["moyai.skills.relay_status"], 502)
+
+  mode = "reset"
+  exporter.reset()
+  await client.callTool({ name: "search_skills", arguments: { query: "ydrive" } })
+  const resetSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(resetSpan?.attributes["moyai.skills.transport_error"], "TypeError")
+  assert.ok(typeof resetSpan?.attributes["moyai.skills.transport_code"] === "string")
 })
