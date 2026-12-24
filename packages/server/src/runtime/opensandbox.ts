@@ -1137,7 +1137,7 @@ export function createSandboxProvider(
   runtimeSettings?: RuntimeSettings,
   readSandboxPools?: ReadSandboxPoolsConfig,
 ): SandboxProvider {
-  if (config.azureSandbox) return new AzureSandboxProvider(config, config.azureSandbox, countBound, readSandboxPools)
+  if (config.azureSandbox) return new AzureSandboxProvider(config, config.azureSandbox, countBound, runtimeSettings)
   if (config.openSandboxDomain) {
     return new OpenSandboxProvider(config, countBound, slots, runtimeSettings, readSandboxPools)
   }

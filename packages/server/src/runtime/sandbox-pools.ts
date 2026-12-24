@@ -12,7 +12,11 @@ export async function readSandboxPoolsConfig(store: Store): Promise<SandboxPools
     : { ...emptySandboxPoolsConfig, revision: null }
 }
 
-export function resolveSandboxBlueprint(config: Pick<AppConfig, "sandboxImage">, blueprint: Blueprint, settings: SandboxPoolsConfig) {
+export function resolveSandboxBlueprint(config: Pick<AppConfig, "sandboxImage" | "azureSandbox">, blueprint: Blueprint, settings: SandboxPoolsConfig) {
+  if (config.azureSandbox) {
+    const imageRef = config.azureSandbox.diskImageId
+    return { defaultImageRef: imageRef, imageRef, placement: undefined }
+  }
   const override = Object.hasOwn(settings.blueprintOverrides, blueprint.id) ? settings.blueprintOverrides[blueprint.id] : undefined
   const keepsPluginImage = blueprint.pluginSource === "custom" && !blueprint.inheritsDefaultImage
   const defaultImageRef = keepsPluginImage ? blueprint.imageRef : config.sandboxImage || blueprint.imageRef

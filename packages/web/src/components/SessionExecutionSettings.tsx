@@ -361,6 +361,7 @@ export function SessionExecutionSettings() {
     const overridden = Boolean(override?.poolId || override?.imageRef || hasBlueprintRuntimeOverride(runtimeBlueprint))
     return <BlueprintRow
       key={blueprint.id}
+      azure={azure}
       blueprint={blueprint}
       plugin={plugin}
       pool={pool}
@@ -375,10 +376,14 @@ export function SessionExecutionSettings() {
     />
   }
 
+  const azure = Boolean(poolSettings?.azure)
+
   return <section className="settings-section">
     <PanelHeader
       title="Session execution"
-      description="Manage sandbox pools, blueprints, and global warm pool and lifecycle fallbacks. Saved changes apply live without restarting pods."
+      description={azure
+        ? "Sessions run in Azure Container Apps Sandboxes. Manage their resources and lifecycle here. The sandbox group and disk image are set at install time."
+        : "Manage sandbox pools, blueprints, and global warm pool and lifecycle fallbacks. Saved changes apply live without restarting pods."}
     />
 
     {loadError && <ErrorNotice>{loadError}</ErrorNotice>}
@@ -386,7 +391,12 @@ export function SessionExecutionSettings() {
     {notice && <p className="settings-note" role="status">{notice}</p>}
 
     {loading ? <p className="management-muted" role="status">Loading session execution settings…</p> : <>
-      {poolSettings && <section className="settings-section-group">
+      {poolSettings && azure && <section className="settings-section-group">
+        <h2 className="settings-subheading">Sandbox</h2>
+        <div className="settings-list">{poolSettings.blueprints.map(blueprint => blueprintRow(blueprint))}</div>
+      </section>}
+
+      {poolSettings && !azure && <section className="settings-section-group">
         <div className="settings-section-header">
           <div>
             <h2 className="settings-subheading">Sandbox pools</h2>
@@ -422,7 +432,7 @@ export function SessionExecutionSettings() {
         </div>}
       </section>}
 
-      {poolSettings && <section className="settings-section-group">
+      {poolSettings && !azure && <section className="settings-section-group">
         <div className="settings-section-header">
           <div>
             <h2 className="settings-subheading">Blueprints &amp; sandbox plugins</h2>
@@ -472,10 +482,10 @@ export function SessionExecutionSettings() {
       </section>}
 
       {runtimeSettings && <>
-        <WarmPoolSection
+        {!azure && <WarmPoolSection
           settings={runtimeSettings}
           onSaveRuntime={saveRuntime}
-        />
+        />}
         <LifecycleSection
           settings={runtimeSettings}
           onSaveRuntime={saveRuntime}
@@ -538,6 +548,7 @@ export function SessionExecutionSettings() {
 }
 
 function BlueprintRow({
+  azure,
   blueprint,
   plugin,
   pool,
@@ -550,6 +561,7 @@ function BlueprintRow({
   onTest,
   onDelete,
 }: {
+  azure: boolean
   blueprint: PoolBlueprintView
   plugin?: SandboxPlugin
   pool?: SandboxPool
@@ -584,12 +596,15 @@ function BlueprintRow({
         {(pool?.runtimeClassName ?? plugin?.placement.runtimeClassName) &&
           <span className="settings-tag">{pool?.runtimeClassName ?? plugin?.placement.runtimeClassName}</span>}
       </div>
-      {(plugin?.description || runtimeBlueprint?.description) && <p>{plugin?.description || runtimeBlueprint?.description}</p>}
+      {!azure && (plugin?.description || runtimeBlueprint?.description) && <p>{plugin?.description || runtimeBlueprint?.description}</p>}
       <p className="management-muted" style={{ fontSize: 12 }}>
-        Pool: {pool ? pool.name : "Default placement"}
-        {!pool && blueprint.nodePool && <> (uses <code>{blueprint.nodePool}</code>)</>}
-        {" · "}Image: <code>{blueprint.imageRef}</code>{imageOverridden && " (overridden)"}
-        {cpu && memory && <>{" · "}CPU {cpu}{cpuRequest ? ` (req ${cpuRequest})` : ""} / RAM {memory}</>}
+        {azure ? "Disk image: " : <>
+          Pool: {pool ? pool.name : "Default placement"}
+          {!pool && blueprint.nodePool && <> (uses <code>{blueprint.nodePool}</code>)</>}
+          {" · "}Image:{" "}
+        </>}
+        <code>{blueprint.imageRef}</code>{imageOverridden && " (overridden)"}
+        {cpu && memory && <>{" · "}CPU {cpu}{cpuRequest && !azure ? ` (req ${cpuRequest})` : ""} / RAM {memory}</>}
         {idleTimeout && <>{" · "}Idle {idleTimeout}</>}
         {prepareCount > 0 && <>{" · "}{prepareCount} prepare {prepareCount === 1 ? "command" : "commands"}</>}
         {plugin?.repoUrl && <>{" · "}Repo: <code>{plugin.repoUrl}</code>{plugin.commitSha ? ` @ ${plugin.commitSha.slice(0, 7)}` : ""}</>}
@@ -1198,7 +1213,7 @@ function BlueprintConfigDialog({
     <form id="blueprint-config-form" className="management-form" onSubmit={submit}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
 
-      <div className="settings-subsection">
+      {!currentPools.azure && <div className="settings-subsection">
         <h4>Placement &amp; image</h4>
         <div className="settings-grid-2">
           <Field
@@ -1222,7 +1237,7 @@ function BlueprintConfigDialog({
             <input value={imageRef} placeholder={blueprint.defaultImageRef} onChange={event => setImageRef(event.target.value)} />
           </Field>
         </div>
-      </div>
+      </div>}
 
       {runtimeBlueprint ? <div className="settings-subsection">
         <h4>Resources, timeout &amp; prepare commands</h4>
@@ -1234,7 +1249,7 @@ function BlueprintConfigDialog({
             <input className="management-input" value={cpu} placeholder={runtimeBlueprint.defaults.cpu}
               onChange={e => setCpu(e.target.value)} />
           </Field>
-          <Field
+          {!currentPools.azure && <Field
             label="CPU request (optional, e.g. 500m)"
             hint={
               (cpu.trim() !== "" && cpu.trim() !== runtimeBlueprint.defaults.cpu) || (cpu.trim() === initialCpu.trim() && runtimeBlueprint.overrides.cpu !== null)
@@ -1254,7 +1269,7 @@ function BlueprintConfigDialog({
               }
               onChange={e => setCpuRequest(e.target.value)}
             />
-          </Field>
+          </Field>}
           <Field
             label="Memory limit (e.g. 4Gi)"
             hint={fieldHint(runtimeBlueprint.overrides.memory !== null, runtimeBlueprint.defaults.memory)}
@@ -1262,7 +1277,7 @@ function BlueprintConfigDialog({
             <input className="management-input" value={memory} placeholder={runtimeBlueprint.defaults.memory}
               onChange={e => setMemory(e.target.value)} />
           </Field>
-          <Field
+          {!currentPools.azure && <Field
             label="Memory request (optional, e.g. 4Gi)"
             hint={memoryEditClampsStoredRequest
               ? `Overridden · Saving lowers this request to the ${pendingMemoryLimit} memory limit`
@@ -1272,7 +1287,7 @@ function BlueprintConfigDialog({
           >
             <input className="management-input" value={memoryRequest} placeholder="Leave blank to inherit"
               onChange={e => setMemoryRequest(e.target.value)} />
-          </Field>
+          </Field>}
           <Field
             label="Idle timeout (seconds, 0 = release after turn)"
             hint={fieldHint(runtimeBlueprint.overrides.idleTimeoutSeconds !== null, `${runtimeBlueprint.defaults.idleTimeoutSeconds}s`)}

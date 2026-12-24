@@ -9,9 +9,13 @@ import type { CreateSandboxRequest, Sandbox, SandboxesOperations } from "@azure/
 import { createRunnerApp } from "@moyai/runner"
 import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
 import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { createServer } from "../index.js"
 import { AzureSandboxProvider } from "./azure-sandbox.js"
+import type { RuntimeSettings } from "./runtime-settings.js"
 import { createSandboxProvider, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
+import type { CheckpointStorage } from "./storage.js"
 
 const keys = runnerBindKeys()
 const env = {
@@ -23,6 +27,14 @@ const env = {
 }
 const config = loadConfig(env)
 const blueprint = DEFAULT_BLUEPRINTS[0]!
+const noopStorage: CheckpointStorage = {
+  async getUploadUrl() {
+    return "http://127.0.0.1/upload"
+  },
+  async getDownloadUrl() {
+    return "http://127.0.0.1/download"
+  },
+}
 
 it("requires explicit, complete and exclusive Azure configuration", async () => {
   assert.equal(loadConfig({ AZURE_SUBSCRIPTION_ID: env.AZURE_SUBSCRIPTION_ID }).azureSandbox, undefined)
@@ -125,6 +137,55 @@ it("deletes a failed allocation without waiting for the orphan timeout", async t
   assert.match(warning, /dead/)
   assert.doesNotMatch(warning, /private detail/)
   await provider.close()
+})
+
+it("uses the admin-configured ready timeout", async t => {
+  // AbortSignal.timeout does not keep the process alive on its own.
+  const alive = setInterval(() => {}, 1000)
+  t.after(() => clearInterval(alive))
+  const settings = { current: async () => ({ openSandboxReadyTimeoutSeconds: 1 }) } as unknown as RuntimeSettings
+  const provider = new AzureSandboxProvider(config, config.azureSandbox!, undefined, settings, {
+    async create(_request: unknown, options: { abortSignal: AbortSignal }) {
+      await once(options.abortSignal, "abort")
+      throw options.abortSignal.reason
+    },
+    async *list() {},
+  } as unknown as SandboxesOperations)
+  const started = performance.now()
+  await assert.rejects(provider.allocate("s", blueprint), { name: "TimeoutError" })
+  assert.ok(performance.now() - started < 10_000)
+  await provider.close()
+})
+
+it("shows only what Azure supports and keeps saved Kubernetes placement for a switch back", async t => {
+  const store = new MemoryStore()
+  const saved = {
+    revision: "12345678-1234-4123-8123-123456789012",
+    pools: [{ id: "gpu", name: "GPU", nodePool: "gpu-workers" }],
+    blueprintOverrides: { "portable-default": { poolId: "gpu", imageRef: "registry.example.test/runner:old" } },
+  }
+  await store.putSetting("sandbox_pools_config", saved)
+  const requests: CreateSandboxRequest[] = []
+  const sandboxes = new AzureSandboxProvider(config, config.azureSandbox!, undefined, undefined, {
+    async create(request: CreateSandboxRequest) { requests.push(request); return { id: "vm", state: "Failed" } },
+    async delete() {},
+  } as unknown as SandboxesOperations)
+  const server = await createServer({
+    config: { ...config, authMode: "dev", temporalEnabled: false }, store, sandboxes, storage: noopStorage,
+  })
+  t.after(() => server.close())
+  const url = "/api/admin/sandboxes/pools"
+  const view = (await server.app.inject({ url })).json()
+  assert.deepEqual(view, {
+    azure: true, revision: saved.revision, pools: [], blueprintOverrides: {},
+    blueprints: [{ id: "portable-default", name: "Azure Container Apps (Default)", defaultImageRef: "runner-image", imageRef: "runner-image" }],
+  })
+  const { pools, blueprintOverrides, revision } = view
+  assert.equal((await server.app.inject({ method: "PUT", url, payload: { pools, blueprintOverrides, revision } })).statusCode, 400)
+  assert.deepEqual((await store.getSetting("sandbox_pools_config"))?.value, saved)
+  // The leftover override must not stop Azure from creating the VM.
+  await server.app.inject({ method: "POST", url: "/api/admin/sandboxes/portable-default/test" })
+  assert.deepEqual(requests.map(request => request.sourcesRef), [{ diskImage: { id: "runner-image", isPublic: false } }])
 })
 
 // Explicit opt-in: creates one billable VM in the configured group, then deletes it.

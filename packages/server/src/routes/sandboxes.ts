@@ -31,11 +31,20 @@ export function registerSandboxRoutes(
   store: Store,
 ): void {
   async function poolsView(settings: SandboxPoolsUpdate): Promise<SandboxPoolsView> {
+    if (config.azureSandbox) {
+      // Saved Kubernetes settings stay stored for a switch back to OpenSandbox.
+      const { imageRef, defaultImageRef } = resolveSandboxBlueprint(config, DEFAULT_BLUEPRINTS[0]!, settings)
+      return {
+        azure: true, revision: settings.revision, pools: [], blueprintOverrides: {},
+        blueprints: [{ id: "portable-default", name: "Azure Container Apps (Default)", defaultImageRef, imageRef }],
+      }
+    }
     await registry.refreshIfStale()
     const blueprints = new Map(DEFAULT_BLUEPRINTS.map(blueprint => [blueprint.id, blueprint]))
     for (const blueprint of registry.listBlueprints({ includeDisabled: true })) blueprints.set(blueprint.id, blueprint)
     return {
       ...settings,
+      azure: false,
       blueprints: [...blueprints.values()].map(blueprint => {
         const { defaultImageRef, imageRef, placement } = resolveSandboxBlueprint(config, blueprint, settings)
         return { id: blueprint.id, name: blueprint.name, defaultImageRef, imageRef, nodePool: placement?.nodePool }
@@ -53,6 +62,9 @@ export function registerSandboxRoutes(
   app.put("/api/admin/sandboxes/pools", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    if (config.azureSandbox) {
+      return reply.status(400).send({ error: "Sandbox pools and image overrides do not apply to Azure sandboxes." })
+    }
     const requestSettings = SandboxPoolsUpdateSchema.parse(request.body)
     const settings = await store.withSettingLock(SANDBOX_POOLS_CONFIG_KEY, async tx => {
       const current = await readSandboxPoolsConfig(tx)

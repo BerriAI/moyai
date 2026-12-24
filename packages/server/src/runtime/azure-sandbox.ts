@@ -4,9 +4,11 @@ import { createServer, type Socket } from "node:net"
 import { setTimeout as delay } from "node:timers/promises"
 import { SandboxGroupClient, type SandboxesOperations, type Sandbox } from "@azure/containerapps-sandbox"
 import { DefaultAzureCredential } from "@azure/identity"
-import { RUNNER_SANDBOX_ID_HEADER, type Blueprint, type SandboxPoolsConfig } from "@moyai/shared"
+import { RUNNER_SANDBOX_ID_HEADER, type Blueprint } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import type { PoolStatus, SandboxProvider } from "./opensandbox.js"
+import { withSpan } from "../telemetry.js"
+import type { AllocatedSandbox, PoolStatus, SandboxProvider } from "./opensandbox.js"
+import type { RuntimeSettings } from "./runtime-settings.js"
 import { bindSigningKey, checkRunnerActivity, SandboxNotReady, StaleSandboxError } from "./sandbox-runner.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
@@ -89,7 +91,7 @@ export class AzureSandboxProvider implements SandboxProvider {
     private readonly config: AppConfig,
     private readonly settings: AzureConfig,
     private readonly countBound = async () => 0,
-    private readonly readPools?: () => Promise<SandboxPoolsConfig>,
+    private readonly runtimeSettings?: RuntimeSettings,
     private readonly client: Client = azureClient(settings),
   ) {
     const key = bindSigningKey(config.runnerBindPrivateKey)
@@ -129,13 +131,29 @@ export class AzureSandboxProvider implements SandboxProvider {
     return match
   }
 
-  async allocate(_sessionId: string, blueprint: Blueprint, signal?: AbortSignal) {
-    const override = (await this.readPools?.())?.blueprintOverrides[blueprint.id]
-    if (blueprint.id !== "portable-default" || blueprint.pluginSource || blueprint.network || blueprint.security ||
-        blueprint.placement || override?.poolId || override?.imageRef) {
+  allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal): Promise<AllocatedSandbox> {
+    return withSpan("moyai.sandbox.allocate", {
+      "moyai.session_id": sessionId,
+      "moyai.blueprint_id": blueprint.id,
+      "moyai.runtime_profile": blueprint.runtimeProfile,
+      "moyai.sandbox.provider": "azure",
+      "moyai.sandbox.from_warm_pool": false,
+    }, async span => {
+      const allocated = await this.start(blueprint, signal)
+      span.setAttribute("moyai.sandbox.id", allocated.sandboxId)
+      return allocated
+    })
+  }
+
+  private async start(blueprint: Blueprint, signal?: AbortSignal): Promise<AllocatedSandbox> {
+    if (blueprint.id !== "portable-default" || blueprint.pluginSource || blueprint.network || blueprint.security || blueprint.placement) {
       throw new Error("Azure supports only portable-default, not Kubernetes sandbox plugins or placement policies")
     }
-    const abortSignal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(180_000), ...(signal ? [signal] : [])])
+    const runtime = await this.runtimeSettings?.current().catch(() => this.runtimeSettings?.snapshot())
+    const readySeconds = runtime?.openSandboxReadyTimeoutSeconds ?? this.config.openSandboxReadyTimeoutSeconds
+    const abortSignal = AbortSignal.any([
+      this.shutdown.signal, AbortSignal.timeout(readySeconds * 1000), ...(signal ? [signal] : []),
+    ])
     const sandboxId = `aca-${randomUUID()}`
     const origins = await allowedCheckpointOrigins(this.config)
     abortSignal.throwIfAborted()
@@ -146,6 +164,11 @@ export class AzureSandboxProvider implements SandboxProvider {
       customerVnetConnectionName: this.settings.vnetConnection,
       entrypoint: ["node", "/app/packages/runner/dist/index.js"], cmd: [],
       environment: {
+        ...(this.config.otelEndpoint ? {
+          OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,
+          OTEL_METRICS_EXPORTER: "none",
+          OTEL_SERVICE_NAME: "moyai-runner",
+        } : {}),
         ...blueprint.env, HOME: "/workspace", PORT: String(this.config.sandboxRunnerPort),
         MOYAI_PUBLIC_URL: this.config.publicUrl, MOYAI_INTERNAL_URL: this.config.internalUrl,
         MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
@@ -215,9 +238,11 @@ export class AzureSandboxProvider implements SandboxProvider {
   }
 
   async release(sandboxId: string) {
-    await this.disconnect(sandboxId)
-    const vm = await this.lookup(sandboxId, AbortSignal.timeout(15_000))
-    if (vm) await this.remove(vm.id)
+    await withSpan("moyai.sandbox.release", { "moyai.sandbox.id": sandboxId, "moyai.sandbox.provider": "azure" }, async () => {
+      await this.disconnect(sandboxId)
+      const vm = await this.lookup(sandboxId, AbortSignal.timeout(15_000))
+      if (vm) await this.remove(vm.id)
+    })
   }
 
   async status(): Promise<PoolStatus> {

@@ -60,6 +60,8 @@ export type SandboxPoolsConfig = z.infer<typeof SandboxPoolsConfigSchema>
 export const SandboxPoolsUpdateSchema = SandboxPoolsConfigSchema.and(z.object({ revision: z.string().uuid().nullable() }))
 export type SandboxPoolsUpdate = z.infer<typeof SandboxPoolsUpdateSchema>
 export type SandboxPoolsView = SandboxPoolsUpdate & {
+  /** Sessions run in Azure, so Kubernetes pools, images, plugins and warm pools do not apply. */
+  azure: boolean
   blueprints: Array<{ id: string; name: string; defaultImageRef: string; imageRef: string; nodePool?: string }>
 }
 
