@@ -975,12 +975,14 @@ function BlueprintConfigDialog({
   const initialCpu = runtimeBlueprint?.effective.cpu ?? ""
   const initialCpuRequest = runtimeBlueprint?.effective.cpuRequest ?? ""
   const initialMemory = runtimeBlueprint?.effective.memory ?? ""
+  const initialMemoryRequest = runtimeBlueprint?.overrides.memoryRequest ?? ""
   const initialIdleTimeout = runtimeBlueprint ? String(runtimeBlueprint.effective.idleTimeoutSeconds) : ""
   const initialPrepare = runtimeBlueprint ? runtimeBlueprint.effective.prepareCommands.join("\n") : ""
 
   const [cpu, setCpu] = React.useState(initialCpu)
   const [cpuRequest, setCpuRequest] = React.useState(initialCpuRequest)
   const [memory, setMemory] = React.useState(initialMemory)
+  const [memoryRequest, setMemoryRequest] = React.useState(initialMemoryRequest)
   const [idleTimeout, setIdleTimeout] = React.useState(initialIdleTimeout)
   const [prepareText, setPrepareText] = React.useState(initialPrepare)
 
@@ -1002,6 +1004,7 @@ function BlueprintConfigDialog({
     const trimmedCpu = cpu.trim()
     const trimmedCpuRequest = cpuRequest.trim()
     const trimmedMemory = memory.trim()
+    const trimmedMemoryRequest = memoryRequest.trim()
     const trimmedIdle = idleTimeout.trim()
 
     const defaultReq = runtimeBlueprint.defaults.cpuRequest ?? ""
@@ -1023,6 +1026,9 @@ function BlueprintConfigDialog({
     }
     if (trimmedMemory !== initialMemory.trim()) {
       patch.memory = !trimmedMemory || trimmedMemory === runtimeBlueprint.defaults.memory ? null : trimmedMemory
+    }
+    if (trimmedMemoryRequest !== initialMemoryRequest.trim()) {
+      patch.memoryRequest = trimmedMemoryRequest || null
     }
     if (trimmedIdle !== initialIdleTimeout.trim()) {
       if (!trimmedIdle) {
@@ -1111,6 +1117,7 @@ function BlueprintConfigDialog({
           setCpu(updatedBp.effective.cpu)
           setCpuRequest(updatedBp.effective.cpuRequest ?? "")
           setMemory(updatedBp.effective.memory)
+          setMemoryRequest(updatedBp.overrides.memoryRequest ?? "")
           setIdleTimeout(String(updatedBp.effective.idleTimeoutSeconds))
           setPrepareText(updatedBp.effective.prepareCommands.join("\n"))
         }
@@ -1227,6 +1234,13 @@ function BlueprintConfigDialog({
           >
             <input className="management-input" value={memory} placeholder={runtimeBlueprint.defaults.memory}
               onChange={e => setMemory(e.target.value)} />
+          </Field>
+          <Field
+            label="Memory request (optional, e.g. 4Gi)"
+            hint={fieldHint(runtimeBlueprint.overrides.memoryRequest != null, runtimeBlueprint.defaults.memoryRequest ?? "memory limit")}
+          >
+            <input className="management-input" value={memoryRequest} placeholder="Leave blank to inherit"
+              onChange={e => setMemoryRequest(e.target.value)} />
           </Field>
           <Field
             label="Idle timeout (seconds, 0 = release after turn)"

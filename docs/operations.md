@@ -68,8 +68,9 @@ Kubernetes schedules on CPU requests and throttles at CPU limits. By default `po
 still requests `500m` and can burst up to `1` CPU when node capacity is available.
 `portable-default` reserves `4Gi` of memory by default, or its memory limit if lower, and can burst
 up to that limit when node memory is available. `fast-sandbox-kvm` requests its full CPU and memory
-limits by default. Set a blueprint's `memoryRequest` in the admin runtime settings API
-(`PUT /api/admin/settings/runtime`) to override its reservation without changing the limit.
+limits by default. Set a blueprint's Memory request in the admin blueprint dialog or
+`memoryRequest` in the runtime settings API (`PUT /api/admin/settings/runtime`) to override
+its reservation without changing the limit.
 Setting `cpu` keeps the legacy sizing: the sandbox then reserves the explicit limit you set.
 Add `cpuRequest` (at most `cpu`) to reserve less than the limit and keep bursting:
 
