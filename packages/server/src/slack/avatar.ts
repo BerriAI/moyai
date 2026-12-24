@@ -76,13 +76,12 @@ export async function avatarPng(bot: Bot) {
     if (error.code !== "ENOENT") throw error
     return readFile(new URL(`../../../web/src/public/${file}`, import.meta.url))
   })
-  const tint = tints[bot.avatarColor]
+  // Slack's image proxy flattens transparency onto white, so every avatar is
+  // delivered opaque; untinted ones use the black tile of the Moyai app icon.
+  const background = tints[bot.avatarColor] ?? "#000000"
   const size = 512
-  const inset = tint ? 48 : 0
-  const background = tint ?? "#00000000"
+  const inset = 48
   const image = sharp(bytes).resize(size - 2 * inset, size - 2 * inset, { fit: "contain", background })
-  const composed = tint
-    ? image.extend({ top: inset, bottom: inset, left: inset, right: inset, background: tint }).flatten({ background: tint })
-    : image
-  return composed.png().toBuffer()
+  return image.extend({ top: inset, bottom: inset, left: inset, right: inset, background }).flatten({ background })
+    .png().toBuffer()
 }
