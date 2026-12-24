@@ -33,6 +33,15 @@ const skillsErrorClasses = [
 export type SkillsErrorClass = typeof skillsErrorClasses[number]
 const skillsClasses = new Set<string>(skillsErrorClasses)
 
+// A no_match is the agent naming a vault, item or field that does not resolve.
+// A cancelled lookup is the turn ending first. The other two are the platform
+// failing to serve an authorized lookup.
+const onePasswordErrorClasses = [
+  "onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled",
+] as const
+export type OnePasswordErrorClass = typeof onePasswordErrorClasses[number]
+const onePasswordClasses = new Set<string>(onePasswordErrorClasses)
+
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
   "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
@@ -56,7 +65,7 @@ export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
@@ -77,6 +86,8 @@ const toolClasses = new Map([
     .map(name => [name, computerClasses] as const),
   ...["load_skill", "search_skills"].flatMap(name =>
     [["mcp__skills__" + name, skillsClasses], ["skills: " + name, skillsClasses], ["skills · " + name, skillsClasses]] as const),
+  ...["list_onepassword", "use_onepassword_field"].flatMap(name =>
+    [["mcp__onepassword__" + name, onePasswordClasses], ["onepassword: " + name, onePasswordClasses], ["onepassword · " + name, onePasswordClasses]] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
