@@ -87,6 +87,8 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   let harnessId = options.harnessId
   let stream: AbortController | undefined
   let asking: string | undefined
+  /** The message being handed to the server. Until it lands, the session and its harness are not settled. */
+  let delivering: Promise<void> | undefined
 
   const show = (lines: Line[]) => screen.print(lines.map(line => line.text))
   const say = (...messages: string[]) => screen.print([...messages.map(message => theme.muted(message)), ""])
@@ -162,7 +164,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     const sessions = (await client.sessions()).filter(item => item.status !== "archived")
       .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
     if (!sessions.length) return say("You have no sessions yet.")
-    const choice = await screen.ask("Resume a session", [], sessions.map(item => `${truncate(item.title, 48)} ${theme.muted(`${item.status} · ${item.lastActiveAt.slice(0, 16).replace("T", " ")}`)}`), true)
+    const choice = await screen.ask("Resume a session", [], sessions.map(item => `${theme.muted(item.lastActiveAt.slice(0, 16).replace("T", " "))}  ${item.title} ${theme.muted(item.status)}`), true)
     if (choice !== null) await resume(sessions[choice].id)
   }
 
@@ -203,6 +205,8 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       return say(`Your next messages use ${modelId}.`)
     }
     if (resolved === "/harness") {
+      // A message on its way creates or busies the session, so the choice waits for it.
+      await delivering?.catch(() => {})
       const harnesses = await client.harnesses()
       const wanted = argument.toLowerCase()
       const choice = argument ? harnesses.findIndex(item => item.id === wanted || item.name.toLowerCase() === wanted)
@@ -217,7 +221,10 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       }
       if (session.harnessId === chosen.id) return say(`This session already runs on ${chosen.name}.`)
       // The server continues the conversation in a session of its own for the new harness.
-      const switched = await client.switchHarness(session.id, { harnessId: chosen.id, modelId })
+      const source = session.id
+      const switched = await client.switchHarness(source, { harnessId: chosen.id, modelId })
+      // The switch can take a while. A session opened in the meantime stays the current one.
+      if (session?.id !== source) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
       await resume(switched.id)
       return say(`Switched to ${chosen.name}.`)
     }
@@ -227,7 +234,10 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   async function submit(text: string) {
     if (text.startsWith("/")) return command(text)
     show(transcript.sent(text))
-    try { await deliver(text) } catch (error) {
+    const sending = delivering = deliver(text).finally(() => { if (delivering === sending) delivering = undefined })
+    // /harness also waits on this, so a failure it sees there is not left unhandled.
+    sending.catch(() => {})
+    try { await sending } catch (error) {
       transcript.unsent(text)
       throw error
     }

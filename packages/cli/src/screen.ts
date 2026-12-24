@@ -22,7 +22,7 @@ export interface ScreenHandlers {
 }
 
 const FRAMES = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"]
-/** How many options a searchable dialog shows at once. */
+/** The most options a searchable dialog shows at once. A short terminal shows fewer. */
 const PAGE = 9
 const SYNC_ON = "\x1b[?2026h", SYNC_OFF = "\x1b[?2026l"
 
@@ -177,15 +177,18 @@ export class Screen {
         rows.push(theme.muted("  ↑↓ to choose · enter to confirm · esc to cancel"))
       } else {
         const kept = this.kept(this.dialog)
-        const first = Math.max(0, Math.min(selected - (PAGE >> 1), kept.length - PAGE))
+        // The box must fit the terminal: a row scrolled off the top cannot be erased on the next draw.
+        const frame = head.length + 5
+        const page = Math.max(1, Math.min(PAGE, (this.stdout.rows || 24) - rows.length - frame))
+        const first = Math.max(0, Math.min(selected - (page >> 1), kept.length - page))
         const inner = columns - 6
         rows.push(...this.box([
           ...head, `  ${theme.muted("Search:")} ${query || theme.muted("type to filter")}`, "",
           ...(kept.length ? [] : [theme.muted("  Nothing matches")]),
-          ...kept.slice(first, first + PAGE).map((index, row) => first + row === selected
+          ...kept.slice(first, first + page).map((index, row) => first + row === selected
             ? theme.accent(`❯ ${truncate(options[index], inner)}`) : `  ${truncate(options[index], inner)}`),
         ], theme.accent))
-        const position = kept.length > PAGE ? `${selected + 1} of ${kept.length} · ` : ""
+        const position = kept.length > page ? `${selected + 1} of ${kept.length} · ` : ""
         rows.push(theme.muted(truncate(`  ${position}↑↓ to choose · enter to confirm · esc to cancel`, columns)))
       }
       at = { row: rows.length - 1, column: 0 }
