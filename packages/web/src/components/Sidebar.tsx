@@ -32,8 +32,7 @@ function SessionList({ children }: { children: React.ReactNode }) {
   </div>
 }
 
-/* The full-screen sessions view is the docked list expanded; its own Columns/Rows switch picks the layout there
-   and its Dock button comes back. The docked list keeps a single labeled action (New session), so Expand is icon-only. */
+/* The full-screen sessions view is the docked list expanded; its Dock button comes back. The docked list keeps a single labeled action (New session), so Expand is icon-only. */
 function ExpandToggle({ onExpand }: { onExpand: () => void }) {
   return <button type="button" className="new-folder" onClick={onExpand}
     title="Expand sessions to full screen" aria-label="Expand sessions to full screen">

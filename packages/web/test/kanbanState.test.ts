@@ -9,7 +9,6 @@ import {
   filterBoardTasks,
   formatRelativeTime,
   groupBoardColumns,
-  groupBoardByProject,
   isStaleNeedsInput,
   needsYouReason,
   resolveBoardScope,
@@ -215,22 +214,15 @@ test("staleness begins 24 hours after activity, even if a task's metadata was ed
   assert.equal(isStaleNeedsInput(working, new Date("2026-12-18T10:00:00Z")), false)
 })
 
-test("project roll-ups count stages and order Needs you oldest first, then most recently updated", () => {
-  const folders = [{ id: "f", name: "Delivery" }, { id: "empty", name: "Planning" }]
-  const tasks = boardTasks([
-    { ...base, id: "approved", folderId: "f", status: "waiting_approval", updatedAt: "2026-12-17T11:00:00Z" },
-    { ...base, id: "failed", folderId: "f", status: "failed" },
-    { ...base, id: "done", folderId: "f", boardStage: "done" },
-    { ...base, id: "working", folderId: "f", status: "running", updatedAt: "2026-12-17T12:00:00Z" },
-    { ...base, id: "draft", folderId: "deleted", boardStage: "backlog" },
-  ], folders, new Set())
-  const groups = groupBoardByProject(tasks, folders)
-  assert.deepEqual(groups.map(group => group.name), ["Delivery", "Planning", "No project"])
-  assert.deepEqual(groups[0].tasks.map(task => task.session.id), ["failed", "approved", "working", "done"])
-  assert.deepEqual(groups[0].counts, { in_progress: 1, needs_input: 2, in_review: 0, done: 1 })
-  assert.deepEqual(groups[1].tasks, [])
-  assert.equal(groups[2].counts.needs_input, 1)
-  assert.deepEqual(groupBoardByProject([], []), [])
+test("columns run Needs you oldest first and everything else most recently updated first", () => {
+  const at = (id: string, updatedAt: string, extra: object) => ({ ...base, id, updatedAt, ...extra })
+  const asking = { status: "failed" as const, needsYou: "Pick a region" }
+  const [needsYou, working] = groupBoardColumns(boardTasks([
+    at("asked-late", "2026-12-17T11:00:00Z", asking), at("asked-early", "2026-12-17T10:00:00Z", asking),
+    at("working-early", "2026-12-17T10:00:00Z", { status: "running" }), at("working-late", "2026-12-17T11:00:00Z", { status: "running" }),
+  ], [], new Set()))
+  assert.deepEqual(needsYou.tasks.map(task => task.session.id), ["asked-early", "asked-late"])
+  assert.deepEqual(working.tasks.map(task => task.session.id), ["working-late", "working-early"])
 })
 
 test("formatRelativeTime formats seconds, minutes, hours, and days", () => {

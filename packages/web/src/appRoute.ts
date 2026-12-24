@@ -1,4 +1,4 @@
-import type { BoardLayout, BoardScope } from "./components/kanbanState"
+import type { BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
   "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
@@ -21,7 +21,7 @@ export type ArtifactRoute = { tab: "artifacts"; artifactId: string | null; q: st
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
-  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
+  | { tab: "board"; scope: BoardScope; q: string; harnessId: string | null }
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
   | ArtifactRoute
   | CustomizationRoute
@@ -32,7 +32,7 @@ export type NavTab = AppRoute["tab"]
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", harnessId: null }
+    case "board": return { tab, scope: { kind: "all" }, q: "", harnessId: null }
     case "bots": return { tab, q: "", outcomeId: null, archived: false }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "customizations": return { tab, section: "knowledge", q: "" }
@@ -134,7 +134,7 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
         : view === "unassigned" ? { kind: "unassigned" }
         : { kind: "all" }
       const harnessId = (params.get("harness") ?? params.get("agent")) || null
-      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, harnessId }
+      return { tab: page, scope, q, harnessId }
     }
     case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
     // Automations moved into each bot's settings.
@@ -190,7 +190,6 @@ export function appRouteUrl(
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
-      if (route.layout === "list") params.set("layout", "list")
       break
   }
   if ("q" in route && route.q && !(route.tab === "customizations" && route.section === "skills" && route.skillName)) params.set("q", route.q)

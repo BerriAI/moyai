@@ -5,7 +5,6 @@ import { autoArchived, historyRows } from "./SessionHistory"
 // The board has no Backlog column: saved drafts surface in "Needs you" with a Start action.
 export type KanbanColumnId = Exclude<BoardStage, "backlog">
 export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
-export type BoardLayout = "board" | "list"
 type ColumnId = KanbanColumnId | "archived"
 
 export type BoardScope =
@@ -220,7 +219,7 @@ export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
 
   const groups: KanbanColumnGroup[] = PRIMARY_COLUMNS.map(col => ({
     ...col,
-    tasks: sortProjectTasks(buckets.get(col.id)!),
+    tasks: sortColumnTasks(col.id, buckets.get(col.id)!),
   }))
   const archived = buckets.get(ARCHIVED_COLUMN.id)!
   if (archived.length > 0) {
@@ -287,32 +286,11 @@ export function isStaleNeedsInput(task: KanbanTask, now: Date = new Date()): boo
   return task.column === "needs_input" && now.getTime() - Date.parse(task.session.lastActiveAt) >= 24 * 60 * 60 * 1000
 }
 
-function sortProjectTasks(tasks: KanbanTask[]): KanbanTask[] {
-  return tasks.slice().sort((a, b) => {
-    const aNeedsInput = a.column === "needs_input"
-    const bNeedsInput = b.column === "needs_input"
-    if (aNeedsInput !== bNeedsInput) return aNeedsInput ? -1 : 1
-    const difference = Date.parse(b.session.updatedAt) - Date.parse(a.session.updatedAt)
-    return (aNeedsInput ? -difference : difference) || a.session.id.localeCompare(b.session.id)
-  })
-}
-
-export function groupBoardByProject(tasks: KanbanTask[], folders: SessionFolder[]) {
-  const groups = new Map(folders.map(folder => [folder.id, [] as KanbanTask[]]))
-  const unassigned: KanbanTask[] = []
-  for (const task of tasks) {
-    const group = task.session.folderId ? groups.get(task.session.folderId) : undefined
-    if (group) group.push(task)
-    else unassigned.push(task)
-  }
-  function project(folderId: string | null, name: string, tasks: KanbanTask[]) {
-    const counts: Record<KanbanColumnId, number> = { in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
-    for (const task of tasks) if (task.column !== "archived") counts[task.column]++
-    return { folderId, name, counts, tasks: sortProjectTasks(tasks) }
-  }
-  const projects = folders.map(folder => project(folder.id, folder.name, groups.get(folder.id)!))
-  if (unassigned.length) projects.push(project(null, "No project", unassigned))
-  return projects
+/** Within one column: Needs you runs oldest first, everything else most recently updated first. */
+function sortColumnTasks(id: KanbanColumnId, tasks: KanbanTask[]): KanbanTask[] {
+  const direction = id === "needs_input" ? 1 : -1
+  return tasks.slice().sort((a, b) =>
+    direction * (Date.parse(a.session.updatedAt) - Date.parse(b.session.updatedAt)) || a.session.id.localeCompare(b.session.id))
 }
 
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
