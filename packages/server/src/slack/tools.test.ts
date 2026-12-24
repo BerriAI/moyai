@@ -15,7 +15,7 @@ import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSlackRoutes } from "../routes/slack.js"
-import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionOrchestrator, toolFirstProgress } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
@@ -681,6 +681,136 @@ test("a rejected long-wait status retries once without marking the final reply u
   assert.deepEqual(controls.ephemeralAuthors, [])
   assert.ok(!(await store.listEvents(sessionId)).some(event => event.kind === "status" &&
     ["reply_refused", "reply_unavailable"].includes(String(event.payload.code))))
+})
+
+function shrinkToolFirstProgress(t: TestContext) {
+  const saved = { ...toolFirstProgress }
+  Object.assign(toolFirstProgress, { deadlineMs: 50, serverGraceMs: 25 })
+  t.after(() => { Object.assign(toolFirstProgress, saved) })
+}
+
+test("the server reports tool-first progress once when the runner never does", async t => {
+  shrinkToolFirstProgress(t)
+  const { store, controls, start, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId, sessionId } = await start()
+  // A runner build that predates progressDeadline looks up tools and works silently.
+  emit({ type: "tool_call", callId: "search", name: "ToolSearch", input: {} })
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  const waits = async () => (await store.listEvents(sessionId)).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  for (let i = 0; !(await waits()).length && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits()).map(event => event.payload.message), ["I’m running a command."])
+  await workspace.recover()
+  assert.deepEqual(notices, ["I’m running a command."])
+  emit({ type: "tool_call", callId: "edit", name: "Edit", input: {} })
+  await delay(150)
+  assert.equal((await waits()).length, 1, "later silent tool calls must not repeat the notice")
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, ["I’m running a command.", "Done."])
+})
+
+test("a busy silent tool with slow commits still gets tool-first progress on time", async t => {
+  shrinkToolFirstProgress(t)
+  const { store, controls, start, complete } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const { runId, sessionId } = await start()
+  const appendEvent = store.appendEvent.bind(store)
+  t.mock.method(store, "appendEvent", async (...args: Parameters<typeof store.appendEvent>) => {
+    if (args[2] === "tool_call") await delay(20)
+    return appendEvent(...args)
+  })
+  // One burst of tool calls that takes far longer to save than the deadline.
+  const calls = Array.from({ length: 40 }, (_, index): RunnerStreamEvent =>
+    ({ type: "tool_call", callId: `run-${index}`, name: "Bash", input: {} }))
+  stream.enqueue(Buffer.from(calls.map(event => JSON.stringify(event) + "\n").join("")))
+  const events = () => store.listEvents(sessionId)
+  const waits = async () => (await events()).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  for (let i = 0; !(await waits()).length && i < 400; i++) await delay(5)
+  assert.equal((await waits()).length, 1)
+  const saved = async () => (await events()).filter(event => event.runId === runId && event.kind === "tool_call").length
+  assert.ok(await saved() < calls.length, "the notice must not wait for the burst to be saved")
+  for (let i = 0; await saved() < calls.length && i < 400; i++) await delay(5)
+  stream.enqueue(Buffer.from(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+  stream.close()
+  await complete()
+})
+
+test("a turn that speaks before its tools never gets server tool-first progress", async t => {
+  shrinkToolFirstProgress(t)
+  const { store, controls, start, complete } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId, sessionId } = await start()
+  emit({ type: "delta", text: "Checking the repo." })
+  emit({ type: "message", text: "Checking the repo." })
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  await delay(200)
+  assert.ok(!(await store.listEvents(sessionId)).some(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait"))
+  emit({ type: "delta", text: " Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Checking the repo. Done." })
+  stream.close()
+  await complete()
+})
+
+test("a runner that reports its own tool-first progress keeps the only notice", async t => {
+  shrinkToolFirstProgress(t)
+  const { store, controls, start, complete } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId, sessionId } = await start()
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  emit({ type: "status", code: "long_wait", message: "I’m running a command." })
+  await delay(200)
+  const waits = (await store.listEvents(sessionId)).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  assert.equal(waits.length, 1, "the server fallback must stand down for a runner that honors progressDeadline")
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+})
+
+test("a late runner notice identical to the server fallback is dropped, distinct ones still flow", async t => {
+  shrinkToolFirstProgress(t)
+  const { store, controls, start, complete } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId, sessionId } = await start()
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  const waits = async () => (await store.listEvents(sessionId)).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  for (let i = 0; !(await waits()).length && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits()).map(event => event.payload.message), ["I’m running a command."])
+  // A slow runner that still honors progressDeadline repeats the fallback word for word.
+  emit({ type: "status", code: "long_wait", message: "I’m running a command." })
+  await delay(150)
+  assert.equal((await waits()).length, 1, "the word-for-word runner repeat of the fallback must be dropped")
+  // Distinct runner notices (a background wait, a compaction) still flow.
+  emit({ type: "status", code: "long_wait", message: "I’m waiting on a background task." })
+  for (let i = 0; (await waits()).length < 2 && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits()).map(event => event.payload.message),
+    ["I’m running a command.", "I’m waiting on a background task."])
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
 })
 
 test("a failed wait status can retry after the reply cursor advances without a visible reply", async t => {

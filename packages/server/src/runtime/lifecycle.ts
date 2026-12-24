@@ -15,6 +15,7 @@ import {
   DEFAULT_HARNESSES,
   harnessDefaults,
   hasVisibleText,
+  toolFirstProgressMessage,
   joinTextSegments,
   redactRunnerEvent,
   RunnerStreamEventSchema,
@@ -314,7 +315,11 @@ const handoffKinds: readonly SessionEventKind[] = [
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
-const TOOL_FIRST_PROGRESS_DELAY_MS = 8_000
+// Exported for tests, which shrink the waits; production never mutates this.
+// serverGraceMs keeps a runner that honors progressDeadline the single author
+// of the tool-first notice: the server fallback waits it out before speaking
+// for runner builds that predate the deadline.
+export const toolFirstProgress = { deadlineMs: 8_000, serverGraceMs: 2_000 }
 const workspaceInstructions = [
   "Answer like a teammate speaking out loud. Start every reply with the TLDR: the verdict in 15 to 25 words, opening with yes or no when the question allows it. Plain words, no filler, em dashes, emoji or closing offers.",
   "Before your first tool call on a turn, write one short sentence of user-visible status text describing the concrete first step, not a generic acknowledgement. Do this even when calling several tools. Make the tool call in the same response without waiting. If you answer without tools, skip the status sentence.",
@@ -2192,6 +2197,15 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
+  // Early tool-first progress belongs to turns a person is watching: the web
+  // composer, or a chat conversation that streams messages (Slack and other
+  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
+    return (run.initiatorSource === "web" || reply?.streamMessages)
+      && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
+      ? Date.parse(run.startedAt) + toolFirstProgress.deadlineMs : undefined
+  }
+
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[],
@@ -2303,6 +2317,7 @@ export class SessionOrchestrator {
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
     const reply = this.credentials.slack.reply(source)
+    const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
@@ -2462,9 +2477,7 @@ export class SessionOrchestrator {
       },
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
-      progressDeadline: (run.initiatorSource === "web" || (run.initiatorSource === "slack" && reply?.streamMessages))
-        && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
-        ? Date.parse(run.startedAt) + TOOL_FIRST_PROGRESS_DELAY_MS : undefined,
+      progressDeadline,
       workloadIdentity, workloadIdentityDenial,
       gatewayModelMetadata,
       gatewayMcpScope, attribution, restoreUrl,
@@ -2476,7 +2489,7 @@ export class SessionOrchestrator {
         ...testServices,
       },
     })
-    return { body, admissionScope, restoreUrl, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -2668,6 +2681,11 @@ export class SessionOrchestrator {
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
+      let progressDeadline: number | undefined
+      // A resumed turn cannot tell whether the original request carried personal
+      // secrets, so it assumes so whenever the principal has any.
+      let resumedWithSecrets = false
+      let toolFirstProgressTimer: NodeJS.Timeout | undefined
       let renewal: NodeJS.Timeout | undefined
       const heartbeat = !this.durable && this.store instanceof PostgresStore
         ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
@@ -2884,6 +2902,7 @@ export class SessionOrchestrator {
           turnBody = request.body
           admissionScope = request.admissionScope
           hasPersonalSecrets = request.hasPersonalSecrets
+          progressDeadline = request.progressDeadline
           if (recovery) {
             // A Stop can also be delivered after the claim while the request is being built.
             // Check again in the same transaction that would mark the turn submitted.
@@ -2907,6 +2926,17 @@ export class SessionOrchestrator {
             if (stopped) return
           } else await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(session), this.config)
           submitted = true
+        } else {
+          // A resumed stream arms the server tool-first fallback too: the
+          // watched-surface decision only needs the prompt's source, not the
+          // full runner request. Personal-secret turns never record deltas,
+          // so silence before the handoff cannot be verified for them and
+          // they stay runner-only (checked where the fallback is armed).
+          // hasPersonalSecrets stays false: the runner journal already
+          // dropped secret-bearing deltas, so replayed ones are recorded.
+          resumedWithSecrets = secrets.length > 0
+          const prompt = await this.store.turnStart(sessionId, run.id)
+          progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
         }
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
@@ -2970,6 +3000,7 @@ export class SessionOrchestrator {
                   return
                 }
                 hasPersonalSecrets = request.hasPersonalSecrets
+                progressDeadline = request.progressDeadline
                 response = await postTurn(request.body)
               } else if (response.ok) {
                 resumedStream = true
@@ -3044,8 +3075,90 @@ export class SessionOrchestrator {
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
             let firstRunnerOutput = false
-            for await (const event of runnerEvents(response.body, secrets)) {
+            let visibleReply = false
+            let waitReported = false
+            // Fallback for runner builds that predate progressDeadline and never
+            // report tool-first progress themselves, leaving the user to watch a
+            // silent minute-long turn. Past the grace, say work started, once per run.
+            // A fresh turn keeps a wall-clock deadline: a busy tool or slow commits
+            // must not push the notice back. On a resumed stream the clock only
+            // runs while this worker waits on the runner, so the replay backlog
+            // is read before the notice can fire.
+            let toolFirstNotice: { message: string; remainingMs: number; since: number } | undefined
+            let toolFirstArmed = false
+            const spoke = (prior: SessionEvent) => prior.runId === run.id &&
+              ((prior.kind === "status" && prior.payload.code === "long_wait")
+                || prior.kind === "approval_request"
+                || ((prior.kind === "assistant_delta" || prior.kind === "assistant_segment" || prior.kind === "assistant_message")
+                  && typeof prior.payload.text === "string" && hasVisibleText(prior.payload.text)))
+            const pauseToolFirstProgress = () => {
+              if (!toolFirstProgressTimer) return
+              clearTimeout(toolFirstProgressTimer)
+              toolFirstProgressTimer = undefined
+              if (toolFirstNotice) toolFirstNotice.remainingMs -= Date.now() - toolFirstNotice.since
+            }
+            const standDownToolFirstProgress = () => {
+              pauseToolFirstProgress()
+              toolFirstNotice = undefined
+            }
+            const awaitToolFirstProgress = () => {
+              const notice = toolFirstNotice
+              if (!notice || toolFirstProgressTimer) return
+              notice.since = Date.now()
+              toolFirstProgressTimer = setTimeout(() => {
+                toolFirstProgressTimer = undefined
+                toolFirstNotice = undefined
+                void this.writeRun(run, recovery, async store => {
+                  if (visibleReply || waitReported) return
+                  const current = await store.getRun(run.id)
+                  if (!current || current.finishedAt) return
+                  if ((await store.listEvents(sessionId)).some(spoke)) return
+                  // The stream may have delivered visible text or a runner notice
+                  // while the reads above were in flight.
+                  if (visibleReply || waitReported) return
+                  await this.record(store, sessionId, run.id, "status", { code: "long_wait", message: notice.message })
+                }).catch(() => {})
+              }, Math.max(0, notice.remainingMs))
+              toolFirstProgressTimer.unref()
+            }
+            const armToolFirstProgress = (toolName: string, detailsKind?: string) => {
+              toolFirstArmed = true
+              // Queue or admission time can eat the whole deadline. Always leave the
+              // full grace from the tool call itself, so an up-to-date runner's own
+              // immediately following notice arrives first and stands this one down.
+              toolFirstNotice = {
+                message: toolFirstProgressMessage(toolName, detailsKind), since: Date.now(),
+                remainingMs: Math.max(toolFirstProgress.serverGraceMs, progressDeadline! + toolFirstProgress.serverGraceMs - Date.now()),
+              }
+              if (!resumedStream) awaitToolFirstProgress()
+            }
+            const toolFirstWatched = progressDeadline !== undefined && !(resumedStream && resumedWithSecrets)
+            if (resumedStream && toolFirstWatched) {
+              // The replay starts after the committed cursor, so a tool call the
+              // previous worker already committed never arrives again. Restore
+              // what the user saw, and the pending notice, from committed events.
+              const committed = (await this.store.listEvents(sessionId)).filter(prior => prior.runId === run.id)
+              if (committed.some(spoke)) waitReported = true
+              else {
+                const tool = committed.find(prior => prior.kind === "tool_call" && prior.payload.name !== "ToolSearch")
+                const details = tool?.payload.details as { kind?: string } | undefined
+                if (tool) armToolFirstProgress(String(tool.payload.name), details?.kind)
+              }
+            }
+            for await (const event of runnerEvents(response.body, secrets, awaitToolFirstProgress)) {
               signal?.throwIfAborted()
+              if (resumedStream) pauseToolFirstProgress()
+              if ((event.type === "delta" || event.type === "message" || event.type === "complete") && hasVisibleText(event.text)) {
+                visibleReply = true
+                standDownToolFirstProgress()
+              } else if ((event.type === "status" && event.code === "long_wait") || event.type === "approval_request") {
+                // The runner spoke for itself, or an approval prompt is already visible.
+                waitReported = true
+                standDownToolFirstProgress()
+              } else if (event.type === "tool_call" && event.name !== "ToolSearch" && toolFirstWatched
+                  && !visibleReply && !waitReported && !toolFirstArmed) {
+                armToolFirstProgress(event.name, event.details?.kind)
+              }
               if (!resumedStream && !firstRunnerOutput && (
                 (event.type === "delta" || event.type === "message" || event.type === "thought_delta" || event.type === "complete")
                   ? hasVisibleText(event.text)
@@ -3168,6 +3281,12 @@ export class SessionOrchestrator {
                       source: { transport: "acp_peer", operationKey: event.operationKey },
                     })
                   }
+                } else if (event.type === "status" && event.code === "long_wait" &&
+                    (await store.listEvents(sessionId)).some(prior => prior.runId === run.id &&
+                      prior.kind === "status" && prior.payload.code === "long_wait" && prior.payload.message === event.message)) {
+                  // The server fallback already posted this exact notice while the
+                  // runner looked silent. Distinct notices (a background wait, a
+                  // compaction) still flow; only the word-for-word repeat is dropped.
                 } else if (!hasPersonalSecrets || (type !== "delta" && type !== "thought_delta")) {
                   if (event.type === "approval_request") {
                     await store.createApproval({
@@ -3289,6 +3408,7 @@ export class SessionOrchestrator {
         recovery?.signal.removeEventListener("abort", cancelOnAbort)
         clearInterval(heartbeat)
         clearInterval(renewal)
+        clearTimeout(toolFirstProgressTimer)
         await response?.body?.cancel().catch(() => {})
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
@@ -4409,9 +4529,12 @@ function redactTokens(value: string, ...tokens: string[]): string {
   return value
 }
 
-async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]) {
+// `waiting` runs each time every event received so far has been handled and
+// the consumer is about to wait on the runner for more.
+async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[], waiting?: () => void) {
   const decoder = new TextDecoder()
   let buffer = ""
+  waiting?.()
   for await (const bytes of body) {
     const lines = (buffer + decoder.decode(bytes, { stream: true })).split("\n")
     buffer = lines.pop() ?? ""
@@ -4419,5 +4542,6 @@ async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]
       if (!line.trim()) continue
       yield redactRunnerEvent(JSON.parse(line) as RunnerStreamEvent, secrets)
     }
+    waiting?.()
   }
 }

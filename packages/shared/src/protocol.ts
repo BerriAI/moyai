@@ -352,6 +352,20 @@ export function hasVisibleText(text: string): boolean {
   }).trim())
 }
 
+// The progress notice for a turn that reaches for tools before speaking. The
+// name patterns cover the common harness vocabularies; an unrecognized tool
+// still gets a truthful generic notice. Shared so the runner and the server
+// fallback for runners that predate progressDeadline word the notice the same.
+export function toolFirstProgressMessage(toolName: string, detailsKind?: string): string {
+  const name = toolName.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+  return detailsKind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+    ? "I’m running a command."
+    : detailsKind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+      : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+        : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+          : "I’m using tools to work on this."
+}
+
 export function joinTextSegments(segments: readonly string[]): string {
   if (segments.length <= 1) return segments[0] ?? ""
   const nonempty = segments.filter(segment => segment.trim())
