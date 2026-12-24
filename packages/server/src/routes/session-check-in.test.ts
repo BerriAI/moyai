@@ -43,7 +43,7 @@ it("the session list tells the owner when a quiet session will check back", asyn
   assert.equal(sessions.find(session => session.id === settled.id)?.checkInAt, undefined)
 })
 
-it("the session list says which working children have a turn that reports back to their parent", async t => {
+it("the session list says which working children have a turn that will wake their parent", async t => {
   const store = new MemoryStore()
   const { app, orchestrator, close } = await createServer({
     config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
@@ -66,16 +66,22 @@ it("the session list says which working children have a turn that reports back t
     await store.appendEvent(session.id, run.id, "user_message", { text: "work", ...start })
     return session.id
   }
-  const delegated = await child({}, "turn-1", { reportToParent: { parentRunId: null } })
+  const parentRun = async (status: "running" | "interrupted") => (await store.createRun(RunSchema.parse({
+    ...parent, id: randomUUID(), sessionId: parent.id, operationKey: randomUUID(), startedAt: parent.createdAt, prompt: "delegate", status,
+  }))).id
+  const delegated = await child({}, "turn-1", { reportToParent: { parentRunId: await parentRun("running") } })
   const direct = await child({}, "turn-2")
-  const task = await child({ botId: "bot", taskKey: "task-key" }, "task-key")
+  const task = await child({ botId: "bot", taskKey: "task-key" }, "task-key", { taskOrigin: { parentRunId: null } })
   const continuedTask = await child({ botId: "bot", taskKey: "task-key-2" }, "web-followup")
-  const { sessions } = (await app.inject({ method: "GET", url: "/api/sessions" })).json() as { sessions: { id: string; reportsToParent?: boolean }[] }
-  const reports = (id: string) => sessions.find(session => session.id === id)?.reportsToParent
+  // The parent turn that asked was interrupted, so the result is dropped and wakes nobody.
+  const orphaned = await child({}, "turn-3", { reportToParent: { parentRunId: await parentRun("interrupted") } })
+  const { sessions } = (await app.inject({ method: "GET", url: "/api/sessions" })).json() as { sessions: { id: string; wakesParent?: boolean }[] }
+  const reports = (id: string) => sessions.find(session => session.id === id)?.wakesParent
   assert.equal(reports(delegated), true)
   assert.equal(reports(task), true)
   // A turn someone sent the child directly, and a finished task continued by hand, wake no parent.
   assert.equal(reports(direct), undefined)
   assert.equal(reports(continuedTask), undefined)
+  assert.equal(reports(orphaned), undefined)
   assert.equal(reports(parent.id), undefined)
 })

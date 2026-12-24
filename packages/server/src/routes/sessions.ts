@@ -27,7 +27,7 @@ import {
 import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { runReportsToParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -125,18 +125,22 @@ export function registerSessionRoutes(
       return checkInAt ? { ...session, checkInAt } : session
     })
   }
-  // A working child says whether its parent is waiting on it: only a turn that reports back wakes the parent.
-  // A list without this is still worth sending.
+  // A working child says whether its parent is waiting on it: only a turn whose result wakes the parent counts.
+  // Only children that can report are looked up: a task by its one admitted turn, a plain child by its
+  // unfinished turns. A list without this is still worth sending.
   async function attachReports(sessions: Session[]): Promise<Session[]> {
     return Promise.all(sessions.map(async session => {
       if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
-      const reports = await Promise.resolve().then(async () => {
-        for (const run of await store.listRuns(session.id, { unfinishedOnly: true })) {
-          if (await runReportsToParent(store, session, run)) return true
+      if (session.botId && !session.taskKey) return session
+      const wakes = await Promise.resolve().then(async () => {
+        const admitted = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
+        const runs = session.taskKey ? (admitted && !admitted.finishedAt ? [admitted] : []) : await store.listRuns(session.id, { unfinishedOnly: true })
+        for (const run of runs) {
+          if (await runWakesParent(store, session, run)) return true
         }
         return false
       }).catch(() => false)
-      return reports ? { ...session, reportsToParent: true } : session
+      return wakes ? { ...session, wakesParent: true } : session
     }))
   }
   // Name the owner, and leave out how they organize their own sidebar.

@@ -83,9 +83,9 @@ export const SessionSchema = z.object({
   // When the session's next timer wakes it. Computed on authenticated session list responses, for the owner only.
   // Never accepted as input.
   checkInAt: z.string().optional(),
-  // Whether an unfinished turn of this child will report its result to the parent session.
+  // Whether the parent session is waiting on an unfinished turn of this child: its result will wake the parent.
   // Computed on authenticated session list responses. Never accepted as input.
-  reportsToParent: z.boolean().optional(),
+  wakesParent: z.boolean().optional(),
   // The owner's name, for a viewer who reached this session through its Slack channel.
   // Computed on authenticated responses. Never accepted as input.
   sharedBy: z.string().optional(),
