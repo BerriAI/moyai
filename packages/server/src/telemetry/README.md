@@ -35,7 +35,7 @@ One `moyai_heartbeat` event, shaped like this:
 - `page_views_<page>` and `page_visitors_<page>` cover the last full UTC day, for every page in [`PAGES`](../../../shared/src/pages.ts). The example shows only `board`; unused pages are sent as 0.
   - A view is counted when someone arrives on a page or reloads it. Moving between two sessions isn't a new view. Bot chats count as `session`, and opening Customizations counts as `knowledge` because that is the section it opens on.
   - Visitors are browsers, not accounts. Each browser remembers which pages it opened today and tells the server only "first time today" or not, so someone using two browsers counts twice.
-  - The server stores one row of totals per page per day in `page_usage`, with no user, session or browser ID, and deletes older days when it sends the event. Nothing is counted while telemetry is off.
+  - The server stores one row of totals per page per day in `page_usage`, with no user, session or browser ID, and deletes older days when it sends the event. If sending fails for a whole day, that day is skipped, like every other field. Nothing is counted while telemetry is off.
 - Every other field is a count, a yes/no flag, the version, or a harness ID.
 - The counts are exact. They're read from the deployment's own Postgres (`runs`, `users`, `session_pull_requests`, `automations`, `bots`, `app_settings`, `page_usage`).
 - [`payload.ts`](payload.ts) is the full list of fields. Nothing outside it is sent.

@@ -97,6 +97,7 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     }
     const since = new Date(now.getTime() - DAY_MS)
     const payload = await collectHeartbeat(client, state.deploymentId, options.version, since)
+    // Each event covers one day, so older days would never be sent. A failed send is retried hourly until the day ends.
     await prunePageUsage(client, since)
     await saveState(client, { ...state, lastSentDay: day })
     await client.query("COMMIT")
