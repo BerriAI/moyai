@@ -166,6 +166,9 @@ export const sessionPullRequestsTable = pgTable(
     repository: text("repository").notNull(),
     prNumber: integer("pr_number").notNull(),
     sessionId: text("session_id").notNull(),
+    // Every session that ever published this pull request, so follow-up sessions keep their link
+    // after a newer session takes over session_id.
+    sessionIds: text("session_ids").array().notNull().default([]),
     branch: text("branch").notNull(),
     headSha: text("head_sha").notNull(),
     status: text("status").notNull().default("open"),
@@ -680,6 +683,7 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 )`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id)`,
 `ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS close_check_at TIMESTAMPTZ`,
+`ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS session_ids TEXT[] NOT NULL DEFAULT '{}'`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_close_check ON session_pull_requests (close_check_at, repository, pr_number)
   WHERE close_check_at IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS outcomes (
