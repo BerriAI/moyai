@@ -39,6 +39,7 @@ import { SlackSessions } from "./SlackThread"
 import { UnseenSessions } from "../desktop"
 import {
   boardTasks,
+  cardNote,
   canMoveToStage,
   defaultFolderForNewTask,
   filterBoardTasks,
@@ -48,7 +49,6 @@ import {
   isStaleNeedsInput,
   isWorkingStatus,
   liveBoardTask,
-  needsYouReason,
   PRIMARY_COLUMNS,
   resolveBoardScope,
   scopeHeading,
@@ -135,7 +135,7 @@ function KanbanCard({
   const working = liveBoardTask(task)
   const updated = new Date(session.updatedAt)
   const list = layout === "list"
-  const reason = needsYouReason(task)
+  const note = cardNote(task)
   const time = <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
     {formatRelativeTime(updated)}
   </time>
@@ -226,7 +226,7 @@ function KanbanCard({
         <button className="kanban-card-title" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
           <span>{title}</span><UnseenDot id={session.id} />
         </button>
-        {reason && <p className="kanban-card-reason">{reason}</p>}
+        {note && <p className="kanban-card-reason">{note}</p>}
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
           const { Icon } = prStates[pr.status as keyof typeof prStates] ?? prStates.open
@@ -244,7 +244,7 @@ function KanbanCard({
         {time}
         {start}
         <div className="kanban-task-actions">{menu}</div>
-      </div> : (reason || start) && <div className="kanban-card-footer">
+      </div> : (task.column === "needs_input" || start) && <div className="kanban-card-footer">
         {start || <Button size="sm" variant="secondary" aria-label={`Open ${title}`} onClick={() => onOpen(session.id)}>Open</Button>}
         {canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
           disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}

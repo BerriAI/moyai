@@ -12,7 +12,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterableRows, filterHistoryRows, historyRows, holdClock, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
@@ -341,7 +341,7 @@ export function Sidebar({
             whose parent it removed), then matching family heads or a remaining pinned row count as shown. */}
         {!term && filter?.label && (() => {
           const visible = filter.inProject ? rows.filter(filter.inProject) : rows
-          return !filterableRows(visible, filter.folders).some(filter.matches) && !visible.some(row => row.session.pinned)
+          return !filterableRows(visible, filter.folders).some(filter.matches) && !visible.some(row => row.session.pinned && !needsYou(row.session))
         })() && <p role="status">Nothing matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
         {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
