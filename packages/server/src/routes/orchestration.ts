@@ -13,7 +13,7 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
-import { sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
+import { A2AGatewayError, sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -1052,8 +1052,13 @@ export function registerOrchestration(
         let gateway: Awaited<ReturnType<A2AGatewayOptions["current"]>>
         try {
           gateway = await a2aGateway.current()
-        } catch {
-          return textResult({ error: "The A2A gateway settings could not be read, so the delegation was not started. Try again." }, "orchestration.operation_failed")
+        } catch (error) {
+          // A weak session secret or an unreadable saved key is a lasting
+          // misconfiguration with its own message; anything else is a read failure.
+          const reason = error instanceof A2AGatewayError
+            ? error.message
+            : "The A2A gateway settings could not be read. Try again."
+          return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
         }
         if (gateway) {
           const signed = signDelegation(config.sessionSecret, {

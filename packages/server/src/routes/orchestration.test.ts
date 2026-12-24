@@ -2229,11 +2229,23 @@ describe("platform tools catalog and conversational automations", () => {
     })
     const call = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
       { botId: worker.id, prompt: "Check it", operationKey: "closed-1" })
-    assert.match(JSON.stringify(call.result), /A2A gateway settings could not be read/)
+    assert.match(JSON.stringify(call.result), /A2A gateway settings could not be read\. Try again/)
     assert.equal(parseJson(call.result).sessionId, undefined)
     assert.equal(gatewayHits, 0)
     assert.equal(turnCount, 1)
     assert.equal((await store.listSessions(userId)).filter(session => session.botId === worker.id).length, 0)
+
+    // A saved key that no longer opens is reported as such, not as a retryable read failure.
+    t.mock.method(store, "getSetting", async (key: string) => {
+      const row = await getSetting(key)
+      return key === "a2a_gateway_options" && row ? { ...row, value: { ...row.value, apiKeySealed: "not-a-sealed-key" } } : row
+    })
+    const unreadable = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
+      { botId: worker.id, prompt: "Check it", operationKey: "closed-2" })
+    assert.match(JSON.stringify(unreadable.result), /saved A2A gateway key cannot be read/)
+    assert.doesNotMatch(JSON.stringify(unreadable.result), /Try again/)
+    assert.equal(gatewayHits, 0)
+    assert.equal(turnCount, 1)
   })
 
   it("keeps the owner's non-bot delegation in-process when an A2A gateway is configured", async t => {
