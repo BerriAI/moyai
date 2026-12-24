@@ -225,6 +225,9 @@
   gap: 8px;
 }
 
+/* Switching from the list fades the board in; the global reduced-motion rule disables it. */
+.kanban-board-scroll { animation: appear 160ms ease-out; }
+
 .kanban-board-scroll {
   flex: 1;
   min-height: 0;
@@ -351,12 +354,15 @@
   background: var(--ui-background);
   border: 1px solid color-mix(in srgb, var(--ui-border) 55%, transparent);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-  transition: border-color 140ms, box-shadow 140ms;
+  /* The whole card is a click target that opens the session. */
+  cursor: pointer;
+  transition: border-color 140ms, box-shadow 140ms, transform 140ms;
 }
 
 .kanban-card:hover {
   border-color: color-mix(in srgb, var(--ui-border) 95%, transparent);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.045);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  transform: translateY(-1px);
 }
 
 .kanban-card[data-dragging="true"] {
@@ -586,6 +592,7 @@
 /* Board sidebar pane */
 
 .board-sidebar {
+  animation: appear 140ms ease-out;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -781,7 +788,10 @@
     flex: 1 1 100%;
   }
 
-  .kanban-board-scroll {
+  /* Switching from the list fades the board in; the global reduced-motion rule disables it. */
+.kanban-board-scroll { animation: appear 160ms ease-out; }
+
+.kanban-board-scroll {
     flex: 1;
     min-height: 0;
     padding: 12px 14px 24px;

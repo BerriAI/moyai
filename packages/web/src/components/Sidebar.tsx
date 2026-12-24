@@ -286,10 +286,10 @@ export function Sidebar({
     </Tooltip.Provider>
     {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
     {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen &&
-      <div className="recent-sessions-toolbar"><h2>Board</h2>
+      <div className="recent-sessions-toolbar">
         <button className="new-folder" title="List view" aria-label="List view" onClick={() => open(null)}>
           <Rows3 size={16} />
-        </button></div>}>
+        </button><h2>Board</h2></div>}>
       <BoardSidebarContent
         folders={folders}
         summary={boardSummary}
@@ -304,16 +304,17 @@ export function Sidebar({
       <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
-      header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
+      header={<div className="recent-sessions-toolbar">
+      {/* The board is the list expanded full-screen; its toggle holds the top-left corner in both views. */}
+      <button className="new-folder" title="Board view" aria-label="Board view" onClick={() => onSelectTab("board")}>
+        <Columns3 size={16} />
+      </button>
+      <button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
       </button>
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
-      </button>
-      {/* The board is the list expanded full-screen, so its toggle lives here rather than in the rail. */}
-      <button className="new-folder" title="Board view" aria-label="Board view" onClick={() => onSelectTab("board")}>
-        <Columns3 size={16} />
       </button></div>}>
       <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
         <Search size={14} />
