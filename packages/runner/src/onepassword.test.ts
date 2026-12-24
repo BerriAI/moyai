@@ -12,6 +12,7 @@ import { z } from "zod"
 import { AcpBridge } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
 import { registerOnePassword } from "./onepassword.js"
+import { readToolErrorClass } from "./tool-errors.js"
 
 test("MCP returns metadata and a turn-local path, redacts the field and removes it at turn end", async t => {
   const app = Fastify()
@@ -51,6 +52,37 @@ test("MCP returns metadata and a turn-local path, redacts the field and removes 
   await assert.rejects(stat(path), { code: "ENOENT" })
   await assert.rejects(client.callTool({ name: "list_onepassword", arguments: {} }))
   tools.end()
+})
+
+test("a lookup miss, a refused grant and an unreachable server each return their own error class", async t => {
+  const app = Fastify()
+  const runner = Fastify()
+  let status = 404
+  app.post("/api/internal/onepassword", async (_request, reply) => reply.code(status).send())
+  const url = await app.listen({ host: "localhost", port: 0 })
+  const tools = registerOnePassword(runner, url)
+  const client = new Client({ name: "test", version: "1" })
+  t.after(async () => {
+    tools.end()
+    await client.close()
+    await Promise.all([app.close(), runner.close()])
+  })
+  await runner.listen({ host: "localhost", port: 0 })
+  const grant = tools.begin(randomUUID(), new AbortController().signal, () => {})
+  assert.ok(grant)
+  const headers = { authorization: `Bearer ${grant.token}` }
+  await client.connect(new StreamableHTTPClientTransport(new URL(grant.url), { requestInit: { headers } }))
+  const call = async (name: string, args: Record<string, string>) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.equal(result.isError, true)
+    return readToolErrorClass(`mcp__onepassword__${name}`, z.array(z.object({ text: z.string() })).parse(result.content)[0].text)
+  }
+  assert.equal(await call("list_onepassword", { vault: "nope" }), "onepassword.no_match")
+  assert.equal(await call("use_onepassword_field", { vault: "v", item: "i", field: "nope" }), "onepassword.no_match")
+  status = 403
+  assert.equal(await call("list_onepassword", {}), "onepassword.unavailable")
+  await app.close()
+  assert.equal(await call("list_onepassword", {}), "onepassword.lookup_failed")
 })
 
 test("a field read retires native history even on recovery, replay and a racing interrupt", async t => {
