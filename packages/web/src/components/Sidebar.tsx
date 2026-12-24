@@ -331,7 +331,9 @@ export function Sidebar({
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Recent matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
-        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)} matches={filter?.matches}
+        {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
+        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+          matches={filter?.label ? filter.matches : undefined}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
           onTogglePin={session => void onTogglePinSession(session)} />
       </div>
