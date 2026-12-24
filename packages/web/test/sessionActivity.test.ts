@@ -3,6 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
+import { workspaceRelativePath } from "../src/components/artifactTabs"
 import { createSessionTimeline, selectLiveActivity, type ToolStep } from "../src/components/sessionTimeline"
 
 const command: ToolStep = { id: "a", name: "Run command", state: "pending", details: { command: "npm test", output: "Running specs" } }
@@ -56,4 +57,24 @@ test("compact groups expose named files, failed commands, reasoning and plans on
   assert.match(html, /Check the package/)
   assert.match(html, /355 reasoning tokens/)
   assert.doesNotMatch(html, /spinning|Thinking|Working|Completed/)
+})
+
+test("read and edited files open from the drilldown when they are in the workspace", () => {
+  const render = (step: ToolStep, onOpenFile?: () => void) => renderToStaticMarkup(createElement(SessionActivity, {
+    tools: [step], omitted: 0, running: false, onOpenFile,
+  }))
+  const at = (path: string, name = "Read"): ToolStep => ({ id: path, name, state: "done", details: { path } })
+  const open = () => {}
+  assert.match(render(at("/workspace/b-rows.png"), open), /<button[^>]*title="Open \/workspace\/b-rows.png"/)
+  assert.match(render({ id: "e", name: "Edit", state: "done", details: { edits: [{ path: "/workspace/src/app.ts", oldText: "a", newText: "b" }] } }, open),
+    /<button[^>]*title="Open \/workspace\/src\/app.ts"/)
+  for (const step of [at("/tmp/shot.png"), at("src/app.ts"), at("/workspace/src", "Search")]) assert.doesNotMatch(render(step, open), /<button/)
+  assert.doesNotMatch(render(at("/workspace/b-rows.png")), /<button/)
+})
+
+test("tool paths resolve to workspace files only", () => {
+  assert.equal(workspaceRelativePath("/workspace/repo/a b.png"), "repo/a b.png")
+  for (const path of ["/workspace", "/workspace/", "/workspace/../etc/passwd", "/tmp/a.png", "../a.png", "src/app.ts", "./src/app.ts", ""]) {
+    assert.equal(workspaceRelativePath(path), undefined, path)
+  }
 })

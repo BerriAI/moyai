@@ -26,6 +26,7 @@ import {
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
+import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
 import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
@@ -36,7 +37,7 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { isDotSession } from "@moyai/shared"
+import { isDotSession, WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
 import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
@@ -85,6 +86,7 @@ const participantRoutes = new Set([
   "GET /api/sessions/:id/workspace/files",
   "GET /api/sessions/:id/workspace/file",
   "GET /api/sessions/:id/workspace/image",
+  "GET /api/sessions/:id/workspace/media",
   // Only their own pin; the handler refuses every other change.
   "PATCH /api/sessions/:id",
   "POST /api/sessions/:id/messages",
@@ -631,13 +633,26 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.code(404).send()
     const query = WorkspaceFileQuery.parse(request.query)
-    const file = await orchestrator.workspaceFile(session, query.file)
+    // Screenshots are often larger than the text preview limit.
+    const file = await orchestrator.sharedWorkspaceFile(session, query.file)
     if (file.truncated) return reply.code(404).send()
     const bytes = Buffer.from(file.content, "base64")
     const mediaType = imageType(bytes)
     if (!mediaType) return reply.code(404).send()
     return reply.type(mediaType).header("cache-control", "private, no-store")
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
+  })
+
+  app.route<{ Params: { id: string } }>({
+    method: ["GET", "HEAD"], url: "/api/sessions/:id/workspace/media",
+    async handler(request, reply) {
+      const session = await store.getSession(request.params.id)
+      if (!session || request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+      const { file } = WorkspaceFileQuery.parse(request.query)
+      reply.header("cache-control", "private, no-store").header("cross-origin-resource-policy", "same-origin")
+      return proxyMedia(request, reply, WORKSPACE_MEDIA_TYPES, (signal, range) =>
+        orchestrator.workspaceMedia(session, file, { method: request.method, signal, range }))
+    },
   })
 
   // Owner only: these act on the Git host as the caller, and only for pull requests this session published,

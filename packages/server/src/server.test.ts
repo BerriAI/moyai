@@ -784,6 +784,7 @@ it("downloads a session file patch as an attachment for its owner and keeps the 
 
 it("proxies workspace browsing and changed files to the runner for the session owner", async t => {
   const requests: string[] = []
+  const screenshot = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(300 * 1024)])
   const runner = createHttpServer((req, res) => {
     requests.push(req.url ?? "")
     const url = new URL(req.url ?? "/", "http://127.0.0.1")
@@ -794,10 +795,21 @@ it("proxies workspace browsing and changed files to the runner for the session o
     if (url.pathname === "/workspace/list") {
       return void res.end(JSON.stringify({ entries: [{ name: "src", kind: "dir" }, { name: "README.md", kind: "file", size: 12 }], truncated: false }))
     }
+    if (url.pathname === "/workspace/media") {
+      const html = url.searchParams.get("file") === "page.pdf"
+      res.statusCode = req.headers.range ? 206 : 200
+      res.setHeader("content-type", html ? "text/html" : "application/pdf")
+      if (req.headers.range) res.setHeader("content-range", "bytes 0-4/9")
+      return void res.end("%PDF-")
+    }
     if (url.pathname === "/workspace/file") {
       if (url.searchParams.get("file") === "missing.txt") {
         res.statusCode = 404
         return void res.end(JSON.stringify({ error: "This file does not exist in the workspace." }))
+      }
+      if (url.searchParams.get("file") === "shot.png") {
+        const limit = url.searchParams.get("full") === "1" ? screenshot.length : 256 * 1024
+        return void res.end(JSON.stringify({ content: screenshot.subarray(0, limit).toString("base64"), size: screenshot.length, truncated: limit < screenshot.length, binary: true }))
       }
       return void res.end(JSON.stringify({ content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false }))
     }
@@ -838,12 +850,31 @@ it("proxies workspace browsing and changed files to the runner for the session o
   const missing = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/file?file=missing.txt` })
   assert.equal(missing.statusCode, 404, missing.body)
 
+  // A screenshot over the text preview limit still arrives whole.
+  const image = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/image?file=shot.png` })
+  assert.equal(image.statusCode, 200, image.body)
+  assert.equal(image.headers["content-type"], "image/png")
+  assert.deepEqual(image.rawPayload, screenshot)
+
+  const pdf = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/media?file=report.pdf`, headers: { range: "bytes=0-4" } })
+  assert.equal(pdf.statusCode, 206, pdf.body)
+  assert.equal(pdf.headers["content-type"], "application/pdf")
+  assert.equal(pdf.headers["content-range"], "bytes 0-4/9")
+  assert.equal(pdf.headers["x-content-type-options"], "nosniff")
+  assert.equal(pdf.body, "%PDF-")
+  // The runner's word alone never puts active content on this origin.
+  assert.equal((await server.app.inject({ url: `/api/sessions/${session.id}/workspace/media?file=page.pdf` })).statusCode, 404)
+  assert.equal((await server.app.inject({ url: `/api/sessions/${foreign.id}/workspace/media?file=report.pdf` })).statusCode, 404)
+
   const binding = new URLSearchParams({ sessionId: session.id, writerEpoch: "3" })
   assert.deepEqual(requests, [
     `/git/changes?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: "." })}`,
     `/workspace/list?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", dir: "repositories" })}`,
     `/workspace/file?${binding}&file=README.md`,
     `/workspace/file?${binding}&file=missing.txt`,
+    `/workspace/file?${binding}&file=shot.png&full=1`,
+    `/workspace/media?${binding}&file=report.pdf`,
+    `/workspace/media?${binding}&file=page.pdf`,
   ])
 
   await server.store.updateSession(session.id, { status: "checkpointing" })
