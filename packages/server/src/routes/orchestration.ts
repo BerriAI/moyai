@@ -744,6 +744,12 @@ export function registerOrchestration(
         reason: z.string().trim().max(140).regex(/^[^\x00-\x1f]*$/).describe("What the user has to do, for example \"Pick whether removed members stay removed\". Empty clears it."),
       },
     }, async ({ reason }) => {
+      const queued = reason ? (await store.listRuns(caller.id, { unfinishedOnly: true })).filter(item => item.status === "queued") : []
+      const starts = await Promise.all(queued.map(item => store.turnStart(caller.id, item.id)))
+      // A message the user sent during this turn already cleared the old reason, and its own turn decides what is still needed.
+      if (starts.some(start => start && !start.background)) {
+        return textResult({ needsYou: null, reason: "The user already sent another message. Its turn runs next, so set this there if it is still needed." })
+      }
       const needsYou = reason || null
       if (!await store.updateSession(caller.id, { needsYou })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       return textResult({ needsYou })
