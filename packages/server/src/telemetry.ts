@@ -259,6 +259,8 @@ export interface WithSpanOptions {
   parentContext?: Context
   earlyParent?: boolean
   recordSandboxTransportError?: boolean
+  /** Names an expected refusal. The span keeps an unset status and records the reason instead of an error. */
+  skipReason?: (error: unknown) => string | undefined
 }
 
 export function startEarlyParent(name: string, attributes: Attributes, parent: Context): Context {
@@ -340,6 +342,11 @@ export async function withSpan<T>(
         }
         return result
       } catch (err) {
+        const skipReason = options.skipReason?.(err)
+        if (skipReason) {
+          span.setAttribute("moyai.skip_reason", skipReason)
+          throw err
+        }
         if (options.recordSandboxTransportError) {
           const code = sandboxTransportErrorCode(err) ?? pendingSandboxTransportErrorCodes.get(span)
           if (code) span.setAttribute("moyai.sandbox.transport_error_code", code)

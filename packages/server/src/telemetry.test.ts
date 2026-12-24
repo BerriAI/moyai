@@ -405,6 +405,15 @@ describe("@moyai/server end-to-end OTel traces", () => {
       for (const s of [serverCkpt, runnerCkptHttp, runnerCkpt, releaseSpan]) {
         assert.equal(s.spanContext().traceId, ckptTraceId, `span ${s.name} has wrong checkpoint traceId`)
       }
+
+      // 4. An expected refusal is a skip with a reason, not a failed checkpoint
+      exporter.reset()
+      const skipped = await fetch(`${serverUrl}/api/sessions/${session.id}/checkpoint`, { method: "POST" })
+      assert.equal(skipped.status, 500)
+      const skipSpan = exporter.getFinishedSpans().find((s) => s.name === "moyai.sandbox.checkpoint")
+      assert.equal(skipSpan?.status.code, SpanStatusCode.UNSET)
+      assert.equal(skipSpan?.attributes["moyai.skip_reason"], "no_active_sandbox")
+      assert.deepEqual(skipSpan?.events, [])
     } finally {
       finishGateway()
       await app.close()

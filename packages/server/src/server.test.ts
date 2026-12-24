@@ -1296,6 +1296,145 @@ describe("@moyai/server end-to-end lifecycle", () => {
     })
   })
 
+  it("keeps the idle checkpoint backoff across replicas and restarts, past half a lease", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("The operation was aborted due to timeout")
+    })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+    // Another replica, or this one after a deploy, sweeps with no process-local state.
+    const sweepFromAnotherReplica = async () => {
+      for (const value of Object.values(server.orchestrator)) if (value instanceof Map && value.has(sessionId)) value.delete(sessionId)
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    }
+
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // 30 seconds into the 60 second delay.
+    t.mock.timers.tick(30_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // Delays double per failure: 1, 2, 4 and 8 minutes, then stay at the 15 minute cap.
+    for (const [minutes, expected] of [[1, 2], [2, 3], [4, 4], [8, 5]] as const) {
+      t.mock.timers.tick(minutes * 60_000)
+      await sweepFromAnotherReplica()
+      assert.equal(attempts, expected)
+    }
+    // Half of this blueprint's 18 minute lease is 9 minutes. The cap is 15.
+    t.mock.timers.tick(14 * 60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 5)
+    t.mock.timers.tick(60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 6)
+    t.mock.timers.reset()
+  })
+
+  it("holds the idle checkpoint backoff when two replicas sweep at once or from a stale snapshot", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("The operation was aborted due to timeout")
+    })
+    const sessionId = await createSource("Start work")
+    const lastActiveAt = new Date(1).toISOString()
+    await server.store.updateSession(sessionId, { lastActiveAt })
+    t.mock.method(console, "warn", () => {})
+    // Both sweeps pass the retry check before either fails. The second is still asking the runner
+    // whether the sandbox can be released when the first fails and saves its delay.
+    const sandboxes = (server.orchestrator as unknown as { sandboxes: { checkActivity: (...args: unknown[]) => Promise<unknown> } }).sandboxes
+    const checkActivity = sandboxes.checkActivity.bind(sandboxes)
+    let secondArrived!: () => void
+    const bothChecked = new Promise<void>(resolve => { secondArrived = resolve })
+    let firstSweepDone!: Promise<unknown>
+    let checks = 0
+    const activity = t.mock.method(sandboxes, "checkActivity", async (...args: unknown[]) => {
+      const result = await checkActivity(...args)
+      if (++checks === 1) await bothChecked
+      else if (checks === 2) {
+        secondArrived()
+        await firstSweepDone
+      }
+      return result
+    })
+    const sweeps = [server.orchestrator.reapIdleSessions(), server.orchestrator.reapIdleSessions()]
+    firstSweepDone = Promise.race(sweeps)
+    assert.deepEqual(await Promise.all(sweeps), [0, 0])
+    activity.mock.restore()
+    assert.equal(checks, 2)
+    assert.equal(attempts, 1)
+    const failed = (await server.store.getSession(sessionId))!
+    assert.equal(failed.status, "idle")
+    assert.equal(failed.idleCheckpointRetry?.failures, 1)
+    assert.equal(failed.idleCheckpointRetry?.lastActiveAt, lastActiveAt)
+    assert.equal((await server.store.listEvents(sessionId)).filter(event => event.kind === "sandbox_checkpoint_failed").length, 1)
+
+    // A sweep whose snapshot predates the session's last activity and the failure still honors the delay
+    // and leaves it in place.
+    const stale = { ...failed, lastActiveAt: new Date(0).toISOString(), idleCheckpointRetry: null }
+    t.mock.method(server.store, "listSessions", async () => [stale], { times: 1 })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+
+    // The session is used again, goes idle, and is used once more while the next attempt is still asking
+    // the runner. That attempt's failure is not held against the newer activity.
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(2).toISOString() })
+    t.mock.method(sandboxes, "checkActivity", async () => {
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(3).toISOString() })
+      throw new Error("The runner did not answer")
+    }, { times: 1 })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
+  })
+
+  for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    it(`stops retrying a checkpoint the relay rejected as too large until the session is used again (${databaseUrl ? "postgres" : "memory"})`, async t => {
+      let attempts = 0
+      const { server, createSource } = await harnessSwitchFixture(t, async () => {
+        attempts++
+        throw new Error('Checkpoint upload failed (413): {"error":"Checkpoint exceeds the relay limit of 1073741824 bytes."}')
+      }, databaseUrl)
+      const sessionId = await createSource("Start work")
+      const session = (await server.store.getSession(sessionId))!
+      const lastActiveAt = new Date(0).toISOString()
+      await server.store.updateSession(sessionId, { lastActiveAt })
+      const warn = t.mock.method(console, "warn", () => {})
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 1)
+      // An hour of sweeps, well past the 15 minute cap for other failures.
+      for (let minute = 0; minute < 60; minute++) {
+        t.mock.timers.tick(60_000)
+        assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      }
+      assert.equal(attempts, 1)
+      const current = (await server.store.getSession(sessionId))!
+      assert.equal(current.status, "idle")
+      assert.equal(current.sandboxId, session.sandboxId)
+      assert.equal(current.lastActiveAt, lastActiveAt)
+      assert.equal(current.idleCheckpointRetry?.reason, "workspace_too_large")
+      assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[
+        `Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} ` +
+        `host=${new URL(session.sandboxEndpoint!).host} errorClass=CheckpointTooLarge`,
+      ]])
+
+      // New activity may have changed the workspace, so the next idle sweep tries again.
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(1).toISOString() })
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 2)
+      t.mock.timers.reset()
+    })
+  }
+
   it("recovers an abandoned checkpoint before a stalled idle sweep and counts it", async t => {
     const { server, createSource } = await harnessSwitchFixture(t)
     const stuckId = await createSource("Stuck checkpoint")
@@ -1317,11 +1456,27 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(current?.status, "idle")
     assert.equal(current?.checkpointStartedAt, null)
     assert.equal(current?.sandboxId, stuck.sandboxId, "recovery keeps the sandbox for the next turn")
+    // The abandoned attempt counts as a failure, so the idle sweep waits before it tries again.
+    assert.equal(current?.idleCheckpointRetry?.failures, 1)
+    assert.equal(current?.idleCheckpointRetry?.sandboxId, stuck.sandboxId)
+    assert.equal(current?.idleCheckpointRetry?.lastActiveAt, current?.lastActiveAt)
     const events = await server.store.listEvents(stuckId)
     assert.deepEqual(events.at(-1)?.payload, { status: "idle", code: "checkpoint_abandoned" })
     assert.deepEqual(abandoned.mock.calls.map(call => call.arguments), [[1, { harness: stuck.harnessId, profile: stuck.runtimeProfile }]])
     assert.equal(warn.mock.callCount(), 1)
     assert.match(String(warn.mock.calls[0].arguments[0]), new RegExp(`^Recovered abandoned checkpoint: sessionId=${stuckId} `))
+
+    // A checkpoint the reaper did not start, such as a pause, is abandoned while a long delay is waiting.
+    // Recovery keeps that delay.
+    const tooLarge = {
+      ...current!.idleCheckpointRetry!, retryAt: new Date(Date.now() + 6 * 60 * 60_000).toISOString(), reason: "workspace_too_large" as const,
+    }
+    await server.store.updateSession(stuckId, { status: "checkpointing", checkpointStartedAt: startedAt, idleCheckpointRetry: tooLarge })
+    void server.orchestrator.reapIdleSessions()
+    for (let i = 0; i < 100 && (await server.store.getSession(stuckId))?.status === "checkpointing"; i++) await delay(10)
+    const again = await server.store.getSession(stuckId)
+    assert.equal(again?.status, "idle")
+    assert.deepEqual(again?.idleCheckpointRetry, tooLarge)
   })
 
   it("leaves a checkpoint inside its window alone", async t => {
