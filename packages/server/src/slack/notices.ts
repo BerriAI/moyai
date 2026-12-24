@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
-import { approvalReference, type Run } from "@moyai/shared"
+import { approvalReference, profileModelPattern, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
 import { unthreadedDM } from "./sync.js"
@@ -22,6 +22,20 @@ const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
   interrupted: "The task was interrupted in Moyai.",
   reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
+}
+
+function failedModelNotice(run: Run, botSession: boolean): string | undefined {
+  const error = run.error
+  if (!error || !/\b(?:HTTP|API Error:)\s*(?:400|404)\b/i.test(error)) return
+  const reason = /\b(?:the provided model identifier is invalid|invalid model(?: identifier)?)\b/i.test(error)
+    ? "the provider rejected the model identifier"
+    : /\b(?:model[ _]not[ _]found|model (?:was not found|does not exist))\b/i.test(error)
+      ? "the provider couldn’t find the model" : undefined
+  if (!reason) return
+  const model = profileModelPattern.test(run.modelId) ? `Model \`${run.modelId}\`` : "This model"
+  const recover = botSession ? "Ask the bot owner to choose another model."
+    : "The session owner can switch with `!model`, then resend the request."
+  return `${model} can’t be called: ${reason}. ${recover}`
 }
 
 export class SlackNotices {
@@ -182,7 +196,7 @@ export class SlackNotices {
         ],
       }, approval.id)
     } else {
-      return notify(messages[notice])
+      return notify((notice === "failed" && failedModelNotice(run, Boolean(session.botId))) || messages[notice])
     }
   }
 

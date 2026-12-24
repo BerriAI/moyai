@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
+import { createRequire } from "node:module"
 import test from "node:test"
-import { createElement } from "react"
+import { act, createElement } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -136,6 +138,45 @@ test("pinned sessions inside folders surface above folders instead of being hidd
   assert.match(markup, /<summary>Pinned/)
   assert.ok(markup.indexOf("Urgent pin") < markup.indexOf("folder-link"))
   assert.doesNotMatch(markup, /Backlog item/)
+  // With the folder open, the pinned session is neither listed nor counted there.
+  const open = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([pinnedInFolder, unpinnedInFolder], new Set()), folders: [{ id: "work", name: "Work" }],
+    selected: unpinnedInFolder.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(open.split("folder-link")[1], /<small>1<\/small>.*folder-history.*Backlog item/s)
+  assert.equal(open.match(/class="session-title">Urgent pin</g)?.length, 1)
+})
+
+test("an empty project in session history tells users to move sessions to a project", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  try {
+    act(() => root.render(createElement(SessionHistory, {
+      rows: [], folders: [{ id: "work", name: "Work" }],
+      selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    })))
+    const project = container.querySelector<HTMLButtonElement>("button[aria-expanded=false]")
+    assert.ok(project)
+    act(() => project.click())
+    assert.match(container.textContent ?? "", /Choose “Move to project” on a session/)
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
 })
 
 test("the goals list keeps only sessions still working toward a goal, latest progress first", () => {
@@ -194,12 +235,24 @@ test("pull requests show as a count and history is one recent list", () => {
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([withPrs, older], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
-  assert.match(markup, /aria-label="2 pull requests"/)
+  assert.match(markup, /data-state="open" aria-label="2 pull requests, open"/)
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
 })
 
-test("a teammate's session names who started it and offers no owner actions", () => {
+test("the pull request badge takes GitHub's state: open, then merged, then closed", () => {
+  const badge = (statuses: string[]) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: statuses.map((status, index) =>
+      ({ repository: "o/r", prNumber: index + 1, branch: `b${index}`, status })) }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  })).match(/class="session-prs" data-state="(\w+)"/)?.[1]
+  assert.equal(badge(["closed", "open"]), "open")
+  assert.equal(badge(["closed", "merged"]), "merged")
+  assert.equal(badge(["closed"]), "closed")
+  assert.equal(badge([]), undefined)
+})
+
+test("a teammate's session names who started it", () => {
   const shared = { ...first, id: "shared", title: "Fix billing", sharedBy: "Olivia Owner" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
@@ -207,7 +260,53 @@ test("a teammate's session names who started it and offers no owner actions", ()
   assert.match(markup, /<summary>Recent/)
   assert.match(markup, /Started by Olivia Owner</)
   assert.match(markup, /From Slack/)
-  // They can pin it for themselves, but not rename, move or delete it.
+  // They can pin it for themselves. sessionLink.test.ts covers its menu.
   assert.match(markup, /Pin session: Fix billing/)
-  assert.doesNotMatch(markup, /Actions for/)
+})
+
+test("the filter narrows Recent by the session that started each family, and leaves the rest alone", () => {
+  const history = (props: Partial<Parameters<typeof SessionHistory>[0]> & Pick<Parameters<typeof SessionHistory>[0], "rows">) =>
+    renderToStaticMarkup(createElement(SessionHistory,
+      { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {}, ...props }))
+  const mine = { ...first, id: "mine", title: "My own work" }
+  const nested = { ...first, id: "nested", title: "Nested child", parentSessionId: "mine" }
+  const theirs = { ...first, id: "theirs", title: "Their request", sharedBy: "Olivia Owner", status: "running" as const }
+  const theirsPinned = { ...first, id: "kept", title: "Their pinned thread", sharedBy: "Olivia Owner", pinned: true }
+  const rows = historyRows([mine, nested, theirs, theirsPinned], new Set())
+  const onlyMine = (row: (typeof rows)[number]) => !row.session.sharedBy
+  // Running work stays in Recent.
+  assert.match(history({ rows }), /<summary>Pinned<small>1<.*<summary>Recent<small>2<.*Their request/s)
+  const markup = history({ rows, matches: onlyMine })
+  assert.match(markup, /Their pinned thread.*<summary>Recent<small>1<.*My own work.*Nested child/s)
+  assert.doesNotMatch(markup, /Their request/)
+  // Search looks through everything.
+  assert.match(history({ rows, flat: true, matches: onlyMine }), /Their request/)
+
+  const ids = (given: typeof rows) => given.map(row => row.session.id).sort()
+  // The filter is offered families, not nested children or pinned sessions.
+  assert.deepEqual(ids(filterableRows(rows, [])), ["mine", "theirs"])
+  // A child whose parent is filed in a folder stands alone in Recent; the filed parent is left to its folder.
+  const filed = { ...first, id: "filed", title: "Filed parent", folderId: "work", sharedBy: "Olivia Owner" }
+  const loose = { ...first, id: "loose", title: "Unfiled child", parentSessionId: "filed" }
+  const folders = [{ id: "work", name: "Work" }]
+  const withFolders = historyRows([filed, loose, mine, nested, theirsPinned], new Set())
+  assert.deepEqual(ids(filterableRows(withFolders, folders)), ["loose", "mine"])
+  const foldered = history({ rows: withFolders, folders, matches: onlyMine, selected: "filed" })
+  assert.match(foldered, /Their pinned thread.*folder-history.*Filed parent.*<summary>Recent<small>2</s)
+})
+
+test("a sleeping session with a timer says when it checks back instead of Finished", () => {
+  const now = Date.parse("2026-11-25T13:00:00Z")
+  const state = (patch: object) => rowState({ ...first, latestEventSeq: 4, lastActiveAt: "2026-11-25T12:55:00Z", ...patch }, new Date(original), now)
+  assert.deepEqual(state({ checkInAt: "2026-11-25T13:10:00Z" }), { tone: "waiting", label: "Checks back in 10 minutes" })
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "paused" }).label, "Checks back in 10 minutes")
+  assert.equal(state({ checkInAt: "2026-11-25T12:59:50Z" }).label, "Checking back")
+  // Later timers name the clock time today, or the day.
+  assert.match(state({ checkInAt: "2026-11-25T15:30:00Z" }).label, /^Checks back \d/)
+  assert.match(state({ checkInAt: "2026-11-28T13:00:00Z" }).label, /^Checks back \D+ 2\d$/)
+  assert.equal(state({}).label, "Finished")
+  // A turn in progress, an approval or a failure still says so.
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "running" }).label, "Working")
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "waiting_approval" }).label, "Needs approval")
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "failed" }).label, "Failed")
 })

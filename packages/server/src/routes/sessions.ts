@@ -10,12 +10,15 @@ import {
   ManualBoardStageSchema,
   PermissionModeSchema,
   OpenSessionPullRequest,
+  PullRequestActionSchema,
+  PullRequestRefSchema,
   ReasoningEffortSchema,
   readableTitle,
+  hasVisibleText,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
-  summarizeFeedback,
+  type PullRequestRef,
   type Run,
   type Session,
   type SessionEvent,
@@ -25,6 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -32,11 +36,14 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
+import { isDotSession } from "@moyai/shared"
+import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { captureSessionFeedback } from "../session-feedback.js"
+import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
+import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
+import { recordRunTiming } from "../telemetry.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -93,6 +100,7 @@ export function registerSessionRoutes(
   authenticate: Authenticator,
   chats?: Pick<AgentChatRegistry, "webMessage">,
   slack?: SlackWorkspace,
+  postHog = new PostHogFeedback(config, store),
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -105,6 +113,16 @@ export function registerSessionRoutes(
     return sessions.map(session => {
       const goal = bySession.get(session.id)
       return goal ? { ...session, goal: goalSummary(goal) } : session
+    })
+  }
+  // A quiet session with a timer says when it will pick its work back up.
+  // A list without check-ins is still worth sending.
+  async function attachCheckIns(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
+    const wakes = await Promise.resolve().then(() => store.sessionWakes({ userId: user.id })).catch(() => [])
+    if (!wakes.length) return sessions
+    return sessions.map(session => {
+      const checkInAt = session.userId === user.id && nextCheckIn(wakes.filter(wake => wake.sessionId === session.id))
+      return checkInAt ? { ...session, checkInAt } : session
     })
   }
   // Name the owner, and leave out how they organize their own sidebar.
@@ -144,6 +162,9 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
+    if (session && isDotSession(session) && (actingUser(request) || session.userId !== user.id)) {
+      return reply.status(404).send({ error: "Session not found" })
+    }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
       && await isParticipant(user, session)) return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
@@ -176,13 +197,13 @@ export function registerSessionRoutes(
         const { id } = request.params as { id?: string }
         if ("isDefault" in input && id) {
           if (!await store.setDefaultFolder(user.id, input.isDefault ? id : null, id)) {
-            return reply.code(404).send({ error: "Folder not found" })
+            return reply.code(404).send({ error: "Project not found" })
           }
           return { ok: true }
         }
-        if (!("name" in input)) return reply.code(400).send({ error: "Folder name required" })
+        if (!("name" in input)) return reply.code(400).send({ error: "Project name required" })
         const folder = await store.saveFolder(user.id, input.name, id)
-        if (!folder) return reply.code(409).send({ error: "Folder name already in use or folder no longer available." })
+        if (!folder) return reply.code(409).send({ error: "Project name already in use or project no longer available." })
         return { folder }
       },
     })
@@ -192,7 +213,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if (!await store.deleteFolder(user.id, id)) return reply.code(404).send({ error: "Folder not found" })
+    if (!await store.deleteFolder(user.id, id)) return reply.code(404).send({ error: "Project not found" })
     return { ok: true }
   })
 
@@ -228,7 +249,7 @@ export function registerSessionRoutes(
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
     } else if (!await store.moveSession(user.id, id, input.folderId)) {
-      return reply.code(404).send({ error: "Session or folder not found" })
+      return reply.code(404).send({ error: "Session or project not found" })
     }
     return { ok: true }
   })
@@ -239,7 +260,7 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachGoals([...owned, ...shared.sessions])
+    const sessions = await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -307,8 +328,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          // A snapshot without goals is still worth sending.
-          sendSse({ sessions: await attachGoals(next).catch(() => next) })
+          // A snapshot without goals or check-ins is still worth sending.
+          sendSse({ sessions: await attachCheckIns(user, await attachGoals(next).catch(() => next)) })
         }
       } finally {
         flushing = false
@@ -347,6 +368,19 @@ export function registerSessionRoutes(
     return reply
   })
 
+  app.post("/api/dot", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (actingUser(request)) return reply.code(403).send({ error: "Open your Dot in the web app" })
+    const first = user.name.trim().split(/[\s@]+/)[0]?.toLowerCase()
+    const session = await orchestrator.createSession({
+      conversation: { key: `dot:${JSON.stringify([user.id, user.teamId])}` },
+      userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
+      title: first ? `${first}-dot` : "My Dot", titleEdited: true,
+    })
+    return { id: session.id }
+  })
+
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -362,7 +396,7 @@ export function registerSessionRoutes(
     if (folderId !== null && (folderId !== undefined || !input.botId)) {
       const folders = await store.listFolders(user.id)
       if (folderId !== undefined && !folders.some(folder => folder.id === folderId)) {
-        return reply.code(404).send({ error: "Folder not found" })
+        return reply.code(404).send({ error: "Project not found" })
       }
       folderId ??= folders.find(folder => folder.isDefault)?.id
     }
@@ -416,20 +450,22 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
-    const [events, runs, approvals, policy, goal] = await Promise.all([
+    const shared = session.userId !== user.id
+    const [events, runs, approvals, policy, goal, handoffs] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       BotPolicy.load(store, session),
       store.sessionGoal(id),
+      shared ? undefined : store.listLocalHandoffs(id),
     ])
-    const shared = session.userId !== user.id
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
+      ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
   })
 
@@ -533,6 +569,18 @@ export function registerSessionRoutes(
       .send(patch)
   })
 
+  app.get<{ Params: { id: string; runId: string } }>("/api/sessions/:id/git/handoffs/:runId", async (request, reply) => {
+    const { id, runId } = request.params
+    reply.header("cache-control", "private, no-store")
+    const patch = await store.getLocalHandoff(id, runId)
+    if (!patch) return reply.status(404).send({ error: "Local handoff not found" })
+    return reply.type("text/x-patch")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-disposition", 'attachment; filename="local-handoff.patch"')
+      .send(patch)
+  })
+
   app.get("/api/sessions/:id/git/changes", async (request, reply) => {
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
@@ -572,6 +620,32 @@ export function registerSessionRoutes(
     if (!mediaType) return reply.code(404).send()
     return reply.type(mediaType).header("cache-control", "private, no-store")
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
+  })
+
+  // Owner only: these act on the Git host as the caller, and only for pull requests this session opened.
+  const trackedChange = async (id: string, ref: PullRequestRef) => {
+    const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
+    if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
+    const { provider, repo } = await orchestrator.git.registry.route(ref.repository)
+    return { provider, ref: { repo, number: ref.number } }
+  }
+  app.get("/api/sessions/:id/pull-request", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { provider, ref } = await trackedChange(id, PullRequestRefSchema.parse(request.query))
+    reply.header("cache-control", "private, no-store")
+    return provider.changes.review(user.id, ref)
+  })
+  app.post("/api/sessions/:id/pull-request", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const input = PullRequestActionSchema.parse(request.body)
+    const { provider, ref } = await trackedChange(id, input)
+    // The webhook records the new state and announces a merge, as for one made on the host.
+    await provider.changes.change(user.id, ref, input)
+    return { ok: true }
   })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
@@ -636,7 +710,6 @@ export function registerSessionRoutes(
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
-  // The /flag command: freezes the session so far and files it for admin review.
   app.post("/api/sessions/:id/feedback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -644,10 +717,10 @@ export function registerSessionRoutes(
     const input = SessionFeedbackInputSchema.parse(request.body)
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
-    const feedback = await captureSessionFeedback(store, session, {
-      expectations: input.expectations, reporter: user.email || user.id, surface: "web",
+    const outcome = await postHog.capture(session, {
+      expectations: input.expectations, userId: user.id, surface: "web",
     })
-    return reply.status(201).send({ feedback: summarizeFeedback(feedback) })
+    return { outcome }
   })
 
   app.post("/api/sessions/:id/interrupt", async (request, reply) => {
@@ -727,9 +800,25 @@ export function registerSessionRoutes(
     }
     eventStreams.add(reply.raw)
     const span = trace.getActiveSpan()
+    const liveAfter = Math.max(afterSeq, session.latestEventSeq)
+    const observedRuns = new Set<string>()
     const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => {
       if (reply.raw.writableEnded || reply.raw.destroyed) return
       reply.raw.write(`id: ${evt.seq}\ndata: ${JSON.stringify(evt)}\n\n`)
+      if (evt.runId && evt.seq > liveAfter && !observedRuns.has(evt.runId)) {
+        const kind = evt.kind === "status" && evt.payload.code === "long_wait" ? "progress"
+          : (evt.kind === "assistant_delta" || evt.kind === "assistant_segment" || evt.kind === "assistant_message") ? "assistant" : undefined
+        const text = kind === "progress" ? evt.payload.message : evt.payload.text
+        if (kind && typeof text === "string" && hasVisibleText(text)) {
+          const runId = evt.runId
+          const at = Date.now()
+          if (observedRuns.size >= 256) observedRuns.delete(observedRuns.values().next().value!)
+          observedRuns.add(runId)
+          void store.getRun(runId).then(run => {
+            if (run) recordRunTiming(store, run, "web", kind, at)
+          }).catch(() => {})
+        }
+      }
       if (evt.kind === "approval_request" && typeof evt.payload.approvalId === "string") {
         span?.addEvent("approval_request", { "moyai.approval_id": evt.payload.approvalId })
       }
@@ -758,7 +847,10 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    const owned = new Set((await store.listSessions(user.id)).map((session) => session.id))
+    // Other sessions acting as the owner must not read a Dot's approvals.
+    const acting = actingUser(request)
+    const owned = new Set((await store.listSessions(user.id))
+      .filter((session) => !acting || !isDotSession(session)).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

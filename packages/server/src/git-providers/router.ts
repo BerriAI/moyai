@@ -17,18 +17,18 @@ export class GitRouter implements PullRequestGateway {
   isRegisteredGitHubLogin(login: string) { return this.github.isRegisteredGitHubLogin(login) }
 
   async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
-    const { provider, repo } = this.registry.route(repository)
+    const { provider, repo } = await this.registry.route(repository)
     return provider.changes.details(userId, { repo, number: prNumber })
   }
 
   async sessionPullRequestStatus(userId: string, repository: string, branch: string) {
-    const { provider, repo } = this.registry.route(repository)
+    const { provider, repo } = await this.registry.route(repository)
     return provider.changes.forBranch(userId, repo, branch)
   }
 
   async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>,
     assertActive?: () => Promise<void>, mode?: WriteMode) {
-    return this.registry.route(input.repository).provider.changes.open(userId, input, push, assertActive, mode)
+    return (await this.registry.route(input.repository)).provider.changes.open(userId, input, push, assertActive, mode)
   }
 
   /** Whether any provider can deliver watch events, so the watch tool is worth offering. */

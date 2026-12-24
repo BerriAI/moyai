@@ -67,8 +67,8 @@ export class BotPolicy {
     return this.kind === "private-chat"
   }
 
-  /** The bot's private memory (Hindsight, test services). Both kinds are owner-only. */
-  get hasMemory() {
+  /** Test services are available only in owner chats and automations. */
+  get allowsTestServices() {
     return this.kind === "private-chat" || this.kind === "automation"
   }
 
@@ -103,11 +103,23 @@ export class BotPolicy {
 
   /**
    * The owner's Slack tools (read the thread, post to channels they are in),
-   * posted through the workspace's Moyai app. The owner's own bot thread gets
+   * posted through the bot's own Slack app when it has one. The owner's own bot thread gets
    * the same tools as their other Slack threads; the turn must still be theirs.
    */
   canUseSlackTools(principal: string | null | undefined) {
     return this.isPrivateChat || (this.kind === "owner-thread" && this.isOwnedBy(principal))
+  }
+
+  /**
+   * Slack tools scoped to the bot's own managed Slack app, for its automation's
+   * admitted task turn only. Posts are authored by that app and limited to the
+   * channels its owner allowed, never the workspace app or the owner's
+   * identity. The caller must still verify the admitted task turn
+   * (automationCreator) and the managed app's installation and channel access
+   * on every use.
+   */
+  canUseSlackToolsAsBot(principal: string | null | undefined) {
+    return this.kind === "automation" && this.isOwnedBy(principal)
   }
 
   /** Image generation stays limited to the private chat. */

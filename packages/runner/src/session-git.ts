@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { trace } from "@opentelemetry/api"
-import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type LocalHandoffInput, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
@@ -379,9 +379,10 @@ type CheckoutMismatch = "path" | "repository" | "branch" | "head" | "unresolved"
 
 export class GitPushError extends Error {
   constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason, checkoutMismatch?: CheckoutMismatch)
+  constructor(message: string, statusCode: 413, reason: "request_body_limit")
   constructor(message: string, statusCode: 403 | 404 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed")
   constructor(message: string, readonly statusCode: number,
-    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed",
+    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed" | "request_body_limit",
     readonly checkoutMismatch?: CheckoutMismatch) { super(message) }
 }
 
@@ -429,9 +430,114 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
   }
 }
 
+export async function exportLocalHandoff(root: string, input: LocalHandoffInput): Promise<Buffer> {
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.handoffMs)
+  const localEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }
+  const changed = () => new GitPatchError("The checkout changed. Confirm the current branch and full HEAD SHA and try again.", 409)
+  try {
+    const patch = await withCheckout(root, input.path, async cwd => {
+      const assertHead = async () => {
+        const missingRef = (error: { code?: unknown }) => {
+          if (error.code !== 1) throw error
+          return ""
+        }
+        const [branch, head] = await Promise.all([
+          git(cwd, ["symbolic-ref", "--quiet", "HEAD"], localEnv, undefined, signal).catch(missingRef),
+          git(cwd, ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"], localEnv, undefined, signal).catch(missingRef),
+        ])
+        if (branch.trimEnd() !== `refs/heads/${input.branch}` || head.trimEnd() !== input.commit) throw changed()
+      }
+      if ((await repositoryIdentity(root, cwd, signal))?.toLowerCase() !== input.repository.toLowerCase()) throw changed()
+      await assertHead()
+      const bytes = await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
+        const env = { ...localEnv, ...isolatedEnv }
+        const base = await git(bare, ["rev-parse", "--quiet", "--verify", `${input.base}^{commit}`], env, undefined, signal)
+          .then(output => output.trimEnd(), (error: { code?: unknown }) => {
+            if (error.code === 1) return undefined
+            throw error
+          })
+        if (base !== input.base || !await git(bare, ["merge-base", "--is-ancestor", base, input.commit], env, SESSION_GIT_TIMEOUTS.handoffMs, signal)
+          .then(() => true, (error: { code?: unknown }) => {
+            if (error.code === 1) return false
+            throw error
+          })) throw new GitPatchError("The base must be the full SHA of an available ancestor commit of HEAD.", 422)
+        const command = await gitCommand(bare, ["diff", ...PATCH_DIFF_FLAGS, "--full-index", input.base, input.commit, "--"])
+        const { stdout } = await exec(command.executable, command.args, {
+          cwd: bare, env, signal, timeout: SESSION_GIT_TIMEOUTS.handoffMs,
+          maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
+        })
+        return stdout
+      }, signal, "diff")
+      await assertHead()
+      if (!bytes.length) throw new GitPatchError("There are no committed changes between the base and HEAD.", 422)
+      return bytes
+    })
+    if (!patch) throw changed()
+    return patch
+  } catch (error) {
+    if (error instanceof GitPatchError) throw error
+    if ((error as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      throw new GitPatchError("The committed patch is larger than 1 MiB and was not exported.", 413)
+    }
+    throw new GitPatchError("Could not export the committed patch. Try again shortly.", 503)
+  }
+}
+
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
   const pushed = await withCheckout(root, input.path, cwd => pushCheckout(root, cwd, input))
   if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
+}
+
+function gitRelayEnv(isolatedEnv: NodeJS.ProcessEnv, url: URL, capability: string) {
+  const headers = injectRunnerTraceHeaders()
+  const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
+    GIT_CONFIG_COUNT: String(1 + Object.keys(headers).length), GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${capability}` }
+  Object.entries(headers).forEach(([name, value], index) => {
+    Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
+  })
+  return env
+}
+
+async function prefetchPushTips(bare: string, isolatedEnv: NodeJS.ProcessEnv, url: URL, input: z.infer<typeof RunnerGitPush>) {
+  if (!input.readCapability) return
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.pushPrefetchMs)
+  try {
+    const env = gitRelayEnv(isolatedEnv, url, input.readCapability)
+    const target = `refs/heads/${input.branch}`
+    const remoteGit = (args: string[]) => git(bare, [
+      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], env, SESSION_GIT_TIMEOUTS.pushPrefetchMs, signal, true)
+    const localGit = (args: string[]) => git(bare, args, isolatedEnv, undefined, signal, true)
+    const advertised = await remoteGit(["ls-remote", "--", url.href, "HEAD", target])
+    const tips = new Map(advertised.trim().split("\n").flatMap(line => {
+      const [oid, ref] = line.split("\t")
+      return /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(oid) && (ref === "HEAD" || ref === target) ? [[ref, oid] as const] : []
+    }))
+    const missing = (await Promise.all([...tips].map(async ([ref, oid]) => {
+      const type = await localGit(["cat-file", "-t", oid]).catch(() => "")
+      return type.trim() === "commit" ? undefined : ref
+    }))).filter(ref => ref !== undefined)
+    if (!missing.length) return
+    const shallow = (await localGit(["rev-parse", "--is-shallow-repository"])).trim() === "true"
+    await localGit(["update-ref", "refs/moyai/local", input.commit])
+    await remoteGit(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+      ...(shallow ? ["--depth=1"] : []), "--", url.href,
+      ...missing.map(ref => `${ref}:refs/moyai/${ref === "HEAD" ? "default" : "destination"}`),
+    ])
+  } catch {
+    const errorClass = signal.aborted ? "timeout" : "git_failed"
+    trace.getActiveSpan()?.setAttribute("moyai.git.push.prefetch_error_class", errorClass)
+    console.warn(JSON.stringify({ level: "warn", msg: "Git push prefetch failed", errorClass }))
+  }
+}
+
+/** What Git and the remote said about a failed push, without the relay's address or credential. */
+function pushFailureDetail(stderr: string, stdout: string, relay: { url: string; capability: string }) {
+  const lines = `${stderr}\n${stdout}`.replaceAll(relay.url, "the remote").replaceAll(relay.capability, "[redacted]")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[^\P{Cc}\n]/gu, " ")
+    .split("\n").map(line => line.trim()).filter(line => line && !/^(?:remote:|To the remote|Done|error: failed to push some refs.*)$/.test(line))
+  return lines.join("\n").slice(0, 2_000)
 }
 
 async function pushCheckout(root: string, cwd: string, input: z.infer<typeof RunnerGitPush>) {
@@ -439,20 +545,19 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
   await verifyCheckoutHead(root, cwd, input, signal)
   const url = validateRelayUrl(input.relay.url, input.repository)
   await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
-    const headers = injectRunnerTraceHeaders()
-    const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
-      GIT_CONFIG_COUNT: String(1 + Object.keys(headers).length), GIT_CONFIG_KEY_0: "http.extraHeader",
-      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${input.relay.capability}` }
-    Object.entries(headers).forEach(([name, value], index) => {
-      Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
-    })
+    await prefetchPushTips(bare, isolatedEnv, url, input)
+    const env = gitRelayEnv(isolatedEnv, url, input.relay.capability)
+    // GitHub may no longer advertise a shallow checkout's base. Without negotiation, Git would then send the whole tree.
     await git(bare, [
-      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
+      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true", "push", "--porcelain", "--",
       url.href, `${input.commit}:refs/heads/${input.branch}`,
     ], env, SESSION_GIT_TIMEOUTS.pushMs, undefined, true).catch((error: {
       stderr?: string; stdout?: string; killed?: boolean; signal?: NodeJS.Signals
     }) => {
-      const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
+      // A failed negotiation is optional and precedes the push; its errors must not be reported as the push's.
+      const stderr = (error.stderr ?? "").split("push negotiation failed; proceeding anyway with push").at(-1)!
+      const output = `${error.stdout ?? ""}\n${stderr}`
+      const detail = pushFailureDetail(stderr, error.stdout ?? "", input.relay)
       if (/non-fast-forward|fetch first/i.test(output)) {
         throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409, "non_fast_forward")
       }
@@ -464,7 +569,8 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
         throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404, "relay_not_found")
       }
       if (relayStatus === "403" || (!relayStatus && /permission|denied|protected branch|repository rule/i.test(output))) {
-        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules.", 403, "relay_denied")
+        throw new GitPushError(pushDeniedMessage(
+          output.replaceAll(input.relay.url, "the remote").replaceAll(input.relay.capability, "[redacted]")), 403, "relay_denied")
       }
       const span = trace.getActiveSpan()
       if (relayStatus) span?.setAttribute("moyai.git.push.relay_status", Number(relayStatus))
@@ -472,10 +578,33 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
         : relayStatus ? "relay_http" : error.killed && error.signal === "SIGTERM" ? "git_timeout"
           : /failed to connect|could not resolve|connection reset|timed out|early EOF|unexpected disconnect|remote end hung up/i.test(output)
             ? "relay_transport" : "git_exit")
-      throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502, "git_failed")
+      if (relayStatus === "413") {
+        throw new GitPushError("The push is too large for Moyai's Git relay (64 MiB limit). If your checkout is stale, fetch the latest base branch; if it is still out of date, rebase your commits before retrying. If your commits contain large files, remove them from the commits being pushed or share a patch instead.", 413, "request_body_limit")
+      }
+      const reason = error.killed && error.signal === "SIGTERM"
+        ? `The push did not finish within ${SESSION_GIT_TIMEOUTS.pushMs / 1000} seconds.` : ""
+      throw new GitPushError(["Could not push the branch to GitHub.", reason, detail && `Git said:\n${detail}`]
+        .filter(Boolean).join(" "), 502, "git_failed")
     })
   })
   return true
+}
+
+export function pushDeniedMessage(output: string) {
+  const cause = /repository rule|GH013/i.test(output) ? "a repository rule blocked the push"
+    : /protected branch|GH006/i.test(output) ? "the branch is protected"
+    : /permission to \S+ denied|write access to repository not granted|resource not accessible/i.test(output)
+      ? "the credential lacks Contents write (push) access to this repository"
+      : "the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired)"
+  const remote = output.split("\n").filter(line => /^remote:/.test(line.trim()))
+    .map(line => line.trim().replace(/^remote:\s*/, "")
+      .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+      .replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "<token>")
+      .replace(/\b(?:bearer|basic)\s+\S+|x-access-token:\S+/gi, "<token>")
+      .replace(/[^\x20-\x7e]/g, "").trim())
+    .filter(Boolean).join(" ")
+  const detail = remote.length > 300 ? `${remote.slice(0, 297)}...` : remote
+  return `GitHub denied the push: ${cause}.${detail ? ` GitHub said: ${detail}` : ""}`
 }
 
 function validateRelayUrl(relayUrl: string, repository: string) {

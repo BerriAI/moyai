@@ -15,8 +15,9 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
-import { preferredModel, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { writeSessionPreference } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
+import { PostHogFeedback } from "../posthog-feedback.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
@@ -133,6 +134,12 @@ async function setup(
       }
       if (params.prompt === "interrupt") {
         await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
+      } else if (params.prompt === "invalid-model" || params.prompt === "invalid-request") {
+        const error = params.prompt === "invalid-model"
+          ? 'Internal error: API Error: 400 litellm.BadRequestError: BedrockException - {"message":"The provided model identifier is invalid."}'
+          : "Internal error: API Error: 400 invalid messages: private request detail"
+        await store.updateRun(run.id, { status: "failed", error, finishedAt: now })
+        await store.appendEvent(params.sessionId, run.id, "error", { status: "failed", message: error })
       } else {
         if (params.prompt === "expire-renewal") {
           await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
@@ -267,8 +274,11 @@ test("Slack never posts a reply whose only content is invisible characters", asy
   // deliver as an empty message holding only the session link.
   await deliverSlackReply("bot-oauth-token", target, "​", link)
   await deliverSlackReply("bot-oauth-token", target, " ​‍⁠﻿­ \n", link)
+  // A blank written as an HTML entity would deliver as the literal text.
+  await deliverSlackReply("bot-oauth-token", target, "&nbsp;", link)
   assert.equal(calls.mock.callCount(), 0)
   assert.equal(formatSlackReply("​", link), link)
+  assert.equal(formatSlackReply("&nbsp;", link), link)
 })
 
 test("Slack delivery logs the formatted body shape without logging the reply or credentials", async t => {
@@ -700,7 +710,7 @@ for (const dm of [false, true]) {
     const web = posts.length
     const before = delivered.length
     const answers = () => delivered.slice(before).map(({ target, text }) => ({ ...target, text }))
-    const target = { channel: dm ? "D1" : "C1", ...(!dm && { threadTs: "1700.5" }), senderId: "U2" }
+    const target = { channel: dm ? "D1" : "C1", threadTs: "1700.5", senderId: "U2" }
     const emit = (runId: string, kind: "tool_call" | "assistant_segment" | "assistant_message" | "error", payload: Record<string, unknown>) =>
       (sessions as unknown as { emitEvent(...args: unknown[]): Promise<unknown> }).emitEvent(id, runId, kind, payload)
 
@@ -874,22 +884,33 @@ test("new Slack threads infer the harness from the effective model unless an adm
   }
 })
 
-test("a new Slack session starts on the model its owner last picked while the gateway still offers it", async () => {
-  let offered = ["openai/gpt-5.4"]
+test("Slack model picks affect only that session and new sessions use the available Settings default", async () => {
+  const modelId = "openai/gpt-5.4"
+  const other = "openai/gpt-5.5"
+  let offered = [config.defaultModel, modelId, other]
   const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
-    async (_id, _revision, options) => {
-      assert.deepEqual(options, { includeAutoRouterLabels: false })
-      return offered.map(id => ({ id, provider: "litellm" }))
-    })
+    async () => offered.map(id => ({ id, provider: "litellm" })))
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
-  await rememberModel(store, user.subject, "openai/gpt-5.4")
   const opened = async () => {
+    const count = starts.length
     await send(slackEvent("start", "channel"))
+    assert.equal(starts.length, count + 1)
     return (await store.getSession(starts.at(-1)!.sessionId))?.modelId
   }
-  assert.equal(await opened(), "openai/gpt-5.4")
-  offered = []
+  assert.equal(await opened(), config.defaultModel)
+  await writeSessionPreference(store, user.subject, { kind: "model", id: modelId })
+  const root = "1700.110"
+  await send(slackEvent("start", "channel", "U2", { ts: root }))
+  const sessionId = starts.at(-1)!.sessionId
+  assert.equal((await store.getSession(sessionId))?.modelId, modelId)
+  assert.match((await send(slackEvent(`!model ${other}`, "channel", "U2", { threadTs: root, ts: "1700.111" })))!, /Switching to/)
+  assert.equal((await store.getSession(sessionId))?.modelId, other)
+  assert.equal(await opened(), modelId)
+
+  assert.match((await send(slackEvent(`!model ${other}`, "channel", "U2", { ts: "1700.120" })))!, /Started a session/)
+  assert.equal(await opened(), modelId)
+  offered = [config.defaultModel, other]
   assert.equal(await opened(), config.defaultModel)
 })
 
@@ -929,6 +950,8 @@ test("new Slack threads use the linked person's profile unless it is unavailable
   await writeSessionPreference(store, ownerId, { kind: "harness", id: "codex" })
   offered = ["openai/text-embedding-3-small", modelId]
   assert.deepEqual(await opened(), ["codex", modelId])
+  await writeSessionPreference(store, ownerId, { kind: "pair", harnessId: "claude-code", modelId })
+  assert.deepEqual(await opened(), ["claude-code", modelId])
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
@@ -3131,8 +3154,8 @@ test("Slack opening switch mentions start the first turn with the requested mode
     { text: "switch to codex", harnessId: "codex", modelId: config.defaultModel },
     { text: "switch to haiku", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
     { text: "use codex with haiku", harnessId: "codex", modelId: "anthropic/claude-haiku-5-5" },
-    // No single model matches, so this is a prompt; the haiku picked by name above is now the owner's default.
-    { text: "switch to gpt", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
+    // No single model matches, so this is a prompt on the workspace default.
+    { text: "switch to gpt", harnessId: "claude-code", modelId: config.defaultModel },
   ]
   const startTurn = turns.startTurn
   t.mock.method(turns, "startTurn", async (params: Parameters<typeof startTurn>[0]) => {
@@ -3194,14 +3217,13 @@ for (const { winningTs, harness } of [
       const deadline = Date.now() + 2000
       while (!starts.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
       assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
-      // A model named alone is saved as the owner's default before its session opens, so the winning mention starts on it.
-      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
+      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, config.defaultModel)
       if (harness) await store.updateSession(starts[0].sessionId, { status: "running" })
     } finally {
       resume()
     }
     const deadline = Date.now() + 2000
-    const reply = harness ? "This session is busy." : "Already using"
+    const reply = harness ? "This session is busy." : "Switching to"
     while (!delivered.some(({ text }) => text.includes(reply)) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 20))
     }
@@ -3211,7 +3233,7 @@ for (const { winningTs, harness } of [
       assert.equal(busy.target.senderId, "U2")
       assert.match(busy.text, /Try again after the current turn finishes/)
     } else {
-      assert.ok(delivered.some(({ text }) => text.includes(`Already using \`${modelId}\``)))
+      assert.ok(delivered.some(({ text }) => text.includes(`Switching to \`${modelId}\``)))
     }
     assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
     assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
@@ -3776,7 +3798,7 @@ test("only a current owner, linked sender and channel member can page through a 
     }
     if (method === "users.info") {
       const profiles: Record<string, unknown> = {
-        U3: { profile: { real_name: "Sam" } },
+        U3: { profile: { real_name: "Sam", image_192: "https://avatars.slack-edge.com/sam.png" } },
         U9: { profile: { real_name: "Riley" } },
       }
       const user = profiles[String(body.user)]
@@ -3787,7 +3809,10 @@ test("only a current owner, linked sender and channel member can page through a 
     assert.equal(body.ts, root)
     if (unlink) await send(slackEvent("unlink"))
     if (failure) throw Object.assign(new Error("Slack error"), { data: { error: failure } })
-    if (body.cursor) return { ok: true, messages: [{ ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed" }] }
+    if (body.cursor) return { ok: true, messages: [
+      { ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed", icons: { image_48: "https://tracker.example/ci.png" } },
+      { ts: "1700.106", bot_id: "B1", username: "Sam", text: "from the web", icons: { image_48: "https://avatars.slack-edge.com/sam-48.png" } },
+    ] }
     return { ok: true, messages: [
       { ts: root, user: "U2", text: "run checks" },
       { ts: "1700.101", user: "U3", text: "new report", edited: { ts: "1700.105" } },
@@ -3805,9 +3830,10 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.deepEqual(first.messages.map(m => m.author), ["U2", "Sam", "Sam"])
   assert.equal(first.messages[1].edited, true)
   assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
+  assert.deepEqual(first.avatars, { U3: "https://avatars.slack-edge.com/sam.png" })
   assert.equal(first.webMessages, true)
-  // The room check adds conversations.info and both members pages.
-  assert.equal(calls.mock.callCount(), 9)
+  // The room check adds conversations.info and both members pages. The channel name adds another info.
+  assert.equal(calls.mock.callCount(), 10)
   shared = true
   assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
   assert.ok(await workspace.webMessage((await store.getSession(id))!))
@@ -3816,6 +3842,8 @@ test("only a current owner, linked sender and channel member can page through a 
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.threadTs, root)
   assert.equal(next.messages[0].author, "CI")
+  // A web message keeps the picture it was posted with, unless Slack does not host it.
+  assert.deepEqual(next.messages.map(m => m.avatar), [undefined, "https://avatars.slack-edge.com/sam-48.png"])
   assert.equal(next.users, undefined)
   for (failure of ["fatal_error", "invalid_cursor", "invalid_arguments", "ratelimited"]) {
     await assert.rejects(workspace.sessionThread(user, id, first.nextCursor), { statusCode: 502 })
@@ -3891,6 +3919,44 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
+test("a rejected model gets a private Slack recovery notice without exposing the raw gateway error", async t => {
+  const { send, signIn, link, workspace, store, turns, login, starts } = await setup()
+  const notices: { target: SlackTarget; text: string }[] = []
+  const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
+    async () => { assert.fail("Unexpected public delivery") },
+    async (_token, target, text) => { notices.push({ target, text }) }, async () => {})
+  t.after(async () => { await workspace.close(); await replica.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await replica.handleEvent(slackEvent("invalid-model", "channel", "U2", { ts: "1700.101" }))
+  await replica.handleEvent(slackEvent("invalid-request", "channel", "U2", { ts: "1700.102" }))
+  assert.deepEqual(starts.map(start => start.prompt), ["invalid-model", "invalid-request"])
+  assert.deepEqual(notices, [
+    {
+      target: { channel: "C1", threadTs: "1700.101", senderId: "U2" },
+      text: `Model \`${config.defaultModel}\` can’t be called: the provider rejected the model identifier. The session owner can switch with \`!model\`, then resend the request.`,
+    },
+    {
+      target: { channel: "C1", threadTs: "1700.102", senderId: "U2" },
+      text: "The task failed. Open the session in Moyai for details.",
+    },
+  ])
+})
+
+test("a thread reply that opens by tagging someone else starts no turn, and a later mention still steers", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await workspace.handleEvent(slackEvent("normal", "channel", "U2", { ts: "1700.100" }))
+  const before = starts.length
+  assert.equal(before, 1)
+  await workspace.handleEvent(slackEvent("<@U9OTHER> update support router", "channel", "U2", { ts: "1700.101", threadTs: "1700.100", type: "message" }))
+  assert.equal(starts.length, before)
+  await workspace.handleEvent(slackEvent("thanks <@U9OTHER>, keep going", "channel", "U2", { ts: "1700.102", threadTs: "1700.100", type: "message" }))
+  assert.equal(starts.length, before + 1)
+})
+
 async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog, listEfforts?: SlackEffortCatalog) {
   const ctx = await setup(undefined, undefined, undefined, config, listModels, listEfforts)
   const { store, workspace, signIn, login, send } = ctx
@@ -3916,6 +3982,7 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
       reactions.push(args)
       return { ok: true }
     }
+    if (method === "conversations.info") return { ok: true, channel: { id: "C1", is_channel: true, is_member: true, name: "release" } }
     assert.equal(method, "conversations.members")
     return { ok: true, members: controls.member ? ["U1", "U2", "U3"] : ["U1", "U2"] }
   })
@@ -3982,16 +4049,23 @@ test("a top-level feedback mention still reaches the linked sender's agent", asy
   assert.match(starts[1].prompt, /keep the description short/)
 })
 
+function trackFeedback(t: import("node:test").TestContext) {
+  return t.mock.method(PostHogFeedback.prototype, "capture",
+    async (..._args: Parameters<PostHogFeedback["capture"]>) => "sent" as const).mock
+}
+
 test("feedback and allow still work when both people have signed out of the browser", async t => {
-  const { starts, store, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
+  const reports = trackFeedback(t)
+  const { starts, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   await login.logout(login.seal("session", { userId: user.id, revision: "first" }))
   await login.logout(login.seal("session", { userId: teammate.id, revision: "second" }))
-  await send(reply("1701.100", "!flag keep the description short", "U3"))
+  assert.match((await send(reply("1701.100", "!flag keep the description short", "U3")))!, /Thanks for your feedback/)
   assert.equal(starts.length, 1)
-  const [report] = await store.listSessionFeedback()
-  assert.equal(report?.reporter, "U3")
-  assert.equal(report.sessionId, starts[0].sessionId)
+  assert.equal(reports.callCount(), 1)
+  const [[session, input]] = reports.calls.map(call => call.arguments)
+  assert.equal(session.id, starts[0].sessionId)
+  assert.deepEqual(input, { userId: teammate.id, expectations: "keep the description short", surface: "slack" })
   assert.match((await send(reply("1701.101", "allow <@U3>", "U2")))!, /can now steer/)
   await send(reply("1701.102", "continue", "U3", "message"))
   assert.equal(starts.at(-1)?.userId, user.id)
@@ -3999,6 +4073,7 @@ test("feedback and allow still work when both people have signed out of the brow
 })
 
 test("a stale link blocks feedback and steering until the teammate reconnects", async t => {
+  const reports = trackFeedback(t)
   const { starts, store, send, reply, controls, teammate, turns, login, workspace, installation, root } = await sharedThread(t)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   // A sign-in on the old server replaced the linked revision without retaining it.
@@ -4017,7 +4092,7 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
     return { ...event, event: { ...event.event, files: [{ id: "F12345", name: "image.png" }] } }
   }
   await signedEvent(app, feedback("1701.100"))
-  assert.deepEqual(await store.listSessionFeedback(), [])
+  assert.equal(reports.callCount(), 0)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].target.senderId, "U3")
   const link = notices[0].text.match(/<([^>]+)>/)?.[1]
@@ -4040,11 +4115,10 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   const runCount = starts.length
   await signedEvent(app, feedback("1702.100"))
   assert.equal(starts.length, runCount)
-  const reports = await store.listSessionFeedback()
-  assert.equal(reports.length, 1)
-  assert.equal(reports[0].sessionId, starts[0].sessionId)
-  assert.equal(reports[0].reporter, "U3")
-  assert.equal(reports[0].expectations, "change the description")
+  assert.equal(reports.callCount(), 1)
+  const [session, input] = reports.calls[0].arguments
+  assert.equal(session.id, starts[0].sessionId)
+  assert.deepEqual(input, { userId: teammate.id, expectations: "change the description", surface: "slack" })
 })
 
 test("a teammate’s failed sign-in renewal does not prompt the owner to link", async t => {
@@ -4547,12 +4621,7 @@ test("session commands show and change the model for the thread owner only", asy
   assert.match((await send(reply("1700.105", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.reasoningEffort, null)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
-  assert.equal(await preferredModel(store, user.subject), "test/model-x")
   assert.match((await send(reply("1700.106", "!model test/model-x", "U2")))!, /Already using/)
-  // A save that fails leaves the thread unchanged, so sending the command again completes both.
-  t.mock.method(store, "putSetting", async () => { throw new Error("database down") }, { times: 1 })
-  await send(reply("1700.1061", "!model test/model-y", "U2")).catch(() => undefined)
-  assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   // A malformed known command replies with usage instead of starting a turn.
   assert.equal(await send(reply("1700.107", "!model one two", "U2")), slackCommandHelp)
   assert.equal(starts.length, 1)
@@ -4614,18 +4683,18 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
   assert.match((await send(reply("1700.101", "!agent codex", "U2")))!,
-    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\. Your session stays on Claude Code with model `/)
+    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `copilot`, `custom`\. Your session stays on Claude Code with model `/)
   assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex harness is disabled by an administrator.*Your session stays on Claude Code/)
-  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\./)
+  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `copilot`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const agents = await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
     block_id: picker.block_id, action_id: "pick_agent", value: "",
   }, (await workspace.current())!)
-  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "opencode", "pi", "custom"])
+  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"])
   // Re-enabling restores the full catalog without a restart.
   await store.putSetting("disabled_harnesses", null)
-  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\./)
+  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `opencode`, `pi`, `copilot`, `custom`\./)
   assert.equal(starts.length, 1)
 })
 
@@ -4746,7 +4815,7 @@ test("an unreadable catalog keeps the typed model ID", async t => {
   assert.equal((await store.getSession(starts[0].sessionId))!.modelId, "claude-opus-5-6")
 })
 
-test("DM commands change the DM's session instead of prompting the agent", async t => {
+test("DM commands change the thread's session instead of prompting the agent", async t => {
   const { send, store, starts, turns, delivered, responses, workspace } = await sharedThread(t, opusCatalog)
   const dm = (text: string, ts: string, threadTs?: string) => send(slackEvent(text, "im", "U2", { ts, threadTs, parentUserId: threadTs && "U2" }))
   assert.match((await dm("!effort", "1900.100"))!, /Send me a task first/)
@@ -4754,12 +4823,13 @@ test("DM commands change the DM's session instead of prompting the agent", async
   assert.equal(await dm("!help", "1900.102"), slackCommandHelp)
   assert.equal((await store.listSessions()).length, 1)
   // With no session yet, the command opens one.
-  assert.match((await dm("!model", "1900.103"))!, /Started a session.*Send a message here to give it a task/)
+  const root = "1900.103"
+  assert.match((await dm("!model", root))!, /Started a session.*Reply in the thread on \[your original command\]\(https:\/\/slack\.com\/archives\/D1\/p1900103\) to give it a task/)
   const session = (await store.listSessions()).find(item => item.id !== starts[0].sessionId)!
-  assert.match((await dm("!model claude-opus-5-6", "1900.104"))!, /Switching to `anthropic\/claude-opus-5-6`/)
+  assert.match((await dm("!model claude-opus-5-6", "1900.104", root))!, /Switching to `anthropic\/claude-opus-5-6`/)
   assert.equal((await store.getSession(session.id))!.modelId, "anthropic/claude-opus-5-6")
-  assert.match((await dm(" /model", "1900.105"))!, /This session runs Claude Code with model `anthropic\/claude-opus-5-6`/)
-  const block = "moyai_pick_model:0.0"
+  assert.match((await dm(" /model", "1900.105", root))!, /This session runs Claude Code with model `anthropic\/claude-opus-5-6`/)
+  const block = `moyai_pick_model:${root}`
   assert.ok((delivered.at(-1)!.blocks as KnownBlock[]).some(item => item.block_id === block))
   assert.equal(starts.length, 1)
   const save = (user: string, actionTs: string, blockId: string, select: string, value: string, channel = "D1") => ({
@@ -4773,21 +4843,21 @@ test("DM commands change the DM's session instead of prompting the agent", async
   assert.equal((await store.getSession(session.id))!.modelId, "anthropic/claude-opus-5-6")
   await workspace.handleInteraction(save("U2", "1901.003", block, "pick_model", "openai/gpt-5"))
   assert.equal((await store.getSession(session.id))!.modelId, "openai/gpt-5")
-  // A harness switch moves the whole DM to the linked session.
+  // A harness switch moves the DM thread to the linked session.
   turns.switchHarness = async params => store.createSession({
     ...session, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: session.id,
   })
-  await workspace.handleInteraction(save("U2", "1901.004", "moyai_pick:0.0", "pick_agent", "codex"))
-  assert.match(responses.at(-1)!.text, /Switched to Codex.*This chat now continues there/)
+  await workspace.handleInteraction(save("U2", "1901.004", `moyai_pick:${root}`, "pick_agent", "codex"))
+  assert.match(responses.at(-1)!.text, /Switched to Codex.*This thread now continues there/)
   const linked = (await store.listSessions()).find(item => item.linkedFromSessionId === session.id)!
-  await dm("do the thing", "1900.106")
+  await dm("do the thing", "1900.106", root)
   assert.equal(starts.at(-1)!.sessionId, linked.id)
   // Prompts meant for the agent still reach it.
-  await dm(" /review", "1900.107")
+  await dm(" /review", "1900.107", root)
   assert.equal(starts.length, 3)
 })
 
-test("a DM thread switching harness leaves the main chat's session claimed", async t => {
+test("a DM thread switching harness leaves the legacy unthreaded session claimed", async t => {
   const { send, store, starts, workspace, installation } = await sharedThread(t)
   const { messages } = workspace
   await send(slackEvent("start", "im", "U2", { ts: "1900.100" }))
@@ -4796,7 +4866,7 @@ test("a DM thread switching harness leaves the main chat's session claimed", asy
   const [main, side] = [await link(), await link()]
   const bind = (conversation: string, from: string | null, to: string) =>
     messages.rebindConversation(installation, "U2", user.id, conversation, from, to)
-  assert.ok(await bind("D1", original.id, main))
+  assert.ok(await bind("D1", null, main))
   await messages.aliasConversation(installation, "U2", { userId: user.id, teamId: user.teamId }, "D1", "D1:1900.200", main)
   assert.ok(await bind("D1:1900.200", main, side))
   assert.equal((await messages.conversationSession(installation, "U2", user.id, "D1"))?.id, main)
@@ -5039,7 +5109,7 @@ test("signed suggestions search all three menus for the linked thread owner with
     block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
     channel: undefined, container: { type: "message", channel_id: "C1" },
   })
-  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "custom"])
+  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"])
   await send(reply("1700.102", "!profile save fast", "U2"))
   const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
   assert.equal((await suggest(profiles)).options[0].value, "fast")
@@ -5479,27 +5549,56 @@ test("a restart after binding but before the first run recovers the thread once"
 })
 
 test("feedback reports identify a thread owner's expired sign-in to a linked teammate", async t => {
-  const { login, send, reply, store } = await sharedThread(t)
+  const reports = trackFeedback(t)
+  const { login, send, reply } = await sharedThread(t)
   const account = login.account.bind(login)
   t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
     if (args[0] === user.id) throw new SignInRequired()
     return account(...args)
   })
   assert.match((await send(reply("1701.101", "!feedback expected a fix", "U3")))!, /owner needs to reconnect/)
-  assert.deepEqual(await store.listSessionFeedback(), [])
+  assert.equal(reports.callCount(), 0)
 })
 
-test("retrying a Slack feedback delivery preserves the original snapshot and status", async t => {
-  const { send, reply, store } = await sharedThread(t)
+test("a retried Slack feedback delivery does not capture a second event", async t => {
+  const reports = trackFeedback(t)
+  const { send, reply } = await sharedThread(t)
   const report = reply("1701.101", "!feedback expected a fix", "U3")
   await send(report)
-  const [first] = await store.listSessionFeedback()
-  await store.updateSessionFeedback(first.id, { status: "triaged" })
-  await store.appendEvent(first.sessionId, null, "user_message", { text: "later" })
+  assert.equal(reports.callCount(), 1)
   await send(report)
-  assert.deepEqual(await store.listSessionFeedback(), [{ ...first, status: "triaged" }])
+  assert.equal(reports.callCount(), 1)
   await send(reply("1701.102", "!feedback expected a fix", "U3"))
-  assert.equal((await store.listSessionFeedback()).length, 2)
+  assert.equal(reports.callCount(), 2)
+})
+
+test("Slack records feedback delivery only after PostHog accepts it", async t => {
+  const { installation, store, send, reply } = await sharedThread(t)
+  const receipt = `slack:feedback:${installation}:C1:1701.101`
+  const report = reply("1701.101", "!feedback expected a fix", "U3")
+  const capture = t.mock.method(PostHogFeedback.prototype, "capture", async () => {
+    assert.equal(await store.hasWebhookDelivery(receipt), false)
+    return "sent"
+  })
+  capture.mock.mockImplementationOnce(async () => "failed")
+  assert.equal(await send(report), "Couldn’t send feedback to PostHog. Try again.")
+  assert.equal(await store.hasWebhookDelivery(receipt), false)
+  assert.equal(await send(report), "Thanks for your feedback.")
+  assert.equal(await store.hasWebhookDelivery(receipt), true)
+  assert.equal(capture.mock.callCount(), 2)
+})
+
+test("Slack acknowledges sent feedback even if saving the delivery receipt fails", async t => {
+  const reports = trackFeedback(t)
+  const { store, send, reply } = await sharedThread(t)
+  const record = store.recordWebhookDelivery.bind(store)
+  const receipts = t.mock.method(store, "recordWebhookDelivery", async (key: string) => {
+    if (key.startsWith("slack:feedback:")) throw new Error("Database unavailable")
+    return record(key)
+  })
+  assert.equal(await send(reply("1701.101", "!feedback expected a fix", "U3")), "Thanks for your feedback.")
+  assert.equal(reports.callCount(), 1)
+  assert.ok(receipts.mock.calls.some(call => call.arguments[0].startsWith("slack:feedback:")))
 })
 
 // The web app as each Slack identity sees it, over the shared thread the owner started.
@@ -5507,10 +5606,11 @@ async function sharedWeb(t: import("node:test").TestContext) {
   const ctx = await sharedThread(t)
   const { store, sessions, workspace, login, starts, teammate, root } = ctx
   const posts: Record<string, unknown>[] = []
-  const slack = { down: false }
+  const slack = { down: false, label: Promise.resolve() }
   const base = WebClient.prototype.apiCall as (this: WebClient, method: string, args: Record<string, unknown>) => Promise<unknown>
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (slack.down) throw new Error("Slack is unavailable")
+    if (method === "conversations.info") await slack.label
     if (method === "conversations.replies") return { ok: true, messages: [
       { ts: root, user: "U2", text: "start" }, { ts: "1700.150", user: "U3", text: "from Slack" },
     ] }
@@ -5552,9 +5652,40 @@ test("a channel member opens a teammate's session but cannot change it", async t
   const page = await workspace.sessionThread(teammate, id)
   assert.equal(page.senderId, "U2")
   assert.equal(page.viewerId, "U3")
+  assert.equal(page.channelName, "release")
+  assert.equal((await workspace.sessionThread(teammate, id, "next")).channelName, undefined)
+  assert.equal((await workspace.sessionThread(teammate, id, undefined, "1700.150")).channelName, undefined)
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
+})
+
+test("a channel participant can read the transcript but not the owner's local handoff", async t => {
+  const { owner, guest, store, sessions, id } = await sharedWeb(t)
+  const [run] = await store.listRuns(id)
+  const handoff = { runId: run.id, repository: "example/project", branch: "feature/local", base: "a".repeat(40), commit: "b".repeat(40) }
+  const patch = Buffer.from("saved patch")
+  await store.saveLocalHandoff(id, handoff, patch)
+  const url = sessions.localHandoffUrl(id, run.id)
+  const text = `[Download patch](${url})`
+  await store.appendEvent(id, run.id, "assistant_message", { text })
+
+  const ownerView = await owner("GET")
+  assert.equal(ownerView.statusCode, 200)
+  assert.deepEqual(ownerView.json().localHandoffs, [{ ...handoff, url }])
+  const downloadPath = `/git/handoffs/${run.id}`
+  const ownerDownload = await owner("GET", downloadPath)
+  assert.equal(ownerDownload.statusCode, 200)
+  assert.deepEqual(ownerDownload.rawPayload, patch)
+
+  for (const path of ["", "?metadataOnly=true"]) {
+    const response = await guest("GET", path)
+    assert.equal(response.statusCode, 200)
+    const view = response.json()
+    if (!path) assert.ok(view.events.some((event: { payload: { text?: string } }) => event.payload.text === text))
+    assert.equal(Object.hasOwn(view, "localHandoffs"), false)
+  }
+  assert.equal((await guest("GET", downloadPath)).statusCode, 404)
 })
 
 for (const [reason, change] of [
@@ -5798,6 +5929,22 @@ test("a refusal names the session the thread moved to while the catalog loaded",
     /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
 })
 
+test("a slow or failed channel name leaves the thread readable", { timeout: 10_000 }, async t => {
+  const { workspace, id, slack } = await sharedWeb(t)
+  // The room check for syncing uses the same Slack method. Leave only the name lookup.
+  t.mock.method(workspace as unknown as { webSync(): Promise<undefined> }, "webSync", async () => undefined)
+  assert.equal((await workspace.sessionThread(user, id)).channelName, "release")
+  slack.label = new Promise(() => {})
+  const slow = await workspace.sessionThread(user, id)
+  assert.equal(slow.channelName, undefined)
+  assert.equal(slow.messages.length, 2)
+  slack.label = Promise.reject(new Error("Slack is unavailable"))
+  slack.label.catch(() => {})
+  const failed = await workspace.sessionThread(user, id)
+  assert.equal(failed.channelName, undefined)
+  assert.equal(failed.messages.length, 2)
+})
+
 test("the session list includes a teammate's session once this person has messaged it, while they can still open it", async t => {
   const { id, guest, owner, slack, workspace, installation, send, reply, store } = await sharedWeb(t)
   const list = async (person: typeof guest) => (await person("GET", null)).json().sessions as Session[]
@@ -5906,4 +6053,30 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)
+})
+
+test("a mentioned channel is named for linked viewers, and a private one only for its members", async t => {
+  const { send, signIn, link, workspace } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const rooms: Record<string, object> = {
+    CPUBLIC: { name: "team-eng", is_channel: true, is_private: false },
+    CMEMBER: { name: "launch", is_channel: true, is_private: true },
+    CSECRET: { name: "layoffs", is_channel: true, is_private: true },
+    CGROUPDM: { name: "mpdm-a--b-1", is_mpim: true, is_private: true },
+  }
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    const channel = String(body.channel)
+    if (method === "conversations.members") return { ok: true, members: channel === "CMEMBER" ? ["U2"] : ["U4"] }
+    assert.equal(method, "conversations.info")
+    return { ok: true, channel: { id: channel, ...rooms[channel] } }
+  })
+  const name = (channel: string, viewer = user) => workspace.mentionedChannelName(viewer, channel)
+  assert.equal(await name("CPUBLIC"), "team-eng")
+  assert.equal(await name("CMEMBER"), "launch")
+  assert.equal(await name("CSECRET"), undefined)
+  assert.equal(await name("CGROUPDM"), undefined)
+  assert.equal(await name("../users"), undefined)
+  assert.equal(await name("CPUBLIC", { ...user, id: "unlinked" }), undefined)
 })

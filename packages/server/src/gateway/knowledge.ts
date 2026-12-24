@@ -36,7 +36,7 @@ export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId
   if (!login?.connectorRequest) throw forbidden()
   const account = await login.account(userId, revision, revision ? "task" : undefined)
   const user: Request = (path, init) => login.connectorRequest!(userId, path, init, account.revision)
-  if (!botId) return new Knowledge(user)
+  if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined)
   const bot = await store.getBot(botId)
   if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
   const agent = await gateway.botKnowledge.forBot(bot.id)
@@ -44,9 +44,17 @@ export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId
 }
 
 export class Knowledge {
-  constructor(private user: Request, private bot?: { id: string; name: string; request: Request }) {}
+  constructor(private user: Request, private bot?: { id: string; name: string; request: Request }, private team?: string) {}
 
   get defaultScope(): "agent" | "personal" { return this.bot ? "agent" : "personal" }
+
+  /** A bot shares with its users. A person shares with their own team when the gateway lists it, else keeps it personal. */
+  async saveDestination(): Promise<{ scope: Scope; scope_id?: string }> {
+    if (this.bot || !this.team) return { scope: this.defaultScope }
+    const teams = await this.search({ scope: "team", page_size: 1 })
+    return "spaces" in teams && teams.spaces.some(s => s.scope_id === this.team)
+      ? { scope: "team", scope_id: this.team } : { scope: "personal" }
+  }
 
   private target(scope: Scope, id?: string) {
     if (scope === "agent") {
@@ -102,7 +110,8 @@ export class Knowledge {
 
   async save(content: string, scope?: Scope, id?: string) {
     if (id && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
-    const { request, ...destination } = this.target(scope ?? this.defaultScope, id)
+    const chosen = scope ? { scope, scope_id: id } : await this.saveDestination()
+    const { request, ...destination } = this.target(chosen.scope, chosen.scope_id)
     const row = await send(request, memory, "POST", { content, ...destination })
     return z.object({ memory_id: z.string().uuid() }).parse(row)
   }

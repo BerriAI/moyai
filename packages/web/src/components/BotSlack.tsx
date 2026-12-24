@@ -89,7 +89,7 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
   const authorization = !status?.available ? status?.workspaceId ? "Ask an admin to enable HTTPS for Moyai." : "Ask an admin to connect Slack in Settings."
     : !status.linked ? "Link your Slack account to continue." : "Allow Moyai to create and install Slack apps."
   return <section className="bot-slack" aria-label="Slack settings">
-    <header><h3>Slack</h3><p>{status?.needsUpdate ? `Update @${name} to enable DMs, thread replies and channel selection.`
+    <header><h3>Slack</h3><p>{status?.needsUpdate ? `Update @${name} to enable file sharing, DMs, thread replies and channel selection.`
       : `Message @${name} directly or mention it in a channel.`}</p></header>
     {failure && !rename && <ErrorNotice>{failure}<Button variant="ghost" size="sm" onClick={() => { setError(""); void refresh() }}>Refresh</Button></ErrorNotice>}
     {!status && !failure && <p className="loading-hint" role="status">Checking Slack connection…</p>}

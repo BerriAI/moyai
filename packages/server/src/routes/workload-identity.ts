@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import {
   WORKLOAD_SUBJECT_KEYS, WorkloadIdentityInput, WorkloadTokenDenied, type WorkloadIdentity,
 } from "../auth/workload-identity.js"
@@ -52,14 +53,14 @@ export function registerWorkloadIdentityRoutes(app: FastifyInstance, config: App
   app.get("/api/admin/workload-identity", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.code(403).send({ error: "Only a Moyai administrator can configure workload identity." })
+    if (!can(user, "cloud.manage")) return reply.code(403).send({ error: "Your role does not include configuring workload identity." })
     return identity.view()
   })
 
   app.put("/api/admin/workload-identity", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.code(403).send({ error: "Only a Moyai administrator can configure workload identity." })
+    if (!can(user, "cloud.manage")) return reply.code(403).send({ error: "Your role does not include configuring workload identity." })
     return identity.save(WorkloadIdentityInput.parse(request.body))
   })
 }

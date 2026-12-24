@@ -616,8 +616,26 @@ describe("Moyai Helm chart rolling availability", () => {
     assert.match(ingress, /healthcheck-path: \/api\/health/)
     assert.match(ingress, /healthcheck-interval-seconds: "10"/)
     assert.match(ingress, /target-group-attributes: deregistration_delay.timeout_seconds=30/)
+    assert.match(ingress, /load-balancer-attributes: idle_timeout.timeout_seconds=600/)
     assert.match(ingress, /service:\s+name: moyai\s+port:\s+name: http/)
     assert.throws(() => renderTemplate("ingress", [...sets, "rollout.preStopSeconds=30"]), /preStopSeconds must exceed/)
+  })
+
+  it("keeps the load balancer idle timeout above silent model thinking and preserves operator attributes", () => {
+    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const annotation = "ingress.annotations.alb\\.ingress\\.kubernetes\\.io/load-balancer-attributes"
+    const ingress = renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=900"],
+      ["--set-string", `${annotation}=routing.http2.enabled=true\\, idle_timeout.timeout_seconds=60`])
+    const attributes = ingress.match(/load-balancer-attributes: (.+)/)?.[1].split(",")
+    assert.deepEqual(new Set(attributes), new Set([
+      "routing.http2.enabled=true",
+      "idle_timeout.timeout_seconds=900",
+    ]))
+    assert.throws(() => renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=0"]), /idleTimeoutSeconds must be between/)
+    assert.throws(() => renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=4001"]), /idleTimeoutSeconds must be between/)
+    // Reused values from a release older than the key still render the default.
+    assert.match(renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=null"]),
+      /load-balancer-attributes: idle_timeout.timeout_seconds=600/)
   })
 
   it("passes the configured HTTP drain timeout and reserves time for cleanup", () => {

@@ -94,7 +94,7 @@ export class ConnectorOAuth {
     if (!server) return
     // The continuation sends exactly one server in the comma-delimited MCP header.
     if (!isMcpHeaderId(server.id)) {
-      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Integrations instead.")
+      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Connectors instead.")
     }
     const { completion } = await this.pending(this.store, pendingKey(userId, server.id))
     await this.decorateAuthStatus(userId, [server])
@@ -130,6 +130,9 @@ export class ConnectorOAuth {
     if (!server) throw new ConnectorOAuthError("No such connector is available to this account.", 404)
     if (!mcpAuthTypeNeedsUserOAuth(server.authType)) {
       throw new ConnectorOAuthError("This connector does not use a per-user OAuth sign-in.")
+    }
+    if (server.needsOAuthClient) {
+      throw new ConnectorOAuthError("An admin needs to finish setting up this connector first. Open it in Connectors and choose Set up.", 409)
     }
     if (serverId === "." || serverId === "..") throw new ConnectorOAuthError("Invalid connector ID.")
     const verifier = randomBytes(32).toString("base64url")

@@ -26,6 +26,13 @@ export interface TaskRequest {
   background?: boolean
   /** The owner delegated from a private web session. */
   delegateMcp?: boolean
+  /**
+   * The bot's owner delegated this task from a turn they started themselves
+   * (delegate_to_bot). Records the owner as a "delegation" initiator so
+   * owner-checked grants such as the Moyai GitHub App identity can attach.
+   * Issue, A2A and other background tasks must never set this.
+   */
+  ownerDelegated?: boolean
   mentions?: Mention[]
   loginRevision?: string
 }
@@ -39,6 +46,8 @@ export async function firstTaskMessageKey(store: Store, run: Run) {
 
 export const wakePrefix = "session-wake:"
 export const taskFollowupPrefix = "delegation-result:"
+/** Automatic turns that can keep the owner's access: a timer the owner set, or the result of a child their turn started. */
+export const ownerFollowupKey = (operationKey: string) => operationKey.startsWith(wakePrefix) || operationKey.startsWith(taskFollowupPrefix)
 
 export function taskError(statusCode: number, message: string) {
   return Object.assign(new Error(message), { statusCode })
@@ -108,10 +117,17 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
 }
 
 export async function reportTask(store: Store, task: Session, parent: Session, run: Run, status: Run["status"], text: string) {
-  const origin = (await store.turnStart(task.id, run.id))?.taskOrigin as { parentRunId: string | null } | undefined
+  const start = await store.turnStart(task.id, run.id)
+  const origin = (start?.taskOrigin ?? start?.reportToParent) as { parentRunId: string | null } | undefined
   if (origin?.parentRunId && (await store.getRun(origin.parentRunId))?.status === "interrupted") return
-  const followup = origin && (status === "completed" || status === "failed")
-    ? { sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id }
+  // A parent waiting on a plain child also wakes when the child's turn is interrupted.
+  const wakes = status === "completed" || status === "failed" || (status === "interrupted" && !!start?.reportToParent)
+  const followup = origin && wakes
+    ? {
+        sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id,
+        // Set by orchestration only when the owner's own full-access turn started this child turn.
+        ...((start?.reportToParent as { ownerTurn?: boolean } | undefined)?.ownerTurn === true && { authorized: true }),
+      }
     : undefined
   return store.appendEvent(parent.id, null, "task_result", {
     taskId: task.id, title: task.title, status, text, ...(followup && { followup }),

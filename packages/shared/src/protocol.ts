@@ -2,6 +2,7 @@ import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema, PermissionModeSchema, PrepareCommands } from "./catalog.js"
+import type { WorkloadIdentityDenial } from "./workload-identity.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -141,6 +142,7 @@ export const RunnerTurnRequestSchema = z.object({
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
   workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
+  workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayMcpScope: z.string().optional(),
@@ -149,8 +151,10 @@ export const RunnerTurnRequestSchema = z.object({
   skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
   slackToken: z.string().min(1).optional(),
   slackScope: z.enum(["wake"]).optional(),
+  slackOrigin: z.boolean().optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
+  progressDeadline: z.number().int().positive().optional(),
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
@@ -158,7 +162,6 @@ export const RunnerTurnRequestSchema = z.object({
   sessionLookup: McpEndpointSchema.optional(),
   onePasswordGrant: z.string().min(1).optional(),
   orchestration: McpEndpointSchema.optional(),
-  hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
@@ -192,6 +195,7 @@ export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
 // is intact and nothing ran, so the same submission may be retried once the
 // runner finishes its workspace operation. A STALE_WRITER 409 never is.
 export const RUNNER_BUSY_CODE = "RUNNER_BUSY"
+export const RUNNER_ADMISSION_SCOPE_MISMATCH = "admission_scope_mismatch"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -332,9 +336,34 @@ export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly st
 // and Slack strips them on chat.postMessage. A reply made only of them must
 // count as blank, or it gets delivered as an empty-looking message.
 const invisibleCharacters = /\p{Cf}/gu
+// A model told to reply with whitespace can write the blank as an HTML entity
+// instead ("&nbsp;"). Slack shows that text literally, so a reply made only of
+// blank entities must count as blank too.
+const blankEntities = /&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|lrm|rlm|shy|#(\d{1,7})|#x([0-9a-f]{1,6}));/gi
 
 export function hasVisibleText(text: string): boolean {
-  return Boolean(text.replace(invisibleCharacters, "").trim())
+  // Strip format characters first so one inside an entity cannot hide it.
+  const shown = text.replace(invisibleCharacters, "")
+  return Boolean(shown.replace(blankEntities, (entity, decimal?: string, hex?: string) => {
+    if (!decimal && !hex) return ""
+    const code = decimal ? Number(decimal) : parseInt(hex!, 16)
+    if (code <= 0 || code > 0x10ffff) return entity
+    return String.fromCodePoint(code).replace(invisibleCharacters, "").trim() ? entity : ""
+  }).trim())
+}
+
+// The progress notice for a turn that reaches for tools before speaking. The
+// name patterns cover the common harness vocabularies; an unrecognized tool
+// still gets a truthful generic notice. Shared so the runner and the server
+// fallback for runners that predate progressDeadline word the notice the same.
+export function toolFirstProgressMessage(toolName: string, detailsKind?: string): string {
+  const name = toolName.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+  return detailsKind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+    ? "I’m running a command."
+    : detailsKind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+      : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+        : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+          : "I’m using tools to work on this."
 }
 
 export function joinTextSegments(segments: readonly string[]): string {

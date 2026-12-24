@@ -462,7 +462,7 @@ export class LiteLLMGateway {
           if (account && connection?.method === "personal-key") {
             if (!requestRevision?.startsWith("password:")) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
             const personal = await this.settings?.personal(account.user.id, connection)
-            if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
+            if (!personal) throw new AccountError("Connect your virtual key in Settings → Personal credentials.", 403)
             if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
           const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
@@ -669,6 +669,7 @@ export class LiteLLMGateway {
                 ...(logoUrl ? { logoUrl } : {}),
                 ...(this.login?.connectorRequest && requiresUserOAuth(rec) && !rec.is_byok ? { authType: "oauth2" } : {}),
                 ...(userConnection ? { userConnection } : {}),
+                ...(typeof rec.needs_oauth_client === "string" && rec.needs_oauth_client ? { needsOAuthClient: rec.needs_oauth_client } : {}),
               } satisfies GatewayMcpServer
             })
           } catch (error) {
@@ -685,7 +686,7 @@ export class LiteLLMGateway {
   /**
    * The gateway's catalog of well-known remote connectors. Undefined when the
    * gateway predates the endpoint or won't share it with this user, so the
-   * Integrations page can fall back to the installed-only view.
+   * Connectors page can fall back to the installed-only view.
    */
   async listMcpCatalog(userId?: string, revision?: string): Promise<CatalogEntry[] | undefined> {
     if (this.settings && !(await this.settings.current())) return undefined

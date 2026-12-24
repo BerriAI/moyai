@@ -3,14 +3,17 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify"
 import { SignInRequired, type SessionLogin } from "../gateway/login.js"
 import type { AppConfig } from "../config.js"
 import { z } from "zod"
+import type { Permission, UserRole } from "@moyai/shared"
 import { AccountError, type Accounts } from "./accounts.js"
 
 export interface AuthUser {
   id: string
   email: string
   name: string
-  role: "admin" | "member"
+  role: UserRole
   teamId: string | null
+  /** Resolved for directory identities. Absent on built-in-role identities; `can` falls back to the built-in mapping. */
+  permissions?: Permission[]
   /** Stable key for the person across teams; the directory stores one row per person. Defaults to `id`. */
   subject?: string
   /** Whether the identity provider vouches for `email`: the ID token's `email_verified` claim is not `false`. */
@@ -35,7 +38,7 @@ export async function injectAsUser<T>(user: AuthUser, send: (headers: Record<str
   }
 }
 
-function actingUser(request: FastifyRequest): AuthUser | null {
+export function actingUser(request: FastifyRequest): AuthUser | null {
   const token = request.headers[ACTING_USER_HEADER]
   return typeof token === "string" ? actingUsers.get(token) ?? null : null
 }

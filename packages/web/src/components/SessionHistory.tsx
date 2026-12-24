@@ -1,12 +1,16 @@
+import { isDotSession } from "@moyai/shared"
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
+import { UnseenSessions } from "../desktop"
+import { sessionPath } from "../sessionRoute"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" })
+const shortDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
 
 /** "3 minutes ago", "yesterday", "5 days ago": enough to judge recency without a clock. */
 export function timeAgo(at: Date, now = Date.now()) {
@@ -39,7 +43,16 @@ function useMinuteClock() {
 /** A session that went quiet within this window still reads as freshly finished. */
 const FINISHED_WINDOW_MS = 6 * 3600_000
 
-export type RowTone = "working" | "attention" | "failed" | "finished" | "quiet"
+export type RowTone = "working" | "waiting" | "attention" | "failed" | "finished" | "quiet"
+
+/** "Checks back in 4 minutes": a sleeping session with a timer set is not finished. */
+function checkInLabel(at: string, now: number) {
+  const due = new Date(at)
+  const minutes = Math.round((due.getTime() - now) / 60_000)
+  if (minutes < 1) return "Checking back"
+  if (minutes < 60) return `Checks back ${relative.format(minutes, "minute")}`
+  return `Checks back ${due.toDateString() === new Date(now).toDateString() ? time.format(due) : shortDay.format(due)}`
+}
 
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
@@ -53,6 +66,7 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   if (goal === "blocked") return { tone: "attention", label: goalStateLabel.blocked }
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
   if (goal === "paused") return { tone: "quiet", label: "Goal paused" }
+  if (session.checkInAt) return { tone: "waiting", label: checkInLabel(session.checkInAt, now) }
   const lastActive = Date.parse(session.lastActiveAt)
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.
@@ -81,7 +95,7 @@ export function goalSessions(sessions: Session[]) {
 }
 
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
-  return sessions.map(session => {
+  return sessions.filter(s => !isDotSession(s)).map(session => {
     const message = session.lastUserMessage
     const sent = new Date(message?.at ?? session.createdAt)
     const isSlack = Boolean(session.sharedBy) || slack.has(session.id)
@@ -102,9 +116,9 @@ export function filterHistoryRows(rows: Row[], term: string) {
 }
 
 export type OrganizationAction =
-  | { kind: "New folder" }
-  | { kind: "Rename folder" | "Delete folder"; folder: SessionFolder }
-  | { kind: "Rename session" | "Move to folder"; session: Session }
+  | { kind: "New project" }
+  | { kind: "Rename project" | "Delete project"; folder: SessionFolder }
+  | { kind: "Rename session" | "Move to project"; session: Session }
   | { kind: "Sync with Slack"; session: Session }
 
 export function SlackSyncAction({ session, isSlack, onAction }: {
@@ -114,6 +128,24 @@ export function SlackSyncAction({ session, isSlack, onAction }: {
   return <DropdownMenu.Item onSelect={() => onAction({ kind: "Sync with Slack", session })}>
     <Slack size={15} />{isSlack ? "View Slack conversation" : "Sync with Slack"}
   </DropdownMenu.Item>
+}
+
+function CopyLinkAction({ session }: { session: Session }) {
+  const [result, setResult] = React.useState<"copied" | "failed">()
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(location.origin + sessionPath(session.id))
+      setResult("copied")
+    } catch { setResult("failed") }
+  }
+  const label = result === "copied" ? "Link copied" : result === "failed" ? "Couldn’t copy link" : "Copy link"
+  // The menu stays open so the item itself can report the result.
+  return <>
+    <DropdownMenu.Item onSelect={event => { event.preventDefault(); void copy() }}>
+      {result === "copied" ? <Check size={15} /> : <Link size={15} />}{label}
+    </DropdownMenu.Item>
+    <span className="sr-only" role="status">{result && label}</span>
+  </>
 }
 
 type Actions = {
@@ -135,6 +167,25 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
+const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
+
+export function UnseenDot({ id }: { id: string }) {
+  return React.useContext(UnseenSessions).has(id) ? unseenDot : null
+}
+
+// Mirrors GitHub: an open PR wins, then merged, then closed.
+const prStates = {
+  open: { Icon: GitPullRequest, label: "open" },
+  merged: { Icon: GitMerge, label: "merged" },
+  closed: { Icon: GitPullRequestClosed, label: "closed" },
+} as const
+
+function pullRequestState(pullRequests: Session["pullRequests"]) {
+  if (!pullRequests?.length) return undefined
+  if (pullRequests.some(pr => pr.status === "open")) return "open"
+  return pullRequests.some(pr => pr.status === "merged") ? "merged" : "closed"
+}
+
 function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
@@ -142,6 +193,8 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
   useMinuteClock() // Re-render each minute; rowState reads the current time itself.
   const { tone, label } = rowState(session, sent)
   const prs = session.pullRequests?.length ?? 0
+  const prState = pullRequestState(session.pullRequests)
+  const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
@@ -150,13 +203,15 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       <span className="sidebar-session-heading">
         {child && tone === "working" && <LoaderCircle className="session-spinner" size={13} aria-hidden />}
         <span className="session-title">{title}</span>{linked}
+        <UnseenDot id={session.id} />
       </span>
       <span className="session-byline">
         <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
-        {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
-          <GitPullRequest size={12} aria-hidden />{prs}</span>}
+        {prState && <span className="session-prs" data-state={prState}
+          aria-label={`${prs} pull request${prs === 1 ? "" : "s"}, ${prStates[prState].label}`}>
+          <PrIcon size={12} aria-hidden />{prs}</span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
@@ -164,17 +219,21 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
     </button>
-    {/* Only the owner organizes, renames or deletes a session. */}
-    {!session.sharedBy && <ActionsMenu name={title}>
-      <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
-      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}><FolderInput size={15} />Move to folder</DropdownMenu.Item>
-      <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
-      <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
-    </ActionsMenu>}
+    <ActionsMenu name={title}>
+      <CopyLinkAction session={session} />
+      {/* Only the owner organizes, renames or deletes a session. */}
+      {!session.sharedBy && <>
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
+        <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+        <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
+      </>}
+    </ActionsMenu>
   </div>
 }
 
 function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFolder; rows: Row[] }) {
+  const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === actions.selected)
   const [open, setOpen] = React.useState(active)
   React.useEffect(() => { if (active) setOpen(true) }, [active, actions.selected])
@@ -183,22 +242,52 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
       <button className="sidebar-link folder-link" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<Folder size={15} />
         <span title={folder.name}>{folder.name}</span><small>{rows.length}</small>
+        {!open && rows.some(row => unseen.has(row.session.id)) && unseenDot}
       </button>
       <ActionsMenu name={folder.name}>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename folder", folder })}><Pencil size={15} />Rename folder</DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete folder", folder })}><Trash2 size={15} />Delete folder</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename project", folder })}><Pencil size={15} />Rename project</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete project", folder })}><Trash2 size={15} />Delete project</DropdownMenu.Item>
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to folder” on a session to add it here.</p>}
+      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to project” on a session to add it here.</p>}
     </div>}
   </>
 }
 
-export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions & {
-  rows: Row[]; flat?: boolean; folders?: SessionFolder[]
-}) {
-  if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} {...actions} />
+/** Pinned rows, then the top-level rows below them, with child sessions grouped under their parent. */
+function groupFamilies(rows: Row[], flat?: boolean) {
+  // A child whose parent is not listed stays top-level.
+  // Search results stay flat so the displayed order matches the ranked order Enter opens.
+  const listed = new Set(rows.map(row => row.session.id))
+  const children = new Map<string, Row[]>()
+  const recent: Row[] = []
+  // Pinned sessions surface in their own group, above the recent list and outside child nesting.
+  const pinned: Row[] = []
+  for (const row of rows) {
+    if (!flat && row.session.pinned) {
+      pinned.push(row)
+      continue
+    }
+    const parentId = row.session.parentSessionId
+    if (!flat && parentId && parentId !== row.session.id && listed.has(parentId)) {
+      if (!children.has(parentId)) children.set(parentId, [])
+      children.get(parentId)!.push(row)
+      continue
+    }
+    recent.push(row)
+  }
+  // Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
+  const descendants = (id: string, seen = new Set<string>()): Row[] => {
+    if (seen.has(id)) return []
+    seen.add(id)
+    return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
+  }
+  return { pinned, recent, descendants }
+}
+
+/** Pinned sessions and their children leave their folder; everything else is in its folder or in Recent. */
+function splitFolders(rows: Row[], folders: SessionFolder[]) {
   const byId = new Map(rows.map(row => [row.session.id, row]))
   const isPinnedBranch = (row: Row): boolean => {
     const seen = new Set<string>()
@@ -222,10 +311,25 @@ export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions
     if (group) group.push(row)
     else recent.push(row)
   }
+  return { pinned, groups, recent }
+}
+
+/** The sessions the sidebar filter narrows: every family under Recent, named by the session that started it. */
+export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
+  return groupFamilies(folders.length ? splitFolders(rows, folders).recent : rows).recent
+}
+
+export function SessionHistory({ rows, folders = [], flat, matches, ...actions }: Actions & {
+  rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** Narrows Recent to the families it accepts. Search results ignore it. */
+  matches?(row: Row): boolean
+}) {
+  if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} matches={flat ? undefined : matches} {...actions} />
+  const { pinned, groups, recent } = splitFolders(rows, folders)
   return <>
     {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} {...actions} />)}
-    <DayGroups rows={recent} {...actions} />
+    <DayGroups rows={recent} matches={matches} {...actions} />
   </>
 }
 
@@ -254,39 +358,18 @@ function ChildGroup({ parent, rows, ...rowProps }: Actions & { parent: Row; rows
   </div>
 }
 
-function DayGroups({ rows, flat, unlabeled, ...rowProps }: Actions & { rows: Row[]; flat?: boolean; unlabeled?: boolean }) {
-  // Group child sessions under their parent; a child whose parent is not listed stays top-level.
-  // Search results stay flat so the displayed order matches the ranked order Enter opens.
-  const listed = new Set(rows.map(row => row.session.id))
-  const children = new Map<string, Row[]>()
-  const recent: Row[] = []
-  // Pinned sessions surface in their own group, above the recent list and outside child nesting.
-  const pinned: Row[] = []
-  for (const row of rows) {
-    if (!flat && row.session.pinned) {
-      pinned.push(row)
-      continue
-    }
-    const parentId = row.session.parentSessionId
-    if (!flat && parentId && parentId !== row.session.id && listed.has(parentId)) {
-      if (!children.has(parentId)) children.set(parentId, [])
-      children.get(parentId)!.push(row)
-      continue
-    }
-    recent.push(row)
-  }
-  // Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
-  const descendants = (id: string, seen: Set<string>): Row[] => {
-    if (seen.has(id)) return []
-    seen.add(id)
-    return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
-  }
+function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
+}) {
+  const { pinned, recent: families, descendants } = groupFamilies(rows, flat)
+  // A family is judged by the session that started it, so a child follows its parent in or out.
+  const recent = matches ? families.filter(matches) : families
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
     ...(recent.length ? [["Recent", recent] as [string, Row[]]] : []),
   ]
   const list = (items: Row[]) => items.map(row => {
-    const nested = descendants(row.session.id, new Set())
+    const nested = descendants(row.session.id)
     return <React.Fragment key={row.session.id}>
       <SessionRow row={row} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
       {nested.length > 0 && <ChildGroup parent={row} rows={nested} {...rowProps} />}

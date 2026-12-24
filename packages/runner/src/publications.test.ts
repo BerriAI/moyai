@@ -94,7 +94,11 @@ test("send_file streams workspace images and videos to the run's chat, and leave
   status = 201
   assert.deepEqual(await publications.shareMedia("chart.png", "file:7", undefined, AbortSignal.timeout(5000)), { ok: true, kind: "image" })
   assert.equal(uploads.at(-1)?.metadata.requestKey, "file:7")
+  const uploadsBeforeLongCaption = uploads.length
+  assert.deepEqual(await publications.shareMedia("chart.png", "file:7b", "x".repeat(4001), AbortSignal.timeout(5000)),
+    { ok: false, message: "Shorten the caption and try again.", reason: "invalid_metadata" })
+  assert.equal(uploads.length, uploadsBeforeLongCaption)
   await publications.end()
   assert.deepEqual(await publications.shareMedia("chart.png", "file:8", undefined, AbortSignal.timeout(5000)),
-    { ok: false, message: "Moyai chat is unavailable for this turn." })
+    { ok: false, message: "Moyai chat is unavailable for this turn.", reason: "transfer_failed" })
 })

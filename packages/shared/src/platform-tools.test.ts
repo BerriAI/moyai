@@ -1,6 +1,8 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  moyaiApiErrorClassPattern,
+  moyaiApiErrorStatus,
   PLATFORM_TOOLS_CATALOG,
   PlatformToolCatalogSchema,
   resolveAllowedPlatformTools,
@@ -53,6 +55,35 @@ describe("platform tools JSON catalog", () => {
       for (const tool of writers) assert.ok(resolved.allowedTools.includes(tool), `expected ${tool} for ${role}`)
     }
   })
+  it("matches moyai_api error classes carrying method, route slug and HTTP status or a failed terminal", () => {
+    for (const errorClass of [
+      "orchestration.moyai_api.get.sessions_id.404",
+      "orchestration.moyai_api.post.bots.500",
+      "orchestration.moyai_api.delete.automations_id.failed",
+      "orchestration.moyai_api.put.unknown.failed",
+    ]) {
+      assert.ok(moyaiApiErrorClassPattern.test(errorClass), errorClass)
+    }
+    for (const errorClass of [
+      "orchestration.moyai_api.get.sessions_id.200",
+      "orchestration.moyai_api.get.sessions_id.error",
+      "orchestration.moyai_api.head.bots.404",
+      "orchestration.moyai_api.get..failed",
+      "orchestration.moyai_api.get." + "a".repeat(65) + ".404",
+      "orchestration.operation_failed",
+    ]) {
+      assert.ok(!moyaiApiErrorClassPattern.test(errorClass), errorClass)
+    }
+  })
+
+  it("extracts the HTTP status only from status-terminated moyai_api error classes", () => {
+    assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.get.sessions_id.404"), 404)
+    assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.post.bots.503"), 503)
+    assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.get.bots.failed"), undefined)
+    assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.get.bots.200"), undefined)
+    assert.equal(moyaiApiErrorStatus("orchestration.scope_denied"), undefined)
+  })
+
   it("gives the Moyai API tools only to people's own interactive turns", () => {
     for (const tool of ["moyai_api", "moyai_api_routes"]) {
       assert.ok(resolveAllowedPlatformTools("interactive_user").allowedTools.includes(tool))

@@ -1,4 +1,4 @@
-export type UserRole = "admin" | "member"
+import type { UserRole } from "./roles.js"
 
 export interface MoyaiUser {
   id: string
@@ -23,6 +23,8 @@ export interface TeamSummary {
   id: string
   alias: string | null
   memberCount: number
+  /** Admin-set instructions Moyai follows on every turn a member of this team sends. */
+  instructions: string | null
 }
 
 export interface SsoSettingsView {
@@ -80,4 +82,21 @@ export interface GatewaySettingsView {
   hasToken: boolean
   supportsPasswordSkills: boolean
   updatedAt: string | null
+}
+
+/**
+ * Gateway usage dashboard pre-filtered to Moyai traffic via its `moyai` request tag.
+ * Null for direct provider URLs (OpenAI, Anthropic), which serve no LiteLLM dashboard.
+ */
+export function gatewayUsageUrl(gatewayUiRoot: string): string | null {
+  let hostname: string
+  try {
+    hostname = new URL(gatewayUiRoot.trim()).hostname
+  } catch {
+    return null
+  }
+  if (hostname === "api.openai.com" || hostname === "api.anthropic.com") return null
+  let end = gatewayUiRoot.length
+  while (end > 0 && gatewayUiRoot[end - 1] === "/") end--
+  return gatewayUiRoot.slice(0, end) + "/ui?page=new_usage&view=tag&tag=moyai"
 }

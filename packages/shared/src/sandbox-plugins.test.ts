@@ -12,10 +12,8 @@ import {
 const repoRoot = resolve(import.meta.dirname, "../../..")
 
 describe("sandbox-plugins manifest & resolution", () => {
-  it("parses and validates the shipped ubuntu-dev, ubuntu-restricted, and starter-template manifests", () => {
+  it("parses and validates the shipped starter-template manifest", () => {
     for (const rel of [
-      "sandboxes/ubuntu-dev/sandbox.yaml",
-      "sandboxes/ubuntu-restricted/sandbox.yaml",
       "sandboxes/starter-template/sandbox.yaml",
     ]) {
       const raw = readFileSync(resolve(repoRoot, rel), "utf8")

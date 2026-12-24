@@ -26,11 +26,12 @@ interface Activity {
   finished: boolean
 }
 
-type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
+type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number; taskStartedAt?: string }
 type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
   | { kind: "media"; id: string; sessionId: string; file: SharedFile }
   | { kind: "artifact"; id: string; artifact: ArtifactPublication }
   | { kind: "preview"; id: string; preview: PreviewPublication }
+  | { kind: "page"; id: string; artifactId: string }
 interface Turn {
   activities: string[]
   messages: Message[]
@@ -73,6 +74,17 @@ function toolDetails(value: unknown) {
 
 const messageKey = (id: string) => `message:${id}`
 const activityKey = (id: string) => `activity:${id}`
+const pageKey = (id: string) => `page:${id}`
+
+// Copied transcripts have no run of their own and keep the original one in the payload.
+export function eventTurn({ runId, payload }: SessionEvent) {
+  return runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+}
+
+function artifactLinks(text: string) {
+  return Array.from(text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi),
+    match => match[1].toLowerCase())
+}
 
 function planEntries(value: unknown): PlanEntry[] | undefined {
   if (!Array.isArray(value) || value.length > PLAN_LIMITS.entries) return undefined
@@ -177,6 +189,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let completedTurn: string | undefined
   let tail: string | undefined
   const compactions = new Map<string, { callId: string; startedAt: string; sessionId: string }>()
+  const runTimes = new Map<string, { startedAt: string; endedAt?: string }>()
   const runQueueStates = new Map<string, { sessionId: string; state: "queued" | "started" | "finished" }>()
 
   function insert(key: string, entry: Entry) {
@@ -196,7 +209,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const id = turn.activities.at(-1)
     if (id && tail === activityKey(id)) return block(id)
     turn.activities.push(event.id)
-    return { kind: "activity", id: event.id, runId: event.runId, tools: [], omitted: 0, finished: event.runId === null }
+    return { kind: "activity", id: event.id, runId: eventTurn(event), tools: [], omitted: 0, finished: event.runId === null }
   }
 
   function setActivity(entry: Activity) {
@@ -215,8 +228,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   function collectLinks(parts: string[], event: SessionEvent) {
     // Older sessions only have links. Use the same completed segments as the transcript.
     for (const text of parts) {
-      for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
-        const id = match[1].toLowerCase()
+      for (const id of artifactLinks(text)) {
         if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
       }
     }
@@ -233,7 +245,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const streamed = turn.messages.map(message => message.text)
     while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
     const parts = finalParts(event, messages, atTail, streamed)
-    collectLinks(parts, event)
+    // A steer can split a link across rows. The final text still has it whole.
+    collectLinks([...parts, String(event.payload.text ?? "")], event)
     const slots = messageSlots(parts, messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
@@ -257,6 +270,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
+    let taskStartedAt: string | undefined
     if (kind === "user_message" && payload.automatic === true) return false
     if (kind === "artifact_published") {
       const artifact = ArtifactPublication.safeParse(payload)
@@ -273,7 +287,11 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (kind === "task_result") {
       finishedTasks.add(payload.taskId)
       const pending = pendingTasks.get(payload.taskId)
-      if (pending) items.delete(messageKey(pending))
+      if (pending) {
+        const started = items.get(messageKey(pending))
+        if (started && !Array.isArray(started) && started.kind === "message") taskStartedAt = started.event.createdAt
+        items.delete(messageKey(pending))
+      }
       pendingTasks.delete(payload.taskId)
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
@@ -281,7 +299,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (!["user_message", "generated_image", "shared_file", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
-    const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+    const turnId = eventTurn(event)
     const terminal = kind === "assistant_message" || kind === "error" ||
       (kind === "status" && ["idle", "error", "interrupted"].includes(String(payload.status)))
     const queueState = terminal ? "finished"
@@ -290,6 +308,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (runId && queueState && runQueueStates.get(runId)?.state !== "finished") {
       runQueueStates.set(runId, { sessionId: event.sessionId, state: queueState })
     }
+    if (runId && queueState === "started" && !runTimes.has(runId)) runTimes.set(runId, { startedAt: event.createdAt })
+    const times = runId && terminal ? runTimes.get(runId) : undefined
+    if (times) times.endedAt ??= event.createdAt
     const clearedCompaction = turnId !== null && terminal && compactions.delete(turnId)
     // Older copied transcripts only have prompt boundaries.
     let turn = turns.get(turnId)
@@ -302,6 +323,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       mentioned.delete(id)
       artifacts.delete(id)
       artifacts.set(id, event.id)
+      // A republished page moves to its newest place in the conversation.
+      items.delete(pageKey(id))
+      insert(pageKey(id), { kind: "page", id: event.id, artifactId: id })
       return true
     }
     if (kind === "generated_image") {
@@ -448,7 +472,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)
     }
     if (kind === "user_message" && !payload.source && !payload.slack) lastUserMessageId = event.id
-    insert(messageKey(event.id), { kind: "message", event, text })
+    insert(messageKey(event.id), { kind: "message", event, text, ...(taskStartedAt && { taskStartedAt }) })
     return true
   }
 
@@ -461,8 +485,22 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
-      compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
+    // A page that was only linked follows the first reply that linked it.
+    const linked = new Map(mentioned)
+    // A steer can split a link across two rows, so search each row with the end of the run's previous one.
+    const tails = new Map<string, string>()
+    const placed = visible.flatMap((item): (typeof item)[] => {
+      if (!linked.size || item.kind !== "message" || !item.event.kind.startsWith("assistant_")) return [item]
+      const turnId = eventTurn(item.event)
+      const text = (turnId && tails.get(turnId) || "") + item.text
+      if (turnId) tails.set(turnId, text.slice(-64))
+      return [item, ...artifactLinks(text).flatMap(artifactId => {
+        const id = linked.get(artifactId)
+        return id && linked.delete(artifactId) ? [{ kind: "page" as const, id, artifactId }] : []
+      })]
+    })
+    return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+      compactions: new Map(compactions), runTimes: new Map(runTimes), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }
 }

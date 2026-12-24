@@ -1,7 +1,22 @@
-/* The desktop app has no title bar on macOS: the window buttons sit over the rail, and the chrome drags the window. */
+/* The desktop app has no title bar on macOS: the window buttons sit in a strip across the top of the sidebar, and the chrome drags the window. */
+/* The strip matches the topbar height, and main.ts centres the window buttons in it, so they line up with the session title. */
 html[data-desktop="darwin"] {
+  --desktop-titlebar-height: var(--ui-topbar-height);
   body::before { content: ""; position: fixed; inset: 0 0 auto; height: 12px; -webkit-app-region: drag; }
-  .sidebar-rail { padding-top: 46px; }
+  .sidebar-rail { padding-top: var(--desktop-titlebar-height); }
+  /* Beside the rail, the window buttons overhang each pane, so its top strip stays empty and drags the window. At 720px and below the rail gives way to the drawer. */
+  @media (width > 720px) {
+    /* A transparent border, so a scrolling pane like the settings nav clips below the strip instead of sliding under the window buttons. */
+    .sidebar-pane { padding-top: 0; border-top: var(--desktop-titlebar-height) solid transparent; }
+    /* Fixed, so it ignores the pane's scroll and gap; it keeps its static left edge and takes the pane's width. */
+    .sidebar-pane::before {
+      content: ""; position: fixed; top: 0; height: var(--desktop-titlebar-height); width: inherit; margin-left: -8px;
+      -webkit-app-region: drag;
+    }
+    .sidebar-resizer { position: relative; z-index: 1; -webkit-app-region: no-drag; }
+  }
+  /* With the pane collapsed, the window buttons overhang the rail into the topbar. */
+  .sidebar:not(:has(.sidebar-pane)) ~ .main .topbar { padding-left: 32px; }
   .sidebar-rail, .sidebar-pane header, .topbar { -webkit-app-region: drag; }
   :is(button, a, input, textarea, select, [role="menu"], [role="dialog"]) { -webkit-app-region: no-drag; }
 }

@@ -1,9 +1,8 @@
 import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileNamePattern, ReasoningEffortSchema, SLACK_COMMAND_KEYWORDS, slackMessageUrl, stripFeedbackQuotes } from "@moyai/shared"
 import type { HarnessEntry, ReasoningEffort, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import { rememberModel } from "../session-defaults.js"
 import { enabledHarnesses, readHarnessPolicy, type HarnessPolicyConfig, type HarnessSubject } from "../harness-policy.js"
-import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
+import type { PostHogFeedback } from "../posthog-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { ProfileStore } from "../profiles.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -29,7 +28,7 @@ export type SlackEffortCatalog = (
 export const slackCommandHelp = [
   "Commands for this session (send them bare, like `!model`, or tagged, like `@Moyai !model`; tagged commands also take `/`, like `@Moyai /model`):",
   "• `!model` — show this session’s harness and model, with a dropdown and a Save button to pick another model",
-  "• `!model <model-id>` — use another model from the next turn and for your new sessions",
+  "• `!model <model-id>` — use another model in this session from the next turn",
   "• `!harness` — pick a harness from a dropdown and tap Save to switch",
   "• `!harness <harness> [model-id]` — switch harnesses; the thread continues in a linked session",
   "• `!effort` — show this session’s reasoning effort, with a dropdown and a Save button when the model supports levels",
@@ -39,7 +38,7 @@ export const slackCommandHelp = [
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
   "• `!goal <objective>` — work an objective persistently until it is met; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
   "• `!pin` and `!unpin` — pin this session in your own Moyai sidebar, or remove the pin",
-  "• `!flag <what you expected>` — flag this session for admin review",
+  "• `!flag <what you expected>` — send feedback to PostHog",
   "• `!help` — show this list",
   "Send `@Moyai sleep` to pause replies in this thread. I confirm with a 💤 reaction. Mention me again to resume.",
   "No session yet? Mention me with `!model`, `!harness` or `!profile` to start one with that setup.",
@@ -214,6 +213,7 @@ export class SlackSessionCommands {
     private readonly threads: SlackThreadEvents,
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
+    private readonly postHog: PostHogFeedback,
     private readonly listModels?: SlackModelCatalog,
     private readonly profiles?: ProfileStore,
     private readonly config?: HarnessPolicyConfig,
@@ -445,7 +445,7 @@ export class SlackSessionCommands {
     }
     const startFirst = direct ? "Send me a task first to start a session." : "Start a session in this thread first."
     if (command?.action === "feedback") {
-      return session ? this.recordFeedback(session, command.expectations, request)
+      return session ? this.sendFeedback(session, command.expectations, sender, request)
         : startFirst
     }
     if (command?.action === "goal") {
@@ -458,7 +458,7 @@ export class SlackSessionCommands {
     const scope = controlScope(request)
     if (!scope) return
     if (!session) {
-      // A mentioned !model, !agent or !profile opens the session instead (openingCommand).
+      // A mentioned !model, !harness or !profile opens the session instead (openingCommand).
       if (!command || ((request.isMention || direct) && opensSession(command))) return
       return opensSession(command)
         ? "Start a session in this thread first, or mention me with the command (like `@Moyai !model`) to start one."
@@ -494,7 +494,7 @@ export class SlackSessionCommands {
     }
     const current = `This session runs ${this.harnessName(catalog, session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
-      return command.modelId ? this.setModel(session, command.modelId, sender, known) : this.modelPicker(scope, sender, session, catalog, current)
+      return command.modelId ? this.setModel(session, command.modelId, known) : this.modelPicker(scope, sender, session, catalog, current)
     }
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available harnesses: ${this.available(catalog)}.`, scope,
@@ -507,7 +507,7 @@ export class SlackSessionCommands {
         ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`)
     }
     if (target.id === session.harnessId) {
-      if (command.modelId) return this.setModel(session, command.modelId, undefined, known)
+      if (command.modelId) return this.setModel(session, command.modelId, known)
       return `${current} Pick a different harness to switch: ${this.available(catalog)}.`
     }
     return this.switchTo(request, sender.senderId, session, target, command.modelId, sender.account.revision)
@@ -559,20 +559,30 @@ export class SlackSessionCommands {
         : "Goal cancelled."
   }
 
-  /** Files a !flag report for this thread's session. Any linked sender in the thread may report. */
   /** A pin belongs to the person who sent the command, not to the session's owner. */
   async pin(session: Pick<Session, "id">, sender: SenderProfile, pinned: boolean) {
     if (!await this.store.pinSession(session.id, sender.account.userId, pinned)) return "This session is no longer available."
     return pinnedReply(pinned)
   }
 
-  async recordFeedback(session: Session, expectations: string, request: SlackRequest) {
+  async sendFeedback(session: Session, expectations: string, sender: SenderProfile, request: SlackRequest) {
     const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
-    if (!trimmed) return FEEDBACK_USAGE
-    await captureSessionFeedback(this.store, session, {
-      expectations: trimmed, reporter: request.userId, surface: "slack",
-    }, `${request.installation}:${request.message.id}`)
-    return FEEDBACK_ACK
+    if (!trimmed) return "Add what you expected: `!flag <what should have happened>`."
+    const receipt = `slack:feedback:${request.installation}:${request.message.id}`
+    try {
+      if (await this.store.hasWebhookDelivery(receipt)) return "Thanks for your feedback."
+      const outcome = await this.postHog.capture(session, {
+        expectations: trimmed, userId: sender.account.userId, surface: "slack",
+      })
+      if (outcome === "sent") {
+        await this.store.recordWebhookDelivery(receipt, "slack").catch(() => {})
+        return "Thanks for your feedback."
+      }
+      if (outcome === "disabled") return "PostHog feedback is not enabled."
+    } catch {
+      return "Couldn’t send feedback to PostHog. Try again."
+    }
+    return "Couldn’t send feedback to PostHog. Try again."
   }
 
   // Warm the menu on !model and share one lookup across keystrokes. Each
@@ -631,7 +641,7 @@ export class SlackSessionCommands {
     pick: { harnessId: string } | { modelId: string } | { effort: ReasoningEffort | typeof effortDefault },
   ): Promise<string> {
     if ("effort" in pick) return this.setEffort(session, pick.effort, sender)
-    if ("modelId" in pick) return this.setModel(session, pick.modelId, sender, true)
+    if ("modelId" in pick) return this.setModel(session, pick.modelId, true)
     const catalog = await this.harnessCatalog(sender.account)
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
@@ -661,7 +671,7 @@ export class SlackSessionCommands {
     // The session's model can change while the catalog loads.
     const latest = await this.store.getSession(session.id)
     if (!latest) return null
-    if (target.id === latest.harnessId) return this.setModel(latest, model.modelId, undefined, model.known)
+    if (target.id === latest.harnessId) return this.setModel(latest, model.modelId, model.known)
     return this.switchTo(request, sender.senderId, latest, target, model.modelId, sender.account.revision)
   }
 
@@ -734,12 +744,9 @@ export class SlackSessionCommands {
     return `Using *${effortLabel(parsed.data)}* reasoning effort from the next turn. Send \`!effort default\` to undo.`
   }
 
-  /** A model the owner picks by name is also their default for new sessions, like the web picker. */
-  private async setModel(session: Session, modelId: string, picker?: SenderProfile, known = false) {
+  private async setModel(session: Session, modelId: string, known: boolean) {
     if (modelId.length > modelIdMax) return "That model id is too long."
     if (modelId === session.modelId) return `Already using \`${modelId}\`.`
-    // Saved before the thread changes: a retry after a failure completes both, and a repeat of a finished switch saves nothing.
-    if (picker) await rememberModel(this.store, picker.account.directoryId ?? picker.account.userId, modelId)
     // A level picked for the previous model may not exist on this one.
     const updated = await this.store.updateSession(session.id, { modelId, reasoningEffort: null })
     if (!updated) return "Start a session in this thread first."

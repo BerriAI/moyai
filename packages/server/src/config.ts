@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -16,13 +16,20 @@ function cpuMillicores(quantity: string): bigint | undefined {
   return millicores ? BigInt(whole) : BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"))
 }
 
-const MemoryLimit = z.string()
-  .regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi")
+export const MemoryLimit = z.string()
+  .regex(memoryQuantityPattern, "Include a memory unit, e.g. 512Mi or 32Gi")
   .refine(value => parseFloat(value) > 0, "Memory must be positive")
+
+export { memoryRequestExceedsLimit }
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.object({ cpu: CpuQuantity.optional(), cpuRequest: CpuQuantity.optional(), memory: MemoryLimit.optional() }).strict(),
+  z.object({
+    cpu: CpuQuantity.optional(),
+    cpuRequest: CpuQuantity.optional(),
+    memory: MemoryLimit.optional(),
+    memoryRequest: MemoryLimit.optional(),
+  }).strict(),
 ).superRefine((overrides, ctx) => {
   for (const blueprint of DEFAULT_BLUEPRINTS) {
     const override = overrides[blueprint.id]
@@ -91,13 +98,10 @@ function sandboxTestServices(env: NodeJS.ProcessEnv) {
   return { blueprints, bots, databaseUrl, temporalAddress }
 }
 
-const HindsightEndpoint = McpEndpointSchema.extend({
-  url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
-    .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
-    .transform(url => `${url}/`),
-})
-
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
+
+/** In-cluster placeholder, not an operator-chosen gateway, so no browser-facing links derive from it. */
+export const DEFAULT_LITELLM_API_BASE = "http://litellm-gateway.litellm.svc.cluster.local:4000/v1"
 
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
@@ -145,7 +149,6 @@ const ConfigSchema = z.object({
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
-  hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
@@ -153,7 +156,7 @@ const ConfigSchema = z.object({
   sandboxIdleTimeoutSeconds: z.coerce.number().int().default(900),
 
   // AI Gateway (LiteLLM default)
-  litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
+  litellmApiBase: z.string().default(DEFAULT_LITELLM_API_BASE),
   litellmApiUrl: z.string().optional(),
   /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
   litellmSeedBase: z.string().optional(),
@@ -171,18 +174,6 @@ const ConfigSchema = z.object({
   githubAppPrivateKey: z.string().optional(),
   githubUserAppClientId: z.string().optional(),
   githubUserAppClientSecret: z.string().optional(),
-
-  // GitLab repository access (gitlab.com or self-managed). Users link through a GitLab OAuth
-  // application; the optional bot token (group/project access token or service account) acts
-  // for automations and signs bot activity.
-  gitlabUrl: z.string().url().refine(value => {
-    const url = new URL(value)
-    return url.protocol === "https:" && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password
-  }, "GITLAB_URL must be the https:// root of the instance, such as https://gitlab.example.com. Plain HTTP and relative URL roots are not supported.").optional(),
-  gitlabClientId: z.string().optional(),
-  gitlabClientSecret: z.string().optional(),
-  gitlabBotToken: z.string().optional(),
-  gitlabWebhookSecret: z.string().optional(),
 
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
@@ -341,11 +332,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     githubAppPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
     githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
     githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
-    gitlabUrl: env.GITLAB_URL?.trim() || (env.GITLAB_CLIENT_ID?.trim() || env.GITLAB_BOT_TOKEN?.trim() ? "https://gitlab.com" : undefined),
-    gitlabClientId: env.GITLAB_CLIENT_ID?.trim() || undefined,
-    gitlabClientSecret: env.GITLAB_CLIENT_SECRET?.trim() || undefined,
-    gitlabBotToken: env.GITLAB_BOT_TOKEN?.trim() || undefined,
-    gitlabWebhookSecret: env.GITLAB_WEBHOOK_SECRET?.trim() || undefined,
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }

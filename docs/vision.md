@@ -65,6 +65,7 @@ deployment-wide constant chosen by whoever installed Moyai.
 - **Context, not just commands.** Blueprints run `prepareCommands` today but do
   not yet provide agent-facing context (instructions, environment docs) to the
   session. That is the missing half of principle 2.
-- **Maintained Dockerfiles.** The repo currently ships `sandboxes/ubuntu-dev`
-  and `sandboxes/ubuntu-restricted` Dockerfiles. Under principle 3 these should
-  trend toward reference-only examples rather than supported, versioned images.
+- **Maintained Dockerfiles.** Resolved: the repo no longer ships per-template
+  Dockerfiles. Built-in templates are config-only and run the main
+  `ghcr.io/berriai/moyai` image; `sandboxes/starter-template` remains as the
+  reference for custom plugins.

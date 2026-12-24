@@ -1,11 +1,12 @@
 import React from "react"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Target } from "lucide-react"
-import type { Blueprint, Bot, Session } from "@moyai/shared"
+import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { botState } from "./botWorkState"
 import { botTemplates, type BotDraft } from "./botTemplates"
 import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
 import "./bots.css"
@@ -29,28 +30,24 @@ export function BotDetails({ settings, showInstructions, identity }: {
   </dl>
 }
 
-export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnabled }: {
-  open: boolean; onClose: () => void; bot?: Bot; owner?: boolean; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
+export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
+  open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
-  const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
+  const [draft, setDraft] = React.useState<BotDraft>(bot ?? botTemplates.custom)
+  const [showTemplates, setShowTemplates] = React.useState(false)
   // The version this draft replaces: the one it was opened on, or after
   // someone else saved first, the latest one, shown beside the draft.
   const [opened] = React.useState(bot)
   const [latest, setLatest] = React.useState<Bot>()
   const name = React.useRef<HTMLInputElement>(null)
-  const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "portable-default")
-  const [blueprints, setBlueprints] = React.useState<Blueprint[]>([])
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  React.useEffect(() => {
-    void api.blueprints().then(res => { if (Array.isArray(res?.blueprints)) setBlueprints(res.blueprints) }).catch(() => {})
-  }, [])
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!draft?.name.trim() || busy) return
+    if (!draft.name.trim() || busy) return
     setBusy(true); setError("")
     try {
-      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, ...(owner && { blueprintId }) }
+      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor }
       const base = latest ?? opened
       const res = base ? await api.updateBot(base, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
       onSaved(res.bot); onClose()
@@ -62,20 +59,20 @@ export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnab
     } finally { setBusy(false) }
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
-    title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
+    title={bot ? "Edit bot" : showTemplates ? "Choose a template" : "New bot"} wide={showTemplates}
     onOpenAutoFocus={event => { if (name.current) { event.preventDefault(); name.current.focus() } }}
-    footer={draft ? <>
-      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}
+    footer={showTemplates ? <Button variant="outline" onClick={() => setShowTemplates(false)}>Back to form</Button> : <>
+      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setShowTemplates(true)}>Start from template</Button>}
       <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
         {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
       </Button>
-    </> : <Button onClick={() => setDraft(botTemplates.custom)}><Plus aria-hidden />Start from scratch</Button>}>
-    {!draft ? <div className="bot-template-grid">
-      {templates.map(([template, summary]) => <article className="bot-template" key={template.name} aria-label={template.name}>
+    </>}>
+    {showTemplates ? <div className="bot-template-grid">
+      {templates.map(([template, summary], index) => <article className="bot-template" key={template.name} aria-label={template.name}>
         <BotAvatar bot={template} />
         <h3>{template.name}</h3>
         <p>{summary}</p>
-        <Button variant="outline" onClick={() => setDraft(template)}>Use template</Button>
+        <Button variant="outline" autoFocus={index === 0} onClick={() => { setDraft(template); setShowTemplates(false) }}>Use template</Button>
       </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -93,16 +90,6 @@ export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnab
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
-        {owner && <Field label="Sandbox" hint="Execution environment, privilege level, and cleanup policy for this bot.">
-          <select value={blueprintId} onChange={e => setBlueprintId(e.target.value)}>
-            {blueprints.map(blueprint => <option key={blueprint.id} value={blueprint.id}>
-              {blueprint.name}{blueprint.security && ` (${blueprint.security.runAsRoot ? "root" : blueprint.security.allowSudo ? "sudo" : "non-root"})`}
-            </option>)}
-            {!blueprints.some(blueprint => blueprint.id === blueprintId) && (
-              <option value={blueprintId}>{blueprintId}</option>
-            )}
-          </select>
-        </Field>}
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
       </details>
     </form>}
@@ -212,8 +199,8 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
       <BotAvatar bot={bot} />
       <div className="management-row-copy">
         <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-        <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span>
-          {bot.visibility === "public" && <> · Public, everyone can edit</>}</p>
+        {(bot.description || bot.visibility === "public") && <p>{bot.description}
+          {bot.visibility === "public" && <>{bot.description && " · "}Public, everyone can edit</>}</p>}
       </div>
       <div className="management-actions">
         {bot.enabled && bot.ownerId === accountId && <Button variant="ghost" size="sm" onClick={() => setOutcomeFor(bot.id)}>
@@ -235,7 +222,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     <h2>{error ? "Outcomes" : "Other outcomes"}</h2><BotOutcomeRows showBot outcomes={orphans} onSelect={onSelectOutcome} />
   </section>
   return <div className="management-panel"><div className="panel-content">
-    <PanelHeader title="All Bots" description="Bots you create are private by default."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
+    <PanelHeader title="All Bots"><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
     <div className="management-toolbar">
       <div className="management-filters" role="group" aria-label="Bot status">
         <button aria-pressed={!archived} onClick={() => setArchived(false)}>Active</button>
@@ -308,8 +295,7 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, collapse, toolsEnabled }: {
-  collapse?: React.ReactNode
+export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, toolsEnabled }: {
   toolsEnabled?: boolean
   accountId?: string
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
@@ -325,19 +311,19 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
   }, [current.botId])
-  const tasks = sessions.filter(s => s.taskKey && (s.botId === current.botId || s.parentSessionId === current.id))
   const mine = bots.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = bots.filter(bot => accountId && bot.ownerId !== accountId)
+  const state = (bot: Bot) => botState(sessions.filter(session => session.botId === bot.id))
   const row = (bot: Bot) => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
     aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
     onClick={() => void chat.open(bot)}>
-    <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
+    <BotAvatar bot={bot} /><span className="bot-sidebar-copy"><span className="session-title">{bot.name}</span>
+      {state(bot) && <small>{state(bot)}</small>}</span>
   </button>
   return <>
     <header>
       <h2>All Bots</h2>
       <Button variant="ghost" size="icon" aria-label="New bot" title="New bot" onClick={() => setCreating(true)}><Plus size={17} /></Button>
-      {collapse}
     </header>
     {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">
@@ -345,13 +331,6 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
       {shared.length > 0 && <>
         <h3>Shared with me</h3>
         {shared.map(row)}
-      </>}
-      {tasks.length > 0 && <>
-        <h3>Sessions</h3>
-        {tasks.map(task => <button key={task.id} className="sidebar-link" onClick={() => onOpenSession(task.id)}
-          aria-current={task.id === current.id ? "page" : undefined}>
-          <span className="session-title">{task.title}</span>
-        </button>)}
       </>}
     </div>
     <button className="sidebar-link" onClick={onManage}>All Bots</button>

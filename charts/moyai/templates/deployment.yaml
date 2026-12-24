@@ -145,6 +145,8 @@ spec:
               value: "production"
             - name: PORT
               value: "8787"
+            - name: MOYAI_RELEASE
+              value: {{ .Values.image.tag | toString | quote }}
             - name: MOYAI_PUBLIC_URL
               {{- if .Values.publicUrl }}
               value: {{ .Values.publicUrl | quote }}

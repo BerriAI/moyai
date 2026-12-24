@@ -8,6 +8,7 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { configuredServer } from "./relay.js"
+import { failedTool } from "./tool-errors.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 
 const Listing = z.object({
@@ -25,7 +26,7 @@ export function registerOnePassword(app: FastifyInstance, serverUrl?: string) {
     let directory: string | undefined
     return mcp.begin(signal, active => {
       const server = new McpServer({ name: "onepassword", version: "1.0.0" })
-      const text = (text: string, isError = false) => ({ isError, content: [{ type: "text" as const, text }] })
+      const text = (text: string) => ({ isError: false, content: [{ type: "text" as const, text }] })
       async function request(input: z.infer<typeof OnePasswordRequest>) {
         try {
           const response = await fetch(`${origin}/api/internal/onepassword`, {
@@ -35,8 +36,8 @@ export function registerOnePassword(app: FastifyInstance, serverUrl?: string) {
           })
           if (!response.ok) {
             await response.body?.cancel()
-            if (response.status === 404) return text("No unique match. List names and use the exact IDs.", true)
-            return text("1Password access is unavailable for this turn.", true)
+            if (response.status === 404) return failedTool("onepassword.no_match", "No unique match. List names and use the exact IDs.")
+            return failedTool("onepassword.unavailable", "1Password access is unavailable for this turn.")
           }
           const data: unknown = await response.json()
           active.throwIfAborted()
@@ -55,7 +56,8 @@ export function registerOnePassword(app: FastifyInstance, serverUrl?: string) {
           writeFileSync(path, value, { flag: "wx", mode: agentFileMode })
           return text(JSON.stringify({ path }))
         } catch {
-          return text("Could not retrieve the requested 1Password data.", true)
+          if (active.aborted) return failedTool("onepassword.cancelled", "The turn ended before the 1Password lookup finished.")
+          return failedTool("onepassword.lookup_failed", "Could not retrieve the requested 1Password data.")
         }
       }
       server.registerTool("list_onepassword", {

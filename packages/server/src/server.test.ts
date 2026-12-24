@@ -1,4 +1,5 @@
 import { workspaceOutput } from "./workspace/output.js"
+import { writeOrganizationInstructions, writeResponsePreference, writeTeamInstructions } from "./response-preferences.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
@@ -28,11 +29,13 @@ import { createServer, type MoyaiServer } from "./index.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import {
   SessionOrchestrator,
+  acpSetupTimeoutAdapter,
   checkpointDispatcher,
   formatInlineHandoffTranscript,
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
-import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, OpenSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { LocalWarmSlots } from "./runtime/warm-slots.js"
 import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, CHECKPOINT_RECOVERY_MARGIN_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -40,8 +43,9 @@ import {
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
+import { getMoyaiMetrics, recordRunTiming } from "./telemetry.js"
 
-it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
+it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev",
@@ -50,7 +54,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
   })
   const store = new PostgresStore("postgresql://localhost/postgres")
   t.mock.method(store, "init", async () => {})
-  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the reserve"))
+  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the controller"))
   const sandboxes: SandboxProvider = {
     connect: async () => assert.fail("unexpected sandbox connection"),
     allocate: async () => assert.fail("unexpected allocation"),
@@ -58,7 +62,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
     release: async () => assert.fail("unexpected release"),
     status: () => assert.fail("unexpected pool status"),
     close: async () => {},
-    ready: async () => false,
+    controllerReady: async () => false,
   }
   const server = await createServer({ config, store, sandboxes })
   try {
@@ -71,7 +75,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
   assert.equal(connect.mock.callCount(), 0)
 })
 
-it("does not report readiness until the Temporal worker starts after the reserve is ready", { timeout: 5000 }, async t => {
+it("does not report readiness until the Temporal worker starts after the pool controller is ready", { timeout: 5000 }, async t => {
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev",
@@ -102,7 +106,7 @@ it("does not report readiness until the Temporal worker starts after the reserve
     release: async () => assert.fail("unexpected release"),
     status: () => assert.fail("unexpected pool status"),
     close: async () => {},
-    ready: async () => ready,
+    controllerReady: async () => ready,
   }
   const server = await createServer({ config, store, sandboxes })
   try {
@@ -126,6 +130,56 @@ it("does not report readiness until the Temporal worker starts after the reserve
     workerCreated()
     await server.close()
   }
+})
+
+it("starts polling and serves readiness before the replacement reserve has any warm runners", { timeout: 5000 }, async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "20",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  t.mock.method(store, "pendingCommands", async () => [])
+  t.mock.method(store, "turnRecoveryCandidates", async () => [])
+  t.mock.method(store, "leaseDeliveredTurns", async () => [])
+  t.mock.method(store, "pendingSchedules", async () => [])
+  t.mock.method(NativeConnection, "connect", async () => ({ close: async () => {} }) as NativeConnection)
+  const run = t.mock.fn(async () => {})
+  t.mock.method(Worker, "create", async () => ({ run, getState: () => "STOPPED" }) as unknown as Worker)
+
+  const slots = new LocalWarmSlots()
+  let finishReconciliation!: (slots: []) => void
+  const reconciliation = new Promise<[]>(resolve => { finishReconciliation = resolve })
+  let failRefill = false
+  t.mock.method(slots, "trim", async () => {
+    if (failRefill) throw new Error("slot store unavailable")
+    return reconciliation
+  })
+  const reserve = t.mock.method(slots, "reserve", async (_size: number) => undefined)
+  const sandboxes = new OpenSandboxProvider(config, undefined, slots)
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    assert.equal(run.mock.callCount(), 0)
+    finishReconciliation([])
+    const deadline = Date.now() + 2000
+    while (!run.mock.callCount() && Date.now() < deadline) await delay(10)
+    assert.equal((await sandboxes.status()).warmAvailable, 0)
+    assert.equal(reserve.mock.calls[0]?.arguments[0], 20)
+    assert.equal((await server.app.inject("/readyz")).statusCode, 200)
+    assert.equal(run.mock.callCount(), 1)
+    failRefill = true
+    const failureDeadline = Date.now() + 2000
+    while (!(await sandboxes.status()).warmRefillError && Date.now() < failureDeadline) await delay(10)
+    assert.equal((await sandboxes.status()).warmRefillError, "prepare_failed")
+    assert.equal((await server.app.inject("/readyz")).statusCode, 200)
+  } finally {
+    finishReconciliation([])
+    await server.close()
+  }
+  assert.equal(await sandboxes.controllerReady(), false)
 })
 
 for (const phase of ["reserve readiness", "Temporal connection", "Temporal worker creation", "worker readiness"] as const) {
@@ -181,7 +235,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
       release: async () => assert.fail("unexpected release"),
       status: () => assert.fail("unexpected pool status"),
       close: async () => { cleanup.push("sandboxes") },
-      ready: async () => {
+      controllerReady: async () => {
         readinessChecks++
         if (phase === "reserve readiness" || (phase === "worker readiness" && readinessChecks === 2)) {
           entered()
@@ -410,6 +464,7 @@ describe("built web delivery", () => {
     const { server, html } = await fixture(t)
     for (const url of [
       "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
+      "/connectors?q=tickets", "/settings/automation-triggers", "/connections", "/settings/connections?provider=github&view=account",
       "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
     ]) {
       const response = await server.app.inject({ url })
@@ -503,6 +558,115 @@ describe("built web delivery", () => {
     assert.deepEqual(requestSpan()?.events.map(event => [event.name, event.attributes]), [
       ["approval_request", { "moyai.approval_id": "approval-sse" }],
     ])
+  })
+
+  it("records only the first live visible reply across Web SSE subscribers", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const run = await server.store.createRun({
+      id: "web-live-ttfr", sessionId: session.id, operationKey: "web-live-ttfr", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      startedAt: new Date().toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    await server.store.appendEvent(session.id, run.id, "assistant_delta", { text: "\u200b" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const url = `${address}/api/sessions/${session.id}/events`
+    const streams = await Promise.all([fetch(url), fetch(url)].map(async response => {
+      const stream = await response
+      assert.equal(stream.status, 200)
+      return stream
+    }))
+    const readers = streams.map(response => response.body!.getReader())
+    try {
+      await server.orchestrator["emitEvent"](session.id, run.id, "status", { code: "long_wait", message: "I’m reading files." })
+      await server.orchestrator["emitEvent"](session.id, run.id, "assistant_message", { text: "Done." })
+      for (const reader of readers) {
+        let sse = ""
+        while (!sse.includes("Done.")) {
+          const { value, done } = await reader.read()
+          assert.equal(done, false)
+          sse += Buffer.from(value!).toString()
+        }
+        assert.match(sse, /long_wait.+reading files/)
+      }
+      const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+      assert.equal(spans.length, 1)
+      assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+      assert.equal(spans[0].attributes["moyai.reply.kind"], "progress")
+      assert.equal(spans[0].attributes["moyai.run_id"], run.id)
+    } finally {
+      await Promise.all(readers.map(reader => reader.cancel()))
+    }
+  })
+
+  it("records one visible reply per run across surfaces with queue wait split out", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const at = Date.now()
+    const run = await server.store.createRun({
+      id: "ttfr-queued", sessionId: session.id, operationKey: "ttfr-queued", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      initiatorSource: "slack", startedAt: new Date(at - 30_000).toISOString(),
+      executingAt: new Date(at - 10_000).toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    // Let the web surface win the claim before the mirrored Slack confirmation
+    // arrives, so the surviving span's surface is deterministic.
+    recordRunTiming(server.store, run, "web", "assistant", at)
+    let spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    for (let i = 0; spans.length === 0 && i < 100; i++) {
+      await delay(5)
+      spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    }
+    recordRunTiming(server.store, run, "slack", "assistant", at + 5)
+    await delay(50)
+    spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    assert.equal(spans.length, 1)
+    assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+    assert.equal(spans[0].attributes["moyai.run.initiator_source"], "slack")
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_ms"], 30_000)
+    assert.equal(spans[0].attributes["moyai.run.queue_wait_ms"], 20_000)
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_executing_ms"], 10_000)
+  })
+
+  it("treats a legacy per-surface claim as an existing visible reply", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const run = await server.store.createRun({
+      id: "ttfr-legacy", sessionId: session.id, operationKey: "ttfr-legacy", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      startedAt: new Date().toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    // Rows claimed before this deploy hold the surface name, not "visible".
+    assert.equal(await server.store.claimRunTiming(run.id, "web" as unknown as "visible"), true)
+    recordRunTiming(server.store, run, "slack", "assistant", Date.now())
+    await delay(50)
+    assert.equal(exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply").length, 0)
+    // The legacy surface key blocks only the visible-reply sample.
+    assert.equal(await server.store.claimRunTiming(run.id, "model"), true)
   })
 })
 
@@ -686,6 +850,16 @@ it("proxies workspace browsing and changed files to the runner for the session o
   const unavailable = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/files` })
   assert.equal(unavailable.statusCode, 409, unavailable.body)
 })
+
+// Without an SDK every counter is the same no-op instance, so swap the property rather than mock its add().
+function fakeCounter(t: TestContext, name: "checkpointsAbandoned" | "acpSetupTimeouts") {
+  const moyaiMetrics = getMoyaiMetrics()
+  const original = moyaiMetrics[name]
+  const counter = { add: t.mock.fn((_value: number, _attributes?: Record<string, string>) => {}) }
+  moyaiMetrics[name] = counter as unknown as typeof original
+  t.after(() => { moyaiMetrics[name] = original })
+  return counter.add
+}
 
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string, releaseTaskSandboxesAfterTurn?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
@@ -1079,6 +1253,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     let attempts = 0
     const { server, createSource } = await harnessSwitchFixture(t, async () => {
       attempts++
+      // A slow failure must not use up the retry delay.
+      t.mock.timers.tick(90_000)
       throw new Error("Checkpoint upload rejected at https://storage.invalid/upload?signature=private-value")
     })
     const sessionId = await createSource("Start work")
@@ -1086,10 +1262,24 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const lastActiveAt = new Date(0).toISOString()
     await server.store.updateSession(sessionId, { lastActiveAt })
     const warn = t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
 
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    // The failure backs off instead of retrying on the next tick.
+    t.mock.timers.tick(30_000)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    t.mock.timers.tick(30_000)
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(attempts, 2)
+    // The second delay is twice as long.
+    t.mock.timers.tick(60_000)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
+    t.mock.timers.tick(60_000)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 3)
+    t.mock.timers.reset()
     const current = await server.store.getSession(sessionId)
     assert.equal(current?.status, "idle")
     assert.equal(current?.latestCheckpointKey, null)
@@ -1104,6 +1294,249 @@ describe("@moyai/server end-to-end lifecycle", () => {
       warnings: [[`Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} host=${host} errorClass=Error`]],
       failures: [{ runId: null, payload: { sandboxId: session.sandboxId, host, errorClass: "Error" } }],
     })
+  })
+
+  it("keeps the idle checkpoint backoff across replicas and restarts, past half a lease", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("The operation was aborted due to timeout")
+    })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+    // Another replica, or this one after a deploy, sweeps with no process-local state.
+    const sweepFromAnotherReplica = async () => {
+      for (const value of Object.values(server.orchestrator)) if (value instanceof Map && value.has(sessionId)) value.delete(sessionId)
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    }
+
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // 30 seconds into the 60 second delay.
+    t.mock.timers.tick(30_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // Delays double per failure: 1, 2, 4 and 8 minutes, then stay at the 15 minute cap.
+    for (const [minutes, expected] of [[1, 2], [2, 3], [4, 4], [8, 5]] as const) {
+      t.mock.timers.tick(minutes * 60_000)
+      await sweepFromAnotherReplica()
+      assert.equal(attempts, expected)
+    }
+    // Half of this blueprint's 18 minute lease is 9 minutes. The cap is 15.
+    t.mock.timers.tick(14 * 60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 5)
+    t.mock.timers.tick(60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 6)
+    t.mock.timers.reset()
+  })
+
+  it("holds the idle checkpoint backoff when two replicas sweep at once or from a stale snapshot", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("The operation was aborted due to timeout")
+    })
+    const sessionId = await createSource("Start work")
+    const lastActiveAt = new Date(1).toISOString()
+    await server.store.updateSession(sessionId, { lastActiveAt })
+    t.mock.method(console, "warn", () => {})
+    // Both sweeps pass the retry check before either fails. The second is still asking the runner
+    // whether the sandbox can be released when the first fails and saves its delay.
+    const sandboxes = (server.orchestrator as unknown as { sandboxes: { checkActivity: (...args: unknown[]) => Promise<unknown> } }).sandboxes
+    const checkActivity = sandboxes.checkActivity.bind(sandboxes)
+    let secondArrived!: () => void
+    const bothChecked = new Promise<void>(resolve => { secondArrived = resolve })
+    let firstSweepDone!: Promise<unknown>
+    let checks = 0
+    const activity = t.mock.method(sandboxes, "checkActivity", async (...args: unknown[]) => {
+      const result = await checkActivity(...args)
+      if (++checks === 1) await bothChecked
+      else if (checks === 2) {
+        secondArrived()
+        await firstSweepDone
+      }
+      return result
+    })
+    const sweeps = [server.orchestrator.reapIdleSessions(), server.orchestrator.reapIdleSessions()]
+    firstSweepDone = Promise.race(sweeps)
+    assert.deepEqual(await Promise.all(sweeps), [0, 0])
+    activity.mock.restore()
+    assert.equal(checks, 2)
+    assert.equal(attempts, 1)
+    const failed = (await server.store.getSession(sessionId))!
+    assert.equal(failed.status, "idle")
+    assert.equal(failed.idleCheckpointRetry?.failures, 1)
+    assert.equal(failed.idleCheckpointRetry?.lastActiveAt, lastActiveAt)
+    assert.equal((await server.store.listEvents(sessionId)).filter(event => event.kind === "sandbox_checkpoint_failed").length, 1)
+
+    // A sweep whose snapshot predates the session's last activity and the failure still honors the delay
+    // and leaves it in place.
+    const stale = { ...failed, lastActiveAt: new Date(0).toISOString(), idleCheckpointRetry: null }
+    t.mock.method(server.store, "listSessions", async () => [stale], { times: 1 })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+
+    // The session is used again, goes idle, and is used once more while the next attempt is still asking
+    // the runner. That attempt's failure is not held against the newer activity.
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(2).toISOString() })
+    t.mock.method(sandboxes, "checkActivity", async () => {
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(3).toISOString() })
+      throw new Error("The runner did not answer")
+    }, { times: 1 })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
+  })
+
+  for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    it(`stops retrying a checkpoint the relay rejected as too large until the session is used again (${databaseUrl ? "postgres" : "memory"})`, async t => {
+      let attempts = 0
+      const { server, createSource } = await harnessSwitchFixture(t, async () => {
+        attempts++
+        throw new Error('Checkpoint upload failed (413): {"error":"Checkpoint exceeds the relay limit of 1073741824 bytes."}')
+      }, databaseUrl)
+      const sessionId = await createSource("Start work")
+      const session = (await server.store.getSession(sessionId))!
+      const lastActiveAt = new Date(0).toISOString()
+      await server.store.updateSession(sessionId, { lastActiveAt })
+      const warn = t.mock.method(console, "warn", () => {})
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 1)
+      // An hour of sweeps, well past the 15 minute cap for other failures.
+      for (let minute = 0; minute < 60; minute++) {
+        t.mock.timers.tick(60_000)
+        assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      }
+      assert.equal(attempts, 1)
+      const current = (await server.store.getSession(sessionId))!
+      assert.equal(current.status, "idle")
+      assert.equal(current.sandboxId, session.sandboxId)
+      assert.equal(current.lastActiveAt, lastActiveAt)
+      assert.equal(current.idleCheckpointRetry?.reason, "workspace_too_large")
+      assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[
+        `Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} ` +
+        `host=${new URL(session.sandboxEndpoint!).host} errorClass=CheckpointTooLarge`,
+      ]])
+
+      // New activity may have changed the workspace, so the next idle sweep tries again.
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(1).toISOString() })
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 2)
+      t.mock.timers.reset()
+    })
+  }
+
+  it("recovers an abandoned checkpoint before a stalled idle sweep and counts it", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const stuckId = await createSource("Stuck checkpoint")
+    const stuck = (await server.store.getSession(stuckId))!
+    const orchestrator = server.orchestrator as unknown as {
+      storage: CheckpointStorage; sandboxes: SandboxProvider; sandboxRegistry: { refreshIfStale: () => Promise<void> }
+    }
+    const window = checkpointAbandonedAfterMs(orchestrator.storage, !!orchestrator.sandboxes.renew)
+    const startedAt = new Date(Date.now() - window - 1).toISOString()
+    await server.store.updateSession(stuckId, { status: "checkpointing", checkpointStartedAt: startedAt })
+    // Any sandbox call in the idle pass may hang; recovery must not wait behind it.
+    orchestrator.sandboxRegistry.refreshIfStale = () => new Promise<void>(() => {})
+    const abandoned = fakeCounter(t, "checkpointsAbandoned")
+    const warn = t.mock.method(console, "warn", () => {})
+
+    void server.orchestrator.reapIdleSessions()
+    for (let i = 0; i < 100 && (await server.store.getSession(stuckId))?.status === "checkpointing"; i++) await delay(10)
+    const current = await server.store.getSession(stuckId)
+    assert.equal(current?.status, "idle")
+    assert.equal(current?.checkpointStartedAt, null)
+    assert.equal(current?.sandboxId, stuck.sandboxId, "recovery keeps the sandbox for the next turn")
+    // The abandoned attempt counts as a failure, so the idle sweep waits before it tries again.
+    assert.equal(current?.idleCheckpointRetry?.failures, 1)
+    assert.equal(current?.idleCheckpointRetry?.sandboxId, stuck.sandboxId)
+    assert.equal(current?.idleCheckpointRetry?.lastActiveAt, current?.lastActiveAt)
+    const events = await server.store.listEvents(stuckId)
+    assert.deepEqual(events.at(-1)?.payload, { status: "idle", code: "checkpoint_abandoned" })
+    assert.deepEqual(abandoned.mock.calls.map(call => call.arguments), [[1, { harness: stuck.harnessId, profile: stuck.runtimeProfile }]])
+    assert.equal(warn.mock.callCount(), 1)
+    assert.match(String(warn.mock.calls[0].arguments[0]), new RegExp(`^Recovered abandoned checkpoint: sessionId=${stuckId} `))
+
+    // A checkpoint the reaper did not start, such as a pause, is abandoned while a long delay is waiting.
+    // Recovery keeps that delay.
+    const tooLarge = {
+      ...current!.idleCheckpointRetry!, retryAt: new Date(Date.now() + 6 * 60 * 60_000).toISOString(), reason: "workspace_too_large" as const,
+    }
+    await server.store.updateSession(stuckId, { status: "checkpointing", checkpointStartedAt: startedAt, idleCheckpointRetry: tooLarge })
+    void server.orchestrator.reapIdleSessions()
+    for (let i = 0; i < 100 && (await server.store.getSession(stuckId))?.status === "checkpointing"; i++) await delay(10)
+    const again = await server.store.getSession(stuckId)
+    assert.equal(again?.status, "idle")
+    assert.deepEqual(again?.idleCheckpointRetry, tooLarge)
+  })
+
+  it("leaves a checkpoint inside its window alone", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Live checkpoint")
+    const checkpointStartedAt = new Date().toISOString()
+    await server.store.updateSession(sessionId, { status: "checkpointing", checkpointStartedAt })
+    const abandoned = fakeCounter(t, "checkpointsAbandoned")
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    const current = await server.store.getSession(sessionId)
+    assert.equal(current?.status, "checkpointing")
+    assert.equal(current?.checkpointStartedAt, checkpointStartedAt)
+    assert.equal(abandoned.mock.callCount(), 0)
+  })
+
+  it("counts ACP adapter setup timeouts by adapter and shows the error", async t => {
+    const { server, createSource, runnerStreams, send } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const message = "ACP adapter 'opencode' timed out during setup"
+    runnerStreams.set("Slow adapter", [{ type: "error", message }])
+    const timeouts = fakeCounter(t, "acpSetupTimeouts")
+    const warn = t.mock.method(console, "warn", () => {})
+    const run = await send(sessionId, "Slow adapter", "failed")
+    assert.equal(run.error, message)
+    const events = await server.store.listEvents(sessionId)
+    assert.ok(events.some(event => event.kind === "error" && event.payload.message === message))
+    const harness = (await server.store.getSession(sessionId))!.harnessId
+    assert.deepEqual(timeouts.mock.calls.map(call => call.arguments), [[1, { harness, adapter: "opencode" }]])
+    assert.ok(warn.mock.calls.some(call => String(call.arguments[0]).includes("adapter=opencode")))
+  })
+
+  it("recognizes ACP adapter setup timeouts only", () => {
+    assert.equal(acpSetupTimeoutAdapter("ACP adapter 'opencode' timed out during setup"), "opencode")
+    assert.equal(acpSetupTimeoutAdapter("Run failed: ACP adapter 'codex-acp' timed out during setup"), "codex-acp")
+    assert.equal(acpSetupTimeoutAdapter("ACP adapter 'opencode' timed out during prompt (no activity)"), undefined)
+    assert.equal(acpSetupTimeoutAdapter(null), undefined)
+  })
+
+  it("does not back off an idle checkpoint the runner refused before it started", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => { attempts++ })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(console, "warn", () => {})
+    const orchestrator = server.orchestrator as unknown as {
+      sandboxes: { checkActivity: (endpoint: string, headers: Record<string, string>) => Promise<Record<string, unknown>> }
+    }
+    const checkActivity = orchestrator.sandboxes.checkActivity.bind(orchestrator.sandboxes)
+    let busy = true
+    orchestrator.sandboxes.checkActivity = async (endpoint, headers) => {
+      const activity = await checkActivity(endpoint, headers)
+      return busy ? { ...activity, canRelease: false, reason: "Desktop is in use" } : activity
+    }
+
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 0)
+    // The refusal clears on its own, so the next tick checkpoints right away.
+    busy = false
+    assert.equal(await server.orchestrator.reapIdleSessions(), 1)
+    assert.equal(attempts, 1)
   })
 
   it("does not abort a concurrent harness switch when sandbox_checkpoint_failed lands", async t => {
@@ -1472,13 +1905,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const server = await createServer({ config })
     t.after(() => server.close())
     if (blueprintResources) {
-      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string }> = {}
+      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string; memoryRequest?: string }> = {}
       for (const [id, spec] of Object.entries(blueprintResources)) {
-        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string }
+        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string; memoryRequest?: string }
         blueprints[id] = {
           ...(res.cpu !== undefined ? { cpu: String(res.cpu) } : {}),
           ...(res.cpuRequest !== undefined ? { cpuRequest: String(res.cpuRequest) } : {}),
           ...(res.memory !== undefined ? { memory: res.memory } : {}),
+          ...(res.memoryRequest !== undefined ? { memoryRequest: res.memoryRequest } : {}),
         }
       }
       const saved = await server.app.inject({
@@ -1506,22 +1940,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal("resourceRequests" in payload, false)
   })
 
-  it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
+  it("keeps a legacy cpu-only override requesting its explicit CPU limit", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
     assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
-    assert.equal("resourceRequests" in payload, false)
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "4Gi" })
   })
 
   it("keeps the default portable CPU request under a memory-only override", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { memory: "32Gi" } })
     assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "32Gi" })
-    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "32Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
   })
 
   it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
     assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
     assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
+  })
+
+  it("sends an explicit memory request even without a CPU request", async t => {
+    const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { memoryRequest: "2Gi" } }, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "2Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -1743,7 +2183,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 7)
+      assert.equal(harnessesRes.json().harnesses.length, 8)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({
@@ -1791,7 +2231,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const metadata = (
         await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
       ).json()
-      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
+      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [], localHandoffs: [] })
 
       const box = new SecretBox(config.sessionSecret)
       const bindings: Record<string, object> = {
@@ -2207,6 +2647,24 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
+  it("hands off Dot tool and task outcomes after an in-place harness switch", async t => {
+    const { server, send, prompts, workspaceFor } = await harnessSwitchFixture(t)
+    const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+    const { id } = (await post("/api/dot")).json()
+    const run = await send(id, "Start the conversation")
+    await server.store.appendEvent(id, run.id, "tool_call", { callId: "read", name: "Read" })
+    await server.store.appendEvent(id, run.id, "tool_result", { callId: "read", isError: true })
+    await server.store.appendEvent(id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
+    const switched = await post(`/api/sessions/${id}/switch-harness`, { harnessId: "codex" })
+    assert.equal(switched.statusCode, 200, switched.body)
+    await send(id, "Continue from the switch")
+    const handoff = await readFile(join(await workspaceFor(id), ".moyai", "handoff-context.md"), "utf8")
+    assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
+    assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+    await send(id, "Continue on the same harness")
+    assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+  })
+
   it("hands off unfinished streamed replies before subsequent background tasks", async t => {
     const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Start the conversation")
@@ -2493,10 +2951,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(call?.payload.details, { output: "[REDACTED]" })
   })
 
+  it("includes local handoff instructions for an owner with only a non-GitHub catalog", async t => {
+    const { server, runnerRequests, createSource } = await harnessSwitchFixture(t)
+    const catalogPrompt = "[GitLab repositories]"
+    t.mock.method(server.orchestrator.credentials.github, "context", async () => ({
+      promptPrefix: catalogPrompt,
+      repositories: ["gitlab.com/example/project"],
+      workspaceFiles: {},
+      env: {},
+    }))
+    const prompt = "Make local-only changes"
+    await createSource(prompt)
+    const submitted = runnerRequests.get(`${catalogPrompt}\n\n${prompt}`)
+    assert.ok(submitted?.delegation)
+    assert.match(submitted.workspaceInstructions ?? "", /export_local_handoff.*exact base commit and full HEAD SHA/)
+  })
+
   it("offers PR handoff to a linked participant without a repository catalog", async t => {
     const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
     const sessionId = await createSource("Start on the requester's account")
-    assert.equal(runnerRequests.get("Start on the requester's account")?.delegation, undefined)
+    const ownerTurn = runnerRequests.get("Start on the requester's account")
+    assert.ok(ownerTurn?.delegation)
+    assert.match(ownerTurn.workspaceInstructions ?? "", /export_local_handoff/)
     const owner = (await server.store.getSession(sessionId))!.userId
     const participant = crypto.randomUUID()
     const prompt = "Request approval from the original requester"
@@ -2504,11 +2980,50 @@ describe("@moyai/server end-to-end lifecycle", () => {
       sessionId, userId: owner, prompt, initiator: { userId: participant, source: "slack" },
     })
     await waitForTurn(sessionId, run.id, "completed")
-    const submitted = runnerRequests.get(prompt)
+    const submitted = [...runnerRequests.values()].find(turn => turn.prompt.endsWith(prompt))
     assert.ok(submitted)
     assert.equal(submitted.initiatorUserId, participant)
     assert.ok(submitted.delegation)
+    assert.doesNotMatch(submitted.workspaceInstructions ?? "", /export_local_handoff/)
     assert.equal(submitted.orchestration, undefined)
+    assert.ok(submitted.prompt.split("\n\n").includes(
+      "This turn is handoff-only for GitHub pull requests and cannot push or open a PR directly. To request approval from the original requester, call open_pull_request with asOriginalRequester: true and an explicit baseBranch.",
+    ))
+  })
+
+  it("applies the sender's saved preferences, not the session owner's", async t => {
+    const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the owner's account")
+    const owner = (await server.store.getSession(sessionId))!.userId
+    const participant = crypto.randomUUID()
+    await writeOrganizationInstructions(server.store, "Link the ticket in every pull request.")
+    await writeResponsePreference(server.store, owner, "Reply to me in under 25 words.")
+    await writeResponsePreference(server.store, participant, "Reply to me in French.")
+    await server.store.createUser({
+      id: participant, email: "participant@example.test", name: "Participant", role: "member", teamId: "team-beta",
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await writeTeamInstructions(server.store, "team-alpha", "Tag the on-call in incident summaries.")
+    await writeTeamInstructions(server.store, "team-beta", "Write summaries in German.")
+    const sent = async (prompt: string, initiator?: { userId: string; source: "web" | "slack" }) => {
+      const { run } = await server.orchestrator.startTurn({ sessionId, userId: owner, teamId: "team-alpha", prompt, initiator })
+      await waitForTurn(sessionId, run.id, "completed")
+      const request = [...runnerRequests.values()].find(turn => turn.prompt.endsWith(prompt))
+      assert.ok(request)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      return request.prompt
+    }
+    const fromOwner = await sent("Owner asks", { userId: owner, source: "web" })
+    assert.match(fromOwner, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+    assert.ok(!fromOwner.includes("French"))
+    assert.ok(fromOwner.includes("Tag the on-call") && !fromOwner.includes("German"))
+    const fromParticipant = await sent("Participant asks", { userId: participant, source: "slack" })
+    assert.match(fromParticipant, /person who sent this message[^\n]*\nReply to me in French\./)
+    assert.ok(!fromParticipant.includes("25 words"))
+    assert.ok(fromParticipant.includes("German") && !fromParticipant.includes("Tag the on-call"))
+    const unattended = await sent("Nobody asks")
+    assert.ok(!unattended.includes("person who sent this message"))
+    assert.ok(!unattended.includes("Tag the on-call") && !unattended.includes("German"))
   })
 
   it("retries a failed handoff notice without duplicating the requested action", async t => {
