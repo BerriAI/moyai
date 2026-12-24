@@ -3228,7 +3228,9 @@ export class SessionOrchestrator {
               }
               if (event.type === "delta") {
                 currentSegment += event.text
-                if (!firstTokenRecorded) {
+                // A wake is told to stay silent unless it has news, so its first
+                // text is the closing report, not a reply someone is waiting on.
+                if (!firstTokenRecorded && !run.operationKey.startsWith(wakePrefix)) {
                   firstTokenRecorded = true
                   const elapsedMs = Date.now() - startedAt
                   if (!resumedStream) {
