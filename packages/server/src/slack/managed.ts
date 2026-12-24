@@ -156,7 +156,7 @@ export class ManagedApps {
     if (!settings?.botToken) return
     const { installation } = settings
     const bot = await this.store.getBot(botId)
-    if (!bot?.enabled || !validAvatarSignature(signature, avatarSignature(this.sessionSecret, installation, bot))) return
+    if (!bot?.enabled || !validAvatarSignature(signature, this.sessionSecret, installation, bot)) return
     const app = await this.get(installation, botId)
     if (!app?.botToken) return
     return avatarPng(bot)

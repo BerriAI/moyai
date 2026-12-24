@@ -60,15 +60,20 @@ const tints = {
   amber: "#f4b366", rose: "#f3a2b9", slate: "#a5b0c2",
 }
 
-// Slack caches icon_url by URL, so bump the version whenever avatarPng renders differently.
-export function avatarSignature(secret: string, installation: string, bot: Bot) {
+// Slack caches icon_url by URL, so add a version in front whenever avatarPng renders
+// differently. Older versions still verify so links in posted messages keep working.
+const signatureVersions = ["v2", "v1"]
+
+export function avatarSignature(secret: string, installation: string, bot: Bot, version = signatureVersions[0]) {
   return createHmac("sha256", secret)
-    .update(JSON.stringify(["slack-bot-avatar:v2", installation, bot.id, bot.avatarIcon, bot.avatarColor]))
+    .update(JSON.stringify([`slack-bot-avatar:${version}`, installation, bot.id, bot.avatarIcon, bot.avatarColor]))
     .digest("hex")
 }
 
-export function validAvatarSignature(signature: string, expected: string) {
-  return timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex"))
+export function validAvatarSignature(signature: string, secret: string, installation: string, bot: Bot) {
+  const given = Buffer.from(signature, "hex")
+  return signatureVersions.some(version =>
+    timingSafeEqual(given, Buffer.from(avatarSignature(secret, installation, bot, version), "hex")))
 }
 
 export async function avatarPng(bot: Bot) {
