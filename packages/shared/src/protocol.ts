@@ -151,6 +151,7 @@ export const RunnerTurnRequestSchema = z.object({
   skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
   slackToken: z.string().min(1).optional(),
   slackScope: z.enum(["wake"]).optional(),
+  slackOrigin: z.boolean().optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
   progressDeadline: z.number().int().positive().optional(),
@@ -349,6 +350,20 @@ export function hasVisibleText(text: string): boolean {
     if (code <= 0 || code > 0x10ffff) return entity
     return String.fromCodePoint(code).replace(invisibleCharacters, "").trim() ? entity : ""
   }).trim())
+}
+
+// The progress notice for a turn that reaches for tools before speaking. The
+// name patterns cover the common harness vocabularies; an unrecognized tool
+// still gets a truthful generic notice. Shared so the runner and the server
+// fallback for runners that predate progressDeadline word the notice the same.
+export function toolFirstProgressMessage(toolName: string, detailsKind?: string): string {
+  const name = toolName.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+  return detailsKind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+    ? "I’m running a command."
+    : detailsKind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+      : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+        : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+          : "I’m using tools to work on this."
 }
 
 export function joinTextSegments(segments: readonly string[]): string {

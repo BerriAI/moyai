@@ -1,6 +1,6 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { BookOpenText, CalendarClock, CheckCircle2, ClipboardList, Pencil, Plus, Settings, Slack, Wrench } from "lucide-react"
+import { BookOpenText, CalendarClock, Pencil, Settings, Slack, Wrench } from "lucide-react"
 import { canEditBot, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
@@ -9,13 +9,13 @@ import { BotSchedules } from "./BotSchedules"
 import { BotSharing } from "./BotSharing"
 import { BotGitHubIdentity } from "./BotGitHubIdentity"
 import { BotTools } from "./BotTools"
-import { BotDetails, BotEditor, BotTaskDialog } from "./BotsPanel"
+import { BotOutputPanel, BotResults, type OpenOutput } from "./BotResults"
+import { BotDetails, BotEditor } from "./BotsPanel"
 import { BotSlack } from "./BotSlack"
 import { KnowledgePanel } from "./KnowledgeSettings"
-import { EmptyState, ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
-import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
+import { ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
 
-type BotView = "work" | "needs-you" | "settings"
+type BotView = "results" | "settings"
 const workPageSize = 30
 const settingsTabs = ["General", "Knowledge", "Tools", "Slack", "Triggers"] as const
 const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrench, Slack, Triggers: CalendarClock }
@@ -33,6 +33,7 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   const [botError, setBotError] = React.useState("")
   const [loadingMore, setLoadingMore] = React.useState(false)
   const [view, setView] = React.useState<BotView | null>(null)
+  const [output, setOutput] = React.useState<OpenOutput>()
   const interacted = React.useRef(false)
   const request = React.useRef(0)
   const botRequest = React.useRef(0)
@@ -67,9 +68,9 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
       previousWorkCount.current = data.workCount
       loadedWorkCount.current = work.length
       setActivity({ ...data, work })
-      if (data.workCount && !interacted.current) {
+      if ((data.workCount || data.pendingApprovals.length) && !interacted.current) {
         interacted.current = true
-        setView(current => current ?? "work")
+        setView(current => current ?? "results")
       }
       setError("")
     } catch (cause) { if (request.current === id) setError(errorMessage(cause)) }
@@ -100,6 +101,7 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
       setBotError("")
       void loadBot()
     }
+    setOutput(undefined)
     setView(next)
   }
   React.useEffect(() => {
@@ -112,64 +114,35 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
     const timer = window.setInterval(() => { void refresh() }, 10000)
     return () => { window.clearInterval(timer); request.current++ }
   }, [botId, revision, refresh])
-  return { bot, setBot, canShareWithTeam, toolsEnabled, activity, view, select, refresh, loadBot, error, botError, loadingMore }
+  return { bot, setBot, canShareWithTeam, toolsEnabled, activity, view, select, output, setOutput, refresh, loadBot, error, setError, botError, loadingMore }
 }
 
-type BotChatView = ReturnType<typeof useBotChatView>
+export type BotChatView = ReturnType<typeof useBotChatView>
 
 export function BotChatControls({ model, panelObscured, onSelect }: {
   model: BotChatView; panelObscured: boolean; onSelect: (view: BotView | null) => void
 }) {
-  const view = panelObscured ? null : model.view
+  // With a pull request or file open, Results goes back to the list.
+  const open = !panelObscured && model.view === "results" && !model.output
+  const waiting = model.activity?.pendingApprovals.length ?? 0
   return <div className="bot-chat-controls">
-    <Button variant={view === "work" ? "secondary" : "ghost"} size="sm" aria-expanded={view === "work"}
-      onClick={() => onSelect(view === "work" ? null : "work")}><ClipboardList />Work{model.activity && <span className="bot-count">{model.activity.workCount}</span>}</Button>
-    <Button variant={view === "needs-you" ? "secondary" : "ghost"} size="sm" aria-expanded={view === "needs-you"}
-      onClick={() => onSelect(view === "needs-you" ? null : "needs-you")}><CheckCircle2 />Needs you{model.activity && <span className="bot-count">{model.activity.pendingApprovals.length}</span>}</Button>
+    <Button variant={open ? "secondary" : "ghost"} size="sm" aria-expanded={open}
+      onClick={() => onSelect(open ? null : "results")}>Results{waiting > 0 && <span className="bot-count">{waiting} need{waiting === 1 ? "s" : ""} you</span>}</Button>
     <Button variant="ghost" size="sm" onClick={() => onSelect("settings")}><Settings />Settings</Button>
   </div>
 }
 
-export function BotChatSurface({ model, session, sessions, onOpenSession, onReview, isAdmin, onOpenGatewaySettings }: {
+export function BotChatSurface({ model, session, sessions, onOpenSession, onReview, onOpenOutcome, expanded, onExpand, isAdmin, onOpenGatewaySettings }: {
   model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
-  onReview: (sessionId: string, approvalId: string) => void
+  onReview: (sessionId: string, approvalId: string) => void; onOpenOutcome?: (id: string) => void
+  expanded: boolean; onExpand: (expanded: boolean) => void
   isAdmin?: boolean; onOpenGatewaySettings?: () => void
 }) {
-  const { activity, bot, error, view, select, refresh } = model
-  const [filter, setFilter] = React.useState<WorkFilter>("all")
-  const [task, setTask] = React.useState(false)
-  if (!view) return null
-  if (view === "settings") return <BotSettings model={model} session={session} sessions={sessions} onOpenSession={onOpenSession}
+  if (!model.view) return null
+  if (model.view === "settings") return <BotSettings model={model} session={session} sessions={sessions} onOpenSession={onOpenSession}
     isAdmin={isAdmin} onOpenGatewaySettings={onOpenGatewaySettings} />
-  const work = filterBotWork(activity?.work ?? [], filter)
-  const needsYou = view === "needs-you"
-  const title = needsYou ? "Needs you" : "Work"
-  return <aside className="bot-work-panel" aria-label={title}>
-    <div className="bot-work-heading"><h2>{title}</h2>
-      {!needsYou && bot?.enabled && bot.ownerId === session.userId && bot.maxChildSessions > 0 && <Button size="sm" onClick={() => setTask(true)}><Plus />New task</Button>}
-    </div>
-    {(error || model.botError) && <ErrorNotice>{error ? `${needsYou ? "Couldn’t load approvals" : "Couldn’t load work"}. ${error}` : model.botError}
-      <Button variant="ghost" size="sm" onClick={() => { void refresh(); void model.loadBot() }}>Retry</Button>
-    </ErrorNotice>}
-    {!activity && !error ? <p className="management-muted" role="status">{needsYou ? "Loading approvals…" : "Loading work…"}</p> : activity && (needsYou
-      ? activity.pendingApprovals.length ? <ul className="bot-work-list">{activity.pendingApprovals.map(approval => <li key={approval.id}>
-        <div><strong>{approval.summary}</strong><small>{approval.sessionTitle}</small></div>
-        <Button variant="outline" size="sm" onClick={() => { select(null); onReview(approval.sessionId, approval.id) }}>Review approval</Button>
-      </li>)}</ul> : <EmptyState icon={CheckCircle2} title="Nothing needs your approval" description="Requests from this bot and its work appear here." />
-      : <>
-        <div className="management-filters" role="group" aria-label="Filter work">
-          {(["all", "working", "done"] as const).map(value => <button key={value} aria-pressed={filter === value}
-            onClick={() => setFilter(value)}>{value === "all" ? "All" : value === "working" ? "Working" : "Done"}</button>)}
-        </div>
-        {work.length ? <ul className="bot-work-list">{work.map(item => <li key={item.id}>
-          <div><strong>{item.title.replace(/^\[Auto\] /, "")}</strong><small>{item.automationId && "Automation · "}{workStatus[item.status]}</small></div>
-          <Button variant="outline" size="sm" onClick={() => onOpenSession(item.id)}>Open</Button>
-        </li>)}</ul> : <EmptyState icon={ClipboardList} title={activity.workCount ? "No work matches this filter" : "No work yet"}
-          description={activity.workCount ? "Try another filter or load more work." : bot?.ownerId === session.userId ? "Message the bot or start a task." : "Message the bot to get started."} />}
-        {activity.work.length < activity.workCount && <Button variant="outline" disabled={model.loadingMore} onClick={() => void refresh(true)}>Load more</Button>}
-      </>)}
-    {task && bot && <BotTaskDialog bot={bot} sessionId={session.id} onClose={() => setTask(false)} onStarted={() => { void refresh() }} />}
-  </aside>
+  if (model.output) return <BotOutputPanel model={model} output={model.output} sessions={sessions} expanded={expanded} onExpand={onExpand} />
+  return <BotResults model={model} session={session} sessions={sessions} onOpenSession={onOpenSession} onReview={onReview} onOpenOutcome={onOpenOutcome} />
 }
 
 function BotSettings({ model, session, sessions, onOpenSession, isAdmin, onOpenGatewaySettings }: {

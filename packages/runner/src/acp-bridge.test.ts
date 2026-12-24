@@ -19,7 +19,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { Agent, setGlobalDispatcher } from "undici"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
-import { AcpBridge, EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, registerBackgroundWait } from "./background-wait.js"
 import { Computer } from "./computer/computer.js"
@@ -1884,8 +1884,12 @@ describe("ACP process reuse", () => {
       "fresh process must receive the prompt after cancel")
   })
 
-  it("waits out a slow adapter during early attach up to the three-second deadline", { timeout: 30_000 }, async t => {
-    assert.equal(EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, 3_000)
+  // In production the attach is a serial gateway MCP handshake (initialize, initialized,
+  // tools/list and follow-up lists) that takes about 6s at the median when nothing cuts it short.
+  for (const [name, heldMs, attached] of [
+    ["keeps the prepared process when the early attach takes as long as a slow gateway handshake", 6_000, true],
+    ["disposes the prepared process when the adapter hangs through the early attach deadline", 10_000, false],
+  ] as const) it(name, { timeout: 30_000 }, async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const previous = process.env.ACP_TEST_LOG
@@ -1921,12 +1925,11 @@ describe("ACP process reuse", () => {
       gatewayBaseUrl: origin + "/api/internal/gateway/v1",
       slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
     })
-    // Hold the adapter's reply most of the way to the deadline.
-    t.mock.timers.tick(2_000)
+    t.mock.timers.tick(heldMs)
     await writeFile(release, "")
     const result = await pending
-    assert.equal(result.attached, true, "a reply inside the three-second deadline must still attach")
-    assert.deepEqual(result.servers, ["slack"])
+    assert.equal(result.attached, attached)
+    assert.deepEqual(result.servers, attached ? ["slack"] : [])
   })
 
   it("cancelEarlyAttach before earlyAttachPreparedMcp blocks the attach but leaves the prepared entry alive", async t => {
@@ -3447,8 +3450,30 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { content: [{ type: "text", text: output("Upload missing, expired, or already used.") }] } } },
       { name: "litellm: litellm_share_artifact", reason: "artifact.not_found_or_inaccessible", errorClass: "artifact.not_found_or_inaccessible",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: "Artifact not found" }] } } } },
-      { name: "mcp__orchestration__create_session", reason: "invalid arguments",
+      { name: "mcp__orchestration__create_session", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
+      { name: "mcp__moyai__open_pull_request", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        terminal: { content: content(output("MCP error -32602: Invalid arguments for tool open_pull_request: commit: Missing commit SHA")) } },
+      { name: "Computer · browser", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        terminal: { content: content(output("MCP error -32602: Invalid arguments for tool browser: action: Required")) } },
+      { name: "mcp__orchestration__record_metric", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        detail: "points[0].value: expected number, received string",
+        terminal: { content: content(output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Expected number, received string at points[0].value")) } },
+      { name: "orchestration: record_metric", reason: "invalid arguments", errorClass: "mcp.invalid_arguments", detail: "points: required",
+        terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Required at points") }] } } } },
+      { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
+      // A tool the turn's server never registered is not a schema rejection.
+      { name: "mcp__orchestration__update_automation", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
+        terminal: { content: content(output("MCP error -32602: MCP error -32602: Tool update_automation not found")) } },
+      { name: "orchestration: delete_automation", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
+        terminal: { rawOutput: { result: { isError: true, content: [{ type: "text", text: output("Moyai tool error: mcp.tool_unavailable\ndelete_automation is unavailable in this turn. A turn can call only the tools in its own tool list.") }] } } } },
+      { name: "mcp__orchestration__moyai_api_routes", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
+        terminal: { content: content(output("Error: No such tool available: mcp__orchestration__moyai_api_routes")) } },
+      { name: "mcp__skills__load_skill", reason: "skills.not_found", errorClass: "skills.not_found",
+        terminal: { content: content(output("Moyai tool error: skills.not_found\nThis skill is no longer available.")) } },
+      { name: "skills: search_skills", reason: "skills.hub_unavailable", errorClass: "skills.hub_unavailable",
+        terminal: { content: content(output("Moyai tool error: skills.hub_unavailable\nSkills Hub timed out. Try again shortly.")) } },
       { name: "orchestration: read_session", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
         terminal: { content: [...content(output('{"error":"Session not found."}')), ...content("Moyai tool error: orchestration.not_found_or_inaccessible\n")] } },
       { name: "mcp__orchestration__moyai_api", reason: "orchestration.moyai_api.get.sessions_id.502", errorClass: "orchestration.moyai_api.get.sessions_id.502",
@@ -3471,7 +3496,7 @@ describe("ACP process reuse", () => {
       })),
       { name: "unstructured-denial", reason: "permission denied",
         terminal: { content: content(output("Permission denied.")) } },
-      { name: "mcp__slack__read_thread", reason: "HTTP 429",
+      { name: "mcp__slack__read_thread", reason: "HTTP 429: rate_limited", errorClass: "mcp.rate_limited",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
       { name: "slack: read_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Moyai tool error: slack.access_denied\nSlack access unavailable") }] } } } },
@@ -3525,9 +3550,9 @@ describe("ACP process reuse", () => {
         progress: [{ stderr: "x".repeat(65_536) + "\nconnect ECONN" }, { stderr: output("REFUSED") }],
         terminal: { rawOutput: { stdout: "Source not found" } } },
       { name: "cancelled", reason: "request cancelled", terminal: { rawOutput: output("Request aborted") } },
-      { name: "mcp__litellm__litellm_share_artifact", reason: "request cancelled",
+      { name: "mcp__litellm__litellm_share_artifact", reason: "request cancelled", errorClass: "mcp.cancelled",
         terminal: { rawOutput: output("Request aborted") } },
-      { name: "mcp__litellm__litellm_publish_artifact", reason: "request timed out",
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { rawOutput: output("Deadline exceeded") } },
       { name: "limit", reason: "rate or quota limit exceeded",
         terminal: { content: content(output("This bot has reached its background task limit.")) } },
@@ -3536,20 +3561,26 @@ describe("ACP process reuse", () => {
         terminal: { content: content("```\n" + output("Moyai tool error: image.reference_unreadable\nUnreadable file") + "\n```") } },
       { name: "mcp__moyai__github_pr_checks", errorClass: "github.checks_access_denied", reason: "github.checks_access_denied",
         terminal: { content: content("```\n" + output("Moyai tool error: github.checks_access_denied\nGitHub API error (403): Forbidden") + "\n```") } },
-      { name: "mcp__moyai__github_pr_checks", reason: "request timed out",
+      { name: "mcp__moyai__github_pr_checks", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { content: content(output("Moyai tool error: github.checks_unknown\nGitHub request timed out")) } },
       { name: "mcp__moyai__github_pr_checks", reason: "permission denied", nonExecutionKind: "automode-blocked",
         terminal: { content: content(output("Moyai tool error: github.checks_unavailable\nGitHub request timed out")),
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
+      { name: "mcp__onepassword__list_onepassword", reason: "onepassword.no_match", errorClass: "onepassword.no_match", httpStatus: 404,
+        terminal: { content: content(output("Moyai tool error: onepassword.no_match\nNo unique match. List names and use the exact IDs.")) } },
+      { name: "onepassword: use_onepassword_field", reason: "onepassword.access_denied", errorClass: "onepassword.access_denied", httpStatus: 403,
+        terminal: { content: content(output("Moyai tool error: onepassword.access_denied\n1Password access was denied for this turn (HTTP 403).")) } },
+      { name: "mcp__onepassword__list_onepassword", reason: "onepassword.lookup_failed", errorClass: "onepassword.lookup_failed", httpStatus: undefined,
+        terminal: { content: content(output("Moyai tool error: onepassword.lookup_failed\nCould not retrieve the requested 1Password data.")) } },
       { name: "slack_files: send_file", reason: "tool call failed", errorClass: "mcp.tool_failed",
         terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "HTTP 404: not_found", errorClass: "mcp.not_found",
         terminal: { rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "not_found", message: output("Issue #13777 was deleted on Dec 21."), status: 404, tool: "get_issue", request_id: randomUUID() },
         }) }] } } } },
-      { name: "litellm: grafana-query_prometheus", reason: "request timed out",
+      { name: "litellm: grafana-query_prometheus", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32001: request timed out after 10000ms") }] } } } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Unexpected response") }] } } } },
@@ -3557,7 +3588,7 @@ describe("ACP process reuse", () => {
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "upstream_error", message: output("Loki query failed."), status: 502 },
         }) }] } } } },
-      { name: "images: generate_image", reason: "HTTP 400",
+      { name: "images: generate_image", reason: "HTTP 400", errorClass: "mcp.http_error",
         terminal: { content: content(output("Moyai tool error: " + secrets[0] + "\nHTTP 400")) } },
       { name: "another tool", reason: "HTTP 400",
         terminal: { content: content(output("Moyai tool error: image.denied\nHTTP 400")) } },
@@ -3575,7 +3606,7 @@ describe("ACP process reuse", () => {
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
@@ -3585,6 +3616,7 @@ describe("ACP process reuse", () => {
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
+      assert.equal(span.attributes["moyai.tool.error.detail"], "detail" in outcome ? outcome.detail : undefined, name)
       const mcpServer = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
       assert.equal(span.attributes["moyai.tool.mcp.server"], reason ? mcpServer : undefined, name)
       assert.equal(span.attributes["moyai.tool.action"], action, name)
@@ -3592,6 +3624,7 @@ describe("ACP process reuse", () => {
       if (errorClass?.startsWith("mcp.") && reason?.startsWith("HTTP ")) {
         assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)), name)
       }
+      if ("httpStatus" in outcome) assert.equal(span.attributes["http.response.status_code"], outcome.httpStatus, name)
       assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
       assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
@@ -3614,6 +3647,75 @@ describe("ACP process reuse", () => {
         assert.ok(!exported.includes(value), `${name} exported sensitive output`)
       }
     }
+  })
+
+  it("classifies plain-text MCP tool failures without exporting their details", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const privateDetail = randomUUID()
+    const laterStatusLine = "500: ".padEnd(4096 - privateDetail.length - 1, "x")
+    const cases = [
+      ["PostComment", "401: MCP server 'linear' requires authorization before tool 'linear-PostComment' can be called (upstream HTTP 401)", "upstream_auth", "HTTP 401: upstream_auth", 401],
+      ["ListIssues", "MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "upstream_auth"],
+      ["ListIssues", "403: MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "HTTP 403: upstream_auth", 403],
+      ["Search", "Search timed out", "upstream_timeout", "request timed out"],
+      ["Search", "Search timed out", "upstream_timeout", "request timed out", undefined, "HTTP 500 Internal Server Error"],
+      ["Search", "HTTP 504 Gateway Timeout", "upstream_timeout", "request timed out", 504],
+      ["RetrieveEntities", "Invalid arguments for linear-RetrieveEntities", "invalid_arguments", "invalid arguments"],
+      ["RetrieveEntities", "Invalid arguments for linear-RetrieveEntities", "invalid_arguments", "invalid arguments", undefined, "HTTP 500 Internal Server Error"],
+      ["Search", "HTTP 502 Bad Gateway", "upstream_error", "HTTP 502: upstream_error", 502],
+      ["Search", "HTTP 429 Too Many Requests", "rate_limited", "HTTP 429: rate_limited", 429],
+      ["Search", "HTTP 404 Not Found", "http_error", "HTTP 404", 404],
+      ["grafana-query_tempo_metrics", "query failed with status 400: parse error", "http_error", "HTTP 400", 400],
+      ["grafana-query_loki_logs", "request returned status code 502", "upstream_error", "HTTP 502: upstream_error", 502],
+      ["grafana-query_prometheus", "request failed: status=500", "upstream_error", "HTTP 500: upstream_error", 500],
+      ["grafana-query_prometheus", "request failed: status: 403", "upstream_auth", "HTTP 403: upstream_auth", 403],
+      ["grafana-query_loki_logs", "request failed: 500 Internal Server Error", "upstream_error", "HTTP 500: upstream_error", 500],
+      ["grafana-query_tempo_metrics", "504 Gateway Timeout", "upstream_timeout", "request timed out", 504],
+      ["grafana-query_tempo_metrics", "400 Bad Request", "http_error", "HTTP 400", 400],
+      ["grafana-search_tempo_traces", "query parse error. Consult TraceQL docs tools: parse error at line 1, col 10: syntax error: unexpected }", "invalid_arguments", "invalid arguments"],
+      ["grafana-search_tempo_traces", "could not parse response: syntax error", "tool_failed", "tool call failed"],
+      ["grafana-get_tempo_trace", "querying Tempo: reading response body: response body exceeds maximum size of 10485760 bytes; try narrowing your query", "response_too_large", "response too large"],
+      ["grafana-query_tempo_metrics", "Query failed\n400 Bad Request", "tool_failed", "tool call failed"],
+      ["grafana-query_tempo_metrics", "Query failed: 400 Internal Server Error", "tool_failed", "tool call failed"],
+      ["Search", "Search failed\n500: result identifier", "tool_failed", "tool call failed"],
+      ["Search", "Search timed out\n404: result identifier", "upstream_timeout", "request timed out"],
+      ["Search", "Search failed\n".repeat(400) + laterStatusLine, "tool_failed", "tool call failed"],
+      ["Search", "Permission denied by tool policy", "permission_denied", "permission denied"],
+      ["Search", "fetch failed", "upstream_connection_error", "network error"],
+      ["Search", "MCP error -32601", "not_found", "not found"],
+      // Only a whole first line names an unavailable tool; a mention inside another failure does not.
+      ["Search", "MCP error -32602: Tool Search not found", "tool_unavailable", "tool unavailable in this turn"],
+      ["Search", "<tool_use_error>Error: No such tool available: mcp__litellm__linear-Search. It exists but is not enabled in this context.</tool_use_error>", "tool_unavailable", "tool unavailable in this turn"],
+      ["Search", "HTTP 502 Bad Gateway: No such tool available: Search", "upstream_error", "HTTP 502: upstream_error", 502],
+      ["Search", "Search timed out after the index said MCP error -32602: Tool Search not found", "upstream_timeout", "request timed out"],
+      ["Search", "Invalid arguments: No such tool available: Search", "invalid_arguments", "invalid arguments"],
+      ["Search", "Request aborted", "cancelled", "request cancelled"],
+      ["Search", "", "tool_failed", "tool call failed"],
+    ] as const
+    const outcomes = cases.map(([tool, text, , , , laterText]) => ({
+      name: "mcp__litellm__" + (tool.startsWith("grafana-") ? tool : "linear-" + tool),
+      terminal: { status: "completed", rawOutput: { result: { isError: true, content: text
+        ? [{ type: "text", text: text + "\n" + privateDetail }, ...(laterText ? [{ type: "text", text: laterText }] : [])] : [] } } },
+    }))
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(outcomes) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    for (const [i, [, text, code, message, status]] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
+      assert.ok(span, text)
+      assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code, text)
+      assert.equal(span.attributes["http.response.status_code"], status, text)
+      assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message }, text)
+    }
+    assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
   })
 
   it("records desktop acquisition failures without exposing display details", async t => {
@@ -4826,6 +4928,8 @@ describe("ACP process reuse", () => {
   })
 
   it("guides artifact publishing and visibility recovery in the product prompt", () => {
+    assert.match(MOYAI_PRODUCT_PROMPT, /When someone asks for an artifact, they mean a LiteLLM artifact unless they say otherwise/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /This does not change how you deliver build or CI artifacts, or the screenshots, recordings and evidence files/)
     assert.match(MOYAI_PRODUCT_PROMPT, /Publish new artifacts privately by default, then adjust sharing with litellm_share_artifact/)
     assert.match(MOYAI_PRODUCT_PROMPT, /When updating an existing artifact, omit visibility to preserve its current sharing/)
     assert.match(MOYAI_PRODUCT_PROMPT, /non-private visibility is refused.*republish once with private visibility, then use litellm_share_artifact/)
@@ -4890,6 +4994,33 @@ describe("ACP process reuse", () => {
       await bridge.close()
     }
   })
+
+  for (const [status, type, detail, summary] of [
+    [401, "authentication_error", "Provider rejected the model credential", "was refused by the AI gateway"],
+    [429, "all_deployments_in_cooldown", "No healthy deployment", "request failed"],
+  ] as const) {
+    it(`reports the original HTTP ${status} and cause of a terminal model error`, async t => {
+      const upstream = createServer((_req, res) => {
+        res.writeHead(status, { "content-type": "application/json" })
+        res.end(JSON.stringify({ type: "error", error: { type, message: detail } }))
+      })
+      await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+      t.after(() => { upstream.closeAllConnections(); upstream.close() })
+      t.mock.method(console, "error", () => {})
+      const { port } = upstream.address() as { port: number }
+      const bridge = new AcpBridge({ idleMs: 60_000 })
+      t.after(() => bridge.close())
+      const req = {
+        ...request(),
+        prompt: "gateway-error",
+        gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1`,
+      }
+      await assert.rejects(
+        () => bridge.runTurn(req, root, AbortSignal.timeout(5000), () => {}),
+        { message: `Model '${req.modelId}' ${summary} (HTTP ${status}): ${detail}` },
+      )
+    })
+  }
 })
 
 describe("ACP prompt span timing events", () => {

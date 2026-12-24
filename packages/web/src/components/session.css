@@ -84,7 +84,7 @@
 .turn-work[open] > summary > svg { transform: rotate(90deg); }
 .turn-steps { display: flex; flex-direction: column; gap: 18px; margin: 8px 0 12px; padding-left: 14px; border-left: 1px solid var(--ui-border); color: var(--ui-foreground); }
 .turn-steps > .session-activity { margin-block: -5px; }
-.markdown .slack-channel { padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); font-weight: 500; text-decoration: none; white-space: nowrap; }
+.markdown :is(.slack-channel, .slack-user) { padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); font-weight: 500; text-decoration: none; white-space: nowrap; }
 .markdown .slack-channel:hover { text-decoration: underline; }
 .shared-message > strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--ui-muted); }
 .user-message {
@@ -139,6 +139,10 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .tool-card[open], .tool-preview { margin-bottom: 6px; }
 .tool-caption { padding-block: 4px; color: var(--ui-muted); font-size: 12px; }
 .tool-caption > span { margin-left: auto; }
+.tool-file { max-width: 100%; text-align: left; cursor: pointer; }
+.tool-file code { overflow-wrap: anywhere; }
+.tool-file:hover { color: var(--ui-foreground); }
+.tool-file:hover code { text-decoration: underline; text-underline-offset: 3px; }
 .tool-preview { border-radius: 8px; background: var(--ui-secondary); color: var(--ui-foreground); }
 .tool-preview .tool-caption { padding: 8px 12px 0; }
 .tool-preview pre, .thought-body {
@@ -323,44 +327,65 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .topbar { padding: 4px 16px; }
   .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
   .header-controls > button { padding-inline: 8px; }
-  .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary { min-height: 44px; min-width: 44px; }
+  .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary, .tool-file { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
 }
 
-/* Persistent goal: one quiet line above the transcript, expanding to criteria and the latest note. */
-.session-goal-wrap { padding: 12px var(--ui-gutter) 0; }
+/* Persistent goal: one line joined to the top of the composer. The checklist opens upward and takes only
+   the space the composer leaves, so Send stays on screen in short windows. */
+.chat .composer-wrap:has(> .session-goal) { display: flex; flex-direction: column; min-height: 0; }
+/* The transcript never gets shorter than its own padding, which would otherwise cover the bar and take its clicks. */
+.chat:has(.session-goal) > .transcript-wrap { min-height: 36px; }
+.composer-wrap > :not(.session-goal), .goal-bar, .goal-error { flex: none; }
 .session-goal {
-  width: 100%; max-width: var(--ui-reading-width); margin-inline: auto;
-  border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-secondary);
-  font-size: 13px; line-height: 1.5;
+  display: flex; flex-direction: column; margin-inline: 12px; min-width: 0; min-height: 0;
+  border: 1px solid var(--ui-border); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--ui-secondary);
+  font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
 }
-.session-goal summary { display: flex; align-items: center; gap: 10px; padding: 9px 14px; cursor: pointer; list-style: none; }
-.session-goal summary::-webkit-details-marker { display: none; }
-.session-goal .goal-icon { flex: none; color: var(--ui-muted); }
-.goal-objective { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 550; letter-spacing: -.012em; }
-.goal-state { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--ui-muted); font-size: 12px; }
-.goal-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ui-muted); }
-.session-goal[data-state=active] .goal-dot { background: var(--ui-success); }
-.session-goal[data-state=verifying] .goal-dot { background: var(--ui-accent); animation: goal-verifying 1.2s ease-in-out infinite; }
-.session-goal[data-state=done] .goal-dot { background: var(--ui-accent); }
-.session-goal[data-state=blocked] .goal-dot { background: var(--ui-danger); }
-@keyframes goal-verifying { 50% { opacity: 0.35; } }
-.goal-progress { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.goal-budget { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.session-goal .goal-chevron { flex: none; color: var(--ui-muted); transition: transform 120ms; }
-.session-goal[open] .goal-chevron { transform: rotate(90deg); }
-.goal-body { padding: 10px 14px 12px; border-top: 1px solid var(--ui-border); display: grid; gap: 8px; }
-.goal-criteria { display: grid; gap: 5px; list-style: none; }
-.goal-criteria li { display: flex; flex-wrap: wrap; gap: 6px 9px; }
-.goal-criterion-mark { flex: none; width: 14px; text-align: center; color: var(--ui-muted); }
-.goal-criteria li[data-status=passed] .goal-criterion-mark { color: var(--ui-success); }
-.goal-criteria li[data-status=failed] .goal-criterion-mark { color: var(--ui-danger); }
-.goal-criterion-evidence { flex-basis: 100%; margin-left: 23px; color: var(--ui-muted); font-size: 12.5px; }
-.goal-note { color: var(--ui-muted); }
-.goal-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
-.goal-error { color: var(--ui-danger); font-size: 12.5px; }
+.goal-bar { display: flex; align-items: center; padding-right: 6px; min-height: 38px; }
+.goal-toggle { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; align-self: stretch; padding: 0 8px 0 12px; text-align: left; }
+.goal-toggle > svg { flex: none; color: var(--ui-muted); }
+.goal-toggle:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -3px; border-radius: 10px; }
+.goal-bar > button:not(.goal-toggle):focus-visible { outline-offset: -2px; }
+.goal-state { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 520; }
+.goal-objective { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-muted); }
+.goal-progress { flex: none; white-space: nowrap; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.session-goal[data-open] .goal-objective { visibility: hidden; }
+.goal-chevron { transition: transform 120ms; }
+.session-goal[data-open] .goal-chevron { transform: rotate(180deg); }
+.session-goal[data-state=blocked] .goal-icon { color: var(--ui-warning); }
+.session-goal[data-state=done] .goal-icon { color: var(--ui-success); }
+.goal-body { min-height: 0; max-height: min(420px, 45dvh); border-radius: 11px 11px 0 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px 12px 8px; border-bottom: 1px solid var(--ui-border); }
+.goal-full { margin: 0; padding-bottom: 8px; color: var(--ui-muted); }
+.goal-criteria { list-style: none; margin: 0; padding: 0; }
+.goal-criteria summary { display: flex; align-items: center; gap: 8px; min-height: 30px; cursor: pointer; list-style: none; }
+.goal-criteria summary::-webkit-details-marker, .goal-notes summary::-webkit-details-marker { display: none; }
+.goal-mark { flex: none; color: var(--ui-muted); }
+li[data-status=passed] .goal-mark { color: var(--ui-success); }
+li[data-status=failed] .goal-mark { color: var(--ui-danger); }
+.goal-criterion { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.goal-criteria details[open] summary { align-items: flex-start; padding-block: 5px; }
+.goal-criteria details[open] .goal-mark { margin-top: 3px; }
+.goal-criteria details[open] .goal-criterion { white-space: normal; }
+.goal-evidence { margin: 0 0 8px 22px; color: var(--ui-muted); font-size: 12.5px; }
+.goal-footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 6px; color: var(--ui-muted); }
+.goal-footer > button { flex: none; margin-left: auto; }
+.goal-notes { min-width: 0; font-size: 12.5px; }
+.goal-notes summary { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; list-style: none; }
+.goal-notes[open] summary svg { transform: rotate(90deg); }
+.goal-notes p { margin: 0; padding: 0 0 8px 21px; white-space: pre-wrap; }
+.goal-needs { min-height: 0; max-height: 120px; overflow-y: auto; margin: 0; padding: 0 12px 10px 34px; white-space: pre-wrap; }
+.goal-error { padding: 8px 12px 0; color: var(--ui-danger); }
 @container chat (max-width: 560px) {
-  .session-goal-wrap { padding-inline: 18px; }
-  .goal-budget { display: none; }
+  .goal-objective { visibility: hidden; }
+  .goal-toggle, .goal-criteria summary { min-height: 44px; }
 }
+
+.dot-guide {
+  margin: 0 20px 12px; padding: 10px 14px; border-radius: 12px;
+  background: var(--ui-subtle); font-size: 13px; line-height: 1.5;
+  max-height: 35%; overflow: auto; flex: none;
+}
+.dot-guide summary { cursor: pointer; font-weight: 500; }
+.dot-guide p { margin: 6px 0 0; color: var(--ui-muted); }

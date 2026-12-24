@@ -21,6 +21,30 @@ export class GitHubApiError extends GitHubAccessError {
 
 export class GitHubToolGuidanceError extends GitHubAccessError {}
 
+const githubAppPermissionNames = new Map([
+  ["actions", "Actions"],
+  ["checks", "Checks"],
+  ["statuses", "Commit statuses"],
+  ["pull_requests", "Pull requests"],
+  ["contents", "Contents"],
+  ["issues", "Issues"],
+  ["deployments", "Deployments"],
+  ["administration", "Administration"],
+  ["metadata", "Metadata"],
+])
+
+export function githubAppPermissionLabel(key: string, level: string): string | undefined {
+  const name = githubAppPermissionNames.get(key)
+  if (name && (level === "read" || level === "write" || level === "admin")) return `${name}: ${level}`
+}
+
+export function githubAppPermissionError(required?: string, upstream?: GitHubAccessError["upstream"]): GitHubToolGuidanceError {
+  const message = required
+    ? `GitHub requires ${required} for this operation. Do not retry until that permission is granted. Ask a GitHub organization owner to grant or approve the required permission for the Moyai GitHub App.`
+    : "GitHub did not identify the required permission. Do not retry until access changes. Ask a GitHub organization owner to check and grant or approve the required permission for the Moyai GitHub App."
+  return new GitHubToolGuidanceError(message, 403, "app_permission_missing", upstream)
+}
+
 class GitHubPullRequestBaseMismatchError extends GitHubToolGuidanceError {
   constructor(existingBase: string, requestedBase: string) {
     const display = (ref: string, fallback: string) => ref.length <= 255 && /^[^\s\p{C}]+$/u.test(ref) ? ref : fallback
@@ -143,16 +167,19 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
     for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
       if (permission(granted[key]) !== "none") requested[key] = "read"
     }
-    if (!Object.keys(requested).length) throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
+    if (!Object.keys(requested).length) throw githubAppPermissionError()
   } else if (access === "git-read" || access === "pr-read") {
     const key = access === "git-read" ? "contents" : "pull_requests"
-    if (permission(granted[key]) === "none") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
+    if (permission(granted[key]) === "none") throw githubAppPermissionError(githubAppPermissionLabel(key, "read"))
     requested[key] = "read"
   } else {
     const scope = access === "comment" ? (granted.issues === "write" ? "issues" : "pull_requests") : access
     const keys = scope === "open-pr" || scope === "auto-merge" ? ["contents", "pull_requests"] : [scope]
     for (const key of keys) {
-      if (granted[key] !== "write") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
+      if (granted[key] !== "write") {
+        const label = githubAppPermissionLabel(key, "write")
+        throw githubAppPermissionError(access === "comment" ? `${githubAppPermissionLabel("issues", "write")} or ${label}` : label)
+      }
       requested[key] = "write"
     }
   }
@@ -646,6 +673,7 @@ export class GitHubAccess {
     const parsed = z.object({
       number: z.number().int().positive(),
       state: z.enum(["open", "closed"]),
+      merged: z.boolean().optional(),
       mergeable: z.boolean().nullable(),
       mergeable_state: z.string().default("unknown"),
       head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
@@ -654,7 +682,7 @@ export class GitHubAccess {
       throw new GitHubAccessError("GitHub returned invalid pull request details.")
     }
     return {
-      state: parsed.data.state,
+      state: parsed.data.merged ? "merged" as const : parsed.data.state,
       mergeable: parsed.data.mergeable,
       mergeableState: parsed.data.mergeable_state,
       headSha: parsed.data.head.sha,

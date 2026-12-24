@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
+import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -40,7 +40,7 @@ import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRou
 import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
-import { desktop, readDesktopRequest, UnopenedSessions, UnseenSessions, useDesktopApp } from "./desktop"
+import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
@@ -94,7 +94,6 @@ function App({ account, onAccountChange }: {
   if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
   if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
-  const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
@@ -840,7 +839,7 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
-  const { unseen, unopened } = useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
+  const unseen = useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
     newSession: () => navigateSession(null),
     showSessions: () => {
       setSessionsCollapsed(false)
@@ -853,11 +852,11 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><UnopenedSessions.Provider value={unopened}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><div className="app">
       <Sidebar
         account={account}
-        collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
-        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : activeTab === "board" ? setBoardCollapsed : setSessionsCollapsed)(value => !value)}
+        collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
+        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
@@ -885,8 +884,6 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
-        boardScope={boardScope}
-        onSelectBoardScope={selectBoardScope}
         onMoveSessionToFolder={async (sessionId, folderId) => {
           try {
             await api.editSession(sessionId, { folderId })
@@ -937,15 +934,18 @@ function App({ account, onAccountChange }: {
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
+            accountName={account?.name}
             key={activeSessionId}
             slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}
             session={activeSession && listed ? {
               ...activeSession,
-              // Only the sidebar response includes pull request summaries.
+              // Only the sidebar response includes pull request summaries, and it is also the
+              // live source for titles: agent renames update it without setting titleEdited.
               pullRequests: listed.pullRequests,
-              ...(listed.titleEdited && { title: listed.title, titleEdited: true }),
+              title: listed.title,
+              titleEdited: listed.titleEdited,
             } : activeSession}
             sessions={sessions}
             timeline={timeline}
@@ -975,6 +975,7 @@ function App({ account, onAccountChange }: {
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions().catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
+            onOpenOutcome={outcomeId => navigate({ tab: "bots", q: "", outcomeId, archived: false })}
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
@@ -1053,7 +1054,15 @@ function App({ account, onAccountChange }: {
             modelError={modelError}
             signedIn={Boolean(account)}
             scope={boardScope}
-            sidebarCollapsed={boardCollapsed}
+            onDock={() => {
+              // Dock means "back to the docked list", so a previously collapsed pane reopens with it.
+              setSessionsCollapsed(false)
+              selectSession(activeSessionId)
+            }}
+            onNewSession={() => {
+              setSessionsCollapsed(false)
+              selectSession(null)
+            }}
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}
@@ -1135,10 +1144,6 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
-              onOpenSession={(id) => {
-                navigateSession(id)
-                void refreshSessions().catch(() => {})
-              }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
@@ -1146,13 +1151,14 @@ function App({ account, onAccountChange }: {
                   personalGateway: settings.method === "personal-key" && !account?.subject,
                   skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
                   skillsHubUrl: settings.url + "/ui/skills",
+                  usageUrl: gatewayUsageUrl(settings.url) ?? undefined,
                 })
               }}
               collapsed={settingsCollapsed} />
           </React.Suspense>
         )}
       </main>
-    </div></UnopenedSessions.Provider></UnseenSessions.Provider></SlackSessions.Provider>
+    </div></UnseenSessions.Provider></SlackSessions.Provider>
   )
 }
 

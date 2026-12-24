@@ -20,7 +20,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 ## Participated sessions
 
 - Settled sessions a teammate started and this person joined render in a "Participated" group above "Recent"; "Recent" holds only their own.
-- A teammate's session that is working or needs attention still shows in "Active", and search results stay one flat list.
+- A teammate's session that is working or needs attention still shows in "Needs you" or "Working", one quiet past the archive window still moves to "Archive", and search results stay one flat list.
 - The pin button is hover-revealed like the row actions menu, but stays visible and accent-colored while pinned (`aria-pressed="true"`).
 - The toggle applies optimistically and rolls back with an error toast if the request fails.
 

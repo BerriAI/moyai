@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test from "node:test"
 import {
-  frameSandbox, markdownPrintDocument, onPrinted, policy, printMarkdown, printRequest, printViewer, printableMarkup, printedMessage, viewerHead,
+  frameSandbox, markdownPrintDocument, onPrinted, policy, printMarkdown, printRequest, printViewer, printableMarkup, printedMessage, viewerDocument, viewerHead,
 } from "../src/components/artifactPrint"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom")
@@ -32,6 +32,13 @@ test("the HTML viewer head sets the policy, the artifact title and print support
   assert.match(head, /addEventListener\("afterprint"/)
   assert.doesNotMatch(head, /addEventListener\("load"/, "the viewer prints only when asked")
   assert.match(head, /image\.loading = "eager"/, "lazy images load before the dialog opens")
+})
+
+test("viewed HTML follows the policy and never shares Moyai's origin", () => {
+  const page = viewerDocument("index.html", "<h1>Hello</h1>")
+  assert.ok(page.startsWith(policy))
+  assert.ok(page.endsWith("<h1>Hello</h1>"))
+  assert.doesNotMatch(frameSandbox, /allow-same-origin/)
 })
 
 test("Markdown prints as a styled standalone page that opens the dialog once loaded", () => {

@@ -82,6 +82,9 @@ html[data-theme="light"] .outcomes-panel {
 .outcome-chart .grid { stroke: var(--ui-border); }
 .outcome-chart .target { stroke: var(--ui-success); stroke-dasharray: 4 4; }
 .outcome-chart text.target-label { fill: var(--ui-success); }
+.outcome-chart .mark { fill: var(--ui-canvas); stroke: var(--ui-foreground); stroke-width: 2; cursor: pointer; }
+.outcome-chart .mark:hover, .outcome-chart .mark[aria-pressed="true"] { fill: var(--ui-foreground); }
+.outcome-chart .mark:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 .outcome-chart .cross { stroke: var(--ui-muted); opacity: .5; }
 .outcome-tip {
   position: absolute; pointer-events: none; z-index: 3; white-space: nowrap; font-size: 12px; padding: 7px 9px;

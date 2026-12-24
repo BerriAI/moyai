@@ -251,6 +251,31 @@ describe("pull request events", () => {
     } finally { await app.close() }
   })
 
+  it("corrects an open pull request whose merge or close webhook never arrived", async () => {
+    const { app, store, session, events, setDetails, state, tick } = await fixture()
+    try {
+      const status = async () => (await store.getSessionPullRequest(repository, prNumber))?.status
+      const later = (hours: number) => new Date(Date.now() + hours * 60 * 60_000)
+      await events.trackPullRequest(session, input, prUrl)
+      setDetails({ state: "merged", headSha: nextSha })
+      await tick(later(5))
+      assert.equal(await status(), "open")
+      // An outage leaves the row for the next round instead of retrying every minute.
+      state.failDetails = 1
+      await tick(later(7))
+      assert.equal(await status(), "open")
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.closeCheckAt, null)
+      await tick(later(7))
+      assert.equal(await status(), "merged")
+
+      await store.upsertSessionPullRequest({ repository, prNumber: 99, sessionId: session.id, branch: "other", headSha: nextSha, status: "open" })
+      setDetails({ state: "closed" })
+      await tick(later(7))
+      assert.equal((await store.getSessionPullRequest(repository, 99))?.status, "closed")
+      assert.deepEqual(await store.duePullRequestCloses(later(48).toISOString()), [])
+    } finally { await app.close() }
+  })
+
   it("announces a merge once when overlapping deliveries read the same open row", async () => {
     const { store, session, events, merges } = await fixture()
     await events.trackPullRequest(session, input, prUrl)

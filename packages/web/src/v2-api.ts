@@ -53,10 +53,6 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
-  UsageAnalyticsDays,
-  UsageAnalyticsFeature,
-  UsageAnalyticsResponse,
-  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -401,6 +397,7 @@ export const api = {
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  openDot: () => req<{ id: string }>("/api/dot", { method: "POST", body: "{}" }),
   createSession: (body: {
     title?: string
     prompt?: string
@@ -573,6 +570,8 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) }).then(slackChanged),
   slackChannel: (id: string, signal: AbortSignal) =>
     req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
+  slackUser: (id: string, signal: AbortSignal) =>
+    req<{ name?: string }>(`/api/integrations/slack/users/${encodeURIComponent(id)}`, { signal }),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
@@ -613,29 +612,6 @@ export const api = {
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
-  getUsageAnalytics: (
-    params: {
-      days?: UsageAnalyticsDays
-      scope?: UsageAnalyticsScope
-      feature?: UsageAnalyticsFeature
-      teamId?: string
-      harnessId?: string
-      timeZone?: string
-      refresh?: boolean
-    } = {},
-    signal?: AbortSignal,
-  ) => {
-    const query = new URLSearchParams()
-    if (params.days) query.set("days", String(params.days))
-    if (params.scope) query.set("scope", params.scope)
-    if (params.feature) query.set("feature", params.feature)
-    if (params.teamId) query.set("teamId", params.teamId)
-    if (params.harnessId) query.set("harnessId", params.harnessId)
-    if (params.timeZone) query.set("timeZone", params.timeZone)
-    if (params.refresh) query.set("refresh", "1")
-    const suffix = query.toString() ? `?${query.toString()}` : ""
-    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
-  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"

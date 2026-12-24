@@ -70,23 +70,46 @@ export function buildSkillArchive(files: Record<string, string | Buffer>): Buffe
 
 type SaveFile = (path: string, data: Buffer, executable: boolean) => Promise<void>
 
+// Finder and Explorer add these beside the real files. They are never unpacked.
+const isOsMetadata = (name: string) => name.startsWith("__MACOSX/") || /(?:^|\/)(?:\.DS_Store|Thumbs\.db|desktop\.ini)$/.test(name)
+
 // The control plane only previews the manifest. Only the sandbox writes files.
 export async function readSkillArchive(data: Buffer, save?: SaveFile) {
-  const zip = await fromBufferPromise(data, { lazyEntries: true, strictFileNames: true })
+  const zip = await fromBufferPromise(data, { lazyEntries: true, strictFileNames: true, autoClose: false })
   const files = new Set<string>()
   let instructions = ""
   let total = 0
   try {
     if (zip.entryCount > 1000) throw new Error("Too many skill files.")
+    // Every entry is checked, including the ones that are skipped below.
+    const entries = []
     for await (const entry of zip.eachEntry()) {
-      const name = entry.fileName
       const mode = entry.externalFileAttributes >>> 16
       const type = mode & 0o170000
+      // `zip -r` and most GUI tools record each folder as an empty entry ending in "/".
+      const directory = entry.fileName.endsWith("/")
+      const name = directory ? entry.fileName.slice(0, -1) : entry.fileName
       total += entry.uncompressedSize
-      // Portable archives contain regular files relative to a root SKILL.md.
-      if (entry.isEncrypted() || (type !== 0 && type !== 0o100000)
+      if (entry.isEncrypted() || (type !== 0 && type !== (directory ? 0o040000 : 0o100000))
+        || (directory && entry.uncompressedSize !== 0)
         || name.split("/").some(part => !part || part === "." || part === ".." || /[\\:\0]/.test(part))
-        || files.has(name) || total > unpackedLimit || entry.uncompressedSize > (name === "SKILL.md" ? 1 : 10) * MiB) {
+        || total > unpackedLimit) {
+        throw new Error("Invalid skill archive.")
+      }
+      if (!directory && !isOsMetadata(name)) entries.push({ entry, name, executable: Boolean(mode & 0o111) })
+    }
+    // Zipping the skill's folder instead of its contents puts everything under
+    // one top-level directory. Without a root SKILL.md, that directory is the root.
+    let prefix = ""
+    if (!entries.some(({ name }) => name === "SKILL.md")) {
+      const wrapper = entries[0]?.name.split("/", 1)[0] + "/"
+      if (entries.length && entries.every(({ name }) => name.startsWith(wrapper))
+        && entries.some(({ name }) => name === wrapper + "SKILL.md")) prefix = wrapper
+    }
+    for (const { entry, name: full, executable } of entries) {
+      const name = full.slice(prefix.length)
+      // Portable archives contain regular files relative to a root SKILL.md.
+      if (files.has(name) || entry.uncompressedSize > (name === "SKILL.md" ? 1 : 10) * MiB) {
         throw new Error("Invalid skill archive.")
       }
       files.add(name)
@@ -94,7 +117,7 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile) {
       const content = await buffer(await zip.openReadStreamPromise(entry))
       if ((crc32.buf(content) >>> 0) !== entry.crc32) throw new Error("Corrupt skill file.")
       if (name === "SKILL.md") instructions = new TextDecoder("utf-8", { fatal: true }).decode(content)
-      await save?.(name, content, Boolean(mode & 0o111))
+      await save?.(name, content, executable)
     }
     if (!instructions.trim()) throw new Error("Missing SKILL.md.")
     return { instructions, files: [...files] }

@@ -11,7 +11,7 @@ const DETAIL_CHAR_LIMIT = 4_000
 const RETRY_DELAYS_MS = [250, 1_000]
 
 export interface PullRequestDetails {
-  state: "open" | "closed"
+  state: "open" | "closed" | "merged"
   mergeable: boolean | null
   mergeableState: string
   headSha: string

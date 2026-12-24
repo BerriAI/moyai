@@ -18,35 +18,68 @@ const privateName = /^(?:\.|node_modules$)|credentials|secret|\.(?:pem|key|p12)$
 type Attachment = { handle: FileHandle; size: number }
 export type ReadCapture = (path: string) => Promise<Attachment | undefined> | undefined
 
+export class AttachmentError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message)
+  }
+}
+
+const defaultAttachmentError = "Choose a regular, non-secret workspace file or a saved desktop capture."
+
+export function attachmentErrorMessage(error: unknown) {
+  return error instanceof AttachmentError ? error.message : defaultAttachmentError
+}
+
 // The workspace doubles as the harness home directory. Keep hidden state,
 // credentials, links and non-regular files out of explicit attachments.
 export async function openAttachment(workspace: string, path: string, capture?: ReadCapture): Promise<Attachment> {
-  const denied = () => new Error("Choose a regular workspace file or a saved desktop capture.")
-  if (path.split(sep).includes("..") || /[\\\p{Cc}]/u.test(path)) throw denied()
+  const denied = (message = defaultAttachmentError, code?: string) => new AttachmentError(message, code)
+  if (path.split(sep).includes("..") || /[\\\p{Cc}]/u.test(path)) {
+    throw denied("path cannot contain '..', backslashes, or control characters.")
+  }
   const local = relative(workspace, resolve(workspace, path))
   if (isAbsolute(local) || local.split(sep)[0] === "..") {
     const file = await capture?.(path)
-    if (!file) throw denied()
+    if (!file) {
+      throw denied("path is outside the workspace and not a saved desktop capture. Copy the file into the workspace or pass a saved capture path.")
+    }
     return file
   }
   const parts = local.split(sep)
-  if (parts.some(name => !name || privateName.test(name))) throw denied()
+  if (parts.some(name => !name || privateName.test(name))) {
+    throw denied("Hidden files, node_modules, and secret/credential filenames (.pem, .key, .p12, credentials, secret) cannot be shared. Copy or rename the file if it is safe to share.")
+  }
 
   const root = await realpath(workspace)
   const target = join(root, local)
-  if (await realpath(target) !== target) throw denied()
-  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  const mapFsError = (error: unknown): never => {
+    const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : undefined
+    if (code === "ENOENT") throw denied("File not found at that path. Verify the file exists and is saved before calling send_file.", code)
+    if (code === "EACCES" || code === "EPERM") throw denied("File is not readable due to permissions. Check file permissions before trying again.", code)
+    if (code === "EISDIR") throw denied("Path must be a regular file, not a directory or special file.", code)
+    if (code === "ELOOP") throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.", code)
+    throw denied(defaultAttachmentError, code)
+  }
+  const resolved = await realpath(target).catch(mapFsError)
+  if (resolved !== target) {
+    throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+  }
+  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(mapFsError)
   try {
     const info = await handle.stat()
     // Recheck the opened file, including an ancestor replaced during open.
     const check = await lstat(target)
-    if (!info.isFile() || info.nlink !== 1 || info.dev !== check.dev || info.ino !== check.ino ||
+    if (!info.isFile()) throw denied("Path must be a regular file, not a directory or special file.")
+    if (info.nlink !== 1 || info.dev !== check.dev || info.ino !== check.ino ||
         await realpath(target) !== target ||
-        (process.platform === "linux" && await realpath(`/proc/self/fd/${handle.fd}`) !== target)) throw denied()
+        (process.platform === "linux" && await realpath(`/proc/self/fd/${handle.fd}`) !== target)) {
+      throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+    }
     return { handle, size: info.size }
   } catch (error) {
     await handle.close()
-    throw error
+    if (error instanceof AttachmentError) throw error
+    throw mapFsError(error)
   }
 }
 

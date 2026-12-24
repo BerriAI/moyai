@@ -1905,9 +1905,14 @@ describe("OIDC recovery during a running turn", () => {
           const response = await post()
           if (mode === "gateway-mcp-connector-401" || mode === "gateway-mcp-replay-connector-401") {
             const replay = mode === "gateway-mcp-replay-connector-401"
-            assert.equal(response.statusCode, 401)
+            assert.equal(response.statusCode, 200)
             assert.equal(response.headers["x-moyai-mcp-error"], undefined)
-            assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
+            assert.deepEqual(response.json(), { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{
+              type: "text", text: JSON.stringify({ error: {
+                code: "upstream_auth", status: 401,
+                message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+              } }),
+            }] } })
             assert.equal(refreshes, replay ? 1 : 0)
             assert.equal(requests, replay ? 3 : 2)
             return
