@@ -353,9 +353,9 @@ const AUTO_OPEN_CHILDREN = 3
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
 const CHILD_PAGE = 20
 
-/** Whether a family shows its rows: an explicit user choice wins, otherwise it follows the live state. */
-export function familyOpen(choice: boolean | undefined, active: boolean, live: number, size: number) {
-  return choice ?? (active || (live > 0 && size <= AUTO_OPEN_CHILDREN))
+/** Whether a family shows its rows: an explicit user choice wins; blocked work always surfaces, however big the family. */
+export function familyOpen(choice: boolean | undefined, active: boolean, working: number, blocked: number, size: number) {
+  return choice ?? (active || blocked > 0 || (working > 0 && size <= AUTO_OPEN_CHILDREN))
 }
 
 function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: Actions & {
@@ -374,7 +374,12 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   const tones = rows.map(row => rowState(row.session, row.sent).tone)
   const working = tones.filter(tone => tone === "working").length
   const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
-  const open = familyOpen(choices.current.get(parent.session.id), active, working + blocked, rows.length)
+  const open = familyOpen(choices.current.get(parent.session.id), active, working, blocked, rows.length)
+  // Blocked rows lead so the one child that needs you is never buried pages deep in a big fan-out.
+  const isBlocked = (index: number) => tones[index] === "attention" || tones[index] === "failed"
+  const ordered = blocked
+    ? [...rows.filter((_, index) => isBlocked(index)), ...rows.filter((_, index) => !isBlocked(index))]
+    : rows
   const [limit, setLimit] = React.useState(CHILD_PAGE)
   React.useEffect(() => {
     // Opening a session inside the family overrides an earlier collapse.
@@ -383,8 +388,8 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
       rerender()
     }
   }, [active, rowProps.selected])
-  const activeIndex = rows.findIndex(row => row.session.id === rowProps.selected)
-  const shown = rows.slice(0, Math.max(limit, activeIndex + 1))
+  const activeIndex = ordered.findIndex(row => row.session.id === rowProps.selected)
+  const shown = ordered.slice(0, Math.max(limit, activeIndex + 1))
   const label = `${rows.length} ${kind} session${rows.length === 1 ? "" : "s"}`
     + (working ? ` · ${working} working` : "") + (blocked ? ` · ${blocked} need${blocked === 1 ? "s" : ""} you` : "")
   return <div className="session-children" role="group" aria-label={`${kind === "related" ? "Related" : "Child"} sessions of ${parent.session.title}`}>

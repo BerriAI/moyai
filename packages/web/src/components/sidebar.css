@@ -41,7 +41,12 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .recent-sessions { width: clamp(252px, 21vw, 296px); padding: 10px; gap: 2px; animation: appear 140ms ease-out; }
 .recent-sessions header { padding-left: 0; margin-bottom: 0; min-height: 34px; }
 .recent-sessions .sidebar-link { font-size: 13px; min-height: 34px; gap: 9px; }
-.recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; }
+.recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; align-items: center; gap: 6px; }
+/* The list/board switch: same segmented style as the board's layout toggle, pinned top-left in both panes. */
+.view-toggle { display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--ui-subtle); font-size: 12px; flex: none; }
+.view-toggle button { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 5px; color: var(--ui-muted); white-space: nowrap; transition: color 120ms, background 120ms; }
+.recent-sessions-toolbar .sidebar-link { white-space: nowrap; }
+.view-toggle button[aria-pressed="true"] { background: var(--ui-background); color: var(--ui-foreground); box-shadow: 0 1px 2px color-mix(in srgb, var(--ui-border) 60%, transparent); }
 .recent-sessions-toolbar .sidebar-link { flex: 1; }
 .recent-sessions .session-list { margin-top: 2px; }
 /* Overlays the pane's right edge without widening the sidebar. */

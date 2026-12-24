@@ -67,8 +67,10 @@ function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): strin
 }
 
 function shortTaskKey(sessionId: string): string {
-  const cleaned = sessionId.replace(/^sess[-_]?/i, "").replace(/[^a-zA-Z0-9]/g, "")
-  return `MOY-${(cleaned.slice(0, 4) || sessionId.slice(0, 4)).toUpperCase()}`
+  // Hash the whole id: child sessions share their parent's id prefix, so a prefix key showed duplicates.
+  let hash = 0
+  for (let i = 0; i < sessionId.length; i++) hash = (hash * 31 + sessionId.charCodeAt(i)) >>> 0
+  return `MOY-${hash.toString(36).slice(-4).toUpperCase().padStart(4, "0")}`
 }
 
 function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
@@ -756,9 +758,10 @@ export function KanbanBoard({
         </div>
 
         <div className="kanban-header-actions">
+          {/* "Columns/Rows" so this layout switch can't be confused with the sidebar's List/Board view toggle. */}
           <div className="kanban-layout" role="group" aria-label="Board layout">
-            <button type="button" aria-pressed={layout === "board"} onClick={() => onLayoutChange("board")}>Board</button>
-            <button type="button" aria-pressed={layout === "list"} onClick={() => onLayoutChange("list")}>List</button>
+            <button type="button" aria-pressed={layout === "board"} onClick={() => onLayoutChange("board")}>Columns</button>
+            <button type="button" aria-pressed={layout === "list"} onClick={() => onLayoutChange("list")}>Rows</button>
           </div>
           {summary.workingCount > 0 && (
             <span className="kanban-working-pill">
