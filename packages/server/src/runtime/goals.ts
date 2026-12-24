@@ -449,8 +449,13 @@ export class GoalManager {
           const pending = (await tx.sessionWakes({ sessionId: current.id }))
             .some(wake => wake.goalId === current.id)
           if (pending || await tx.hasUnfinishedRun(current.id)) return
+          if (live.state !== "blocked" && now.getTime() - Date.parse(live.lastTickAt) < grace(live)) return
+          // An exhausted budget still ends in its wrap-up turn; the stall pause never replaces it.
+          if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
+            return this.expireWithWrapUp(tx, live, now)
+          }
           const missedUpdates = (live.missedUpdates ?? 0) + 1
-          if (missedUpdates > MAX_MISSED_UPDATES && (live.state === "blocked" || now.getTime() - Date.parse(live.lastTickAt) >= grace(live))) {
+          if (missedUpdates > MAX_MISSED_UPDATES) {
             // Every re-armed check also ended without goal_update. Stop waking the
             // session; the owner sees why in the goal's note and can resume it.
             const stalled: Goal = { ...live, state: "paused", verificationRunId: undefined, note: stalledGoalNote(live.note), updatedAt: now.toISOString() }
@@ -458,18 +463,11 @@ export class GoalManager {
             return stalled
           }
           if (live.state === "blocked") {
-            if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
-              return this.expireWithWrapUp(tx, live, now)
-            }
             // A blocked goal's daily recheck that ends without goal_update counts as a miss too.
             const next: Goal = { ...live, missedUpdates, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
             await tx.saveGoal(next)
             await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
             return
-          }
-          if (now.getTime() - Date.parse(live.lastTickAt) < grace(live)) return
-          if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
-            return this.expireWithWrapUp(tx, live, now)
           }
           // Restart the grace clock so a turn that keeps dying before goal_update
           // costs one re-arm per grace period, not one per sweep.

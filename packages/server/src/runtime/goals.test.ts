@@ -245,6 +245,31 @@ it("pauses a goal whose checks keep ending without goal_update, and a resume sta
   assert.match(again?.note ?? "", /reported$/)
 })
 
+it("an exhausted tick budget still gets its wrap-up turn when the stall limit is reached on the same check", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, { ...params, maxTicks: 100 })
+  await goals.update(session, run, { status: "continue", note: "working", nextCheckSeconds: 60 })
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  for (let rearm = 1; rearm <= MAX_MISSED_UPDATES; rearm++) {
+    await store.removeWake(session.id, goalWakeId(session.id))
+    clock.advance(11 * 60_000)
+    await goals.sweep()
+  }
+  // The next miss would trip the stall limit, and it is also the one that spends the last tick.
+  const live = (await store.sessionGoal(session.id))!
+  assert.equal(live.missedUpdates, MAX_MISSED_UPDATES)
+  await store.saveGoal({ ...live, maxTicks: live.ticks })
+  await store.removeWake(session.id, goalWakeId(session.id))
+  clock.advance(11 * 60_000)
+  await goals.sweep()
+  assert.equal((await store.sessionGoal(session.id))?.state, "expired")
+  const [wrapUp] = await store.sessionWakes({ sessionId: session.id })
+  assert.match(wrapUp.prompt, /ran out of budget/)
+})
+
 it("pauses a blocked goal whose daily rechecks keep ending without goal_update", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
