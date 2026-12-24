@@ -1976,6 +1976,19 @@ export class SessionOrchestrator {
     return this.workspaceRead(session, `/workspace/file?${query}`, SessionSharedFile)
   }
 
+  /** Streams a workspace PDF or video from the runner. The caller checks the response and forwards or cancels its body. */
+  async workspaceMedia(session: Session, file: string, init: Pick<RequestInit, "method" | "signal"> & { range?: string }): Promise<Response | undefined> {
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) return
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file })
+    try {
+      const { endpoint, headers } = await this.runner(session)
+      return await fetch(`${endpoint}/workspace/media?${query}`, {
+        method: init.method, signal: init.signal, redirect: "error",
+        headers: injectTraceHeaders({ ...headers, ...(init.range ? { range: init.range } : {}) }),
+      })
+    } catch { /* The runner is unreachable or the client left. */ }
+  }
+
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {
     const { repositories } = await this.gitStatus(session, input.path)
     const repo = repositories.find(item => item.path === input.path)

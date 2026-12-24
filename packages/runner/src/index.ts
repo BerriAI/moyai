@@ -62,7 +62,8 @@ import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, exportLocalHandoff, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
-import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
+import { sendFile } from "./file-response.js"
+import { listWorkspaceDirectory, openWorkspaceMedia, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   addRedactedSecret,
   initRunnerTelemetry,
@@ -608,6 +609,27 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
     }
+  })
+
+  app.route({
+    method: ["GET", "HEAD"], url: "/workspace/media",
+    async handler(request, reply) {
+      const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+      const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+      if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+      if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
+      const file = query.file
+      const { sessionId, writerEpoch } = parsed.data
+      let opened: Awaited<ReturnType<typeof openWorkspaceMedia>> | undefined
+      try {
+        await fencedWorkspaceRead(sessionId, writerEpoch, async () => { opened = await openWorkspaceMedia(resolve(workspaceDir), file) })
+      } catch (error) {
+        await opened?.handle.close()
+        if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
+        throw error
+      }
+      return sendFile(request, reply, opened!)
+    },
   })
 
   const recordGitFailure = (stage: "push" | "rebase", reason: string, errorClass: string, mismatch?: string) => {

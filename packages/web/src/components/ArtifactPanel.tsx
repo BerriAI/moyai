@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowLeft, ArrowRight, Code, Copy, Download, ExternalLink, FileText, Globe, List, Maximize2, Minimize2, PanelRightClose, Plus, RefreshCw, Share2, X } from "lucide-react"
-import { IMAGE_EXTENSIONS, TEXT_EXTENSIONS, type Session } from "@moyai/shared"
+import { IMAGE_EXTENSIONS, TEXT_EXTENSIONS, VIDEO_EXTENSIONS, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { defaultUrlTransform } from "react-markdown"
 import { api } from "../v2-api"
@@ -10,6 +10,8 @@ import { decodeBase64Text } from "./diff"
 import { Markdown } from "./Markdown"
 import { errorMessage } from "./ManagementUI"
 import "./artifact-panel.css"
+
+const PdfPreview = React.lazy(() => import("./PdfPreview"))
 
 export function ArtifactPanel({ session, tabs, publications, active, expanded, onSelect, onRemove, onAdd, onExpand, onClose, onResume, resumeDisabled }: {
   session: Session; tabs: ArtifactTab[]; active: ArtifactTab; expanded: boolean; resumeDisabled: boolean
@@ -94,18 +96,33 @@ function CopyControl({ label, success, icon, text, disabled }: {
   </span>
 }
 
+function VideoPreview({ src, name, onError }: { src: string; name: string; onError: () => void }) {
+  const video = React.useRef<HTMLVideoElement>(null)
+  // Open tabs stay mounted, so stop playback when the tab or the panel is hidden.
+  React.useEffect(() => {
+    const observer = new IntersectionObserver(([entry]) => { if (!entry.isIntersecting) video.current?.pause() })
+    observer.observe(video.current!)
+    return () => observer.disconnect()
+  }, [])
+  return <video ref={video} className="artifact-image" src={src} controls preload="metadata" playsInline aria-label={name} onError={onError} />
+}
+
 function DocumentPreview({ session, tab, publications, onSelect }: {
   session: Session; tab: ArtifactTab; publications: ArtifactTab[]; onSelect: (tab: ArtifactTab) => void
 }) {
   const markdown = /\.(md|markdown|mdx)$/i.test(tab.name)
   const html = /\.html?$/i.test(tab.name)
   const isWorkspace = tab.kind === "workspace"
-  const url = isWorkspace ? `/api/sessions/${session.id}/workspace/image?${new URLSearchParams({ file: tab.id })}`
-    : `/api/sessions/${session.id}/artifacts/${encodeURIComponent(tab.id)}`
   const image = IMAGE_EXTENSIONS.test(tab.name)
+  const video = isWorkspace && VIDEO_EXTENSIONS.test(tab.name)
+  const pdf = /\.pdf$/i.test(tab.name)
+  const media = image || video || pdf
+  const url = isWorkspace ? `/api/sessions/${session.id}/workspace/${image ? "image" : "media"}?${new URLSearchParams({ file: tab.id })}`
+    : `/api/sessions/${session.id}/artifacts/${encodeURIComponent(tab.id)}`
   const [document, setDocument] = React.useState<{ text: string; truncated?: boolean } | null>()
   const [error, setError] = React.useState("")
   const [attempt, retry] = React.useReducer(at => at + 1, 0)
+  const mediaKey = `${attempt}-${isWorkspace ? session.writerEpoch : ""}`
   const [raw, setRaw] = React.useState(false)
   const [outline, setOutline] = React.useState(false)
   const [wide, setWide] = React.useState(false)
@@ -125,7 +142,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
   React.useEffect(() => {
     setError("")
     setDocument(undefined)
-    if (image || (!isWorkspace && !TEXT_EXTENSIONS.test(tab.name))) { setDocument(null); return }
+    if (media || (!isWorkspace && !TEXT_EXTENSIONS.test(tab.name))) { setDocument(null); return }
     const controller = new AbortController()
     const read = isWorkspace
       ? api.workspaceFile(session.id, tab.id, controller.signal).then(file => file.binary ? null : { text: decodeBase64Text(file.content), truncated: file.truncated })
@@ -136,12 +153,12 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
     void read.then(value => { if (!controller.signal.aborted) { setDocument(value); setError("") } })
       .catch(err => { if (!controller.signal.aborted) { setDocument(undefined); setError(errorMessage(err)) } })
     return () => controller.abort()
-  }, [isWorkspace, image, session.id, isWorkspace ? session.writerEpoch : null, isWorkspace ? session.sandboxId : null, tab.id, tab.name, url, attempt])
+  }, [isWorkspace, media, session.id, isWorkspace ? session.writerEpoch : null, isWorkspace ? session.sandboxId : null, tab.id, tab.name, url, attempt])
   React.useEffect(() => {
     setHeadings(Array.from(content.current?.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6") ?? []))
   }, [displayText, raw])
   const page = React.useMemo(() => html && document?.text ? viewerDocument(tab.name, document.text) : undefined, [html, document, tab.name])
-  const download = !isWorkspace ? `${url}?download=1` : image ? url : undefined
+  const download = !isWorkspace ? `${url}?download=1` : media ? url : undefined
   const downloadText = () => {
     if (!document) return
     const blob = URL.createObjectURL(new Blob([document.text], { type: "text/plain" }))
@@ -174,7 +191,9 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
       {page && !raw && !error ? <div className="artifact-page">
         {document?.truncated && <p className="workspace-note">Showing the first part of this file.</p>}
         <iframe title={tab.name} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={page} />
-      </div> : <div className="artifact-content" ref={content} onScroll={event => {
+      </div> : pdf && !error ? <React.Suspense fallback={<p className="workspace-note" role="status">Loading file…</p>}>
+        <PdfPreview key={mediaKey} url={url} name={tab.name} onError={() => setError("This PDF is unavailable.")} />
+      </React.Suspense> : <div className="artifact-content" ref={content} onScroll={event => {
         const top = event.currentTarget.getBoundingClientRect().top
         setCurrentHeading(headings.filter(heading => heading.getBoundingClientRect().top <= top + 32).at(-1)?.id ?? headings[0]?.id ?? "")
       }} onClick={event => {
@@ -195,7 +214,8 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
         onSelect(next)
       }}>
         {error ? <div className="workspace-error" role="alert">{error} <Button type="button" size="sm" variant="outline" onClick={retry}>Retry</Button></div>
-          : image ? <img className="artifact-image" key={`${attempt}-${isWorkspace ? session.writerEpoch : ""}`} src={url} alt={tab.name} onError={() => setError("This image is unavailable.")} />
+          : image ? <img className="artifact-image" key={mediaKey} src={url} alt={tab.name} onError={() => setError("This image is unavailable.")} />
+          : video ? <VideoPreview key={mediaKey} src={url} name={tab.name} onError={() => setError("This video is unavailable.")} />
           : document === undefined ? <p className="workspace-note" role="status">Loading file…</p>
           : !document ? <p className="workspace-note">No inline preview for this file.</p>
           : !document.text ? <p className="workspace-note">This file is empty.</p>

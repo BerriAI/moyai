@@ -21,6 +21,7 @@
     "github-slugger": "^2.0.0",
     "lexical": "0.54.0",
     "lucide-react": "^0.468.0",
+    "pdfjs-dist": "^6.5.438",
     "radix-ui": "^1.4.3",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
