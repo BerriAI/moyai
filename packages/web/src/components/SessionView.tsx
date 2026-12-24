@@ -399,6 +399,7 @@ export function SessionView({
     {hint && <p className="composer-hint" role="status">{hint}</p>}
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
+    {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
     <form className="composer" onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
       {uploads.previews}
       {input}
@@ -565,7 +566,6 @@ export function SessionView({
             <p>Dot always reopens this conversation. Other sessions can’t find it with session search.</p>
             <p>Use <strong>New session</strong> for a fresh start or <strong>All Bots</strong> for a bot with its own instructions.</p>
           </details>}
-          {session.goal && !shared && <SessionGoal goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
             <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>
