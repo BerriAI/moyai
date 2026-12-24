@@ -222,7 +222,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     <h2>{error ? "Outcomes" : "Other outcomes"}</h2><BotOutcomeRows showBot outcomes={orphans} onSelect={onSelectOutcome} />
   </section>
   return <div className="management-panel"><div className="panel-content">
-    <PanelHeader title="All Bots" description="Bots you create are private by default."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
+    <PanelHeader title="All Bots"><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
     <div className="management-toolbar">
       <div className="management-filters" role="group" aria-label="Bot status">
         <button aria-pressed={!archived} onClick={() => setArchived(false)}>Active</button>
