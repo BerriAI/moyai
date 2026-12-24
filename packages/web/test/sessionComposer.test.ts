@@ -147,8 +147,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
       sessions: [], folders: [], harnesses: [], models: [], modelsLoading: false, modelError: "", signedIn: true,
-      scope: { kind: "all" }, search: "", harnessFilter: null, layout: "board",
-      onSelectScope: noop, onSearchChange: noop, onHarnessFilterChange: noop, onLayoutChange: noop, onClearFilters: noop,
+      scope: { kind: "all" }, search: "", harnessFilter: null,
+      onSelectScope: noop, onSearchChange: noop, onHarnessFilterChange: noop, onClearFilters: noop,
       onOpenSession: noop, onOrganized: async () => {}, onFolderCreated: noop, onAction: noop, onDeleteSession: noop,
       ...props,
     }))))
