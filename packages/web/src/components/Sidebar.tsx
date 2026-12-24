@@ -3,7 +3,7 @@ import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  CircleDot, PanelsTopLeft, Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  CircleDot, Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -43,7 +43,6 @@ function ExpandToggle({ onExpand }: { onExpand: () => void }) {
 
 const destinations = [
   ["bots", "All Bots", Bot],
-  ["artifacts", "Artifacts", PanelsTopLeft],
 ] as const
 
 interface SidebarProps {
@@ -293,7 +292,7 @@ export function Sidebar({
           <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
             <CircleDot size={18} />
           </RailButton>
-          {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
+          {destinations.map(([id, label, Icon]) =>
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => onSelectTab(id)}>
               <Icon size={18} />
