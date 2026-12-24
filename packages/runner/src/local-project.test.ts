@@ -170,8 +170,11 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   it("points background job logs at the workspace", () => {
     for (const command of ["claude-code-acp", "codex-acp"]) {
       const text = backgroundWaitInstructions(command, "/Users/a/.moyai/s", true)
-      assert.ok(text.includes('> "/Users/a/.moyai/s/task.log" 2>&1'), text)
+      assert.ok(text.includes("> '/Users/a/.moyai/s/task.log' 2>&1"), text)
       assert.ok(!/[ >]task\.(log|status)/.test(text), text)
+      const odd = backgroundWaitInstructions(command, "/tmp/$HOME it's", true)
+      const quoted = /> ('.*?task\.log')/.exec(odd)![1]
+      assert.equal(execFileSync("sh", ["-c", `printf %s ${quoted}`], { encoding: "utf8" }), "/tmp/$HOME it's/task.log")
     }
   })
 

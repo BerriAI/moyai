@@ -60,7 +60,7 @@ function waitFileLocation(workspace: string) {
 export function backgroundWaitInstructions(harnessCommand: string, workspace?: string, absolute = false) {
   let instructions = harnessCommand === "codex-acp" ? CODEX_BACKGROUND_WAIT_INSTRUCTIONS : BACKGROUND_WAIT_INSTRUCTIONS
   if (absolute && workspace) {
-    instructions = instructions.replace(/\btask\.(?:log|status(?:\.tmp)?)\b/g, name => `"${workspace}/${name}"`)
+    instructions = instructions.replace(/\btask\.(?:log|status(?:\.tmp)?)\b/g, name => `'${`${workspace}/${name}`.replaceAll("'", `'\\''`)}'`)
   }
   return workspace === undefined ? instructions : `${waitFileLocation(workspace)} ${instructions}`
 }
