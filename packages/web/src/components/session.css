@@ -84,7 +84,7 @@
 .turn-work[open] > summary > svg { transform: rotate(90deg); }
 .turn-steps { display: flex; flex-direction: column; gap: 18px; margin: 8px 0 12px; padding-left: 14px; border-left: 1px solid var(--ui-border); color: var(--ui-foreground); }
 .turn-steps > .session-activity { margin-block: -5px; }
-.markdown .slack-channel { padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); font-weight: 500; text-decoration: none; white-space: nowrap; }
+.markdown :is(.slack-channel, .slack-user) { padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); font-weight: 500; text-decoration: none; white-space: nowrap; }
 .markdown .slack-channel:hover { text-decoration: underline; }
 .shared-message > strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--ui-muted); }
 .user-message {

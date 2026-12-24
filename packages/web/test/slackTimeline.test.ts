@@ -285,7 +285,7 @@ test("a channel member sees their own messages as theirs and everyone else by na
 test("a mentioned channel links to Slack by name, and code keeps the raw text", () => {
   const client = new QueryClient()
   client.setQueryData(["slack-channel", "C123"], { name: "team-eng" })
-  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, channels: true })))
+  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, mentions: true })))
   assert.match(render("Posted in <#C123>, thanks"), /Posted in <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#team-eng<\/a>, thanks/)
   assert.match(render("**<#C123|>**"), /<strong><a [^>]*>#team-eng<\/a><\/strong>/)
   assert.match(render("in <#C999>"), />Slack channel<\/a>/)
@@ -295,6 +295,18 @@ test("a mentioned channel links to Slack by name, and code keeps the raw text", 
   assert.match(render("`<#C123|release>`"), /<code>&lt;#C123\|release&gt;<\/code>/)
   assert.match(render("see <#C123 not finished"), /see &lt;#C123 not finished/)
   assert.match(renderToStaticMarkup(createElement(Markdown, { text: "a file with <#C123>" })), /a file with &lt;#C123&gt;/)
+})
+
+test("a mentioned person shows by name in a reply, and code keeps the raw text", () => {
+  const client = new QueryClient()
+  client.setQueryData(["slack-user", "U123"], { name: "Taylor" })
+  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, mentions: true })))
+  assert.match(render("<@U123> it is ready in <#C1|eng>"), /<p><span class="slack-user">@Taylor<\/span> it is ready in <a [^>]*>#eng<\/a>/)
+  assert.match(render("ask <@W9|Sam>"), /ask <span class="slack-user">@Sam<\/span>/)
+  assert.match(render("ask <@U999>"), />Slack user<\/span>/)
+  assert.match(render("`<@U123>`"), /<code>&lt;@U123&gt;<\/code>/)
+  assert.match(render("see <@U123 not finished"), /see &lt;@U123 not finished/)
+  assert.match(render("<@U123><@C5><#U5>"), /@Taylor<\/span>&lt;@C5&gt;&lt;#U5&gt;/)
 })
 
 test("other people's messages carry their picture, and the reader's and bots' do not", () => {

@@ -22,8 +22,11 @@ export function AccountQueries({ children }: { children: React.ReactNode }) {
     },
   }))
   React.useEffect(() => {
-    // Linking or reconnecting Slack changes which channels this reader can see by name.
-    const refresh = () => { void client.invalidateQueries({ queryKey: ["slack-channel"] }) }
+    // Linking or reconnecting Slack changes which channels and people this reader can see by name.
+    const refresh = () => {
+      void client.invalidateQueries({ queryKey: ["slack-channel"] })
+      void client.invalidateQueries({ queryKey: ["slack-user"] })
+    }
     window.addEventListener("moyai-slack-changed", refresh)
     return () => window.removeEventListener("moyai-slack-changed", refresh)
   }, [client])

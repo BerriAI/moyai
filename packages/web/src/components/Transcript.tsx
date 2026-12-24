@@ -39,7 +39,7 @@ function CopyResponse({ text }: { text: string }) {
 const ResponseText = React.memo(function ResponseText({ text, sessionId, media }: {
   text: string; sessionId: string; media?: ComputerMedia[]
 }) {
-  return <Markdown text={text} channels urlTransform={captureLinks(sessionId, media)} />
+  return <Markdown text={text} mentions urlTransform={captureLinks(sessionId, media)} />
 })
 
 function CompactionBanner({ startedAt }: { startedAt: string }) {
