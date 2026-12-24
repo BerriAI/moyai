@@ -24,7 +24,7 @@ import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
 import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
-import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
+import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
@@ -1236,17 +1236,17 @@ export class ModelPermissionDeniedError extends Error {
 function formatAcpError(
   error: unknown,
   modelId: string,
-  gatewayError?: { status: number; message: string },
+  gatewayError?: ReturnType<AcpRelaySession["lastGatewayError"]>,
 ): Error {
   const baseMessage = error instanceof Error ? error.message : String(error)
   const isGeneric = /^(internal error|unknown error|request failed)$/i.test(baseMessage.trim())
   if (gatewayError && (gatewayError.status === 401 || gatewayError.status === 403)) {
     const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
     return new ModelPermissionDeniedError(
-      `Model '${modelId}' was refused by the AI gateway (HTTP ${gatewayError.status}): ${detail}. This permission denial is permanent for the turn, so the request was not retried.`,
+      `Model '${modelId}' was refused by the AI gateway (HTTP ${gatewayError.status}): ${detail}`,
     )
   }
-  if (gatewayError && isGeneric) {
+  if (gatewayError && (isGeneric || gatewayError.type === ALL_DEPLOYMENTS_IN_COOLDOWN)) {
     const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
     return new Error(`Model '${modelId}' request failed (HTTP ${gatewayError.status}): ${detail}`)
   }
