@@ -83,11 +83,14 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (boardStage === "backlog") return "needs_input"
   // A goal still being worked or verified, or a running child whose result will wake this session, is the
   // agent's move between turns: such work stays live instead of archiving or following its pull requests.
-  if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
-  if (awaitingChild) return "in_progress"
-  // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
-  if (boardStage !== "in_review" && !unseen.has(session.id)
-    && autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt), now)) return "archived"
+  // A hand-set review stage wins over both — the user placed the card there knowing the work continues.
+  if (boardStage !== "in_review") {
+    if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
+    if (awaitingChild) return "in_progress"
+    // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
+    if (!unseen.has(session.id)
+      && autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt), now)) return "archived"
+  }
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
@@ -108,10 +111,13 @@ export function boardTasks(
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
   // A parent that delegated work and ended its turn wakes when the running child reports back.
-  // Bot and task children run on their own cadence and do not report into the parent's thread.
+  // The server reports a delegated bot task's admitted turn (it carries a taskKey) and a plain
+  // child's parent-started turns; only a bot session without a task runs on its own cadence.
   const awaiting = new Set<string>()
   for (const session of sessions) {
-    if (session.parentSessionId && isWorkingStatus(session.status) && !session.botId) awaiting.add(session.parentSessionId)
+    if (session.parentSessionId && isWorkingStatus(session.status) && (!session.botId || session.taskKey)) {
+      awaiting.add(session.parentSessionId)
+    }
   }
   const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
