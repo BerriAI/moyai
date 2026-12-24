@@ -19,6 +19,18 @@ import { SlackSyncDialog } from "./SlackSyncDialog"
 import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
+/* The board is the list expanded full-screen; this labeled switch holds the top-left corner of both panes. */
+function ViewToggle({ view, onList, onBoard }: { view: "list" | "board"; onList: () => void; onBoard: () => void }) {
+  return <div className="view-toggle" role="group" aria-label="Sessions view">
+    <button type="button" aria-pressed={view === "list"} onClick={view === "list" ? undefined : onList}>
+      <Rows3 size={13} aria-hidden />List
+    </button>
+    <button type="button" aria-pressed={view === "board"} onClick={view === "board" ? undefined : onBoard}>
+      <Columns3 size={13} aria-hidden />Board
+    </button>
+  </div>
+}
+
 const destinations = [
   ["sessions", "Sessions", House],
   ["bots", "All Bots", Bot],
@@ -260,9 +272,8 @@ export function Sidebar({
     </Tooltip.Provider>
     {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen &&
       <div className="recent-sessions-toolbar">
-        <button className="new-folder" title="List view" aria-label="List view" onClick={() => open(null)}>
-          <Rows3 size={16} />
-        </button><h2>Board</h2></div>}>
+        <ViewToggle view="board" onList={() => open(null)} onBoard={() => {}} />
+      </div>}>
       <BoardSidebarContent
         folders={folders}
         summary={boardSummary}
@@ -278,10 +289,7 @@ export function Sidebar({
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
       header={<div className="recent-sessions-toolbar">
-      {/* The board is the list expanded full-screen; its toggle holds the top-left corner in both views. */}
-      <button className="new-folder" title="Board view" aria-label="Board view" onClick={() => onSelectTab("board")}>
-        <Columns3 size={16} />
-      </button>
+      <ViewToggle view="list" onList={() => {}} onBoard={() => onSelectTab("board")} />
       <button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session

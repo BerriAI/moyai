@@ -200,6 +200,20 @@ test("large child families collapse behind a toggle and page when expanded", () 
   assert.ok((active.match(/class="sidebar-session"/g) ?? []).length < 200)
 })
 
+test("a blocked child opens its family and leads the first page, however big the fan-out", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kids = Array.from({ length: 60 }, (_, i) => ({ ...first, id: `kid-${i}`, title: `Kid ${i}`, parentSessionId: "parent" }))
+  const blocked = { ...first, id: "kid-blocked", title: "Stuck kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, ...kids.slice(0, 30), blocked, ...kids.slice(30)], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // The family auto-expands despite its size, and the blocked child renders before every idle sibling.
+  assert.match(markup, /aria-expanded="true"[^>]*>.*61 child sessions · 1 needs you/s)
+  const stuck = markup.indexOf("Stuck kid")
+  assert.ok(stuck !== -1 && stuck < markup.indexOf("Kid "), "blocked child should lead the page")
+})
+
 test("rows say whether work is in progress, needs you, or just finished", () => {
   const now = Date.parse("2026-11-25T13:00:00Z")
   const sent = new Date(original)

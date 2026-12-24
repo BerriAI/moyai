@@ -782,10 +782,7 @@
     flex: 1 1 100%;
   }
 
-  /* Switching from the list fades the board in; the global reduced-motion rule disables it. */
-.kanban-board-scroll { animation: appear 160ms ease-out; }
-
-.kanban-board-scroll {
+  .kanban-board-scroll {
     flex: 1;
     min-height: 0;
     padding: 12px 14px 24px;
