@@ -153,8 +153,8 @@ async function setup(t: TestContext) {
     }
     assert.fail(`Session did not settle: ${JSON.stringify((await store.listEvents(id)).slice(-4))}`)
   }
-  const until = async (check: () => Promise<boolean>) => {
-    for (let i = 0; i < 200; i++) { if (await check()) return; await delay(50) }
+  const until = async (check: () => Promise<boolean>, tries = 200) => {
+    for (let i = 0; i < tries; i++) { if (await check()) return; await delay(50) }
     assert.fail("Timed out")
   }
   const reply = (events: SessionEvent[]) => events.filter(event => event.kind === "assistant_message").at(-1)?.payload.text
@@ -273,15 +273,21 @@ it("delivers a stop even when the runners of earlier ones hang or fail", async t
   await settled(id)
   await computer.drop()
   for (const runId of ["hangs", "fails", "works"]) await store.requestLocalStop({ runId, sandboxId: `local-${id}`, computerId: computer.id })
+  let hanging = 0
   computer.serveRaw = stream => {
     stream.once("data", request => {
-      if (String(request).includes("/turns/works/")) stream.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
-      else if (String(request).includes("/turns/fails/")) stream.destroy()
+      if (String(request).includes("/turns/hangs/")) hanging++
+      else if (String(request).includes("/turns/works/")) stream.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+      else stream.destroy()
     })
   }
   await computer.connect()
   await until(async () => (await store.listLocalStops(computer.id)).length === 2)
   assert.deepEqual((await store.listLocalStops(computer.id)).map(stop => stop.runId), ["hangs", "fails"])
+  // The next heartbeat retries the one that failed, and leaves the one still under way alone.
+  await store.requestLocalStop({ runId: "works", sandboxId: `local-${id}`, computerId: computer.id })
+  await until(async () => (await store.listLocalStops(computer.id)).length === 2, 400)
+  assert.equal(hanging, 1)
 })
 
 it("ends a turn whose computer sends an endless event", async t => {

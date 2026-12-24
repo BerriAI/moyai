@@ -27,8 +27,6 @@ const HEARTBEAT_MS = 15_000
 const OFFLINE_POLL_MS = 1_000
 const KEEPALIVE_MS = 15_000
 const DIAL_TIMEOUT_MS = 10_000
-/** Shorter than a heartbeat, so attempts to deliver the same Stop never pile up. */
-const STOP_TIMEOUT_MS = 10_000
 /** Starting a runner on a busy computer takes longer than probing one that is already up. */
 const ACTIVITY_TIMEOUT_MS = 30_000
 /** The runner keeps at most this much of a turn, so no single event is larger. */
@@ -79,7 +77,7 @@ export function localizeRunnerRequest(path: string, body: Buffer, config: Pick<A
   return Buffer.from(JSON.stringify({ ...JSON.parse(text) as object, prompt, history, workspaceFiles, workspaceInstructions }))
 }
 
-interface Connection { id: string; computer: ComputerHello; userId: string; tunnel: Tunnel; end(code: number, reason: string): void }
+interface Connection { id: string; computer: ComputerHello; userId: string; tunnel: Tunnel; delivering: Set<string>; end(code: number, reason: string): void }
 
 /**
  * Runs sessions on people's own computers. The desktop app dials out and keeps one connection open. Each replica
@@ -147,7 +145,7 @@ export class LocalSessions {
     const register = async (computer: ComputerHello) => {
       const { computerId, name, platform, callbackUrl } = computer
       if (!(await readLocalSessionSettings(this.store)).enabled) return end(COMPUTER_CLOSE.disabled, "Local sessions are turned off")
-      const created: Connection = { id: randomUUID(), computer, userId, tunnel, end }
+      const created: Connection = { id: randomUUID(), computer, userId, tunnel, delivering: new Set(), end }
       const saved = await this.store.connectComputer({
         id: computerId, userId, name, platform, callbackUrl, connectionId: created.id, replicaUrl: this.replicaUrl(),
       })
@@ -157,7 +155,7 @@ export class LocalSessions {
       connection = created
       this.connections.set(computerId, created)
       tunnel.message({ type: "ready" })
-      await this.deliverStops(computerId).catch(() => {})
+      await this.deliverStops(created).catch(() => {})
     }
     socket.on("message", (data: RawData, binary) => {
       if (binary) tunnel.receive(Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data))
@@ -173,7 +171,7 @@ export class LocalSessions {
         if (!(await readLocalSessionSettings(this.store)).enabled) return end(COMPUTER_CLOSE.disabled, "Local sessions are turned off")
         if (connection && !await this.store.touchComputer(connection.computer.computerId, connection.id, true)) return end(COMPUTER_CLOSE.replaced, "Connected again")
         // Another replica may have accepted a Stop just as this computer came back.
-        if (connection) await this.deliverStops(connection.computer.computerId)
+        if (connection) await this.deliverStops(connection)
       } catch { /* A database blip or a busy runner should not drop the computer. The next beat tries again. */ }
     }, HEARTBEAT_MS)
     const introduction = setTimeout(() => { if (!connection) end(1008, "Expected a hello") }, DIAL_TIMEOUT_MS)
@@ -233,13 +231,13 @@ export class LocalSessions {
     remote.pipe(runner).pipe(remote)
   }
 
-  private async send(sandboxId: string, method: string, path: string, headers: OutgoingHttpHeaders, body: Buffer, signal?: AbortSignal): Promise<IncomingMessage> {
+  private async send(sandboxId: string, method: string, path: string, headers: OutgoingHttpHeaders, body: Buffer): Promise<IncomingMessage> {
     const { stream, computer } = await this.dial(sandboxId)
     const route = path.split("?")[0]
     const payload = localizeRunnerRequest(route, body, this.config, computer.callbackUrl)
     return new Promise((resolve, reject) => {
       const request = httpRequest({
-        method, path, signal, createConnection: () => stream,
+        method, path, createConnection: () => stream,
         headers: {
           ...headers, host: "127.0.0.1", connection: "close", [ACCESS_KEY_HEADER]: this.runnerKey(sandboxId), [RUNNER_SANDBOX_ID_HEADER]: sandboxId,
           ...(payload.length ? { "content-length": String(payload.length) } : {}),
@@ -368,16 +366,22 @@ export class LocalSessions {
   /**
    * Delivers the Stops that arrived while this computer was away. They stay in the database until its runner has
    * them, so they survive a restart of any replica, and whether or not the turn has already reconnected.
-   * Each is delivered on its own, so a runner that hangs or fails holds up only its own Stop until the next beat.
+   * A runner answers once its work has stopped, which can take a while, so each Stop is delivered on its own.
    */
-  private async deliverStops(computerId: string) {
-    await Promise.allSettled((await this.store.listLocalStops(computerId)).map(async ({ runId, sandboxId }) => {
-      if (await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length))) {
-        const reply = await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, {}, Buffer.alloc(0), AbortSignal.timeout(STOP_TIMEOUT_MS))
-        reply.on("error", () => {}).resume()
-        if (reply.statusCode !== 200) return
+  private async deliverStops({ computer, delivering }: Connection) {
+    const stops = (await this.store.listLocalStops(computer.computerId)).filter(stop => !delivering.has(stop.runId))
+    await Promise.allSettled(stops.map(async ({ runId, sandboxId }) => {
+      delivering.add(runId)
+      try {
+        if (await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length))) {
+          const reply = await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, {}, Buffer.alloc(0))
+          reply.on("error", () => {}).resume()
+          if (reply.statusCode !== 200) return
+        }
+        await this.store.completeLocalStop(runId)
+      } finally {
+        delivering.delete(runId)
       }
-      await this.store.completeLocalStop(runId)
     }))
   }
 
