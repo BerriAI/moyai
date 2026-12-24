@@ -499,6 +499,42 @@ for (const [variant, error] of [
   })
 }
 
+it("latches a cooldown 429 when the upstream body read fails after the cooldown message", async t => {
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  const upstream = "http://upstream.invalid/v1"
+  const originalFetch = globalThis.fetch
+  let upstreamCalls = 0
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) !== upstream + "/messages") return originalFetch(input, init)
+    upstreamCalls++
+    const response = new Response(null, { status: 429 })
+    t.mock.method(response, "clone", () => {
+      let sentPrefix = false
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sentPrefix) throw new Error("Upstream connection closed")
+          sentPrefix = true
+          controller.enqueue(new TextEncoder().encode('{"error":{"message":"All deployments for selected model are in cooldown'))
+        },
+      }, { highWaterMark: 0 }), { status: 429 })
+    })
+    return Promise.resolve(response)
+  })
+  session.begin({ url: upstream, headers: {} }, [], {}, AbortSignal.timeout(3000))
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch(session.gatewayUrl + "/messages", {
+      method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"m"}',
+      signal: AbortSignal.timeout(3000),
+    })
+    assert.equal(response.status, 400)
+    const body = await response.json() as { error: { type: string } }
+    assert.equal(body.error.type, "all_deployments_in_cooldown")
+  }
+  assert.equal(upstreamCalls, 1)
+})
+
 it("passes through ordinary quota 429s without blocking retries", async t => {
   let upstreamCalls = 0
   const quotaError = JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "Quota exceeded. " + "x".repeat(20_000) } })

@@ -133,6 +133,8 @@ async function readErrorPrefix(body: ReadableStream<Uint8Array> | null): Promise
       chunks.push(chunk)
       bytes += chunk.byteLength
     }
+  } catch {
+    // The prefix may already identify a cooldown even if the upstream body was interrupted.
   } finally {
     void reader.cancel().catch(() => {})
   }
