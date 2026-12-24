@@ -57,7 +57,7 @@ import {
   type WorkloadIdentityDenial,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
-import type { AppConfig } from "../config.js"
+import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -463,12 +463,17 @@ export class SessionOrchestrator {
     }
     for (const blueprint of DEFAULT_BLUEPRINTS) {
       const resources = config.blueprintResources?.[blueprint.id]
+      const memoryLimit = resources?.memory ?? blueprint.memoryLimit
+      const memoryRequest = resources?.memoryRequest ?? blueprint.memoryRequest
       this.blueprints.set(blueprint.id, {
         ...blueprint,
         cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
         // A cpu override without cpuRequest keeps requesting its explicit limit.
         cpuRequest: resources?.cpuRequest ?? (resources?.cpu === undefined ? blueprint.cpuRequest : undefined),
-        memoryLimit: resources?.memory ?? blueprint.memoryLimit,
+        memoryLimit,
+        memoryRequest: memoryRequest !== undefined && memoryRequestExceedsLimit(memoryRequest, memoryLimit)
+          ? memoryLimit
+          : memoryRequest,
       })
     }
     this.bus.setMaxListeners(500)

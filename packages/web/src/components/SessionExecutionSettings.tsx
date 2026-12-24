@@ -89,6 +89,7 @@ function hasBlueprintRuntimeOverride(bp?: BlueprintSettingsView): boolean {
   return overrides.cpu !== null
     || overrides.cpuRequest !== null
     || overrides.memory !== null
+    || overrides.memoryRequest != null
     || overrides.idleTimeoutSeconds !== null
     || overrides.prepareCommands !== null
 }

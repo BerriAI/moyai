@@ -600,11 +600,13 @@ export class OpenSandboxProvider implements SandboxProvider {
       image: imageRef,
       entrypoint: blueprint.entrypoint ?? ["node", "/app/packages/runner/dist/index.js"],
       resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
-      // The server uses explicit requests as the entire map, so a CPU request
-      // must carry the memory request too. Absent, requests fall back to limits.
-      ...(blueprint.cpuRequest !== undefined && {
-        resourceRequests: { cpu: blueprint.cpuRequest, memory: blueprint.memoryLimit },
-      }),
+      // The server uses explicit requests as the entire map.
+      ...(blueprint.cpuRequest !== undefined || blueprint.memoryRequest !== undefined ? {
+        resourceRequests: {
+          cpu: blueprint.cpuRequest ?? blueprint.cpuLimit,
+          memory: blueprint.memoryRequest ?? blueprint.memoryLimit,
+        },
+      } : {}),
       ...(networkPolicy ? { networkPolicy } : {}),
       ...(extensions ? { extensions } : {}),
       metadata: {

@@ -13,6 +13,7 @@ export interface BlueprintOverrideInput {
   cpu?: string | null
   cpuRequest?: string | null
   memory?: string | null
+  memoryRequest?: string | null
   idleTimeoutSeconds?: number | null
   prepareCommands?: string[] | null
 }
@@ -33,6 +34,7 @@ export interface BlueprintSettingsSnapshot {
   cpu: string
   cpuRequest: string | null
   memory: string
+  memoryRequest: string | null
   idleTimeoutSeconds: number
   prepareCommands: string[]
 }
@@ -41,6 +43,7 @@ export interface BlueprintSettingsOverrides {
   cpu: string | null
   cpuRequest: string | null
   memory: string | null
+  memoryRequest: string | null
   idleTimeoutSeconds: number | null
   prepareCommands: string[] | null
 }

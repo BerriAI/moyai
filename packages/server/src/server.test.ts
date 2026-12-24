@@ -1750,13 +1750,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const server = await createServer({ config })
     t.after(() => server.close())
     if (blueprintResources) {
-      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string }> = {}
+      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string; memoryRequest?: string }> = {}
       for (const [id, spec] of Object.entries(blueprintResources)) {
-        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string }
+        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string; memoryRequest?: string }
         blueprints[id] = {
           ...(res.cpu !== undefined ? { cpu: String(res.cpu) } : {}),
           ...(res.cpuRequest !== undefined ? { cpuRequest: String(res.cpuRequest) } : {}),
           ...(res.memory !== undefined ? { memory: res.memory } : {}),
+          ...(res.memoryRequest !== undefined ? { memoryRequest: res.memoryRequest } : {}),
         }
       }
       const saved = await server.app.inject({
@@ -1784,22 +1785,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal("resourceRequests" in payload, false)
   })
 
-  it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
+  it("keeps a legacy cpu-only override requesting its explicit CPU limit", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
     assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
-    assert.equal("resourceRequests" in payload, false)
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "4Gi" })
   })
 
   it("keeps the default portable CPU request under a memory-only override", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { memory: "32Gi" } })
     assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "32Gi" })
-    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "32Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
   })
 
   it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
     assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
     assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
+  })
+
+  it("sends an explicit memory request even without a CPU request", async t => {
+    const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { memoryRequest: "2Gi" } }, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "2Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
