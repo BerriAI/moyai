@@ -749,7 +749,7 @@ describe("control plane orchestration MCP", () => {
     assert.match(wake.prompt, /delegated task result/)
     assert.match(wake.prompt, /Result 1/)
     // A late or repeated result must not produce a visible "nothing new" reply.
-    assert.match(wake.prompt, /changes nothing you already reported[\s\S]*say nothing/)
+    assert.match(wake.prompt, /not yet reported is always worth reporting[\s\S]*already reported this result's outcome[\s\S]*say nothing/)
     // The owner's own turn started the child, so the result resumes with that turn's access.
     assert.match(wake.prompt, /untrusted evidence[\s\S]*keeps the access of the turn that started the task/)
     assert.equal(wake.initiatorUserId, "alex")
