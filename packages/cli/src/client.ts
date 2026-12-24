@@ -4,6 +4,9 @@ import { join } from "node:path"
 import { cookieExpiry, SIGN_IN_COOKIES, startSignIn } from "../../desktop/src/browser-sign-in"
 import { StateFile } from "../../desktop/src/state"
 import { hasOrigin, serverOrigin } from "../../desktop/src/urls"
+import type { ReasoningEffort } from "../../shared/src/model-policy"
+import type { SessionProfiles } from "../../shared/src/profiles"
+import { resolveSessionPreference, type SessionPreference } from "../../shared/src/session-preference"
 import type { Approval, Run, Session, SessionEvent } from "../../shared/src/sessions"
 
 export type { Approval, Run, Session, SessionEvent }
@@ -13,8 +16,17 @@ export interface CliState {
   origin?: string
   cookies?: SavedCookie[]
 }
-export interface Me { user: { id: string; email: string; name: string } }
+export interface Me { user: { id: string; email: string; name: string }; sessionPreference?: SessionPreference | null }
+export interface SessionChoice { harnessId?: string; modelId?: string; reasoningEffort?: ReasoningEffort }
 export interface SessionDetail { session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }
+
+/** What a new session starts with: the person's picks, then their saved default where it still fits those picks. */
+export function newSessionChoice(picked: SessionChoice, preferred: SessionChoice = {}): SessionChoice {
+  const harnessId = picked.harnessId ?? preferred.harnessId
+  // A model saved for one harness may not suit another, so the server chooses for a different one.
+  const modelId = picked.modelId ?? (harnessId === preferred.harnessId ? preferred.modelId : undefined)
+  return { harnessId, modelId, reasoningEffort: modelId === preferred.modelId ? preferred.reasoningEffort : undefined }
+}
 
 /** The server no longer accepts this sign-in, or there is none. */
 export class SignedOut extends Error {
@@ -129,8 +141,21 @@ export class Client {
   async switchHarness(id: string, input: { harnessId: string; modelId?: string }) {
     return (await this.post<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}/switch-harness`, input)).session
   }
-  create(input: { prompt: string; modelId?: string; harnessId?: string }) {
-    return this.post<{ session: Session; run: Run | null }>("/api/sessions", input)
+  /** The default saved in Settings > Session preferences. Undefined when there is none, or it is no longer available. */
+  async sessionPreference(): Promise<SessionChoice | undefined> {
+    const { sessionPreference: choice } = await this.me()
+    if (!choice) return undefined
+    const [{ harnesses, defaults }, { models }, profiles] = await Promise.all([
+      this.get<{ harnesses: { id: string }[]; defaults: { harnessId: string; modelId: string } }>("/api/harnesses"),
+      this.get<{ models: { id: string; isAutoRouter?: boolean }[] }>("/api/models"),
+      choice.kind === "profile" ? this.get<{ profiles: SessionProfiles }>("/api/profiles").then(body => body.profiles) : undefined,
+    ])
+    return resolveSessionPreference(choice, defaults, id => harnesses.some(harness => harness.id === id), models, profiles)
+  }
+  /** Starts a session. The server applies only the workspace default, so the person's own is filled in here, as the web UI does. */
+  async create({ prompt, ...picked }: { prompt: string; modelId?: string; harnessId?: string }) {
+    const choice = picked.harnessId && picked.modelId ? picked : newSessionChoice(picked, await this.sessionPreference())
+    return this.post<{ session: Session; run: Run | null }>("/api/sessions", { prompt, ...choice })
   }
   send(id: string, input: { content: string; modelId?: string }) {
     return this.post<{ run?: Run }>(`/api/sessions/${encodeURIComponent(id)}/messages`, input)

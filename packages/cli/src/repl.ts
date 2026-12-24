@@ -1,4 +1,4 @@
-import { Client, openInBrowser, type Session } from "./client"
+import { Client, newSessionChoice, openInBrowser, type Session, type SessionChoice } from "./client"
 import { Screen } from "./screen"
 import { truncate, width, type Theme } from "./theme"
 import { BULLET, endsRun, Transcript, type Line } from "./transcript"
@@ -85,6 +85,8 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   let session: Session | undefined
   let modelId = options.modelId
   let harnessId = options.harnessId
+  /** The saved default, for showing what a new session will use. Creating one reads it again. */
+  let preferred: SessionChoice | undefined
   let stream: AbortController | undefined
   let asking: string | undefined
   /** The message being handed to the server. Until it lands, the session and its harness are not settled. */
@@ -103,9 +105,16 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     commands: prefix => COMMANDS.filter(command => command.name.startsWith(prefix)),
   })
 
+  const upcoming = () => newSessionChoice({ harnessId, modelId }, preferred)
+
+  async function loadPreference() {
+    preferred = await client.sessionPreference().catch(() => preferred)
+    refresh()
+  }
+
   function refresh() {
     screen.pending = transcript.pending
-    screen.status = [session?.harnessId ?? harnessId, modelId ?? session?.modelId].filter(Boolean).join(" · ")
+    screen.status = (session ? [session.harnessId, modelId ?? session.modelId] : [upcoming().harnessId, upcoming().modelId]).filter(Boolean).join(" · ")
     screen.label = session?.title ?? "New session"
     screen.title(session ? `✳ ${session.title}` : "Moyai")
     screen.setBusy(transcript.busy ? transcript.activity : null)
@@ -186,7 +195,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       ])
     }
     if (resolved === "/exit" || name === "/quit") return finish()
-    if (resolved === "/new" || name === "/clear") { moves++; reset(); return say("Started a new session.") }
+    if (resolved === "/new" || name === "/clear") { moves++; reset(); void loadPreference(); return say("Started a new session.") }
     if (resolved === "/resume" || name === "/sessions") return argument ? resume(argument) : pickSession()
     if (resolved === "/rename") {
       if (!session) return say("Send a message first.")
@@ -199,7 +208,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     if (resolved === "/open") return session ? (openInBrowser(client.sessionUrl(session.id)), say(client.sessionUrl(session.id))) : say("Send a message first.")
     if (resolved === "/status") {
       return say(`Server: ${client.host}`, `Account: ${options.email}`, `Session: ${session ? client.sessionUrl(session.id) : "none yet"}`,
-        `Harness: ${session?.harnessId ?? harnessId ?? "the server default"}`, `Model: ${modelId ?? session?.modelId ?? "the server default"}`)
+        `Harness: ${session?.harnessId ?? upcoming().harnessId ?? "the server default"}`, `Model: ${(session ? modelId ?? session.modelId : upcoming().modelId) ?? "the server default"}`)
     }
     if (resolved === "/model") {
       const models = await client.models()
@@ -268,6 +277,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   process.stdout.write(welcome(theme, { ...options, host: client.host, recent, columns: process.stdout.columns || 80 }).join("\n") + "\n")
   screen.start()
   refresh()
+  void loadPreference()
   const stop = () => finish()
   process.on("SIGTERM", stop).on("SIGHUP", stop)
   try {

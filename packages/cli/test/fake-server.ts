@@ -31,7 +31,7 @@ interface FakeSession {
 export async function fakeServer(options: { script?: Script; speed?: number; port?: number } = {}) {
   const sessions = new Map<string, FakeSession>()
   const calls: { method: string; path: string; body: Payload }[] = []
-  const state = { script: options.script ?? TURN, cookie: "moyai_session=ok" }
+  const state = { script: options.script ?? TURN, cookie: "moyai_session=ok", preference: null as Payload | null, profiles: {} as Payload }
   const speed = options.speed ?? 0
 
   const summary = ({ events: _events, listeners: _listeners, timers: _timers, runs: _runs, ...session }: FakeSession) => session
@@ -71,9 +71,11 @@ export async function fakeServer(options: { script?: Script; speed?: number; por
     if (!path.startsWith("/api/")) return json(404, { error: "Not found" })
     if (!request.headers.cookie?.includes(state.cookie)) return json(401, { error: "Not authenticated" })
     calls.push({ method: request.method ?? "GET", path, body })
-    if (path === "/api/me") return json(200, { user: { id: "user-1", email: "ada@example.com", name: "Ada" } })
+    if (path === "/api/me") return json(200, { user: { id: "user-1", email: "ada@example.com", name: "Ada" }, sessionPreference: state.preference })
+    if (path === "/api/profiles") return json(200, { profiles: state.profiles })
     if (path === "/api/models") return json(200, { models: [{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-6.3-astra" }] })
-    if (path === "/api/harnesses") return json(200, { harnesses: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }] })
+    if (path === "/api/harnesses") return json(200, { harnesses: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }, { id: "pi", name: "Pi" }],
+      defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" } })
     if (path === "/api/sessions" && request.method === "GET") return json(200, { sessions: [...sessions.values()].map(summary) })
     if (path === "/api/sessions" && request.method === "POST") {
       const id = `sess-${sessions.size + 1}`

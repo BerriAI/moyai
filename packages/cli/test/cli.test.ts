@@ -82,3 +82,29 @@ test("reports a failed turn", async t => {
   assert.equal(result.code, 1)
   assert.equal(result.stderr, "No free sandbox.\n")
 })
+
+test("starts new sessions with the default saved in session preferences", async t => {
+  const { server, run, login } = await setup(t)
+  await login()
+  const pair = { kind: "pair", harnessId: "pi", modelId: "openai/gpt-6.3-astra", reasoningEffort: "medium" }
+  const started = async (preference: Record<string, unknown> | null, ...flags: string[]) => {
+    server.state.preference = preference
+    const result = await run(["-p", "hello", ...flags])
+    assert.equal(result.code, 0, result.stderr)
+    const { prompt: _prompt, ...choice } = server.calls.findLast(call => call.method === "POST" && call.path === "/api/sessions")!.body
+    return choice
+  }
+  const saved = { harnessId: "pi", modelId: "openai/gpt-6.3-astra", reasoningEffort: "medium" }
+  assert.deepEqual(await started(pair), saved)
+  server.state.profiles = { fast: { harnessId: "pi", modelId: "openai/gpt-6.3-astra" } }
+  assert.deepEqual(await started({ kind: "profile", id: "fast", reasoningEffort: "medium" }), saved)
+
+  // Flags win, and the rest of the default applies only where it still fits.
+  assert.deepEqual(await started(pair, "--model", "anthropic/claude-fable-5"), { harnessId: "pi", modelId: "anthropic/claude-fable-5" })
+  assert.deepEqual(await started(pair, "--harness", "codex"), { harnessId: "codex" })
+  assert.deepEqual(await started(pair, "--harness", "pi"), saved)
+
+  // Without a usable default the server decides.
+  assert.deepEqual(await started(null), {})
+  assert.deepEqual(await started({ ...pair, modelId: "openai/retired" }), {})
+})
