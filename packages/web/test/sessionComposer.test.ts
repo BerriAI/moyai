@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
+import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -688,8 +689,12 @@ test("Session execution settings support per-section save/reset and unified blue
   let warmPoolMin = 2
   let warmPoolMinOverride: number | null = null
   let bpPoolId: string | undefined = "general"
+  let failNextPoolPut = false
   let bpCpu = "1"
   let bpCpuOverride: string | null = null
+  let bpMemory: string | null = "16Gi"
+  let bpMemoryRequest: string | null = "8Gi"
+  let runtimePutGate: Promise<void> | null = null
 
   const runtimeView = () => ({
     sandboxIdleTimeoutSeconds: 900,
@@ -724,9 +729,9 @@ test("Session execution settings support per-section save/reset and unified blue
       id: "portable-default",
       name: "Portable Kubernetes (Default)",
       description: "Warm Pod pool",
-      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
-      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: null, idleTimeoutSeconds: null, prepareCommands: null },
-      effective: { cpu: bpCpu, cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, idleTimeoutSeconds: null, prepareCommands: null },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), idleTimeoutSeconds: 900, prepareCommands: [] },
     }],
     updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
   })
@@ -753,6 +758,10 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as { blueprintOverrides?: Record<string, { poolId?: string }> }
         poolPuts.push(body)
+        if (failNextPoolPut) {
+          failNextPoolPut = false
+          return Response.json({ error: "Pool store unavailable" }, { status: 500 })
+        }
         bpPoolId = body.blueprintOverrides?.["portable-default"]?.poolId
       }
       return Response.json(poolsView())
@@ -761,13 +770,21 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>
         runtimePuts.push(body)
+        if (runtimePutGate) await runtimePutGate
         if ("openSandboxWarmPoolMin" in body) {
           warmPoolMinOverride = body.openSandboxWarmPoolMin as number | null
           warmPoolMin = warmPoolMinOverride ?? 2
         }
-        const bps = body.blueprints as Record<string, { cpu?: string | null } | null> | undefined
+        const bps = body.blueprints as Record<string, BlueprintOverrideInput | null> | undefined
         if (bps && "portable-default" in bps) {
           const patch = bps["portable-default"]
+          const nextMemory = patch === null ? null : patch?.memory === undefined ? bpMemory : patch.memory
+          const nextRequest = patch === null ? null : patch?.memoryRequest === undefined ? bpMemoryRequest : patch.memoryRequest
+          if ((nextMemory ?? "4Gi") === "4Gi" && nextRequest === "8Gi") {
+            return Response.json({ error: "Memory request must not exceed its memory limit (4Gi)." }, { status: 400 })
+          }
+          bpMemory = nextMemory
+          bpMemoryRequest = nextRequest
           bpCpuOverride = patch === null ? null : (patch?.cpu ?? bpCpuOverride)
           bpCpu = bpCpuOverride ?? "1"
         }
@@ -832,6 +849,101 @@ test("Session execution settings support per-section save/reset and unified blue
   assert.equal(poolPuts.length, 1)
   assert.equal(bpPoolId, "gpu")
   assert.deepEqual(runtimePuts[2], { blueprints: { "portable-default": { cpu: "4", cpuRequest: "500m" } } })
+
+  await click("Configure")
+  const field = (name: string) => {
+    const input = Array.from(document.querySelectorAll("[role=dialog] label"))
+      .find(label => label.textContent?.startsWith(name))?.querySelector("input")
+    assert.ok(input, `Missing input: ${name}`)
+    return input
+  }
+  assert.equal(field("Memory request").value, "8Gi")
+  await setInput(field("Memory limit"), "4Gi")
+  // Lowering the limit under an untouched stored request clamps the request in the same save.
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Saving lowers this request to the 4Gi memory limit/)
+  await click("Save")
+  assert.deepEqual(runtimePuts[3], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  // An explicitly entered request above the limit still surfaces the server rejection.
+  await setInput(field("Memory request"), "8Gi")
+  await click("Save")
+  assert.match(document.body.textContent!, /Memory request must not exceed its memory limit/)
+  assert.deepEqual(runtimePuts[4], { blueprints: { "portable-default": { memoryRequest: "8Gi" } } })
+
+  await setInput(field("Memory request"), "2Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[5], { blueprints: { "portable-default": { memoryRequest: "2Gi" } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "2Gi")
+  await setInput(field("Memory request"), "")
+  await click("Save")
+  assert.deepEqual(runtimePuts[6], { blueprints: { "portable-default": { memoryRequest: null } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  await setInput(field("Memory limit"), "2Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[7], { blueprints: { "portable-default": { memory: "2Gi" } } })
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "")
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Currently inherited: 2Gi/)
+
+  await setInput(field("Memory limit"), "16Gi")
+  await setInput(field("Memory request"), "8Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[8], { blueprints: { "portable-default": { memory: "16Gi", memoryRequest: "8Gi" } } })
+
+  // A failed placement save after an automatic request reduction leaves the dialog retryable.
+  await click("Configure")
+  await setInput(field("Memory limit"), "4Gi")
+  const retryPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(retryPoolSelect)
+  await act(async () => {
+    retryPoolSelect.value = "general"
+    retryPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  const poolPutsBefore = poolPuts.length
+  await click("Save")
+  assert.deepEqual(runtimePuts[9], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "4Gi")
+  await click("Save")
+  assert.equal(runtimePuts.length, 10)
+  assert.equal(poolPuts.length, poolPutsBefore + 2)
+  assert.equal(bpPoolId, "general")
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  // A request typed while the runtime save is in flight survives the clamp sync and is resent on retry.
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  await setInput(field("Memory limit"), "2Gi")
+  const gatedPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(gatedPoolSelect)
+  await act(async () => {
+    gatedPoolSelect.value = "gpu"
+    gatedPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  let openRuntimePutGate!: () => void
+  runtimePutGate = new Promise<void>(resolve => { openRuntimePutGate = resolve })
+  await click("Save")
+  assert.deepEqual(runtimePuts[10], { blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2Gi" } } })
+  await setInput(field("Memory request"), "1Gi")
+  runtimePutGate = null
+  await act(async () => { openRuntimePutGate() })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "1Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[11], { blueprints: { "portable-default": { memoryRequest: "1Gi" } } })
+  assert.equal(bpPoolId, "gpu")
+  assert.equal(document.querySelector("[role=dialog]"), null)
 })
 
 test("Session execution settings ignore stale refresh and plugin-action pool reloads", async t => {

@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { addManagement } from "./management.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
+import { alwaysLoadTools, GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { failedTool, type SkillsErrorClass } from "./tool-errors.js"
@@ -244,9 +244,9 @@ async function result(call: () => Promise<string>) {
 }
 
 function skillsMcp(turn: TurnSkills) {
-  const server = new McpServer({ name: "skills", version: "1.0.0" }, {
+  const server = alwaysLoadTools(new McpServer({ name: "skills", version: "1.0.0" }, {
     instructions,
-  })
+  }))
   server.registerTool("search_skills", {
     description: "Find skills available to this user by keyword. Omit query to browse. Pass nextOffset as offset for more results.",
     inputSchema: { query: z.string().optional(), offset: z.number().int().nonnegative().optional() },

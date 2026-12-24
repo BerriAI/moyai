@@ -46,6 +46,8 @@ export async function firstTaskMessageKey(store: Store, run: Run) {
 
 export const wakePrefix = "session-wake:"
 export const taskFollowupPrefix = "delegation-result:"
+/** Automatic turns that can keep the owner's access: a timer the owner set, or the result of a child their turn started. */
+export const ownerFollowupKey = (operationKey: string) => operationKey.startsWith(wakePrefix) || operationKey.startsWith(taskFollowupPrefix)
 
 export function taskError(statusCode: number, message: string) {
   return Object.assign(new Error(message), { statusCode })
@@ -142,7 +144,11 @@ export async function reportTask(store: Store, task: Session, parent: Session, r
   // A parent waiting on a plain child also wakes when the child's turn is interrupted.
   const wakes = status === "completed" || status === "failed" || (status === "interrupted" && !!start?.reportToParent)
   const followup = origin && wakes
-    ? { sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id }
+    ? {
+        sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id,
+        // Set by orchestration only when the owner's own full-access turn started this child turn.
+        ...((start?.reportToParent as { ownerTurn?: boolean } | undefined)?.ownerTurn === true && { authorized: true }),
+      }
     : undefined
   return store.appendEvent(parent.id, null, "task_result", {
     taskId: task.id, title: task.title, status, text, ...(followup && { followup }),

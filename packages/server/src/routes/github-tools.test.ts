@@ -2,11 +2,12 @@ import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
+import { isDeepStrictEqual } from "node:util"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { z } from "zod"
-import { githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { MemoryStore } from "../db/store.js"
@@ -332,6 +333,21 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     } finally {
       await app.close()
     }
+  })
+
+  it("lists the moyai tools for Claude Code to load with their schemas up front", async t => {
+    const { app, run, mcpToken } = await createLiveFixture()
+    t.after(() => app.close())
+    const listed = await app.inject({
+      method: "POST", url: `/api/internal/delegation/${run.id}`,
+      headers: { authorization: `Bearer ${mcpToken}`, accept: "application/json, text/event-stream" },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    })
+    assert.equal(listed.statusCode, 200)
+    const tools = listed.json<{ result: { tools: { name: string; _meta?: unknown }[] } }>().result.tools
+    const names = tools.map(tool => tool.name)
+    for (const name of ["open_pull_request", "github_view_pr", "github_pr_events"]) assert.ok(names.includes(name), name)
+    assert.deepEqual(tools.filter(tool => !isDeepStrictEqual(tool._meta, ALWAYS_LOAD_TOOL_META)).map(tool => tool.name), [])
   })
 
   it("forwards percent signs in labels and slash-separated branch names without rewriting the path", async t => {

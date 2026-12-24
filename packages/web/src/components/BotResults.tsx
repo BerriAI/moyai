@@ -58,7 +58,7 @@ export function BotResults({ model, session, sessions, onOpenSession, onReview, 
     {done.length > 0 && <Section title="Finished">{rows(done)}</Section>}
     {!activity && !error && <p className="management-muted" role="status">Loading results…</p>}
     {activity && !activity.workCount && !approvals.length && !goals.length && <EmptyState title="No results yet"
-      description={bot?.ownerId === session.userId ? "Message the bot or start a task." : "Message the bot to get started."} />}
+      description={bot?.ownerId === session.userId ? "Message the bot or start a task." : "Message the bot."} />}
     {activity && activity.work.length < activity.workCount && <Button variant="outline" disabled={model.loadingMore} onClick={() => void refresh(true)}>Load more</Button>}
     {task && bot && <BotTaskDialog bot={bot} sessionId={session.id} onClose={() => setTask(false)} onStarted={() => { void refresh() }} />}
   </aside>
