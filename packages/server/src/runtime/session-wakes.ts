@@ -335,7 +335,7 @@ export class SessionWakes {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
         if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
         if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
-          pr?.state === "closed" || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
+          (pr && pr.state !== "open") || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
           return tx.removeWake(current.id, wake.id)
         }
         if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return

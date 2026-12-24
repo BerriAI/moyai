@@ -704,6 +704,8 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 `ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS session_ids TEXT[] NOT NULL DEFAULT '{}'`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_close_check ON session_pull_requests (close_check_at, repository, pr_number)
   WHERE close_check_at IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_pull_requests_open_check ON session_pull_requests (updated_at)
+  WHERE close_check_at IS NULL AND status IN ('open', 'clean')`,
 `CREATE TABLE IF NOT EXISTS outcomes (
   id TEXT PRIMARY KEY,
   owner_id TEXT NOT NULL,
