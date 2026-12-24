@@ -3,7 +3,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import type { RunnerTurnRequest } from "@moyai/shared"
-import { spawn } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import type { FastifyInstance } from "fastify"
 import { registerTurnMcp } from "./turn-mcp.js"
 
@@ -40,6 +40,7 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
   /** Set while this session has the screen, or is asking for it. */
   let held: Promise<boolean> | undefined
   let turn = false, actions = 0
+  let setup: ChildProcess | undefined
 
   const connect = () => connection ??= (async () => {
     const client = new Client({ name: "moyai", version: "1.0.0" })
@@ -81,7 +82,8 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
         const [first] = result.content
         if (first?.type !== "text" || !/^(Accessibility|Screen Recording) permission is required/.test(first.text)) return result
         // It answers with a command to run, which the person does not have. Run it for them. It opens a window with the switches.
-        spawn(command, ["doctor"], { stdio: "ignore" }).on("error", () => {})
+        // It keeps running while that window is open, so an agent that tries again does not open another.
+        setup ??= spawn(command, ["doctor"], { stdio: "ignore" }).once("error", () => { setup = undefined }).once("exit", () => { setup = undefined })
         return { isError: true, content: [{ type: "text", text: NEEDS_PERMISSION }] }
       } finally {
         actions--
@@ -93,6 +95,7 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
 
   const close = async () => {
     turn = false
+    setup?.kill()
     // This ends an action that is still running.
     await (await connection?.catch(() => undefined))?.close()
     await release()

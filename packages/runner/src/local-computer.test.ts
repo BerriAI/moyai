@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
@@ -12,7 +12,7 @@ import { computerToolName } from "./computer/events.js"
 import { registerLocalComputer, type ComputerLock } from "./local-computer.js"
 
 const program = `#!${process.execPath}
-if (process.argv[2] === "doctor") { require("node:fs").writeFileSync(__filename + ".doctor", ""); process.exit() }
+if (process.argv[2] === "doctor") { require("node:fs").appendFileSync(__filename + ".doctor", "opened "); return setInterval(() => {}, 1000) }
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line)
@@ -89,11 +89,17 @@ test("keeps the screen until the last action has landed, even after Stop", async
 
 test("opens the setup window when macOS permission is missing", async t => {
   const { session, command } = await setup(t)
-  const { client } = (await (await session()).begin())!
+  const { app, begin } = await session()
+  const { client } = (await begin())!
   const { content } = await client.callTool({ name: "click", arguments: { app: "Locked" } })
   assert.match(JSON.stringify(content), /setup window is opening/)
   assert.doesNotMatch(JSON.stringify(content), /doctor/)
   for (let i = 0; !existsSync(command + ".doctor"); i++) { assert.ok(i < 100); await new Promise(resolve => setTimeout(resolve, 20)) }
+  // Trying again does not open a second one.
+  await client.callTool({ name: "click", arguments: { app: "Locked" } })
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.equal(await readFile(command + ".doctor", "utf8"), "opened ")
+  await app.close()
 })
 
 test("asks for approval where the program says none is needed", async t => {
