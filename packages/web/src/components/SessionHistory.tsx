@@ -1,7 +1,7 @@
 import { isDotSession } from "@moyai/shared"
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
@@ -49,6 +49,8 @@ export function holdClock() {
   }
 }
 function subscribeClock(listener: () => void) {
+  // The clock stops with no listeners (e.g. the list swapped for a bot pane), so a returning list catches up first.
+  if (!clockListeners.size && !clockHolds) clockNow = Date.now()
   clockListeners.add(listener)
   clockTimer ??= setInterval(tickClock, 60_000)
   return () => {
@@ -210,8 +212,9 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
   row: Row; child?: boolean
 }) {
   const showSlackSource = isSlack && !child
-  useMinuteClock() // Re-render each minute; rowState reads the current time itself.
-  const { tone, label } = rowState(session, sent)
+  // The shared clock is the row's only time source, so a held clock keeps labels still through unrelated rerenders.
+  const now = useMinuteClock()
+  const { tone, label } = rowState(session, sent, now)
   const prs = session.pullRequests?.length ?? 0
   const prState = pullRequestState(session.pullRequests)
   const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
@@ -252,7 +255,9 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
   </div>
 }
 
-function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFolder; rows: Row[] }) {
+function FolderGroup({ folder, rows, onToggleDefault, ...actions }: Actions & {
+  folder: SessionFolder; rows: Row[]; onToggleDefault?(folder: SessionFolder): void
+}) {
   const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === actions.selected)
   const [open, setOpen] = React.useState(active)
@@ -261,11 +266,16 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
     <div className="sidebar-session">
       <button className="sidebar-link folder-link" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<Folder size={15} />
-        <span title={folder.name}>{folder.name}</span><small>{rows.length}</small>
+        <span title={folder.name}>{folder.name}</span>
+        {folder.isDefault && <Star size={12} aria-label="Default project" />}
+        <small>{rows.length}</small>
         {!open && rows.some(row => unseen.has(row.session.id)) && unseenDot}
       </button>
       <ActionsMenu name={folder.name}>
         <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename project", folder })}><Pencil size={15} />Rename project</DropdownMenu.Item>
+        {onToggleDefault && <DropdownMenu.Item onSelect={() => onToggleDefault(folder)}>
+          <Star size={15} />{folder.isDefault ? "Unset default" : "Set as default"}
+        </DropdownMenu.Item>}
         <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete project", folder })}><Trash2 size={15} />Delete project</DropdownMenu.Item>
       </ActionsMenu>
     </div>
@@ -354,16 +364,18 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return groupFamilies(folders.length ? splitFolders(rows, folders).recent : rows, false, false).recent
 }
 
-export function SessionHistory({ rows, folders = [], flat, matches, ...actions }: Actions & {
+export function SessionHistory({ rows, folders = [], flat, matches, onToggleDefault, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
   /** Narrows Recent to the families it accepts. Search results ignore it. */
   matches?(row: Row): boolean
+  /** Sets or clears a project as the default for new sessions. */
+  onToggleDefault?(folder: SessionFolder): void
 }) {
   if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} matches={flat ? undefined : matches} {...actions} />
   const { pinned, groups, recent } = splitFolders(rows, folders)
   return <>
     {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
-    {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} {...actions} />)}
+    {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} onToggleDefault={onToggleDefault} {...actions} />)}
     <DayGroups rows={recent} matches={matches} {...actions} />
   </>
 }
@@ -383,7 +395,7 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   /** User toggle choices, held by the list so they survive the family moving between groups. */
   openChoices?: React.MutableRefObject<Map<string, boolean>>
 }) {
-  useMinuteClock() // The toggle summary and auto-expansion follow each row's live state.
+  const now = useMinuteClock() // The toggle summary and auto-expansion follow each row's live state.
   const [, rerender] = React.useReducer((n: number) => n + 1, 0)
   const localChoices = React.useRef(new Map<string, boolean>())
   const choices = openChoices ?? localChoices
@@ -391,7 +403,7 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   const active = rows.some(row => row.session.id === rowProps.selected)
   // Finished and idle families tuck away so a big fan-out doesn't flood the list;
   // a small family with live or blocked work stays visible, expanding when the work turns live later.
-  const tones = rows.map(row => rowState(row.session, row.sent).tone)
+  const tones = rows.map(row => rowState(row.session, row.sent, now).tone)
   const working = tones.filter(tone => tone === "working").length
   const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
   const open = familyOpen(choices.current.get(parent.session.id), active, working, blocked, rows.length)
@@ -441,7 +453,8 @@ export function autoArchived(session: Session, sent: Date, now = Date.now(), aft
 function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
 }) {
-  useMinuteClock() // A family moves between groups as its state changes; rowState reads the current time itself.
+  const now = useMinuteClock() // A family moves between groups as its state changes, on the shared clock.
+  const unseen = React.useContext(UnseenSessions)
   React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays) // Regroup when the window changes.
   // User expand/collapse choices outlive a family moving between the groups below.
   const openChoices = React.useRef(new Map<string, boolean>())
@@ -457,13 +470,13 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   for (const row of recent) {
     // Nested work counts too: a quiet head whose child is blocked or running surfaces with it.
     const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
-    const tones = family.map(member => rowState(member.session, member.sent).tone)
+    const tones = family.map(member => rowState(member.session, member.sent, now).tone)
     if (tones.includes("attention") || tones.includes("failed")) needsYou.push(row)
     else if (tones.includes("working")) working.push(row)
     // A family whose work ended long ago archives itself, children and all, so Recent stays short.
-    // The open session keeps its family out of the Archive, and a timer or recent activity keeps a member live.
-    else if (family.length && !family.some(member => member.session.id === rowProps.selected)
-      && family.every(member => autoArchived(member.session, member.sent))) archived.push(row)
+    // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
+    else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))
+      && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
     else rest.push(row)
   }
   const groups: [string, Row[]][] = [

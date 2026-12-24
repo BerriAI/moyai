@@ -20,6 +20,18 @@ import { SlackSyncDialog } from "./SlackSyncDialog"
 import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
+/* Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
+   The hold lives with the list itself: swapping the list out (bot pane, collapse) releases it even without a leave event. */
+function SessionList({ children }: { children: React.ReactNode }) {
+  const release = React.useRef<(() => void) | null>(null)
+  React.useEffect(() => () => { release.current?.(); release.current = null }, [])
+  return <div className="session-list"
+    onPointerEnter={() => { release.current ??= holdClock() }}
+    onPointerLeave={() => { release.current?.(); release.current = null }}>
+    {children}
+  </div>
+}
+
 /* The full-screen sessions view is the docked list expanded; its own Columns/Rows switch picks the layout there
    and its Dock button comes back. Both controls hold the top-left corner of their pane. */
 function ExpandToggle({ onExpand }: { onExpand: () => void }) {
@@ -231,9 +243,17 @@ export function Sidebar({
     onSelectSession(id)
   }
 
-  // Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
-  const releaseClock = React.useRef<(() => void) | null>(null)
-  React.useEffect(() => () => { releaseClock.current?.(); releaseClock.current = null }, [])
+  // Setting or clearing the default project is a one-click toggle in each project's menu.
+  const [folderError, setFolderError] = React.useState("")
+  async function toggleDefaultFolder(folder: SessionFolder) {
+    setFolderError("")
+    try {
+      await api.setDefaultFolder(folder.id, !folder.isDefault)
+      await onOrganized()
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : "Couldn’t change the default project. Try again.")
+    }
+  }
 
   async function remove() {
     if (!activeDeleting || busy) return
@@ -253,7 +273,8 @@ export function Sidebar({
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" && selected && showsBotPane(selected) ? selected : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
-  const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
+  // The full-screen board has no side pane, so it offers nothing to collapse; its Dock button is the way back.
+  const canTogglePane = activeTab === "sessions" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
   const dotLabel = dot ? dotTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
@@ -315,9 +336,8 @@ export function Sidebar({
       {/* Search looks through everything, so the filter steps aside while it is in use. */}
       {!term && filter?.label && <span className="session-filter-label">{filter.label}</span>}
       {!term && filter?.menu}</div>
-      <div className="session-list"
-        onPointerEnter={() => { releaseClock.current ??= holdClock() }}
-        onPointerLeave={() => { releaseClock.current?.(); releaseClock.current = null }}>
+      {folderError && <p role="alert">{folderError}</p>}
+      <SessionList>
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Recent matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
@@ -325,8 +345,9 @@ export function Sidebar({
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
           matches={filter?.label ? filter.matches : undefined}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
-          onTogglePin={session => void onTogglePinSession(session)} />
-      </div>
+          onTogglePin={session => void onTogglePinSession(session)}
+          onToggleDefault={folder => void toggleDefaultFolder(folder)} />
+      </SessionList>
     </SidebarPane>}
     {showList && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
     {activeAction?.kind === "Sync with Slack"

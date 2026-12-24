@@ -20,7 +20,6 @@ import {
   Pencil,
   Plus,
   Slack,
-  Star,
   Trash2,
   X,
 } from "lucide-react"
@@ -90,134 +89,6 @@ function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
     case "archived":
       return <Archive size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
   }
-}
-
-export function BoardSidebarContent({
-  folders,
-  summary,
-  scope,
-  onSelectScope,
-  onAction,
-  onMoveToFolder,
-  onOrganized,
-}: {
-  folders: SessionFolder[]
-  summary: BoardSummary
-  scope: BoardScope
-  onSelectScope: (scope: BoardScope) => void
-  onAction: (action: OrganizationAction) => void
-  onMoveToFolder: (sessionId: string, folderId: string | null) => Promise<void>
-  onOrganized: () => Promise<void>
-}) {
-  const [dropTarget, setDropTarget] = React.useState<string | null>(null)
-  const [defaultError, setDefaultError] = React.useState("")
-  const [changingDefault, setChangingDefault] = React.useState(false)
-
-  async function changeDefault(folder: SessionFolder) {
-    setDefaultError("")
-    setChangingDefault(true)
-    try {
-      await api.setDefaultFolder(folder.id, !folder.isDefault)
-      await onOrganized()
-    } catch (err) {
-      setDefaultError(errorMessage(err))
-    } finally {
-      setChangingDefault(false)
-    }
-  }
-
-  function handleDragOver(targetKey: string, event: React.DragEvent) {
-    if (!event.dataTransfer.types.includes(DRAG_MIME) && !event.dataTransfer.types.includes("text/plain")) return
-    event.preventDefault()
-    event.dataTransfer.dropEffect = "move"
-    if (dropTarget !== targetKey) setDropTarget(targetKey)
-  }
-
-  function handleDrop(folderId: string | null, event: React.DragEvent) {
-    event.preventDefault()
-    setDropTarget(null)
-    const sessionId = event.dataTransfer.getData(DRAG_MIME) || event.dataTransfer.getData("text/plain")
-    if (sessionId) void onMoveToFolder(sessionId, folderId)
-  }
-
-  return <div className="board-nav-section board-nav-projects" role="group" aria-label="Projects">
-      <div className="board-nav-label">
-        <span>Projects</span>
-        <button className="board-nav-add" aria-label="New project" title="New project" onClick={() => onAction({ kind: "New project" })}>
-          <Plus size={14} aria-hidden />
-        </button>
-      </div>
-      <div className="board-nav-item">
-        <button className="sidebar-link" aria-current={scope.kind === "all" ? "page" : undefined}
-          onClick={() => onSelectScope({ kind: "all" })}>
-          <Layers size={15} aria-hidden /><span>All projects</span><small>{summary.counts.all}</small>
-        </button>
-      </div>
-      {defaultError && <ErrorNotice>{defaultError}</ErrorNotice>}
-          {folders.map(folder => {
-            const selected = scope.kind === "project" && scope.folderId === folder.id
-            const count = summary.counts.byFolder[folder.id] ?? 0
-            const needsInput = summary.counts.needsInputByFolder[folder.id] ?? 0
-            return (
-              <div
-                className="board-nav-item has-menu"
-                key={folder.id}
-                data-drop-target={dropTarget === folder.id || undefined}
-                onDragOver={event => handleDragOver(folder.id, event)}
-                onDragLeave={() => setDropTarget(current => current === folder.id ? null : current)}
-                onDrop={event => handleDrop(folder.id, event)}
-              >
-                <button
-                  className="sidebar-link"
-                  aria-current={selected ? "page" : undefined}
-                  onClick={() => onSelectScope({ kind: "project", folderId: folder.id })}
-                  title={folder.name}
-                >
-                  <Folder size={15} aria-hidden />
-                  <span>{folder.name}</span>
-                  {folder.isDefault && <Star size={12} aria-label="Default project" />}
-                  {needsInput > 0 && <small className="board-needs-input" aria-label={`${needsInput} need input`} title={`${needsInput} need input`}>{needsInput}</small>}
-                  <small>{count}</small>
-                </button>
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger className="session-actions board-project-menu" aria-label={`Actions for project ${folder.name}`}>
-                    <Ellipsis size={15} />
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
-                      <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename project", folder })}>
-                        <Pencil size={15} />Rename project
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item disabled={changingDefault} onSelect={() => void changeDefault(folder)}>
-                        <Star size={15} />{folder.isDefault ? "Unset default" : "Set as default"}
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item data-danger onSelect={() => onAction({ kind: "Delete project", folder })}>
-                        <Trash2 size={15} />Delete project
-                      </DropdownMenu.Item>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-              </div>
-            )
-          })}
-          <div
-            className="board-nav-item"
-            data-drop-target={dropTarget === "__unassigned__" || undefined}
-            onDragOver={event => handleDragOver("__unassigned__", event)}
-            onDragLeave={() => setDropTarget(current => current === "__unassigned__" ? null : current)}
-            onDrop={event => handleDrop(null, event)}
-          >
-            <button
-              className="sidebar-link"
-              aria-current={scope.kind === "unassigned" ? "page" : undefined}
-              onClick={() => onSelectScope({ kind: "unassigned" })}
-            >
-              <Inbox size={15} aria-hidden />
-              <span>No project</span>
-              <small>{summary.counts.unassigned}</small>
-            </button>
-          </div>
-    </div>
 }
 
 function KanbanCard({
@@ -333,7 +204,10 @@ function KanbanCard({
         <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
           {formatRelativeTime(updated)}
         </time>
-        {task.column === "backlog" && <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>}
+        {/* A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen. */}
+        {task.column === "backlog" && <span onClick={event => event.stopPropagation()}>
+          <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
+        </span>}
         <div className="kanban-task-actions">
           <DropdownMenu.Root>
             <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>

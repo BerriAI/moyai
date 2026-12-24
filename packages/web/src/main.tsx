@@ -1054,7 +1054,11 @@ function App({ account, onAccountChange }: {
             modelError={modelError}
             signedIn={Boolean(account)}
             scope={boardScope}
-            onDock={() => selectSession(activeSessionId)}
+            onDock={() => {
+              // Dock means "back to the docked list", so a previously collapsed pane reopens with it.
+              setSessionsCollapsed(false)
+              selectSession(activeSessionId)
+            }}
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}

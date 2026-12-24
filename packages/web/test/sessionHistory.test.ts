@@ -475,4 +475,11 @@ test("a family quiet past the archive window (default 2 days) archives itself, c
     rows: historyRows([parent, kid, fresh], new Set()), selected: "kid", onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.doesNotMatch(selected, /<summary>Archive/)
+  // An unread update keeps its family in Recent instead of tucking it into the closed Archive unseen.
+  const unread = renderToStaticMarkup(createElement(UnseenSessions.Provider, { value: new Set(["kid"]) },
+    createElement(SessionHistory, {
+      rows: historyRows([parent, kid, fresh], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    })))
+  assert.doesNotMatch(unread, /<summary>Archive/)
+  assert.match(unread, /<summary>Recent<small>2</)
 })
