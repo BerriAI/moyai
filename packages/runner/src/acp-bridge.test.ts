@@ -3674,6 +3674,8 @@ describe("ACP process reuse", () => {
       ["grafana-query_loki_logs", "request failed: 500 Internal Server Error", "upstream_error", "HTTP 500: upstream_error", 500],
       ["grafana-query_tempo_metrics", "504 Gateway Timeout", "upstream_timeout", "request timed out", 504],
       ["grafana-query_tempo_metrics", "400 Bad Request", "http_error", "HTTP 400", 400],
+      ["grafana-search_tempo_traces", "query parse error. Consult TraceQL docs tools: parse error at line 1, col 10: syntax error: unexpected }", "invalid_arguments", "invalid arguments"],
+      ["grafana-search_tempo_traces", "could not parse response: syntax error", "tool_failed", "tool call failed"],
       ["grafana-query_tempo_metrics", "Query failed\n400 Bad Request", "tool_failed", "tool call failed"],
       ["grafana-query_tempo_metrics", "Query failed: 400 Internal Server Error", "tool_failed", "tool call failed"],
       ["Search", "Search failed\n500: result identifier", "tool_failed", "tool call failed"],
