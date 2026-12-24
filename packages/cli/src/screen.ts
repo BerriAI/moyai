@@ -177,14 +177,18 @@ export class Screen {
         rows.push(theme.muted("  ↑↓ to choose · enter to confirm · esc to cancel"))
       } else {
         const kept = this.kept(this.dialog)
+        const top = [...head, `  ${theme.muted("Search:")} ${query || theme.muted("type to filter")}`, ""]
         // The box must fit the terminal: a row scrolled off the top cannot be erased on the next draw.
-        const frame = head.length + 5
-        const page = Math.max(1, Math.min(PAGE, (this.stdout.rows || 24) - rows.length - frame))
+        // Its fixed rows are the wrapped heading and search line, two borders and the hint below.
+        const fixed = top.flatMap(row => wrap(row, columns - 4)).length + 3
+        const height = this.stdout.rows || 24
+        // A reply still streaming above gives way when the two do not fit together.
+        if (rows.length + fixed >= height) rows.length = 0
+        const page = Math.max(1, Math.min(PAGE, height - rows.length - fixed))
         const first = Math.max(0, Math.min(selected - (page >> 1), kept.length - page))
         const inner = columns - 6
         rows.push(...this.box([
-          ...head, `  ${theme.muted("Search:")} ${query || theme.muted("type to filter")}`, "",
-          ...(kept.length ? [] : [theme.muted("  Nothing matches")]),
+          ...top, ...(kept.length ? [] : [theme.muted("  Nothing matches")]),
           ...kept.slice(first, first + page).map((index, row) => first + row === selected
             ? theme.accent(`❯ ${truncate(options[index], inner)}`) : `  ${truncate(options[index], inner)}`),
         ], theme.accent))

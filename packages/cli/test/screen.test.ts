@@ -65,3 +65,20 @@ test("a long list fits a short terminal", async () => {
   assert.equal(await picked, null)
   screen.close()
 })
+
+test("a streaming reply gives way to a list that would not fit under it", async t => {
+  const { screen, press } = terminal(10)
+  t.after(() => screen.close())
+  screen.pending = "word ".repeat(60)
+  screen.setBusy("Writing")
+  const picked = screen.ask("Choose a model", [], ["provider/model-1", "provider/model-2", "provider/model-3", "provider/model-4"], true)
+  // A query long enough to wrap takes a row from the options.
+  await press("o".repeat(90))
+  // The last frame drawn, up to the hint under the box.
+  const frame = (await press("d")).split("esc to cancel").at(-2)!
+  assert.doesNotMatch(frame, /word/)
+  assert.match(frame, /Search: o+/)
+  assert.ok(frame.split("\r\n").length <= 10, frame)
+  await press("\x1b")
+  assert.equal(await picked, null)
+})
