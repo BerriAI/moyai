@@ -841,8 +841,11 @@ export class PostgresStore implements Store {
           await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
         }
         const updated = await tx.execute(sql`
-          UPDATE sessions SET status = 'failed', board_stage = NULLIF(board_stage, 'done'), updated_at = now()
-          WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
+          UPDATE sessions SET
+            status = CASE WHEN status IN ('queued', 'starting', 'running', 'waiting_approval') THEN 'failed' ELSE status END,
+            -- A done mark was for an earlier outcome, whatever status the abandoned turn left behind.
+            board_stage = NULLIF(board_stage, 'done'), updated_at = now()
+          WHERE id = ${id} AND (status IN ('queued', 'starting', 'running', 'waiting_approval') OR board_stage = 'done')
           RETURNING user_id
         `)
         const userId = updated.rows[0]?.user_id

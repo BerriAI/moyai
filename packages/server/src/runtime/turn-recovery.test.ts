@@ -246,9 +246,26 @@ it("exports a standalone span when a submitted turn's workflow closes", { skip: 
   const workflowRunId = randomUUID()
   assert.equal(await store.dispatchCommand(turn, async () => workflowRunId), true)
   await store.markSubmitted(run.id, null, false)
+  await store.updateSession(run.sessionId, { status: "running", boardStage: "done" })
   await sessions.failClosedWorkflowTurn({ ...turn, workflowRunId }, "TERMINATED")
+  const session = await store.getSession(run.sessionId)
+  assert.deepEqual([session?.status, session?.boardStage], ["failed", null], "a new failure reopens a session marked done")
   await terminalMetrics()
   assert.deepEqual(terminalSpans().map(span => span.attributes["moyai.run.failure_reason"]), ["workflow_closed"])
+})
+
+it("restart recovery reopens a session marked done, whatever status its abandoned turn left", { skip: !databaseUrl }, async t => {
+  const { store, run, isolatedUrl } = await fixture(t, () => assert.fail("Unexpected runner request"))
+  await store.updateSession(run.sessionId, { status: "failed", boardStage: "done" })
+  const client = new pg.Client({ connectionString: isolatedUrl.toString() })
+  await client.connect()
+  try {
+    await client.query("UPDATE sessions SET updated_at = now() - interval '3 minutes' WHERE id = $1", [run.sessionId])
+  } finally { await client.end() }
+  await store.recoverAbandonedRuns()
+  assert.equal((await store.getRun(run.id))?.status, "failed")
+  const session = await store.getSession(run.sessionId)
+  assert.deepEqual([session?.status, session?.boardStage], ["failed", null])
 })
 
 it("does not count a terminal failure when the transaction cannot commit", { skip: !databaseUrl }, async t => {
