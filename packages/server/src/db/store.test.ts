@@ -69,6 +69,10 @@ for (const backend of ["memory", "postgres"]) {
     const cleared = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, rescheduled)
     assert.equal(cleared?.closeCheckAt, null)
     assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, rescheduled), null)
+    // Unfinished rows come due again once they have gone unchecked for a while, after any pending close.
+    const quiet = await due(new Date(Date.now() + 7 * 60 * 60_000).toISOString())
+    assert.equal(quiet[0].prNumber, 2)
+    assert.deepEqual(quiet.map(row => row.prNumber).sort(), [1, 2, 4])
     // A publish finishing after the close webhook must leave verification queued for the new head.
     const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
     assert.equal(next.closeCheckAt, first)

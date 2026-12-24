@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -98,6 +98,8 @@ export interface SessionPullRequest {
 export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "sessionIds" | "updatedAt">>
 type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status" | "closeCheckAt">
 const CLOSE_CHECK_BATCH_SIZE = 25
+// A missed webhook would otherwise leave a finished pull request open forever.
+const OPEN_CHECK_INTERVAL_MS = 6 * 60 * 60_000
 
 export class CheckpointArchiveGone extends Error {
   statusCode = 409
@@ -2259,8 +2261,10 @@ export class PostgresStore implements Store {
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const pr = sessionPullRequestsTable
     const rows = await this.db.select().from(pr)
-      .where(and(lte(pr.closeCheckAt, new Date(now)), ne(pr.status, "merged")))
-      .orderBy(asc(pr.closeCheckAt), asc(pr.repository), asc(pr.prNumber))
+      .where(or(and(lte(pr.closeCheckAt, new Date(now)), ne(pr.status, "merged")),
+        and(isNull(pr.closeCheckAt), inArray(pr.status, ["open", "clean"]),
+          lte(pr.updatedAt, new Date(Date.parse(now) - OPEN_CHECK_INTERVAL_MS)))))
+      .orderBy(asc(pr.closeCheckAt), asc(pr.updatedAt), asc(pr.repository), asc(pr.prNumber))
       .limit(CLOSE_CHECK_BATCH_SIZE)
     return rows.map(mapSessionPullRequest)
   }
@@ -3329,9 +3333,12 @@ export class MemoryStore implements Store {
   }
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const cutoff = new Date(now).toISOString()
+    const stale = new Date(Date.parse(now) - OPEN_CHECK_INTERVAL_MS).toISOString()
     return [...this.pullRequests.values()]
-      .filter(pr => pr.status !== "merged" && pr.closeCheckAt && pr.closeCheckAt <= cutoff)
-      .sort((a, b) => a.closeCheckAt!.localeCompare(b.closeCheckAt!) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
+      .filter(pr => pr.closeCheckAt ? pr.status !== "merged" && pr.closeCheckAt <= cutoff
+        : (pr.status === "open" || pr.status === "clean") && pr.updatedAt <= stale)
+      // Postgres sorts missing times last, so pending closes go first here too.
+      .sort((a, b) => (a.closeCheckAt ?? "9999").localeCompare(b.closeCheckAt ?? "9999") || a.updatedAt.localeCompare(b.updatedAt) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
       .slice(0, CLOSE_CHECK_BATCH_SIZE)
       .map(pr => ({ ...pr }))
   }

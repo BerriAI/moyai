@@ -673,6 +673,7 @@ export class GitHubAccess {
     const parsed = z.object({
       number: z.number().int().positive(),
       state: z.enum(["open", "closed"]),
+      merged: z.boolean().optional(),
       mergeable: z.boolean().nullable(),
       mergeable_state: z.string().default("unknown"),
       head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
@@ -681,7 +682,7 @@ export class GitHubAccess {
       throw new GitHubAccessError("GitHub returned invalid pull request details.")
     }
     return {
-      state: parsed.data.state,
+      state: parsed.data.merged ? "merged" as const : parsed.data.state,
       mergeable: parsed.data.mergeable,
       mergeableState: parsed.data.mergeable_state,
       headSha: parsed.data.head.sha,

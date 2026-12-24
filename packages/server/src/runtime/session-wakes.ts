@@ -312,10 +312,11 @@ export class SessionWakes {
         deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
       })
       await this.store.updateSessionPullRequest(repository, prNumber,
-        live ? { status: "closed", headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
+        live ? { status: live.state, headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
     } catch {
       await this.store.updateSessionPullRequest(repository, prNumber, {
-        closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
+        // A routine check without a pending close waits for the next round instead.
+        closeCheckAt: row.closeCheckAt ? new Date(now.getTime() + 60_000).toISOString() : null,
       }, row).catch(() => console.warn("Could not reschedule a pull request check."))
     }
   }
