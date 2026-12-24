@@ -694,6 +694,7 @@ test("Session execution settings support per-section save/reset and unified blue
   let bpCpuOverride: string | null = null
   let bpMemory: string | null = "16Gi"
   let bpMemoryRequest: string | null = "8Gi"
+  let runtimePutGate: Promise<void> | null = null
 
   const runtimeView = () => ({
     sandboxIdleTimeoutSeconds: 900,
@@ -769,6 +770,7 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>
         runtimePuts.push(body)
+        if (runtimePutGate) await runtimePutGate
         if ("openSandboxWarmPoolMin" in body) {
           warmPoolMinOverride = body.openSandboxWarmPoolMin as number | null
           warmPoolMin = warmPoolMinOverride ?? 2
@@ -916,6 +918,31 @@ test("Session execution settings support per-section save/reset and unified blue
   assert.equal(runtimePuts.length, 10)
   assert.equal(poolPuts.length, poolPutsBefore + 2)
   assert.equal(bpPoolId, "general")
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  // A request typed while the runtime save is in flight survives the clamp sync and is resent on retry.
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  await setInput(field("Memory limit"), "2Gi")
+  const gatedPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(gatedPoolSelect)
+  await act(async () => {
+    gatedPoolSelect.value = "gpu"
+    gatedPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  let openRuntimePutGate!: () => void
+  runtimePutGate = new Promise<void>(resolve => { openRuntimePutGate = resolve })
+  await click("Save")
+  assert.deepEqual(runtimePuts[10], { blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2Gi" } } })
+  await setInput(field("Memory request"), "1Gi")
+  runtimePutGate = null
+  await act(async () => { openRuntimePutGate() })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "1Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[11], { blueprints: { "portable-default": { memoryRequest: "1Gi" } } })
+  assert.equal(bpPoolId, "gpu")
   assert.equal(document.querySelector("[role=dialog]"), null)
 })
 

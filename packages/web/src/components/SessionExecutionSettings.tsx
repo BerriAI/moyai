@@ -1074,7 +1074,11 @@ function BlueprintConfigDialog({
           setRuntimeBlueprint(updatedBp)
           // An untouched request may have been lowered with the limit. Show the saved
           // value so a retry after a failed placement save does not resend the old one.
-          if (requestUntouched) setMemoryRequest(updatedBp.overrides.memoryRequest ?? "")
+          // A value typed while the save was in flight wins over the saved one.
+          if (requestUntouched) {
+            const submitted = memoryRequest
+            setMemoryRequest(current => current === submitted ? (updatedBp.overrides.memoryRequest ?? "") : current)
+          }
         }
       }
 
