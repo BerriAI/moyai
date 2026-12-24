@@ -68,15 +68,16 @@ async function postView(page: Page, firstToday: boolean): Promise<boolean> {
 /**
  * Reports a view and whether it is this browser's first to `page` this UTC day. That is remembered here so the server
  * never needs to know who visited. It is saved before sending, because the browser may close the page before the
- * answer arrives, and undone if the server didn't count the view.
+ * answer arrives, and undone for that same day if the server didn't count the view.
  */
 export async function reportView(page: Page, post = postView, storage = browserStorage, now = () => new Date(), exclusive = oneTabAtATime): Promise<void> {
-  const firstToday = await exclusive(() => markVisit(page, true, storage, now()))
+  let openedAt = now()
+  const firstToday = await exclusive(() => markVisit(page, true, storage, openedAt = now()))
   let counted = false
   try {
     counted = await post(page, firstToday)
   } finally {
-    if (firstToday && !counted) await exclusive(() => markVisit(page, false, storage, now()))
+    if (firstToday && !counted) await exclusive(() => markVisit(page, false, storage, openedAt))
   }
 }
 

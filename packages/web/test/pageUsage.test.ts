@@ -73,6 +73,20 @@ test("uses the day on which its turn comes when waiting crosses midnight", async
   assert.deepEqual(views, [["board", true], ["board", true]])
 })
 
+test("a view that fails after midnight does not undo the new day's visit", async () => {
+  const storage = memoryStorage()
+  const { views, post } = server()
+  let now = new Date("2026-12-24T23:59:59Z")
+  const failLate = async () => {
+    now = new Date("2026-12-25T00:00:01Z")
+    await reportView("board", post, storage, () => now)
+    return false
+  }
+  await reportView("board", failLate, storage, () => now)
+  await reportView("board", post, storage, () => now)
+  assert.deepEqual(views, [["board", true], ["board", false]])
+})
+
 test("counts one first visit when storage is blocked or full", async () => {
   const fail = () => { throw new Error("denied") }
   for (const storage of [resilientStorage(fail), resilientStorage(() => ({ getItem: () => null, setItem: fail }))]) {
