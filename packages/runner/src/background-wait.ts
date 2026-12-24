@@ -56,8 +56,12 @@ function waitFileLocation(workspace: string) {
   return `Create the log and status files inside the Moyai workspace (${workspace}), not in /tmp or a hidden directory.`
 }
 
-export function backgroundWaitInstructions(harnessCommand: string, workspace?: string) {
-  const instructions = harnessCommand === "codex-acp" ? CODEX_BACKGROUND_WAIT_INSTRUCTIONS : BACKGROUND_WAIT_INSTRUCTIONS
+/** `absolute` is for a harness that starts outside the workspace, where a relative example would write to its own folder. */
+export function backgroundWaitInstructions(harnessCommand: string, workspace?: string, absolute = false) {
+  let instructions = harnessCommand === "codex-acp" ? CODEX_BACKGROUND_WAIT_INSTRUCTIONS : BACKGROUND_WAIT_INSTRUCTIONS
+  if (absolute && workspace) {
+    instructions = instructions.replace(/\btask\.(?:log|status(?:\.tmp)?)\b/g, name => `"${workspace}/${name}"`)
+  }
   return workspace === undefined ? instructions : `${waitFileLocation(workspace)} ${instructions}`
 }
 

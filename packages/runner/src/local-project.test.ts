@@ -7,7 +7,8 @@ import { delimiter, join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
-import { resolveProject, RUNNER_ACCESS_KEY_HEADER, shareLocation, WORKSPACE_MARKER } from "./local-project.js"
+import { backgroundWaitInstructions } from "./background-wait.js"
+import { replaceWorkspaceFile, resolveProject, RUNNER_ACCESS_KEY_HEADER, shareLocation, WORKSPACE_MARKER } from "./local-project.js"
 
 const accessKey = "test-access-key"
 const headers = { [RUNNER_ACCESS_KEY_HEADER]: accessKey }
@@ -127,6 +128,51 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     assert.ok(seen.prompt.includes(`Your working directory is ${project}`))
     assert.equal(await readFile(join(workspace, ".moyai", "repositories.json"), "utf8"), "{}")
     assert.deepEqual(await snapshot(project), before)
+  })
+
+  it("does not write Moyai's files through links the agent left behind", async t => {
+    const { project, workspace } = await setup(t)
+    const before = await snapshot(project)
+    await symlink(project, join(workspace, ".moyai"))
+    await replaceWorkspaceFile(workspace, ".moyai/repositories.json", "catalog")
+    await mkdir(join(workspace, "a"))
+    await symlink(join(project, "notes.txt"), join(workspace, "a", "notes.txt"))
+    await replaceWorkspaceFile(workspace, "a/notes.txt", "replaced")
+    assert.equal(await readFile(join(workspace, ".moyai", "repositories.json"), "utf8"), "catalog")
+    assert.equal(await readFile(join(workspace, "a", "notes.txt"), "utf8"), "replaced")
+    assert.deepEqual(await snapshot(project), before)
+  })
+
+  it("does not empty the project when the workspace is swapped for a link to it", async t => {
+    const { project, workspace, app, reset } = await setup(t)
+    assert.equal((await reset("bind", "session")).statusCode, 200)
+    const before = await snapshot(project)
+    await rm(workspace, { recursive: true })
+    await symlink(project, workspace)
+    assert.equal((await reset("release", "session")).statusCode, 500)
+    const response = await app.inject({ method: "POST", url: "/turns", headers, payload: turn({ workspaceFiles: { "planted.txt": "x" } }) })
+    assert.ok(!response.body.includes('"type":"complete"'), response.body)
+    assert.deepEqual(await snapshot(project), before)
+  })
+
+  it("finds GitLab checkouts from the server's catalog in the workspace", async t => {
+    const { project, workspace, app } = await setup(t)
+    execFileSync("git", ["remote", "set-url", "origin", "https://gitlab.example.com/group/shop.git"], { cwd: project })
+    await app.inject({ method: "POST", url: "/turns", headers, payload: turn({ harness: { ...DEFAULT_HARNESSES[0], command: "missing" } }) })
+    await replaceWorkspaceFile(workspace, ".moyai/repositories.json", JSON.stringify({ repositories: [{ fullName: "gitlab.example.com/group/shop", defaultBranch: "main" }] }))
+    const query = "sessionId=session&writerEpoch=1"
+    assert.equal((await app.inject({ url: `/git?${query}`, headers })).json().repositories[0]?.repository, "gitlab.example.com/group/shop")
+    const changes = await app.inject({ url: `/git/changes?${query}&path=.`, headers })
+    assert.equal(changes.statusCode, 200, changes.body)
+    assert.ok(changes.json().files.some((file: { file: string }) => file.file === "notes.txt"))
+  })
+
+  it("points background job logs at the workspace", () => {
+    for (const command of ["claude-code-acp", "codex-acp"]) {
+      const text = backgroundWaitInstructions(command, "/Users/a/.moyai/s", true)
+      assert.ok(text.includes('> "/Users/a/.moyai/s/task.log" 2>&1'), text)
+      assert.ok(!/[ >]task\.(log|status)/.test(text), text)
+    }
   })
 
   it("shows the project in the Files and Git panels without opening nested folders", async t => {

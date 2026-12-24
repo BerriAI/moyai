@@ -56,7 +56,7 @@ import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
-import { resolveProject, RUNNER_ACCESS_KEY_HEADER, validAccessKey, WORKSPACE_MARKER } from "./local-project.js"
+import { replaceWorkspaceFile, resolveProject, RUNNER_ACCESS_KEY_HEADER, validAccessKey, WORKSPACE_MARKER } from "./local-project.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
 import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
@@ -205,6 +205,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = configuredWorkspace ?? "/workspace"
   /** What the Files and Git panels show. */
   const filesRoot = projectDir ?? resolve(workspaceDir)
+  const localCheckouts = projectDir ? { catalogRoot: resolve(workspaceDir) } : undefined
   const publicPem = options.bindPublicKey ?? process.env.MOYAI_RUNNER_BIND_PUBLIC_KEY
   const publicKey = publicPem ? createPublicKey(publicPem) : undefined
   if (publicKey && publicKey.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
@@ -296,7 +297,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     ? options._computer
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture, projectDir)
-  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
+  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia, projectDir)
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
@@ -519,7 +520,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (query.path !== undefined && typeof query.path !== "string") return reply.status(400).send({ error: "Invalid checkout path." })
     const { sessionId, writerEpoch } = parsed.data
     if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
-    const status = await workspaceRepositories(filesRoot, query.path, Boolean(projectDir))
+    const status = await workspaceRepositories(filesRoot, query.path, localCheckouts)
     if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
     if (query.path !== undefined && status.truncated) {
       return reply.status(503).send({ error: "Couldn't read the checkout's Git status; try again." })
@@ -545,7 +546,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     assertCurrentWorkspace()
     let patch: Buffer
     try {
-      patch = await workspaceFilePatch(filesRoot, query.path, query.file, query.from)
+      patch = await workspaceFilePatch(filesRoot, query.path, query.file, query.from, localCheckouts)
     } catch (error) {
       assertCurrentWorkspace()
       if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
@@ -583,7 +584,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!parsed.success) return reply.status(400).send({ error: "Invalid local handoff request." })
     const { sessionId, writerEpoch } = parsed.data
     try {
-      const patch = await fencedWorkspaceRead(sessionId, writerEpoch, () => exportLocalHandoff(filesRoot, parsed.data))
+      const patch = await fencedWorkspaceRead(sessionId, writerEpoch, () => exportLocalHandoff(filesRoot, parsed.data, localCheckouts))
       return { patch: patch.toString("base64") }
     } catch (error) {
       if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
@@ -598,7 +599,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (typeof query.path !== "string") return reply.status(400).send({ error: "Invalid checkout path." })
     const path = query.path
     const { sessionId, writerEpoch } = parsed.data
-    const changes = await fencedWorkspaceRead(sessionId, writerEpoch, () => checkoutChanges(filesRoot, path))
+    const changes = await fencedWorkspaceRead(sessionId, writerEpoch, () => checkoutChanges(filesRoot, path, localCheckouts))
     if (!changes) return reply.status(409).send({ error: "The checkout changed. Refresh the Git status and try again." })
     return changes
   })
@@ -689,7 +690,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const operation = "git-push"
     activity.startRun(operation)
     try {
-      await pushWorkspaceBranch(filesRoot, parsed.data)
+      await pushWorkspaceBranch(filesRoot, parsed.data, localCheckouts)
       return { ok: true }
     } catch (error) {
       if (error instanceof GitPushError) {
@@ -734,7 +735,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const operation = "git-rebase"
     activity.startRun(operation)
     try {
-      const commit = await rebaseWorkspaceBranch(filesRoot, parsed.data)
+      const commit = await rebaseWorkspaceBranch(filesRoot, parsed.data, localCheckouts)
       return { ok: true, commit }
     } catch (error) {
       if (error instanceof GitPushError) {
@@ -795,6 +796,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await rm(restoreMarker, { force: true })
       admissions.clear()
       decisions.clear()
+      // The agent could have swapped the workspace for a link to the project since the last check.
+      if (projectDir) resolveProject(projectDir, workspaceDir)
       await mkdir(workspaceDir, { recursive: true })
       const entries = await readdir(workspaceDir)
       await Promise.all(
@@ -1203,6 +1206,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                     child.stdin?.on("error", reject)
                     child.stdin?.end(JSON.stringify(entries))
                   })
+                } else if (projectDir) {
+                  resolveProject(projectDir, workspaceDir)
+                  for (const [relPath, content] of entries) await replaceWorkspaceFile(wsRoot, relPath, content)
                 } else {
                   for (const [relPath, content] of entries) {
                     const fullPath = resolve(wsRoot, relPath)

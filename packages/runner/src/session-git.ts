@@ -81,6 +81,13 @@ async function directories(path: string) {
 
 const CatalogRepository = z.object({ fullName: GitRepoName, defaultBranch: z.string().min(1).max(255) })
 
+/**
+ * On a person's own computer the checkout root is their folder, while the server's catalog stays in the runner's
+ * workspace. Only the folder itself is inspected: a home folder holds private ones that macOS asks about when
+ * anything opens them.
+ */
+export interface LocalCheckouts { catalogRoot: string }
+
 /** The catalog is agent-writable, so its default branches only advise the UI; the server re-checks before opening a pull request. */
 async function catalogDefaultBranches(root: string): Promise<Map<string, string>> {
   const branches = new Map<string, string>()
@@ -110,7 +117,7 @@ async function catalogDefaultBranches(root: string): Promise<Map<string, string>
 }
 
 /** Checkouts on other hosts only count when the server put them in the catalog, so unrelated remotes stay ignored. */
-async function repositoryIdentity(root: string, cwd: string, signal: AbortSignal, catalog?: Map<string, string>) {
+async function repositoryIdentity(catalogRoot: string, cwd: string, signal: AbortSignal, catalog?: Map<string, string>) {
   const dotGit = await lstat(join(cwd, ".git")).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error
     return null
@@ -122,7 +129,7 @@ async function repositoryIdentity(root: string, cwd: string, signal: AbortSignal
       return ""
     }))
   if (!key || isGitHubKey(key)) return key
-  return (catalog ?? await catalogDefaultBranches(root)).has(key.toLowerCase()) ? key : undefined
+  return (catalog ?? await catalogDefaultBranches(catalogRoot)).has(key.toLowerCase()) ? key : undefined
 }
 
 async function inspectRepo(
@@ -186,10 +193,9 @@ export async function withCheckout<T>(root: string, path: string, use: (cwd: str
   }
 }
 
-/** `rootOnly` skips nested folders. A home folder holds private ones that macOS asks about when anything opens them. */
-export async function workspaceRepositories(root: string, path?: string, rootOnly = false): Promise<SessionGitStatus> {
+export async function workspaceRepositories(root: string, path?: string, project?: LocalCheckouts): Promise<SessionGitStatus> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
-  const defaultBranches = await catalogDefaultBranches(root)
+  const defaultBranches = await catalogDefaultBranches(project?.catalogRoot ?? root)
   if (path !== undefined) {
     try {
       const repo = await withCheckout(root, path, cwd => inspectRepo(root, path, cwd, signal, defaultBranches))
@@ -198,10 +204,10 @@ export async function workspaceRepositories(root: string, path?: string, rootOnl
       return { repositories: [], truncated: true }
     }
   }
-  const children = rootOnly ? { paths: [], truncated: false } : await directories(root)
+  const children = project ? { paths: [], truncated: false } : await directories(root)
   let truncated = children.truncated
   const catalog = join(root, "repositories")
-  const catalogDir = rootOnly ? null : await lstat(catalog).catch(() => null)
+  const catalogDir = project ? null : await lstat(catalog).catch(() => null)
   const candidates = [root]
   if (catalogDir?.isDirectory()) {
     const owners = await directories(catalog)
@@ -291,10 +297,10 @@ export function parseChangedFiles(output: string): SessionGitChanges {
 }
 
 /** Lists a checkout's changed files, or undefined when the path is not a Git checkout anymore. */
-export async function checkoutChanges(root: string, path: string): Promise<SessionGitChanges | undefined> {
+export async function checkoutChanges(root: string, path: string, project?: LocalCheckouts): Promise<SessionGitChanges | undefined> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   return withCheckout(root, path, async cwd => {
-    if (!await repositoryIdentity(root, cwd, signal).catch(() => undefined)) return undefined
+    if (!await repositoryIdentity(project?.catalogRoot ?? root, cwd, signal).catch(() => undefined)) return undefined
     let output: string
     try {
       output = await git(cwd, [
@@ -360,14 +366,14 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: s
   }, signal, "diff")
 }
 
-export async function workspaceFilePatch(root: string, path: string, file: string, from?: string): Promise<Buffer> {
+export async function workspaceFilePatch(root: string, path: string, file: string, from?: string, project?: LocalCheckouts): Promise<Buffer> {
   if (file.length > 1024 || invalidRelativePath(file)) throw new GitPatchError("Invalid file path.", 400)
   if (from !== undefined && (from.length > 1024 || invalidRelativePath(from))) throw new GitPatchError("Invalid file path.", 400)
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   let patch: Buffer | undefined
   try {
     patch = await withCheckout(root, path, async cwd =>
-      await repositoryIdentity(root, cwd, signal) ? fileDiff(cwd, file, signal, from) : undefined)
+      await repositoryIdentity(project?.catalogRoot ?? root, cwd, signal) ? fileDiff(cwd, file, signal, from) : undefined)
   } catch (error) {
     if (error instanceof GitPatchError) throw error
     throw new GitPatchError("Couldn't read the file's changes; try again.", 503)
@@ -431,7 +437,7 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
   }
 }
 
-export async function exportLocalHandoff(root: string, input: LocalHandoffInput): Promise<Buffer> {
+export async function exportLocalHandoff(root: string, input: LocalHandoffInput, project?: LocalCheckouts): Promise<Buffer> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.handoffMs)
   const localEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }
   const changed = () => new GitPatchError("The checkout changed. Confirm the current branch and full HEAD SHA and try again.", 409)
@@ -448,7 +454,7 @@ export async function exportLocalHandoff(root: string, input: LocalHandoffInput)
         ])
         if (branch.trimEnd() !== `refs/heads/${input.branch}` || head.trimEnd() !== input.commit) throw changed()
       }
-      if ((await repositoryIdentity(root, cwd, signal))?.toLowerCase() !== input.repository.toLowerCase()) throw changed()
+      if ((await repositoryIdentity(project?.catalogRoot ?? root, cwd, signal))?.toLowerCase() !== input.repository.toLowerCase()) throw changed()
       await assertHead()
       const bytes = await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
         const env = { ...localEnv, ...isolatedEnv }
@@ -484,8 +490,8 @@ export async function exportLocalHandoff(root: string, input: LocalHandoffInput)
   }
 }
 
-export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
-  const pushed = await withCheckout(root, input.path, cwd => pushCheckout(root, cwd, input))
+export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>, project?: LocalCheckouts) {
+  const pushed = await withCheckout(root, input.path, cwd => pushCheckout(project?.catalogRoot ?? root, cwd, input))
   if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
 }
 
@@ -541,9 +547,9 @@ function pushFailureDetail(stderr: string, stdout: string, relay: { url: string;
   return lines.join("\n").slice(0, 2_000)
 }
 
-async function pushCheckout(root: string, cwd: string, input: z.infer<typeof RunnerGitPush>) {
+async function pushCheckout(catalogRoot: string, cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
-  await verifyCheckoutHead(root, cwd, input, signal)
+  await verifyCheckoutHead(catalogRoot, cwd, input, signal)
   const url = validateRelayUrl(input.relay.url, input.repository)
   await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
     await prefetchPushTips(bare, isolatedEnv, url, input)
@@ -615,8 +621,8 @@ function validateRelayUrl(relayUrl: string, repository: string) {
   return url
 }
 
-async function verifyCheckoutHead(root: string, cwd: string, input: Pick<z.infer<typeof RunnerGitPush>, "repository" | "branch" | "commit">, signal: AbortSignal) {
-  const repository = await repositoryIdentity(root, cwd, signal).catch(() => undefined)
+async function verifyCheckoutHead(catalogRoot: string, cwd: string, input: Pick<z.infer<typeof RunnerGitPush>, "repository" | "branch" | "commit">, signal: AbortSignal) {
+  const repository = await repositoryIdentity(catalogRoot, cwd, signal).catch(() => undefined)
   const [branch, commit] = repository?.toLowerCase() === input.repository.toLowerCase()
     ? await Promise.all([
       git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal),
@@ -631,15 +637,15 @@ async function verifyCheckoutHead(root: string, cwd: string, input: Pick<z.infer
   if (mismatch) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", mismatch)
 }
 
-export async function rebaseWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitRebase>): Promise<string> {
-  const commit = await withCheckout(root, input.path, cwd => rebaseCheckout(root, cwd, input))
+export async function rebaseWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitRebase>, project?: LocalCheckouts): Promise<string> {
+  const commit = await withCheckout(root, input.path, cwd => rebaseCheckout(project?.catalogRoot ?? root, cwd, input))
   if (!commit) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
   return commit
 }
 
-async function rebaseCheckout(root: string, cwd: string, input: z.infer<typeof RunnerGitRebase>): Promise<string> {
+async function rebaseCheckout(catalogRoot: string, cwd: string, input: z.infer<typeof RunnerGitRebase>): Promise<string> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
-  await verifyCheckoutHead(root, cwd, input, signal)
+  await verifyCheckoutHead(catalogRoot, cwd, input, signal)
   const url = validateRelayUrl(input.relay.url, input.repository)
   const dirtyTracked = (await git(cwd, [
     "status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=dirty",
@@ -700,7 +706,7 @@ async function rebaseCheckout(root: string, cwd: string, input: z.infer<typeof R
       })
     await chmod(bundlePath, agentFileMode)
     // Re-check HEAD right before mutating the checkout in case the agent committed during fetch.
-    await verifyCheckoutHead(root, cwd, input, AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs))
+    await verifyCheckoutHead(catalogRoot, cwd, input, AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs))
     await git(cwd, ["-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--", bundlePath, "refs/heads/moyai-remote"], gitEnv, SESSION_GIT_TIMEOUTS.pushMs)
       .catch(() => {
         throw new GitPushError(

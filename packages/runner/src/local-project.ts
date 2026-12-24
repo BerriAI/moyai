@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto"
+import { lstat, mkdir, rm, writeFile } from "node:fs/promises"
 import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
@@ -33,6 +34,25 @@ export function resolveProject(projectDir: string, workspaceDir: string | undefi
     writeFileSync(marker, "Moyai empties this folder between sessions.\n", { flag: "wx", mode: 0o600 })
   }
   return project
+}
+
+/**
+ * Writes one of Moyai's own files. The agent can write to the workspace, so a link it left there must not send
+ * this into the project: anything on the way that is not a real folder is replaced.
+ */
+export async function replaceWorkspaceFile(workspace: string, path: string, content: string): Promise<void> {
+  const parts = relative(workspace, resolve(workspace, path)).split(sep)
+  let current = workspace
+  for (const part of parts.slice(0, -1)) {
+    current = join(current, part)
+    const info = await lstat(current).catch(() => undefined)
+    if (info?.isDirectory()) continue
+    if (info) await rm(current)
+    await mkdir(current)
+  }
+  const target = join(current, parts.at(-1)!)
+  await rm(target, { recursive: true, force: true })
+  await writeFile(target, content, { encoding: "utf8", flag: "wx" })
 }
 
 /** Where a path the agent wants to share lives. Relative paths start in the project, its working directory. */
