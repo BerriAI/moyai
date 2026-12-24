@@ -5186,8 +5186,10 @@ function postInteraction(app: ReturnType<typeof Fastify>, payload: object, signe
 
 test("signed suggestions search all three menus for the linked thread owner without applying a pick", async t => {
   let loads = 0
-  const { workspace, root, send, reply, starts, store, responses } = await sharedThread(t, async () => {
+  const { workspace, root, send, reply, starts, store, responses } = await sharedThread(t, async (_userId, _revision, options) => {
     loads++
+    // Labels would wait out slow model info, past the time Slack gives a dropdown.
+    assert.equal(options?.includeAutoRouterLabels, false)
     const entries = [config.defaultModel, ...Array.from({ length: 150 }, (_, i) => `a/model-${i}`), "openai/gpt-5", "openai/gpt-5"]
       .map(id => ({ id, provider: "litellm" }))
     return [...entries, { id: "unprefixed-model", provider: "openai" }]

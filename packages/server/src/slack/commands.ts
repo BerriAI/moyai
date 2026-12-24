@@ -21,6 +21,8 @@ export type SlackWorkspaceSessions = WorkspaceSessions
 export type SlackModelCatalog = (
   userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean; fallback?: boolean },
 ) => ReturnType<LiteLLMGateway["listModels"]>
+/** Slack shows no router labels and drops a dropdown's options after 2.5 seconds, so it never waits out slow model info. */
+const slackLookup = { includeAutoRouterLabels: false }
 export type SlackEffortCatalog = (
   modelId: string, userId: string, revision?: string,
 ) => ReturnType<LiteLLMGateway["supportedEfforts"]>
@@ -389,7 +391,7 @@ export class SlackSessionCommands {
       if (!explicit && /\s/.test(wanted)) return
       let models
       try {
-        models = await this.listModels?.(sender.account.userId, sender.account.revision)
+        models = await this.listModels?.(sender.account.userId, sender.account.revision, slackLookup)
       } catch {
         return explicit ? "I couldn’t load your model catalog. Try again in a moment." : undefined
       }
@@ -414,7 +416,7 @@ export class SlackSessionCommands {
     sender: SenderProfile, wanted: string, currentModel = "",
   ): Promise<{ modelId: string; known: boolean } | { problem: string }> {
     if (wanted.length > modelIdMax) return { problem: "That model id is too long." }
-    const models = await this.listModels?.(sender.account.userId, sender.account.revision, { fallback: false }).catch(() => undefined)
+    const models = await this.listModels?.(sender.account.userId, sender.account.revision, { ...slackLookup, fallback: false }).catch(() => undefined)
     if (!models?.length) return { modelId: wanted, known: false }
     const matches = matchingModels([...new Set(models.map(model => model.id))], wanted, currentModel)
     if (matches.length === 1) return { modelId: matches[0], known: true }
@@ -430,7 +432,7 @@ export class SlackSessionCommands {
     const catalog = await this.harnessCatalog(session)
     const refusal = this.disabledRefusal(catalog, session.harnessId)
     if (refusal) return `I didn’t start this. ${refusal} ${retry("!harness")}`
-    const models = await this.listModels?.(owner.account.userId, owner.account.revision, { fallback: false }).catch(() => undefined)
+    const models = await this.listModels?.(owner.account.userId, owner.account.revision, { ...slackLookup, fallback: false }).catch(() => undefined)
     if (!models?.length || models.some(model => model.id === session.modelId)) return
     return `I didn’t start this. This session uses model \`${session.modelId}\`, which isn’t in the owner’s catalog. ${retry("!model")}`
   }
@@ -605,7 +607,7 @@ export class SlackSessionCommands {
 
   private async loadPickerModels(userId: string, revision?: string) {
     try {
-      const catalog = await this.listModels?.(userId, revision)
+      const catalog = await this.listModels?.(userId, revision, slackLookup)
       const entries = (catalog ?? []).map(({ id, provider }) => [id, provider] as const)
       return new Map(entries.sort(([a], [b]) => a.localeCompare(b, "en")))
     } catch {

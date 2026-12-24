@@ -408,6 +408,28 @@ describe("gateway model catalog cache", () => {
     assert.deepEqual(paths, ["/v1/models", "/model/info"])
   })
 
+  it("starts slow model info for a label-free list without waiting past one second", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let resolveMetadata!: (response: Response) => void
+    const metadata = new Promise<Response>(resolve => { resolveMetadata = resolve })
+    const paths: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      const path = new URL(url).pathname
+      paths.push(path)
+      return path === "/model/info" ? metadata : Response.json({ data: [{ id: "chat" }, { id: "search" }] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    const list = () => gateway.listModels(undefined, undefined, undefined, { includeAutoRouterLabels: false })
+    const first = list()
+    await setImmediate()
+    t.mock.timers.tick(1_000)
+    assert.deepEqual((await first).map(model => model.id), ["chat", "search"])
+    resolveMetadata(Response.json({ data: [{ model_name: "search", model_info: { mode: "embedding" } }] }))
+    await setImmediate()
+    assert.deepEqual((await list()).map(model => model.id), ["chat"])
+    assert.deepEqual(paths, ["/v1/models", "/model/info", "/v1/models"])
+  })
+
   it("deduplicates concurrent loads, skips auto-router enrichment for membership, and filters non-chat models", async t => {
     const paths: string[] = []
     let release!: () => void

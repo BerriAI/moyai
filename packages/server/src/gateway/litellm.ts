@@ -462,6 +462,7 @@ export class LiteLLMGateway {
     revision?: string,
     scope?: "sender",
     { includeAutoRouterLabels = true, fallbackDefaultModel, fallback = true }: {
+      /** Labels need the gateway's model info, so asking for them waits out a slow lookup. Without them the wait is short. */
       includeAutoRouterLabels?: boolean
       fallbackDefaultModel?: string
       /** False when absence from the list must mean the gateway lacks the model, so a failed discovery throws. */
