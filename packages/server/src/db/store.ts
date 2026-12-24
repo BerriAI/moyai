@@ -841,7 +841,7 @@ export class PostgresStore implements Store {
           await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
         }
         const updated = await tx.execute(sql`
-          UPDATE sessions SET status = 'failed', updated_at = now()
+          UPDATE sessions SET status = 'failed', board_stage = NULLIF(board_stage, 'done'), updated_at = now()
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
           RETURNING user_id
         `)

@@ -1508,8 +1508,6 @@ export class SessionOrchestrator {
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
           ...(answered && { needsYou: null }),
-          // Likewise a session marked done while this turn was queued: its outcome is news again.
-          ...(run.status === "queued" && session.boardStage === "done" && { boardStage: null }),
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
         })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
@@ -2622,8 +2620,11 @@ export class SessionOrchestrator {
       ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
       : undefined
     if (!preserveSessionStatus || workspaceRestartNotice) {
+      // A session marked done before this turn ended was cleared for an earlier outcome, so this one is news again.
+      const reopen = !preserveSessionStatus && (await store.getSession(sessionId))?.boardStage === "done"
       await store.updateSession(sessionId, {
         ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),
+        ...(reopen && { boardStage: null }),
         ...(workspaceRestartNotice && { workspaceRestartNotice }),
       })
     }
