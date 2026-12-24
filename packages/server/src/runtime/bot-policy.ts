@@ -72,6 +72,17 @@ export class BotPolicy {
     return this.kind === "private-chat" || this.kind === "automation"
   }
 
+  /**
+   * Delegating a task to a different bot stays within contexts the owner set
+   * up themselves: their chat, their own thread, or their automation, plus
+   * task chains under them. The target bot must still belong to the same
+   * owner (admitTask checks it), so a shared chat or a task delegated from
+   * another user's session never routes work into the owner's other bots.
+   */
+  get canDelegateAcrossBots() {
+    return this.kind === "private-chat" || this.kind === "owner-thread" || this.kind === "automation"
+  }
+
   /** The bot's MCP tool selection; `undefined` means every connected tool. */
   get mcpSelection() {
     return this.bot.mcpAccess
