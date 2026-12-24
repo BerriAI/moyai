@@ -304,7 +304,7 @@ test("sessions on the same pull request cluster under the most recent one", () =
     rows: historyRows([head, followUp, unrelated], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.match(markup, /aria-label="Related sessions of Fix the retry loop"/)
-  assert.match(markup, /1 related session · same PR</)
+  assert.match(markup, /1 related session · linked PRs</)
   // The follow-up only appears inside the cluster; the session on another PR stays a top-level row.
   assert.doesNotMatch(markup.split('class="session-children"')[0], /Address review comments/)
   assert.match(markup, /<summary>Recent<small>2</)

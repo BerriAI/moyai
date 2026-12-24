@@ -70,7 +70,7 @@ export function canMoveToStage(session: Session, stage: ManualBoardStage): boole
 
 const NO_UNSEEN: ReadonlySet<string> = new Set()
 
-export function columnForSession(session: Session, now = Date.now(), unseen: ReadonlySet<string> = NO_UNSEEN): KanbanColumnId | "archived" {
+export function columnForSession(session: Session, now = Date.now(), unseen: ReadonlySet<string> = NO_UNSEEN, awaitingChild = false): KanbanColumnId | "archived" {
   const { status, boardStage, pullRequests } = session
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
@@ -87,9 +87,11 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
   if (boardStage === "in_review") return "in_review"
   if (session.latestEventSeq === 0 && !session.lastUserMessage) return "needs_input"
-  // A scheduled check-back or a goal still being worked or verified means the agent owns the next
-  // move even between turns; otherwise an idle session is waiting on the user, so "In progress" holds only live work.
+  // A scheduled check-back, a goal still being worked or verified, or a running child whose result will
+  // wake this session means the agent owns the next move even between turns; otherwise an idle session is
+  // waiting on the user, so "In progress" holds only live work.
   if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
+  if (awaitingChild) return "in_progress"
   if (session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
   return "needs_input"
 }
@@ -102,10 +104,13 @@ export function boardTasks(
   unseen: ReadonlySet<string> = NO_UNSEEN,
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
+  // A parent that delegated work and ended its turn wakes when the running child reports back.
+  const awaiting = new Set<string>()
+  for (const session of sessions) if (session.parentSessionId && isWorkingStatus(session.status)) awaiting.add(session.parentSessionId)
   const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
-    column: columnForSession(row.session, now, unseen),
+    column: columnForSession(row.session, now, unseen, awaiting.has(row.session.id)),
     folderName: row.session.folderId ? (folderNames.get(row.session.folderId) ?? null) : null,
   }))
 }
@@ -202,7 +207,8 @@ export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): B
       archived++
       continue
     }
-    if (isWorkingStatus(task.session.status)) {
+    const goalState = task.session.goal?.state
+    if (isWorkingStatus(task.session.status) || goalState === "active" || goalState === "verifying") {
       workingCount++
       workingHarnesses.add(task.session.harnessId)
     }

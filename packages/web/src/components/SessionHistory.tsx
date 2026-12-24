@@ -455,8 +455,9 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   }, [active, rowProps.selected])
   const activeIndex = ordered.findIndex(row => row.session.id === rowProps.selected)
   const shown = ordered.slice(0, Math.max(limit, activeIndex + 1))
+  // Clustering is transitive through shared pull requests, so the label claims the link, not one PR.
   const label = `${rows.length} ${kind} session${rows.length === 1 ? "" : "s"}`
-    + (kind === "related" ? " · same PR" : "")
+    + (kind === "related" ? " · linked PRs" : "")
     + (working ? ` · ${working} working` : "") + (blocked ? ` · ${blocked} need${blocked === 1 ? "s" : ""} you` : "")
   return <div className="session-children" role="group" aria-label={`${kind === "related" ? "Related" : "Child"} sessions of ${parent.session.title}`}>
     <button className="session-children-toggle" aria-expanded={open}
