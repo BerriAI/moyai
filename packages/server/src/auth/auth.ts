@@ -38,7 +38,7 @@ export async function injectAsUser<T>(user: AuthUser, send: (headers: Record<str
   }
 }
 
-function actingUser(request: FastifyRequest): AuthUser | null {
+export function actingUser(request: FastifyRequest): AuthUser | null {
   const token = request.headers[ACTING_USER_HEADER]
   return typeof token === "string" ? actingUsers.get(token) ?? null : null
 }

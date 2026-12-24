@@ -138,7 +138,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
-      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onOpenSession: noop,
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {},
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     })))
   }
@@ -176,7 +176,7 @@ test("Customizations opens from the sidebar footer, not the main navigation", as
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "Board", "All Bots"])
+    ["Sessions", "alex-dot", "Board", "All Bots"])
   assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
     ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
@@ -1299,7 +1299,7 @@ test("the setup picker names what will run and marks the matching profile, inclu
   const pressed = () => chips().filter(chip => chip.getAttribute("aria-pressed") === "true").map(chip => chip.textContent)
 
   await show()
-  assert.equal(trigger().querySelector(".select-value")?.textContent, "Claude Code + Opus")
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "Claude Code + Opus Latest")
   assert.equal(form().querySelectorAll(".composer-selects > button").length, 1)
   await act(() => trigger().click())
   assert.deepEqual(pressed(), ["fast"])
@@ -1360,7 +1360,7 @@ test("the setup picker changes harness, model and effort in place and saves the 
   await click(".setup-harnesses button", "codex")
   await click("[role=option]", "GPT Sol")
   await click("[role=radio]", "High")
-  assert.equal(trigger().getAttribute("aria-label"), "Session setup, codex + GPT Sol, High effort")
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, codex + GPT Sol Latest, High effort")
 
   await click("button", "Save as profile")
   const input = () => menu().querySelector<HTMLInputElement>('[aria-label="Profile name"]')!
@@ -1389,6 +1389,24 @@ test("the setup picker changes harness, model and effort in place and saves the 
   assert.equal(container.querySelector('[role="alert"]'), null)
   assert.deepEqual(choices.profiles!.mine, { harnessId: "codex", modelId: "openai/gpt-sol-latest" })
   assert.equal(menu().querySelector('[aria-label="Profiles"] [aria-pressed=true]')?.textContent, "mine")
+})
+
+test("searching models lists latest aliases first without reordering the full list", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { window, render, form } = await sessionView(t)
+  const ids = ["anthropic/claude-fable-5", "anthropic/claude-opus-5-6", "anthropic/claude-opus-5", "anthropic/claude-opus-latest"]
+  await render(false, null, [computerHarness("claude-code")], undefined, [], {
+    models: ids.map(id => ({ id, provider: "anthropic" })), selectedHarness: "claude-code", selectedModel: ids[0],
+  })
+  await act(async () => form().querySelector<HTMLButtonElement>(".setup-trigger")!.click())
+  const shown = () => [...document.querySelectorAll(".setup-menu [role=option]")].map(option => option.getAttribute("title"))
+  assert.deepEqual(shown(), ids)
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Search Model"]')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, "opus")
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.deepEqual(shown(), [ids[3], ids[1], ids[2]])
 })
 
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
@@ -1804,6 +1822,62 @@ test("refreshing loaded bot work keeps older tasks and updates their status", as
   assert.doesNotMatch(container.textContent, /Task 60/)
 })
 
+test("finished bot work shows its result and opens its pull request and files beside the chat", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  const task = { ...session, id: "task", title: "Fix retries", isBotChat: false, taskKey: "task-key", parentSessionId: session.id }
+  const report = { kind: "artifact", id: "0f8fad5b-d9cb-469f-a165-70867728950e", name: "report.md", path: "report.md", size: 4 }
+  const outcome = { id: "goal", ownerId: bot.ownerId, botId: bot.id, statement: "Fewer dropped connections", state: "active", automationId: null,
+    cronExpression: "0 9 * * *", timezone: "UTC", createdAt: bot.createdAt, updatedAt: bot.updatedAt }
+  const requested: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    requested.push(path)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/outcomes") return Response.json({ outcomes: [
+      { ...outcome, botName: bot.name, primary: null, lastPostAt: null },
+      { ...outcome, id: "other", botId: "another-bot", statement: "Someone else's goal", botName: "Other", primary: null, lastPostAt: null },
+    ] })
+    if (path === "/api/outcomes/goal") return Response.json({ outcome, botName: bot.name, sessions: [], nextRunAt: null,
+      data: { dashboards: [], metrics: [{ id: "drops", name: "Dropped", unit: "", howComputed: "logs", target: 5, isPrimary: true, updatedAt: "",
+        points: [{ date: "2026-12-01", value: 19 }, { date: "2026-12-20", value: 9 }] }] },
+      feed: [
+        { id: "latest", outcomeId: "goal", kind: "update", text: "Watching the rollout", metricId: null, sessionId: null, createdAt: "2026-12-21T00:00:00Z" },
+        { id: "win", outcomeId: "goal", kind: "win", text: "Retry backoff halved drops", metricId: "drops", sessionId: task.id, createdAt: "2026-12-20T00:00:00Z" },
+        { id: "same-day", outcomeId: "goal", kind: "finding", text: "Two regions still drop", metricId: "drops", sessionId: null, createdAt: "2026-12-20T00:00:00Z" },
+      ] })
+    if (path.includes("/activity")) return Response.json({ workCount: 1, pendingApprovals: [], work: [{
+      id: task.id, title: task.title, status: "completed", automationId: null, updatedAt: bot.updatedAt, result: "Retries now back off.",
+      pullRequests: [{ repository: "acme/app", prNumber: 7, branch: "fix", status: "open" }], outputs: [report],
+    }] })
+    return Response.json({ error: "Unavailable" }, { status: 404 })
+  })
+  const { container, render } = await sessionView(t)
+  const open = t.mock.fn()
+  await render(false, session, [], undefined, [session, task], { onOpenOutcome: open })
+  const panel = () => container.querySelector('aside[aria-label="Results"]')
+  assert.match(panel()!.textContent!, /Getting closer to target.*19 to 9.*target 5/)
+  assert.match(panel()!.textContent!, /Watching the rollout/)
+  assert.doesNotMatch(panel()!.textContent!, /Someone else/)
+  await act(async () => { container.querySelector('circle[role="button"]')!.dispatchEvent(new window.MouseEvent("click", { bubbles: true })) })
+  assert.equal(container.querySelectorAll('circle[role="button"]').length, 1)
+  assert.match(panel()!.querySelector(".bot-goal-posts")!.textContent!, /Retry backoff halved drops.*Two regions still drop/)
+  assert.match(panel()!.querySelector('[aria-label="Ready for review"]')!.textContent!, /Retries now back off\./)
+  await clickButton(container, "All updates and dashboards")
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [["goal"]])
+
+  await clickButton(container, "app#7 open")
+  assert.equal(panel(), null)
+  assert.ok(container.querySelector('aside[aria-label="Pull request"]'))
+  assert.ok(requested.some(path => path.startsWith("/api/sessions/task/")))
+  await clickButton(container, "Results")
+  await clickButton(container, "report.md")
+  assert.ok(container.querySelector(".artifact-split aside[aria-label=\"Session previews\"]"))
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Collapse panel"]')!.click())
+  assert.ok(panel())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.equal(document.activeElement?.textContent, "report.md")
+})
+
 test("empty details never reserve chat space or displace bot work", async t => {
   const { bot, chat } = botChat()
   const session = chat(bot.ownerId)
@@ -1818,16 +1892,16 @@ test("empty details never reserve chat space or displace bot work", async t => {
   assert.equal(container.querySelector(".details-open"), null)
   assert.equal(details(), null)
   await render(false, session)
-  await clickButton(container, "Work0")
-  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  await clickButton(container, "Results")
+  assert.ok(container.querySelector('aside[aria-label="Results"]'))
   assert.equal(details(), null)
 
   await render(false, { ...session, botPersonalTools: true, sandboxId: "sandbox" })
   await act(async () => details()!.click())
   assert.ok(container.querySelector(".details-open"))
-  assert.equal(container.querySelector('aside[aria-label="Work"]'), null)
-  await clickButton(container, "Work0")
-  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  assert.equal(container.querySelector('aside[aria-label="Results"]'), null)
+  await clickButton(container, "Results")
+  assert.ok(container.querySelector('aside[aria-label="Results"]'))
   assert.equal(details()?.getAttribute("aria-pressed"), "false")
 })
 
@@ -1908,7 +1982,7 @@ test("Needs you opens from Workspace and routes an approval only for the review 
   assert.equal(window.document.activeElement, workspace)
   await act(async () => workspace.click())
   assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
-  await clickButton(container, "Needs you1")
+  await clickButton(container, "Results1 needs you")
   assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)
   await clickButton(container, "Review approval")
   assert.deepEqual(open.mock.calls.map(call => call.arguments), [[child.id, approval.id]])
@@ -1939,7 +2013,7 @@ test("Slack return opens Settings without focusing the bot composer", async t =>
   assert.notEqual(document.activeElement, container.querySelector("textarea"))
 })
 
-test("a late bot session opens its Slack return ahead of Work and permits revocation during an update", async t => {
+test("a late bot session opens its Slack return ahead of Results and permits revocation during an update", async t => {
   const { bot, chat } = botChat()
   const session = chat(bot.ownerId)
   t.mock.method(globalThis, "fetch", async (path: string) => {
@@ -2151,7 +2225,7 @@ test("a bot webhook trigger shows its dedicated URL and token once", async t => 
   assert.match(document.body.textContent ?? "", /"prompt":/)
 })
 
-test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
+test("a failed bot lookup offers a retry that restores Results without losing the draft", async t => {
   const { bot, chat } = botChat()
   let attempts = 0
   t.mock.method(globalThis, "fetch", async (path: string) => {
@@ -2161,7 +2235,7 @@ test("a failed bot lookup offers a retry that restores Work without losing the d
   })
   const { window, container, form, render } = await sessionView(t)
   await render(false, chat(bot.ownerId))
-  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Work"))!
+  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Results"))!
   assert.equal(work.getAttribute("aria-expanded"), "false")
   await act(async () => work.click())
   const retry = container.querySelector<HTMLButtonElement>('.bot-work-panel [role="alert"] button')

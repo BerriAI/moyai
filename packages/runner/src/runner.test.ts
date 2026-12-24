@@ -706,20 +706,32 @@ createInterface({ input: process.stdin }).on("line", line => {
     "#!/bin/sh",
     'echo 1 > "$(dirname "$0")/attempts"',
     `echo "$$" > "${started}"`,
-    "exec sleep 3",
+    "exec sleep 30",
   ].join("\n")
+
+  // The abort rejects as soon as the signal is sent, before the kernel has reaped the process.
+  async function assertExits(pid: number) {
+    const deadline = performance.now() + 5_000
+    while (performance.now() < deadline) {
+      try { process.kill(pid, 0) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return
+        throw error
+      }
+      await yieldToEventLoop()
+    }
+    assert.fail(`Process ${pid} is still running`)
+  }
 
   it("stops an in-flight workspace archive when the archive deadline expires", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-tar-deadline-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const started = join(root, "started")
     const { attempts } = await withStubTar(t, slowTar(started), () => assert.rejects(
-      createWorkspaceBundle(root, [], async () => assert.fail("unexpected archive"), performance.now() + 500),
+      createWorkspaceBundle(root, [], async () => assert.fail("unexpected archive"), performance.now() + 2_000),
       { name: "TimeoutError" },
     ))
     assert.equal(attempts, 1)
-    const pid = Number(await readFile(started, "utf8"))
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+    await assertExits(Number(await readFile(started, "utf8")))
   })
 
   for (const command of ["find", "git"]) {
@@ -743,23 +755,14 @@ createInterface({ input: process.stdin }).on("line", line => {
           error => error === reason,
         )
         try {
-          const deadline = performance.now() + 1_000
+          const deadline = performance.now() + 5_000
           while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
           await access(started)
         } finally {
           controller.abort(reason)
           await cancelled
         }
-        const pid = Number(await readFile(started, "utf8"))
-        const exitDeadline = performance.now() + 1_000
-        while (performance.now() < exitDeadline) {
-          try { process.kill(pid, 0) } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ESRCH") break
-            throw error
-          }
-          await yieldToEventLoop()
-        }
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assertExits(Number(await readFile(started, "utf8")))
       } finally {
         if (path === undefined) delete process.env.PATH
         else process.env.PATH = path
@@ -1367,7 +1370,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       await withStubTar(t, slowTar(started), async () => {
         if (cancellation === "budget expiry") {
           const result = await app.inject({
-            method: "POST", url: "/checkpoint", headers, payload: { ...payload, archiveBudgetMs: 500 },
+            method: "POST", url: "/checkpoint", headers, payload: { ...payload, archiveBudgetMs: 2_000 },
           })
           assert.equal(result.statusCode, 500)
           assert.match(result.json().error, /timeout|timed out/i)
@@ -1379,7 +1382,7 @@ createInterface({ input: process.stdin }).on("line", line => {
             body: JSON.stringify(payload), signal: controller.signal,
           }), { name: "AbortError" })
           try {
-            const deadline = performance.now() + 1_000
+            const deadline = performance.now() + 5_000
             while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
             await access(started)
           } finally {
@@ -1395,8 +1398,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         }
         assert.equal(turn.statusCode, 200, turn.body)
         assert.match(turn.body, /"type":"complete"/)
-        const pid = Number(await readFile(started, "utf8"))
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assertExits(Number(await readFile(started, "utf8")))
         await assert.rejects(access(uploadPath), { code: "ENOENT" })
       })
     })

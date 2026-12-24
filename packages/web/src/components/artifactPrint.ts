@@ -58,6 +58,27 @@ export function viewerHead(title: string) {
   return policy + titleTag(title) + printStyles + printSupport(false)
 }
 
+// Fragment links in srcdoc otherwise resolve against the embedding app URL.
+const sectionLinks = `<script>
+document.addEventListener("click", event => {
+  const href = event.target.closest?.("a")?.getAttribute("href")
+  if (href == null || event.defaultPrevented) return
+  event.preventDefault()
+  if (!href.startsWith("#")) return
+  if (href === "#") return window.scrollTo(0, 0)
+  try {
+    const target = decodeURIComponent(href.slice(1))
+    const section = document.getElementById(target) || document.getElementsByName(target)[0]
+    section?.scrollIntoView()
+  } catch {}
+})
+</script>`
+
+/** Untrusted HTML ready for a frame that uses `frameSandbox`. */
+export function viewerDocument(title: string, html: string) {
+  return viewerHead(title) + sectionLinks + html
+}
+
 /** A standalone page for rendered Markdown that opens the print dialog once loaded. */
 export function markdownPrintDocument(title: string, markup: string) {
   return `<!doctype html><html><head><meta charset="utf-8">${policy}${titleTag(title)}${printStyles}${markdownStyles}${printSupport(true)}</head><body><article>${markup}</article></body></html>`

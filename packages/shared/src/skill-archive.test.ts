@@ -36,6 +36,54 @@ it("rejects unsafe paths, symlinks, duplicates and malformed archives", async ()
   await assert.rejects(readSkillZip(new Response("unavailable", { status: 503 })))
 })
 
+it("accepts folder entries, a single wrapping folder and OS metadata files", async () => {
+  const folder = [new Uint8Array(), { os: 3, attrs: 0o040755 << 16 }] as const
+  const layouts: Zippable[] = [
+    // `zip -r skill.zip .` records every folder as its own entry.
+    { "references/": [...folder], "references/format.txt": strToU8("Example"), "scripts/": new Uint8Array(), "scripts/format": [strToU8("example"), { os: 3, attrs: 0o100755 << 16 }] },
+    // Finder's Compress on the skill folder: wrapped, with resource forks.
+    {
+      "release-notes/": [...folder], "release-notes/SKILL.md": strToU8(manifest), "release-notes/.DS_Store": strToU8("x"),
+      "release-notes/references/format.txt": strToU8("Example"), "release-notes/scripts/format": [strToU8("example"), { os: 3, attrs: 0o100755 << 16 }],
+      "__MACOSX/": [...folder], "__MACOSX/release-notes/._SKILL.md": strToU8("fork"),
+    },
+  ]
+  for (const [index, layout] of layouts.entries()) {
+    const bytes = index ? Buffer.from(zipSync(layout, { level: 0 })) : archive(layout)
+    assert.deepEqual((await readSkillArchive(bytes)).files, ["SKILL.md", "references/format.txt", "scripts/format"])
+    const saved = new Map<string, boolean>()
+    const unpacked = await readSkillArchive(bytes, async (path, _data, executable) => { saved.set(path, executable) })
+    assert.equal(unpacked.instructions, manifest)
+    assert.deepEqual([...saved], [["SKILL.md", false], ["references/format.txt", false], ["scripts/format", true]])
+  }
+})
+
+it("keeps the safety checks on folder entries, wrapped archives and skipped files", async () => {
+  const zipped = (files: Zippable) => Buffer.from(zipSync(files, { level: 0 }))
+  for (const path of ["../", "a/../../", "/", "a//", "a\\b/", "C:/"]) {
+    await assert.rejects(readSkillArchive(archive({ [path]: new Uint8Array() })), path)
+  }
+  for (const path of ["__MACOSX/../outside", "__MACOSX//x", "a/../.DS_Store"]) {
+    await assert.rejects(readSkillArchive(archive({ [path]: strToU8("x") })), path)
+  }
+  // A folder entry holds no data, and a symlink is not a folder.
+  await assert.rejects(readSkillArchive(archive({ "data/": strToU8("x") })))
+  await assert.rejects(readSkillArchive(archive({ "link/": [new Uint8Array(), { os: 3, attrs: 0o120777 << 16 }] })))
+  // Only one folder holding everything counts as the root.
+  await assert.rejects(readSkillArchive(zipped({ "one/SKILL.md": strToU8(manifest), "two/notes.txt": strToU8("x") })), /Missing/)
+  await assert.rejects(readSkillArchive(zipped({ "one/SKILL.md": strToU8(manifest), "notes.txt": strToU8("x") })), /Missing/)
+  await assert.rejects(readSkillArchive(zipped({ "one/two/SKILL.md": strToU8(manifest) })), /Missing/)
+  await assert.rejects(readSkillArchive(zipped({ "one/SKILL.md": strToU8(manifest), "one/../../outside": strToU8("x") })))
+  const saved: string[] = []
+  await readSkillArchive(zipped({ "one/SKILL.md": strToU8(manifest), "one/a/b.txt": strToU8("x") }), async path => { saved.push(path) })
+  assert.deepEqual(saved, ["SKILL.md", "a/b.txt"])
+  // Size limits still apply to the wrapped manifest and to skipped metadata.
+  const MiB = 1024 * 1024
+  await assert.rejects(readSkillArchive(zipped({ "one/SKILL.md": new Uint8Array(MiB + 1).fill(32) })))
+  const filler = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`__MACOSX/${i}`, new Uint8Array(9 * MiB)]))
+  await assert.rejects(readSkillArchive(archive(filler)))
+})
+
 it("enforces LiteLLM's unpacked archive limits before saving the oversized entry", async () => {
   const MiB = 1024 * 1024
   await assert.rejects(readSkillArchive(archive({ "SKILL.md": new Uint8Array(MiB + 1) })))

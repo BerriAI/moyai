@@ -12,14 +12,12 @@ Moyai ships four maintained templates out of the box:
 
 | ID | Description | Privileges | Default cleanup |
 | --- | --- | --- | --- |
-| `ubuntu-dev` | Ubuntu 24.04 developer sandbox with GitHub Actions-style tooling, `mise`, and `uv` stored in `/workspace` | Non-root user with passwordless `sudo` | Idle timeout |
+| `ubuntu-dev` | Developer sandbox with GitHub Actions-style tooling and persistent runtimes in `/workspace` | Non-root user with passwordless `sudo` | Idle timeout |
 | `ubuntu-restricted` | Locked-down Ubuntu 24.04 sandbox for sensitive teams (e.g. finance) | Non-root, no `sudo`, no privilege escalation | Delete pod after each turn |
 | `desktop` | Browser & UI testing sandbox with Chromium + Xvfb computer-use support | Non-root | Idle timeout |
 | `minimal` | Lightweight sandbox for fast scripting and cold starts | Non-root | Idle timeout |
 
-Dockerfiles for the maintained Ubuntu sandboxes live in:
-- `sandboxes/ubuntu-dev/`
-- `sandboxes/ubuntu-restricted/`
+The built-in templates are config-only: they differ in privileges, network policy, and cleanup behavior, not in image. In a standard deployment every built-in template runs the main `ghcr.io/berriai/moyai` image (the same image as the server, published by [moyai-releaser](https://github.com/BerriAI/moyai-releaser)). Override it with the `MOYAI_SANDBOX_IMAGE` environment variable (Helm: `opensandbox.sandboxImage`).
 
 ---
 
@@ -79,7 +77,7 @@ For a private image, set `image.imagePullSecret` to the name of a Kubernetes ima
 Add a 6-line `Dockerfile` to bake in language toolchains or internal CLIs:
 
 ```dockerfile
-FROM ghcr.io/berriai/moyai-sandbox-ubuntu-dev:latest
+FROM ghcr.io/berriai/moyai:nightly
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -99,7 +97,7 @@ If you already maintain an internal Ubuntu / GitHub Actions runner image, layer 
 FROM registry.internal.corp/gha-runner:ubuntu-24.04
 
 # Copy the Moyai runner runtime (requires Node.js 22+ in the base image)
-COPY --from=ghcr.io/berriai/moyai-sandbox:latest /app /app
+COPY --from=ghcr.io/berriai/moyai:nightly /app /app
 
 ENV HOME=/workspace
 WORKDIR /workspace
@@ -109,7 +107,7 @@ ENTRYPOINT ["node", "/app/packages/runner/dist/index.js"]
 
 **Moyai Runner Contract** (required for any custom image):
 1. Node.js 22+ on `PATH`.
-2. `/app/packages/runner/dist/index.js` copied from `ghcr.io/berriai/moyai-sandbox`.
+2. `/app/packages/runner/dist/index.js` copied from `ghcr.io/berriai/moyai`.
 3. Writable `/workspace` directory owned by the container's runtime UID.
 4. `ENTRYPOINT ["node", "/app/packages/runner/dist/index.js"]` (or set `image.entrypoint` in `sandbox.yaml`), listening on `$PORT` (default `8080`).
 
@@ -122,12 +120,7 @@ Set `lifecycle.cleanupMode: after_turn` to checkpoint `/workspace` and delete th
 Because Moyai checkpoints `/workspace` (not the root filesystem `/usr`), packages installed via `apt` during a session will not survive pod recreation. For runtimes that must persist across turns within a session (for example, installing Java or Python packages in turn 1 and using them in turn 2):
 
 - **Pre-bake common toolchains** in your plugin's `Dockerfile` (Option B), or
-- **Install into `/workspace`** using `mise` or `uv`. Both `ubuntu-dev` and `ubuntu-restricted` pre-configure:
-  - `MISE_DATA_DIR=/workspace/.local/share/mise`
-  - `UV_CACHE_DIR=/workspace/.cache/uv`
-  - `PATH=/workspace/.local/share/mise/shims:/workspace/.local/bin:...`
-
-  Running `mise use -g java@21` or `uv venv /workspace/.venv` installs directly into `/workspace`, so it is automatically included in the session checkpoint and restored on the next turn.
+- **Install into `/workspace`**. Anything under `/workspace` is included in the session checkpoint and restored on the next turn — for example `python3 -m venv /workspace/.venv` (the image ships `python3`, `pip`, and `node`). Tool managers such as `mise` and `uv` are not pre-installed, but if you install them into `/workspace` they persist too: the built-in templates already set `MISE_DATA_DIR=/workspace/.local/share/mise`, `UV_CACHE_DIR=/workspace/.cache/uv`, and put `/workspace/.local/share/mise/shims:/workspace/.local/bin` on `PATH`.
 
 ---
 

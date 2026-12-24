@@ -1,3 +1,4 @@
+import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
@@ -6,7 +7,7 @@ import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } fro
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, runPrincipal } from "../credentials/grants.js"
+import { activeCredentialGrant, delegatedAutomationCreator, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -14,6 +15,7 @@ import {
   DEFAULT_HARNESSES,
   harnessDefaults,
   hasVisibleText,
+  toolFirstProgressMessage,
   joinTextSegments,
   redactRunnerEvent,
   RunnerStreamEventSchema,
@@ -129,7 +131,7 @@ interface TurnInput {
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
-  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean }
+  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean; automationId?: string }
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null }
   followup?: boolean
@@ -246,9 +248,61 @@ function isDeletedSandbox(error: unknown): boolean {
 /** First retry delay after an idle checkpoint fails. Each further failure doubles it. */
 const IDLE_CHECKPOINT_RETRY_BASE_MS = 60_000
 const IDLE_CHECKPOINT_RETRY_MAX_MS = 15 * 60_000
+/** An archive over the storage limit stays over it until the session is used again, so retries are rare. */
+const IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS = 6 * 60 * 60_000
 
 function isUnusableSandbox(error: unknown): boolean {
   return error instanceof StaleSandboxError || isDeletedSandbox(error)
+}
+
+/** Checkpoint storage rejected the workspace archive as larger than it accepts. */
+class CheckpointTooLarge extends Error {}
+
+/** A checkpoint that did not start for an expected reason, named for the span. */
+class CheckpointSkipped extends Error {
+  constructor(message: string, readonly skipReason: string) { super(message) }
+}
+
+/** The backoff a session is under. It lapses when the session gets another sandbox or is used again. */
+function idleCheckpointBackoff(session: Session) {
+  const retry = session.idleCheckpointRetry
+  return retry && retry.sandboxId === session.sandboxId && retry.lastActiveAt === session.lastActiveAt ? retry : undefined
+}
+
+/**
+ * Whether a failed idle checkpoint should wait before the next attempt. Refusals before the checkpoint
+ * starts (work still active, unfinished run, busy session) clear on their own, so they do not.
+ */
+function backsOffIdleCheckpoint(error: unknown): boolean {
+  const refused = (error as { statusCode?: number } | null)?.statusCode === 409 || error instanceof SessionHasUnfinishedRun
+  return !refused && !isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)
+}
+
+/**
+ * The backoff to store after a checkpoint of this session failed with `error`, counted from now.
+ * Undefined when there is nothing to store: a delay that is still waiting is never replaced.
+ */
+function nextIdleCheckpointRetry(session: Session, error: unknown): Session["idleCheckpointRetry"] {
+  if (!session.sandboxId || !backsOffIdleCheckpoint(error)) return undefined
+  const previous = idleCheckpointBackoff(session)
+  if (previous && Date.now() < Date.parse(previous.retryAt)) return undefined
+  const failures = (previous?.failures ?? 0) + 1
+  const tooLarge = error instanceof CheckpointTooLarge
+  const delayMs = tooLarge
+    ? IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS
+    : Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), IDLE_CHECKPOINT_RETRY_MAX_MS)
+  return {
+    sandboxId: session.sandboxId, lastActiveAt: session.lastActiveAt, failures,
+    retryAt: new Date(Date.now() + delayMs).toISOString(), ...(tooLarge && { reason: "workspace_too_large" as const }),
+  }
+}
+
+/** Refusals that are part of normal operation, so their spans are not counted as failed checkpoints. */
+function checkpointSkipReason(error: unknown): string | undefined {
+  if (error instanceof CheckpointSkipped) return error.skipReason
+  if (error instanceof SessionBusy) return "session_busy"
+  if (isUnusableSandbox(error)) return "sandbox_gone"
+  if ((error as { statusCode?: number } | null)?.statusCode === 409) return "workspace_busy"
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
@@ -261,7 +315,11 @@ const handoffKinds: readonly SessionEventKind[] = [
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
-const TOOL_FIRST_PROGRESS_DELAY_MS = 8_000
+// Exported for tests, which shrink the waits; production never mutates this.
+// serverGraceMs keeps a runner that honors progressDeadline the single author
+// of the tool-first notice: the server fallback waits it out before speaking
+// for runner builds that predate the deadline.
+export const toolFirstProgress = { deadlineMs: 8_000, serverGraceMs: 2_000 }
 const workspaceInstructions = [
   "Answer like a teammate speaking out loud. Start every reply with the TLDR: the verdict in 15 to 25 words, opening with yes or no when the question allows it. Plain words, no filler, em dashes, emoji or closing offers.",
   "Before your first tool call on a turn, write one short sentence of user-visible status text describing the concrete first step, not a generic acknowledgement. Do this even when calling several tools. Make the tool call in the same response without waiting. If you answer without tools, skip the status sentence.",
@@ -413,10 +471,8 @@ export class SessionOrchestrator {
   readonly sandboxRegistry: SandboxRegistry
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
-  /** Idle checkpoints that failed, so the reaper backs off instead of retrying every tick. */
-  private readonly idleCheckpointRetries = new Map<string, {
-    sandboxId: string; lastActiveAt: string; failures: number; retryAt: number; renewedAt: number
-  }>()
+  /** When this replica last renewed the lease of a session that is waiting to retry an idle checkpoint. */
+  private readonly idleCheckpointRenewals = new Map<string, number>()
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
@@ -654,10 +710,10 @@ export class SessionOrchestrator {
         const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
           .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
-        // A timer or watch that is set, moved or cancelled changes what the list says about a quiet session.
+        // A timer that is set, moved or cancelled changes what the list says about a quiet session.
         // The list keeps streaming if they cannot be read.
         const wakes = (await Promise.resolve().then(() => this.store.sessionWakes({ userId: state.userId })).catch(() => []))
-          .map(wake => [wake.id, wake.dueAt, wake.watch?.event])
+          .map(wake => [wake.id, wake.dueAt])
         const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
           joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt]), wakes])
         for (const watcher of [...state.viewers]) {
@@ -1007,7 +1063,7 @@ export class SessionOrchestrator {
     const blueprint = this.getBlueprint(params.blueprintId)
     const now = new Date().toISOString()
     return {
-      id: `sess-${randomUUID()}`,
+      id: `${params.conversation?.key.startsWith("dot:") ? dotSessionPrefix : "sess-"}${randomUUID()}`,
       title: params.title?.trim() || "New session",
       ...(params.titleEdited && params.title?.trim() && { titleEdited: true }),
       userId: params.userId,
@@ -1435,7 +1491,11 @@ export class SessionOrchestrator {
           await finish(run, "interrupted", "Run interrupted by user")
           return
         }
-        await tx.updateRun(run.id, { status: "running" })
+        // Only a first pickup marks the execution start: recovering a run that
+        // was already running must not shift queue wait into recovery time.
+        // A running run with no trace was claimed pre-execution and never
+        // started, so its pickup is still the execution start.
+        await tx.updateRun(run.id, { status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) })
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
@@ -2015,7 +2075,10 @@ export class SessionOrchestrator {
       }
       target = await this.runner(session)
     } else {
-      await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running" }))
+      // A run without a trace never began executing (a pre-execution claim can
+      // leave it running with no trace), so binding is its execution start;
+      // updateRun's COALESCE keeps the first attempt's value on requeues.
+      await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) }))
       if (!session.sandboxId || !session.sandboxEndpoint) {
         await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
         let allocated: Awaited<ReturnType<SandboxProvider["allocate"]>>
@@ -2134,6 +2197,15 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
+  // Early tool-first progress belongs to turns a person is watching: the web
+  // composer, or a chat conversation that streams messages (Slack and other
+  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
+    return (run.initiatorSource === "web" || reply?.streamMessages)
+      && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
+      ? Date.parse(run.startedAt) + toolFirstProgress.deadlineMs : undefined
+  }
+
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[],
@@ -2156,9 +2228,16 @@ export class SessionOrchestrator {
     const policy = await BotPolicy.load(this.store, session)
     const bot = policy?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
+    // A child turn whose grant was delegated from the admitted automation task
+    // turn keeps acting for the creator with the tools of the creator's own
+    // turn, like the automation turn that spawned it. The automation and
+    // creator are rechecked on every use (delegatedAutomationCreator).
+    const delegatedAutomation = !interactive && !automation && delegateMcp === true && !!userId
+      && !!session.parentSessionId && !session.botId && !session.taskKey
+      && !!await delegatedAutomationCreator(this.store, run, session)
     // An automation's task turn has a principal only when it acts as its
     // creator, and then holds the tools of the creator's own turn.
-    const allowTools = !!userId && (interactive || automation) && (!session.botId || policy?.canUseTools(userId) === true)
+    const allowTools = !!userId && (interactive || automation || delegatedAutomation) && (!session.botId || policy?.canUseTools(userId) === true)
     // Only the admitted task turn gets this grant. A result notification or
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
@@ -2186,7 +2265,9 @@ export class SessionOrchestrator {
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp ? "inherited" : undefined,
+          // A delegated-automation child keeps the task-scoped gateway token its
+          // parent held rather than a personal interactive one.
+          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp || delegatedAutomation ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -2236,6 +2317,7 @@ export class SessionOrchestrator {
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
     const reply = this.credentials.slack.reply(source)
+    const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
@@ -2395,9 +2477,7 @@ export class SessionOrchestrator {
       },
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
-      progressDeadline: (run.initiatorSource === "web" || (run.initiatorSource === "slack" && reply?.streamMessages))
-        && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
-        ? Date.parse(run.startedAt) + TOOL_FIRST_PROGRESS_DELAY_MS : undefined,
+      progressDeadline,
       workloadIdentity, workloadIdentityDenial,
       gatewayModelMetadata,
       gatewayMcpScope, attribution, restoreUrl,
@@ -2409,7 +2489,7 @@ export class SessionOrchestrator {
         ...testServices,
       },
     })
-    return { body, admissionScope, restoreUrl, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -2601,6 +2681,11 @@ export class SessionOrchestrator {
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
+      let progressDeadline: number | undefined
+      // A resumed turn cannot tell whether the original request carried personal
+      // secrets, so it assumes so whenever the principal has any.
+      let resumedWithSecrets = false
+      let toolFirstProgressTimer: NodeJS.Timeout | undefined
       let renewal: NodeJS.Timeout | undefined
       const heartbeat = !this.durable && this.store instanceof PostgresStore
         ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
@@ -2817,6 +2902,7 @@ export class SessionOrchestrator {
           turnBody = request.body
           admissionScope = request.admissionScope
           hasPersonalSecrets = request.hasPersonalSecrets
+          progressDeadline = request.progressDeadline
           if (recovery) {
             // A Stop can also be delivered after the claim while the request is being built.
             // Check again in the same transaction that would mark the turn submitted.
@@ -2840,6 +2926,17 @@ export class SessionOrchestrator {
             if (stopped) return
           } else await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(session), this.config)
           submitted = true
+        } else {
+          // A resumed stream arms the server tool-first fallback too: the
+          // watched-surface decision only needs the prompt's source, not the
+          // full runner request. Personal-secret turns never record deltas,
+          // so silence before the handoff cannot be verified for them and
+          // they stay runner-only (checked where the fallback is armed).
+          // hasPersonalSecrets stays false: the runner journal already
+          // dropped secret-bearing deltas, so replayed ones are recorded.
+          resumedWithSecrets = secrets.length > 0
+          const prompt = await this.store.turnStart(sessionId, run.id)
+          progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
         }
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
@@ -2903,6 +3000,7 @@ export class SessionOrchestrator {
                   return
                 }
                 hasPersonalSecrets = request.hasPersonalSecrets
+                progressDeadline = request.progressDeadline
                 response = await postTurn(request.body)
               } else if (response.ok) {
                 resumedStream = true
@@ -2977,8 +3075,90 @@ export class SessionOrchestrator {
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
             let firstRunnerOutput = false
-            for await (const event of runnerEvents(response.body, secrets)) {
+            let visibleReply = false
+            let waitReported = false
+            // Fallback for runner builds that predate progressDeadline and never
+            // report tool-first progress themselves, leaving the user to watch a
+            // silent minute-long turn. Past the grace, say work started, once per run.
+            // A fresh turn keeps a wall-clock deadline: a busy tool or slow commits
+            // must not push the notice back. On a resumed stream the clock only
+            // runs while this worker waits on the runner, so the replay backlog
+            // is read before the notice can fire.
+            let toolFirstNotice: { message: string; remainingMs: number; since: number } | undefined
+            let toolFirstArmed = false
+            const spoke = (prior: SessionEvent) => prior.runId === run.id &&
+              ((prior.kind === "status" && prior.payload.code === "long_wait")
+                || prior.kind === "approval_request"
+                || ((prior.kind === "assistant_delta" || prior.kind === "assistant_segment" || prior.kind === "assistant_message")
+                  && typeof prior.payload.text === "string" && hasVisibleText(prior.payload.text)))
+            const pauseToolFirstProgress = () => {
+              if (!toolFirstProgressTimer) return
+              clearTimeout(toolFirstProgressTimer)
+              toolFirstProgressTimer = undefined
+              if (toolFirstNotice) toolFirstNotice.remainingMs -= Date.now() - toolFirstNotice.since
+            }
+            const standDownToolFirstProgress = () => {
+              pauseToolFirstProgress()
+              toolFirstNotice = undefined
+            }
+            const awaitToolFirstProgress = () => {
+              const notice = toolFirstNotice
+              if (!notice || toolFirstProgressTimer) return
+              notice.since = Date.now()
+              toolFirstProgressTimer = setTimeout(() => {
+                toolFirstProgressTimer = undefined
+                toolFirstNotice = undefined
+                void this.writeRun(run, recovery, async store => {
+                  if (visibleReply || waitReported) return
+                  const current = await store.getRun(run.id)
+                  if (!current || current.finishedAt) return
+                  if ((await store.listEvents(sessionId)).some(spoke)) return
+                  // The stream may have delivered visible text or a runner notice
+                  // while the reads above were in flight.
+                  if (visibleReply || waitReported) return
+                  await this.record(store, sessionId, run.id, "status", { code: "long_wait", message: notice.message })
+                }).catch(() => {})
+              }, Math.max(0, notice.remainingMs))
+              toolFirstProgressTimer.unref()
+            }
+            const armToolFirstProgress = (toolName: string, detailsKind?: string) => {
+              toolFirstArmed = true
+              // Queue or admission time can eat the whole deadline. Always leave the
+              // full grace from the tool call itself, so an up-to-date runner's own
+              // immediately following notice arrives first and stands this one down.
+              toolFirstNotice = {
+                message: toolFirstProgressMessage(toolName, detailsKind), since: Date.now(),
+                remainingMs: Math.max(toolFirstProgress.serverGraceMs, progressDeadline! + toolFirstProgress.serverGraceMs - Date.now()),
+              }
+              if (!resumedStream) awaitToolFirstProgress()
+            }
+            const toolFirstWatched = progressDeadline !== undefined && !(resumedStream && resumedWithSecrets)
+            if (resumedStream && toolFirstWatched) {
+              // The replay starts after the committed cursor, so a tool call the
+              // previous worker already committed never arrives again. Restore
+              // what the user saw, and the pending notice, from committed events.
+              const committed = (await this.store.listEvents(sessionId)).filter(prior => prior.runId === run.id)
+              if (committed.some(spoke)) waitReported = true
+              else {
+                const tool = committed.find(prior => prior.kind === "tool_call" && prior.payload.name !== "ToolSearch")
+                const details = tool?.payload.details as { kind?: string } | undefined
+                if (tool) armToolFirstProgress(String(tool.payload.name), details?.kind)
+              }
+            }
+            for await (const event of runnerEvents(response.body, secrets, awaitToolFirstProgress)) {
               signal?.throwIfAborted()
+              if (resumedStream) pauseToolFirstProgress()
+              if ((event.type === "delta" || event.type === "message" || event.type === "complete") && hasVisibleText(event.text)) {
+                visibleReply = true
+                standDownToolFirstProgress()
+              } else if ((event.type === "status" && event.code === "long_wait") || event.type === "approval_request") {
+                // The runner spoke for itself, or an approval prompt is already visible.
+                waitReported = true
+                standDownToolFirstProgress()
+              } else if (event.type === "tool_call" && event.name !== "ToolSearch" && toolFirstWatched
+                  && !visibleReply && !waitReported && !toolFirstArmed) {
+                armToolFirstProgress(event.name, event.details?.kind)
+              }
               if (!resumedStream && !firstRunnerOutput && (
                 (event.type === "delta" || event.type === "message" || event.type === "thought_delta" || event.type === "complete")
                   ? hasVisibleText(event.text)
@@ -3045,13 +3225,16 @@ export class SessionOrchestrator {
                 currentSegment += event.text
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true
+                  const elapsedMs = Date.now() - startedAt
                   if (!resumedStream) {
+                    span.setAttribute("moyai.run.first_token_ms", elapsedMs)
                     span.addEvent("first_token")
+                    turnSpan.setAttribute("moyai.run.first_token_ms", elapsedMs)
                     turnSpan.addEvent("first_token")
                   }
                   const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
                   const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
-                  ttfr.record(Date.now() - startedAt, {
+                  ttfr.record(elapsedMs, {
                     harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
                   })
                 }
@@ -3098,6 +3281,12 @@ export class SessionOrchestrator {
                       source: { transport: "acp_peer", operationKey: event.operationKey },
                     })
                   }
+                } else if (event.type === "status" && event.code === "long_wait" &&
+                    (await store.listEvents(sessionId)).some(prior => prior.runId === run.id &&
+                      prior.kind === "status" && prior.payload.code === "long_wait" && prior.payload.message === event.message)) {
+                  // The server fallback already posted this exact notice while the
+                  // runner looked silent. Distinct notices (a background wait, a
+                  // compaction) still flow; only the word-for-word repeat is dropped.
                 } else if (!hasPersonalSecrets || (type !== "delta" && type !== "thought_delta")) {
                   if (event.type === "approval_request") {
                     await store.createApproval({
@@ -3219,6 +3408,7 @@ export class SessionOrchestrator {
         recovery?.signal.removeEventListener("abort", cancelOnAbort)
         clearInterval(heartbeat)
         clearInterval(renewal)
+        clearTimeout(toolFirstProgressTimer)
         await response?.body?.cancel().catch(() => {})
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
@@ -3500,10 +3690,10 @@ export class SessionOrchestrator {
     publish: (store: Store, source: Session, checkpointKey: string) => Promise<void>
     switchChat?: Pick<Session, "harnessId" | "blueprintId" | "runtimeProfile" | "modelId" | "botChatModelOverride">
   }, idleReap = false): Promise<{ checkpointKey: string }> {
-    return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
+    return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async span => {
       const session = fork?.source ?? await this.store.getSession(sessionId)
       if (!session || !session.sandboxId || !session.sandboxEndpoint) {
-        throw new Error(`Session ${sessionId} has no active sandbox to checkpoint`)
+        throw new CheckpointSkipped(`Session ${sessionId} has no active sandbox to checkpoint`, "no_active_sandbox")
       }
 
       const { endpoint, headers } = await this.runner(session)
@@ -3544,7 +3734,7 @@ export class SessionOrchestrator {
       const harness = this.getHarness(session.harnessId)
       const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
-      const { previousStatus, checkpointStartedAt } = await this.store.withSession(sessionId, async (tx, current) => {
+      const { claimed, checkpointStartedAt } = await this.store.withSession(sessionId, async (tx, current) => {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
             await hasBlockingEventsSince(tx, sessionId, session.latestEventSeq, current.latestEventSeq)) {
@@ -3557,9 +3747,14 @@ export class SessionOrchestrator {
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
           throw new SessionHasUnfinishedRun()
         }
+        // Another replica may have failed and saved its delay after this sweep last read the session.
+        const backoff = idleReap ? idleCheckpointBackoff(current) : undefined
+        if (backoff && Date.now() < Date.parse(backoff.retryAt)) {
+          throw new CheckpointSkipped(`Session ${sessionId} is waiting to retry its idle checkpoint`, "idle_checkpoint_backoff")
+        }
         const checkpointStartedAt = new Date().toISOString()
         await tx.updateSession(sessionId, { status: "checkpointing", checkpointStartedAt })
-        return { previousStatus: current.status, checkpointStartedAt }
+        return { claimed: current, checkpointStartedAt }
       })
       let followup: QueuedFollowup | undefined
       try {
@@ -3606,7 +3801,14 @@ export class SessionOrchestrator {
         })
         if (!res.ok) {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
-          throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
+          const message = fork ? `Could not switch harnesses: ${detail}` : detail
+          // The runner reports a rejected upload as its own 500 and quotes the storage status.
+          if (res.status === 413 || detail.includes("Checkpoint upload failed (413)")) {
+            span.setAttribute("moyai.checkpoint.too_large", true)
+            throw new CheckpointTooLarge(message)
+          }
+          // The runner answers 409 while the workspace is in use (STALE_WRITER).
+          throw res.status === 409 ? new CheckpointSkipped(message, "workspace_busy") : new Error(message)
         }
         getMoyaiMetrics().checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
@@ -3618,6 +3820,7 @@ export class SessionOrchestrator {
           sandboxId: null,
           sandboxEndpoint: null,
           sandboxBootId: null,
+          idleCheckpointRetry: null,
           status: "paused",
           ...(fork?.switchChat && { ...fork.switchChat, nativeSessionId: null, checkpointNativeSessionId: null }),
         }, fork && (async (store, current) => {
@@ -3628,7 +3831,12 @@ export class SessionOrchestrator {
         }))
       } catch (err) {
         if (!(err instanceof LostOwnership)) {
-          this.dispatchTaskFollowup(await this.finishCheckpoint(session, checkpointStartedAt, { status: previousStatus }))
+          // The delay is saved in the write that returns the session to idle, so no replica sees it idle
+          // without the delay. It is keyed to the session as claimed, under the session lock.
+          const idleCheckpointRetry = idleReap ? nextIdleCheckpointRetry(claimed, err) : undefined
+          this.dispatchTaskFollowup(await this.finishCheckpoint(session, checkpointStartedAt, {
+            status: claimed.status, ...(idleCheckpointRetry && { idleCheckpointRetry }),
+          }))
         }
         throw err
       }
@@ -3647,7 +3855,7 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
       }
       return { checkpointKey }
-    })
+    }, { skipReason: checkpointSkipReason })
   }
 
   private async enqueueWake(tx: Store, session: Session, wake: SessionWake) {
@@ -3677,7 +3885,7 @@ export class SessionOrchestrator {
     const prompt = [
       trigger,
       interactive
-        ? "Resume this session for the saved task. This scheduled wake keeps the access of the conversation that scheduled it."
+        ? "Resume this session for the saved task. This scheduled wake keeps the access of the conversation that scheduled it, except that moyai_api and moyai_api_routes are not available on a wake."
         : "Resume this session for the saved task. This is an automatic wake, not new authorization.",
       wake.cron ? "The schedule already repeats. Do not create another copy." : "",
       "If this wake finds nothing new to report, say nothing: produce no visible text this turn, not even a status line or a 'no update' note, so nothing is delivered. Do not announce the check before your first tool call either; any conversation rule asking for an opening line does not apply to this wake.",
@@ -3781,7 +3989,9 @@ export class SessionOrchestrator {
       harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
     })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
-    if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params, blueprint)
+    if (isDotSession(source) || (params.preserveBotChat && source.isBotChat && source.botId)) {
+      return this.switchPersistentChat(source, params, blueprint)
+    }
     const linked = this.newSession({
       ...resolved,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
@@ -3843,13 +4053,13 @@ export class SessionOrchestrator {
     return (await this.store.getSession(linked.id))!
   }
 
-  private async switchBotChat(source: Session, params: {
+  private async switchPersistentChat(source: Session, params: {
     userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
   }, blueprint: Blueprint) {
-    const botId = source.botId!
+    const dot = isDotSession(source)
     const harness = this.getHarness(params.harnessId)
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
-    const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
+    const botChatModelOverride = !dot && (params.modelId !== undefined || source.botChatModelOverride === true)
     const patchFor = (bot: { harnessId: string; modelId: string }) => {
       const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
@@ -3860,7 +4070,12 @@ export class SessionOrchestrator {
       }
     }
     const authorize = async (store: Store, current: Session) => {
-      const bot = await store.getBot(botId)
+      if (dot) {
+        if (current.userId !== params.userId) throw taskError(404, "Session not found")
+        await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
+        return current
+      }
+      const bot = await store.getBot(source.botId!)
       if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
         throw taskError(404, "Bot not found")
       }
@@ -3913,7 +4128,7 @@ export class SessionOrchestrator {
     run: Run,
     before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
-    const previousBotHarness = session.isBotChat
+    const previousBotHarness = session.isBotChat || isDotSession(session)
       ? await this.store.pendingBotChatHandoff(session.id, before)
       : undefined
     const source = previousBotHarness ? { id: session.id, harnessId: previousBotHarness }
@@ -4105,7 +4320,13 @@ export class SessionOrchestrator {
       const recovery = await this.store.withSession(s.id, async (tx, current) => {
         if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
         const startedAt = current.checkpointStartedAt
-        const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
+        // The attempt died without saving its delay, so it counts as a failure here. Otherwise the next
+        // sweep would retry at once, whatever stopped the checkpoint. A delay that was already waiting,
+        // under a checkpoint the reaper did not start, is kept.
+        const idleCheckpointRetry = nextIdleCheckpointRetry(current, new Error("Checkpoint abandoned"))
+        const updated = await tx.updateSession(s.id, {
+          status: "idle", checkpointStartedAt: null, ...(idleCheckpointRetry && { idleCheckpointRetry }),
+        })
         if (!updated) return
         const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
         return { event, startedAt, followup: await this.enqueueTaskFollowup(tx, updated) }
@@ -4134,38 +4355,45 @@ export class SessionOrchestrator {
     const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??
       blueprint?.idleTimeoutSeconds ?? runtime.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
-    // A retry only applies to the same idle workspace. New activity or a new sandbox starts over.
-    const retry = this.idleCheckpointRetries.get(s.id)
-    const previousFailures = retry?.sandboxId === s.sandboxId && retry.lastActiveAt === s.lastActiveAt ? retry.failures : 0
-    if (previousFailures && now < retry!.retryAt) {
-      // The reaper may reach the retry a tick or more after retryAt. Renewing every quarter lease, while the
-      // delay is capped at half a lease, leaves at least three quarters of a lease when the retry comes due.
-      if (blueprint && now - retry!.renewedAt >= leaseSeconds(blueprint, runtime) * 250) {
-        retry!.renewedAt = now
-        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).catch(() => {})
+    // The backoff lives on the session so every replica shares it and a restart keeps it. The sweep's
+    // snapshot may predate a failure another sweep just recorded, so read again before retrying. The
+    // checkpoint checks once more under the session lock.
+    let attempted = s
+    let retry = idleCheckpointBackoff(s)
+    if (!retry || now >= Date.parse(retry.retryAt)) {
+      attempted = await this.store.getSession(s.id) ?? s
+      retry = idleCheckpointBackoff(attempted)
+    }
+    if (retry && now < Date.parse(retry.retryAt)) {
+      // No checkpoint renews the lease while a retry waits, however long the delay, so renew every quarter
+      // lease. A failed renewal is tried again on the next tick.
+      if (blueprint && now - (this.idleCheckpointRenewals.get(s.id) ?? 0) >= leaseSeconds(blueprint, runtime) * 250) {
+        const renewed = await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).then(() => true, () => false)
+        if (renewed !== false) this.idleCheckpointRenewals.set(s.id, now)
       }
       return false
     }
-    this.idleCheckpointRetries.delete(s.id)
+    this.idleCheckpointRenewals.delete(s.id)
     try {
       await this.checkpointAndRelease(s.id, undefined, true)
       return true
     } catch (error) {
-      // Refusals before the checkpoint starts (work still active, unfinished run) clear on their own,
-      // so only a failed checkpoint backs off.
-      const refused = (error as { statusCode?: number })?.statusCode === 409 || error instanceof SessionHasUnfinishedRun
-      if (!refused && !isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
+      // Another sweep's failure is already waiting. This one made no attempt, so there is nothing to record.
+      if (error instanceof CheckpointSkipped && error.skipReason === "idle_checkpoint_backoff") return false
+      if (backsOffIdleCheckpoint(error)) {
         // A workspace that cannot be archived fails the same way every time. Retrying each tick keeps the
-        // session in "checkpointing" almost continuously, which also blocks deletion. The delay starts when
-        // the attempt fails and stays under the renewed lease so the sandbox survives. Each replica keeps
-        // its own delays, so N replicas retry at most N times per delay.
-        const failures = previousFailures + 1
-        const capMs = Math.min(IDLE_CHECKPOINT_RETRY_MAX_MS, blueprint ? leaseSeconds(blueprint, runtime) * 500 : IDLE_CHECKPOINT_RETRY_MAX_MS)
-        const delayMs = Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), capMs)
-        const failedAt = Date.now()
-        this.idleCheckpointRetries.set(s.id, {
-          sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures, retryAt: failedAt + delayMs, renewedAt: failedAt,
-        })
+        // session in "checkpointing" almost continuously, which also blocks deletion. A checkpoint that
+        // started saved its delay when it returned the session to idle. One that failed before it started
+        // is recorded here, without replacing a delay that is still waiting. A session that was used or
+        // got another sandbox since the attempt starts over, so the failure is not recorded against it.
+        // The sandbox outlives the delay because the lease is renewed while the retry waits.
+        await this.store.withSession(s.id, async (tx, current) => {
+          if (current.sandboxId !== attempted.sandboxId || current.lastActiveAt !== attempted.lastActiveAt ||
+              !["idle", "failed"].includes(current.status)) return
+          const idleCheckpointRetry = nextIdleCheckpointRetry(current, error)
+          if (idleCheckpointRetry) await tx.updateSession(s.id, { idleCheckpointRetry })
+        }).catch(() => console.warn(`Could not record the idle checkpoint retry for session ${s.id}.`))
+        this.idleCheckpointRenewals.set(s.id, Date.now())
       }
       if (isUnusableSandbox(error)) {
         if (await this.forgetDeletedSandbox(s).catch(() => false)) {
@@ -4203,7 +4431,7 @@ export class SessionOrchestrator {
   async reapIdleSessions(): Promise<number> {
     // Only prune entries that existed before the snapshot. A session created during the sweep can
     // record a retry through reapAfterTurn without being in this list.
-    const tracked = [...this.idleCheckpointRetries.keys()]
+    const tracked = [...this.idleCheckpointRenewals.keys()]
     const sessions = await this.store.listSessions()
     const now = Date.now()
     // Recover abandoned checkpoints first: the idle pass below calls each sandbox in turn, and one
@@ -4220,7 +4448,7 @@ export class SessionOrchestrator {
       if (reaped) released += 1
     }
     const live = new Set(sessions.map(s => s.id))
-    for (const id of tracked) if (!live.has(id)) this.idleCheckpointRetries.delete(id)
+    for (const id of tracked) if (!live.has(id)) this.idleCheckpointRenewals.delete(id)
     return released
   }
 }
@@ -4301,9 +4529,12 @@ function redactTokens(value: string, ...tokens: string[]): string {
   return value
 }
 
-async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]) {
+// `waiting` runs each time every event received so far has been handled and
+// the consumer is about to wait on the runner for more.
+async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[], waiting?: () => void) {
   const decoder = new TextDecoder()
   let buffer = ""
+  waiting?.()
   for await (const bytes of body) {
     const lines = (buffer + decoder.decode(bytes, { stream: true })).split("\n")
     buffer = lines.pop() ?? ""
@@ -4311,5 +4542,6 @@ async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]
       if (!line.trim()) continue
       yield redactRunnerEvent(JSON.parse(line) as RunnerStreamEvent, secrets)
     }
+    waiting?.()
   }
 }

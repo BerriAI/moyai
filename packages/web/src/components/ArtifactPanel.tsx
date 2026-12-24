@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { defaultUrlTransform } from "react-markdown"
 import { api } from "../v2-api"
 import { tabHref, tabKey, previewAccessHref, previewAddress, relativeDocumentPath, type ArtifactTab } from "./artifactTabs"
+import { frameSandbox, viewerDocument } from "./artifactPrint"
 import { decodeBase64Text } from "./diff"
 import { Markdown } from "./Markdown"
 import { errorMessage } from "./ManagementUI"
@@ -13,7 +14,7 @@ import "./artifact-panel.css"
 export function ArtifactPanel({ session, tabs, publications, active, expanded, onSelect, onRemove, onAdd, onExpand, onClose, onResume, resumeDisabled }: {
   session: Session; tabs: ArtifactTab[]; active: ArtifactTab; expanded: boolean; resumeDisabled: boolean
   publications: ArtifactTab[]
-  onSelect: (tab: ArtifactTab) => void; onRemove: (tab: ArtifactTab) => void; onAdd: () => void
+  onSelect: (tab: ArtifactTab) => void; onRemove: (tab: ArtifactTab) => void; onAdd?: () => void
   onExpand: () => void; onClose: () => void; onResume: (tab: ArtifactTab) => void
 }) {
   const uid = React.useId()
@@ -46,7 +47,7 @@ export function ArtifactPanel({ session, tabs, publications, active, expanded, o
           }}><X size={13} /></button>
         </div>)}
       </div>
-      <Control label="Open a file" onClick={onAdd}><Plus size={16} /></Control>
+      {onAdd && <Control label="Open a file" onClick={onAdd}><Plus size={16} /></Control>}
       <span className="artifact-expand"><Control label={expanded ? "Show chat" : "Expand panel"} onClick={onExpand}>
         {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</Control></span>
       <Button type="button" size="sm" variant="ghost" aria-label="Collapse panel" title="Collapse panel" onClick={onClose}>
@@ -97,6 +98,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
   session: Session; tab: ArtifactTab; publications: ArtifactTab[]; onSelect: (tab: ArtifactTab) => void
 }) {
   const markdown = /\.(md|markdown|mdx)$/i.test(tab.name)
+  const html = /\.html?$/i.test(tab.name)
   const isWorkspace = tab.kind === "workspace"
   const url = `/api/sessions/${session.id}/artifacts/${encodeURIComponent(tab.id)}`
   const image = !isWorkspace && IMAGE_EXTENSIONS.test(tab.name)
@@ -137,6 +139,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
   React.useEffect(() => {
     setHeadings(Array.from(content.current?.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6") ?? []))
   }, [displayText, raw])
+  const page = React.useMemo(() => html && document?.text ? viewerDocument(tab.name, document.text) : undefined, [html, document, tab.name])
   const download = isWorkspace ? undefined : `${url}?download=1`
   const downloadText = () => {
     if (!document) return
@@ -153,7 +156,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
       <strong title={tab.name}>{tab.name}</strong>
       <CopyControl label={document?.truncated ? "Copy partial file contents" : "Copy file contents"} disabled={!document}
         success={document?.truncated ? "Partial contents copied" : "File copied"} text={() => document?.text ?? ""} icon={<Copy size={16} />} />
-      {markdown && <Control label={raw ? "Show rendered Markdown" : "Show raw Markdown"} pressed={raw} onClick={() => setRaw(!raw)}><Code size={16} /></Control>}
+      {(markdown || html) && <Control label={`Show ${raw ? "rendered" : "raw"} ${html ? "HTML" : "Markdown"}`} pressed={raw} onClick={() => setRaw(!raw)}><Code size={16} /></Control>}
       {markdown && <Control label={wide ? "Use reading width" : "Use full width"} pressed={wide} onClick={() => setWide(!wide)}><Maximize2 size={15} /></Control>}
       {download && !error
         ? <a className="artifact-download" href={download} download={tab.name} aria-label="Download file" title="Download file"><Download size={16} /></a>
@@ -167,7 +170,10 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
           style={{ paddingInlineStart: (Number(heading.tagName.slice(1)) - 1) * 8 }}
           onClick={() => { heading.scrollIntoView({ block: "start" }); setCurrentHeading(heading.id) }}>{heading.textContent}</button>)}
       </nav>}
-      <div className="artifact-content" ref={content} onScroll={event => {
+      {page && !raw && !error ? <div className="artifact-page">
+        {document?.truncated && <p className="workspace-note">Showing the first part of this file.</p>}
+        <iframe title={tab.name} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={page} />
+      </div> : <div className="artifact-content" ref={content} onScroll={event => {
         const top = event.currentTarget.getBoundingClientRect().top
         setCurrentHeading(headings.filter(heading => heading.getBoundingClientRect().top <= top + 32).at(-1)?.id ?? headings[0]?.id ?? "")
       }} onClick={event => {
@@ -203,7 +209,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
                 : `/api/sessions/${session.id}/workspace/image?${new URLSearchParams({ file: next.id })}`
             }} /> : <pre>{displayText}</pre>}
           </>}
-      </div>
+      </div>}
     </div>
   </>
 }

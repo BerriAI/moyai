@@ -7,7 +7,7 @@ import {
   type FilterRow, type SessionFilter, type SessionFilterOptions,
 } from "./sessionFilterState"
 
-/** What the sidebar needs to narrow its Active and Recent groups and draw the control beside search. */
+/** What the sidebar needs to narrow Recent and draw the control beside search. */
 export interface SessionFilterControl {
   matches(row: FilterRow): boolean
   /** Names the active filter, such as "Mine · Slack". Empty when nothing is filtered. */
