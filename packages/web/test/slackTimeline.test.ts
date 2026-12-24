@@ -318,8 +318,9 @@ test("the Slack copy of a web message's files is hidden, and files someone else 
   const thread = { ...page, messages: [
     { ts: "14", senderId: "U1", author: "Moyai", bot: true, text: "", files: [file("F1"), file("F2")] },
     { ts: "15", senderId: "U3", author: "Jo", text: "", files: [file("F3")] },
+    { ts: "17", senderId: "U3", author: "Jo", text: "sharing again", files: [file("F1")] },
   ] }
   const web = event(13, "user_message", { text: "from the web" })
   const shown = slackTimeline([web, event(16, "conversation_changed", { fileId: "F1", mirrored: true })], thread)
-  assert.deepEqual(shown.map(e => (e.payload.slack as { ts: string } | undefined)?.ts), [undefined, "15"])
+  assert.deepEqual(shown.map(e => (e.payload.slack as { ts: string } | undefined)?.ts), [undefined, "15", "17"])
 })

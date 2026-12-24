@@ -53,8 +53,11 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     if (event.kind !== "conversation_changed" || !event.payload.mirrored) continue
     const { ts, fileId } = event.payload
     messages.delete(String(ts))
-    // Files posted for a web message are known by their first file.
-    if (fileId) for (const message of messages.values()) if (message.files?.some(file => file.id === fileId)) messages.delete(message.ts)
+    if (!fileId) continue
+    // Files posted for a web message are known by their first file. Someone else can share that file again.
+    for (const message of messages.values()) {
+      if (message.senderId === page?.botUserId && message.files?.some(file => file.id === fileId)) messages.delete(message.ts)
+    }
   }
   const local: SessionEvent[] = []
   const turnTimes: number[] = []
