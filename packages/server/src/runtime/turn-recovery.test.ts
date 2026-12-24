@@ -12,8 +12,8 @@ import type { Run } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
-import { SessionOrchestrator } from "./lifecycle.js"
-import type { SandboxProvider } from "./opensandbox.js"
+import { SessionOrchestrator, WarmCapacityWait } from "./lifecycle.js"
+import { WarmPoolExhausted, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -141,6 +141,49 @@ async function fixture(
   await store.enqueue(turn, session.userId, null)
   return { store, sessions, session, run, turn, requests, runnerAccess, isolatedUrl, endpoint }
 }
+
+it("queues a turn for a local session until its computer is back, then runs it in place", { skip: !databaseUrl }, async t => {
+  let online = false
+  const allocate = t.mock.fn(async () => {
+    if (!online) throw new WarmPoolExhausted("Mac is offline")
+    return { sandboxId: "sandbox-1", endpoint: "http://unused.invalid", fromWarmPool: false, profile: "portable" as const }
+  })
+  const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) => respond(200, { type: "complete", text: "Done" }), { sandbox: { allocate } })
+  await store.updateSession(session.id, { computerId: "computer-1" })
+  await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), WarmCapacityWait)
+  assert.equal((await store.getRun(run.id))?.status, "queued")
+  assert.deepEqual(requests, [])
+  online = true
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  const after = await store.getSession(session.id)
+  assert.equal(after?.sandboxId, "sandbox-1")
+  assert.equal(after?.writerEpoch, 1)
+  await store.updateSession(session.id, { lastActiveAt: new Date(0).toISOString() })
+  await sessions.reapIdleSessions()
+  assert.equal((await store.getSession(session.id))?.sandboxId, "sandbox-1")
+  // Later tests count only their own outcomes.
+  await terminalMetrics()
+})
+
+it("records one live connection per computer and keeps it with its owner", { skip: !databaseUrl }, async t => {
+  const { store, session, isolatedUrl } = await fixture(t, () => assert.fail("Unexpected request"))
+  const computer = { id: randomUUID(), userId: session.userId, name: "Mac", platform: "darwin", callbackUrl: "http://127.0.0.1:1", connectionId: "one", replicaUrl: "http://10.0.0.1:8787" }
+  assert.equal(await store.connectComputer(computer), true)
+  assert.deepEqual(await store.listComputers({ id: computer.id }), [{ ...computer, online: true }])
+  assert.equal(await store.connectComputer({ ...computer, userId: "other", connectionId: "two" }), false)
+  assert.equal(await store.connectComputer({ ...computer, connectionId: "two", replicaUrl: "http://10.0.0.2:8787" }), true)
+  assert.equal(await store.touchComputer(computer.id, "one", false), false)
+  assert.equal(await store.touchComputer(computer.id, "two", true), true)
+  assert.equal((await store.listComputers({ userId: session.userId }))[0].replicaUrl, "http://10.0.0.2:8787")
+  const pool = new pg.Pool({ connectionString: isolatedUrl.toString() })
+  await pool.query("UPDATE computers SET last_seen_at = NOW() - interval '1 minute'")
+  await pool.end()
+  assert.equal((await store.listComputers({ id: computer.id }))[0].online, false)
+  assert.equal(await store.touchComputer(computer.id, "two", false), true)
+  assert.deepEqual((await store.listComputers({ id: computer.id }))[0], { ...computer, connectionId: null, replicaUrl: null, online: false })
+  assert.deepEqual(await store.listComputers({ userId: "other" }), [])
+})
 
 it("hands off a turn interrupted mid-stream by worker shutdown and resumes after its saved cursor", { skip: !databaseUrl }, async t => {
   const exporter = new InMemorySpanExporter()

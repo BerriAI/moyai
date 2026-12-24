@@ -767,7 +767,8 @@ export function registerOrchestration(
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
-      const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
+      // A runner on someone's computer is only reachable through this server.
+      const endpoint = target.computerId ? undefined : target.sandboxEndpoint?.replace(/\/+$/, "")
       const peer = open?.run
       const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
         && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId && await mayInject(target, peer.id)

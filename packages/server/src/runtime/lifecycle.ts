@@ -64,6 +64,7 @@ import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { readLocalSessionSettings } from "./local-sessions.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -112,6 +113,8 @@ interface NewSession extends HarnessSubject {
   botId?: string | null
   isBotChat?: boolean
   permissionMode?: Session["permissionMode"]
+  /** Run on this computer of the owner's instead of a sandbox. */
+  computer?: { id: string; folder: string | null }
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
 
@@ -1088,6 +1091,7 @@ export class SessionOrchestrator {
       runtimeProfile: blueprint.runtimeProfile,
       permissionMode: params.permissionMode ?? harnessDefaults(harness.id).permissionMode,
       status: "idle",
+      ...(params.computer && { computerId: params.computer.id, computerFolder: params.computer.folder }),
       nativeSessionId: null,
       sandboxId: null,
       sandboxEndpoint: null,
@@ -1754,7 +1758,7 @@ export class SessionOrchestrator {
 
   private async runner(session: Session): Promise<RunnerEndpoint> {
     if (!session.sandboxId || !session.sandboxEndpoint) throw new Error("Session sandbox is not active")
-    return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
+    return await this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
   }
 
   private async gitRequest(
@@ -2095,6 +2099,14 @@ export class SessionOrchestrator {
     let restore = !recovery?.submitted && (recovery?.restore ?? false)
     let freshlyBound = false
     let leaseRenewed = false
+    // Queue the accepted turn again so interruption works immediately, then let the durable retry pick it back up.
+    const park = async (error: WarmPoolExhausted) => {
+      await this.writeRun(run, recovery, async store => {
+        await store.updateRun(run.id, { status: "queued" })
+        await this.record(store, sessionId, run.id, "status", { status: "queued" })
+      })
+      throw new WarmCapacityWait(error.reason)
+    }
     if (recovery?.submitted) {
       if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
         throw new Error("Workspace ownership changed")
@@ -2114,15 +2126,7 @@ export class SessionOrchestrator {
           // to the provider's in-process wait or per-turn create.
           allocated = await this.sandboxes.allocate(sessionId, blueprint, recovery?.signal, { queueOnOverflow: Boolean(recovery) })
         } catch (error) {
-          if (error instanceof WarmPoolExhausted && recovery) {
-            // Park the accepted turn as queued again so interruption works
-            // immediately, then let the durable retry pick it back up.
-            await this.writeRun(run, recovery, async store => {
-              await store.updateRun(run.id, { status: "queued" })
-              await this.record(store, sessionId, run.id, "status", { status: "queued" })
-            })
-            throw new WarmCapacityWait(error.reason)
-          }
+          if (error instanceof WarmPoolExhausted && recovery) await park(error)
           throw new SandboxAllocationFailed(error)
         }
         target = allocated
@@ -2151,6 +2155,9 @@ export class SessionOrchestrator {
           throw error
         }
       } else {
+        // The files stay on the computer, so a bound session has nothing to reallocate. It waits for the computer.
+        if (session.computerId) await this.sandboxes.allocate(sessionId, blueprint, recovery?.signal, { queueOnOverflow: Boolean(recovery) })
+          .catch(error => { if (error instanceof WarmPoolExhausted && recovery) return park(error); throw new SandboxAllocationFailed(error) })
         target = await this.runner(session)
         const { sandboxId, writerEpoch } = session
         await withPreSubmitSpan("bind_persist", () => this.writeRun(run, recovery, async store => {
@@ -2494,7 +2501,7 @@ export class SessionOrchestrator {
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
       modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       // Governance can turn YOLO off for everyone; the session's own choice applies only when it is allowed.
-      permissionMode: await readYoloAllowed(this.store) ? session.permissionMode ?? harnessDefaults(harness.id).permissionMode : "ask",
+      permissionMode: await readYoloAllowed(this.store) && !(session.computerId && (await readLocalSessionSettings(this.store)).requireApproval) ? session.permissionMode ?? harnessDefaults(harness.id).permissionMode : "ask",
       steeringKey, uploadToken: fileToken,
       publication: {
         token: publicationToken(this.config, run.id, session.writerEpoch),
@@ -3717,6 +3724,10 @@ export class SessionOrchestrator {
   }, idleReap = false): Promise<{ checkpointKey: string }> {
     return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async span => {
       const session = fork?.source ?? await this.store.getSession(sessionId)
+      if (session?.computerId) {
+        throw Object.assign(new Error(fork ? "A session on your computer keeps its harness. Start a new session to use another one."
+          : "This session runs on your computer, so there is no sandbox to pause."), { statusCode: 409 })
+      }
       if (!session || !session.sandboxId || !session.sandboxEndpoint) {
         throw new CheckpointSkipped(`Session ${sessionId} has no active sandbox to checkpoint`, "no_active_sandbox")
       }
@@ -4075,6 +4086,7 @@ export class SessionOrchestrator {
           existing.blueprintId === linked.blueprintId) return existing
       throw taskError(409, "This session already switched harnesses. Continue from the linked session.")
     }
+    if (source.computerId) throw taskError(409, "A session on your computer keeps its harness. Start a new session to use another one.")
     if (source.sandboxId) {
       const existing = await existingSwitch(this.store)
       if (existing) return existing
@@ -4395,7 +4407,8 @@ export class SessionOrchestrator {
       await this.recoverAbandonedCheckpoint(s, now)
       return false
     }
-    if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
+    // The app stops idle runners on a computer. The files are the person's own, so there is nothing to save or release.
+    if (s.computerId || !["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
     const runtime = this.runtime()
     const blueprint = this.findBlueprint(s.blueprintId)
     const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??

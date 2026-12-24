@@ -1,0 +1,322 @@
+import assert from "node:assert/strict"
+import { spawn, type ChildProcess } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { once } from "node:events"
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { connect, createServer as createTcpServer, type AddressInfo } from "node:net"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
+import type { Duplex } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
+import { fileURLToPath } from "node:url"
+import { it, type TestContext } from "node:test"
+import { WebSocket } from "ws"
+import { CALLBACK_TARGET, LocalRunnerTarget, type SessionEvent } from "@moyai/shared"
+import { Tunnel } from "@moyai/shared/tunnel"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { createServer } from "../index.js"
+import { localizeRunnerRequest } from "./local-sessions.js"
+
+const runnerEntry = fileURLToPath(new URL("../../../runner/dist/index.js", import.meta.url))
+
+const harness = `#!${process.execPath}
+const fs = require("node:fs")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+const say = text => send({ method: "session/update", params: { sessionId: "native", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } })
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+let stopped = false
+require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "session/cancel") { stopped = true; return }
+  if (id === undefined) return
+  if (method === "initialize") return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  if (method === "session/new") return send({ id, result: { sessionId: "native" } })
+  if (method !== "session/prompt") return send({ id, result: {} })
+  const prompt = params.prompt[0].text
+  if (prompt.includes("SLOW")) for (let i = 1; i <= 8 && !stopped; i++) { fs.appendFileSync("ticks.txt", i + "\\n"); say("tick" + i + " "); await wait(400) }
+  else if (prompt.includes("CALLBACK")) {
+    const base = process.env.MOYAI_INTERNAL_URL
+    const status = async path => (await fetch(base + path, { method: "POST", headers: { cookie: "moyai_session=x" } })).status
+    say(JSON.stringify([await status("/api/internal/slack"), await status("/api/sessions"), await status("/api/internal/computers/streams")]))
+  } else { fs.writeFileSync("made.txt", process.cwd()); say("done " + (process.env.GITHUB_TOKEN || "no-token")) }
+  send({ id, result: { stopReason: stopped ? "cancelled" : "end_turn" } })
+})
+`
+
+/** Stands in for the desktop app: dials out, starts real runner processes and carries bytes. */
+class TestComputer {
+  readonly id = randomUUID()
+  readonly runners = new Map<string, Promise<{ port: number; process: ChildProcess }>>()
+  socket?: WebSocket
+  tunnel?: Tunnel
+  closeCode?: number
+  private callbackPort = 0
+  private readonly callbacks = createTcpServer(socket => {
+    const stream = this.tunnel!.open(CALLBACK_TARGET)
+    pair(socket, stream)
+  })
+
+  constructor(public origin: string, private readonly root: string, private readonly path: string) {}
+
+  async listen() {
+    this.callbacks.listen(0, "127.0.0.1")
+    await once(this.callbacks, "listening")
+    this.callbackPort = (this.callbacks.address() as AddressInfo).port
+  }
+
+  async connect() {
+    const socket = this.socket = new WebSocket(this.origin.replace("http", "ws") + "/api/computers/connect", { origin: this.origin })
+    socket.once("close", code => { this.closeCode = code; this.tunnel?.close() })
+    await once(socket, "open")
+    let accepted!: () => void
+    const ready = new Promise<void>((resolve, reject) => { accepted = resolve; socket.once("close", () => reject(new Error("closed"))) })
+    const tunnel = this.tunnel = new Tunnel({ send: data => { if (socket.readyState === 1) socket.send(data) }, close: () => socket.close() }, "computer", {
+      open: (target, stream) => void this.serve(LocalRunnerTarget.parse(JSON.parse(target)), stream).catch(() => stream.destroy()),
+      message: value => { if ((value as { type: string }).type === "ready") accepted() },
+    })
+    socket.on("message", (data, binary) => { if (binary) tunnel.receive(data as Buffer) })
+    tunnel.message({ type: "hello", computerId: this.id, name: "Test Mac", platform: "darwin", version: "1", callbackUrl: `http://127.0.0.1:${this.callbackPort}` })
+    await ready
+  }
+
+  async drop() { this.socket!.terminate(); await once(this.socket!, "close").catch(() => {}) }
+
+  private async serve(target: LocalRunnerTarget, stream: Duplex) {
+    let runner = this.runners.get(target.sandboxId)
+    if (!runner) this.runners.set(target.sandboxId, runner = this.start(target))
+    pair(connect((await runner).port, "127.0.0.1"), stream)
+  }
+
+  private async start({ sandboxId, folder, accessKey }: LocalRunnerTarget) {
+    const probe = createTcpServer().listen(0, "127.0.0.1")
+    await once(probe, "listening")
+    const { port } = probe.address() as AddressInfo
+    probe.close()
+    const child = spawn(process.execPath, [runnerEntry], { stdio: ["ignore", "pipe", "inherit"], env: {
+      PATH: this.path, HOME: this.root, PORT: String(port), MOYAI_PROJECT_DIR: folder ?? join(this.root, "home"),
+      MOYAI_WORKSPACE_DIR: join(this.root, "state", sandboxId), MOYAI_RUNNER_ACCESS_KEY: accessKey, OPENSANDBOX_ID: sandboxId,
+      MOYAI_INTERNAL_URL: `http://127.0.0.1:${this.callbackPort}`,
+    } })
+    await once(child.stdout!, "data")
+    return { port, process: child }
+  }
+
+  async stopRunner(sandboxId: string) {
+    const { process: child } = await this.runners.get(sandboxId)!
+    this.runners.delete(sandboxId)
+    child.kill("SIGKILL")
+    await once(child, "exit")
+  }
+
+  async close() {
+    this.socket?.terminate()
+    this.callbacks.close()
+    for (const id of [...this.runners.keys()]) await this.stopRunner(id)
+  }
+}
+
+function pair(a: Duplex, b: Duplex) {
+  const close = () => { a.destroy(); b.destroy() }
+  for (const stream of [a, b]) stream.on("error", close).once("close", close)
+  a.pipe(b).pipe(a)
+}
+
+async function setup(t: TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "moyai-local-sessions-")))
+  await mkdir(join(root, "bin"))
+  await mkdir(join(root, "home", "code"), { recursive: true })
+  await writeFile(join(root, "home", "keep.txt"), "mine")
+  await writeFile(join(root, "bin", "moyai-custom-acp"), harness)
+  await chmod(join(root, "bin", "moyai-custom-acp"), 0o755)
+  const store = new MemoryStore()
+  const server = await createServer({ store, config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }) })
+  const origin = await server.app.listen({ port: 0, host: "127.0.0.1" })
+  const computer = new TestComputer(origin, root, join(root, "bin") + delimiter + process.env.PATH)
+  await computer.listen()
+  t.after(async () => { await computer.close(); await server.close(); await rm(root, { recursive: true, force: true }) })
+  const api = async (method: string, path: string, body?: object) => {
+    const response = await fetch(origin + path, { method, ...(body && { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) })
+    return { status: response.status, body: await response.json() as any }
+  }
+  const enable = (settings: object = { enabled: true }) => api("PUT", "/api/admin/settings/local-sessions", settings)
+  const start = (prompt: string, folder?: string) => api("POST", "/api/sessions", { prompt, harnessId: "custom", modelId: "model", computer: { id: computer.id, folder } })
+  const settled = async (id: string, statuses = ["idle", "failed"]) => {
+    for (let i = 0; i < 300; i++) {
+      const session = await store.getSession(id)
+      if (session && statuses.includes(session.status) && !(await store.listRuns(id)).some(run => !run.finishedAt)) return session
+      await delay(50)
+    }
+    assert.fail(`Session did not settle: ${JSON.stringify((await store.listEvents(id)).slice(-4))}`)
+  }
+  const until = async (check: () => Promise<boolean>) => {
+    for (let i = 0; i < 200; i++) { if (await check()) return; await delay(50) }
+    assert.fail("Timed out")
+  }
+  const reply = (events: SessionEvent[]) => events.filter(event => event.kind === "assistant_message").at(-1)?.payload.text
+  return { root, store, server, computer, api, enable, start, settled, until, reply }
+}
+
+it("stays off until an admin turns it on, and turning it off disconnects computers", async t => {
+  const { computer, api, enable, start } = await setup(t)
+  await assert.rejects(computer.connect(), /closed/)
+  assert.equal(computer.closeCode, 4403)
+  assert.equal((await start("hi")).status, 403)
+  await enable()
+  assert.equal((await start("hi")).status, 404)
+  await computer.connect()
+  const { body } = await api("GET", "/api/computers")
+  assert.deepEqual(body.computers, [{ id: computer.id, name: "Test Mac", platform: "darwin", online: true }])
+  assert.equal((await api("POST", "/api/sessions", { prompt: "x", computer: { id: computer.id }, parentSessionId: "sess-1" })).status, 400)
+  await enable({ enabled: false })
+  assert.equal((await start("hi")).status, 403)
+})
+
+it("runs several sessions on the person's own files and keeps them across a restart", async t => {
+  const { root, store, computer, api, enable, start, settled, reply } = await setup(t)
+  await enable()
+  await computer.connect()
+  const [home, code] = await Promise.all([start("write it"), start("write it", join(root, "home", "code"))])
+  assert.equal(home.status, 201, JSON.stringify(home.body))
+  const first = await settled(home.body.session.id), second = await settled(code.body.session.id)
+  assert.equal(reply(await store.listEvents(first.id)), "done no-token", JSON.stringify(await store.listEvents(first.id)))
+  assert.equal(await readFile(join(root, "home", "made.txt"), "utf8"), join(root, "home"))
+  assert.equal(await readFile(join(root, "home", "code", "made.txt"), "utf8"), join(root, "home", "code"))
+  assert.equal(second.sandboxId, `local-${second.id}`)
+  assert.equal((await api("POST", `/api/sessions/${first.id}/checkpoint`)).status, 409)
+  const files = await api("GET", `/api/sessions/${first.id}/workspace/files?path=.`)
+  assert.ok(files.body.entries?.some((entry: { name: string }) => entry.name === "keep.txt"), JSON.stringify(files))
+
+  await computer.stopRunner(first.sandboxId!)
+  await api("POST", `/api/sessions/${first.id}/messages`, { content: "write it again" })
+  await delay(100)
+  const again = await settled(first.id)
+  assert.equal(again.status, "idle", JSON.stringify((await store.listEvents(first.id)).at(-1)))
+  assert.equal(again.nativeSessionId, "native")
+  assert.ok(!(await store.listEvents(first.id)).some(event => event.payload.code === "sandbox_restarted" || event.kind === "sandbox_released"))
+  assert.deepEqual((await readdir(join(root, "home"))).sort(), ["code", "keep.txt", "made.txt"])
+})
+
+it("continues a turn after the connection drops, without repeating or losing output", async t => {
+  const { root, store, computer, enable, start, settled, until, reply } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("SLOW")
+  const id = body.session.id as string
+  await until(async () => (await store.listEvents(id)).some(event => String(event.payload.text).includes("tick2")))
+  await computer.drop()
+  await delay(1200)
+  assert.equal((await store.getSession(id))!.status, "running")
+  await computer.connect()
+  await settled(id)
+  const events = await store.listEvents(id)
+  const ticks = Array.from({ length: 8 }, (_, i) => `tick${i + 1}`)
+  assert.deepEqual(events.filter(event => event.kind === "assistant_delta").map(event => event.payload.text).join("").trim().split(" "), ticks)
+  assert.equal(String(reply(events)).trim(), ticks.join(" "))
+  assert.equal(await readFile(join(root, "home", "ticks.txt"), "utf8"), "1\n2\n3\n4\n5\n6\n7\n8\n")
+})
+
+it("stops a turn while the computer is away, and tells the computer when it returns", async t => {
+  const { root, store, computer, api, enable, start, settled, until } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("SLOW")
+  const id = body.session.id as string
+  await until(async () => (await store.listEvents(id)).some(event => String(event.payload.text).includes("tick2")))
+  await computer.drop()
+  await delay(300)
+  assert.equal((await api("POST", `/api/sessions/${id}/interrupt`)).status, 200)
+  await settled(id)
+  assert.equal((await store.listRuns(id))[0].status, "interrupted")
+  const offline = await api("POST", `/api/sessions/${id}/messages`, { content: "write it" })
+  assert.equal(offline.status, 202)
+  await delay(100)
+  await settled(id)
+  assert.match(String((await store.listEvents(id)).at(-1)!.payload.message), /Test Mac is offline/)
+  await computer.connect()
+  await delay(6000)
+  assert.ok((await readFile(join(root, "home", "ticks.txt"), "utf8")).length <= 16)
+  await api("POST", `/api/sessions/${id}/messages`, { content: "write it" })
+  await delay(100)
+  assert.equal((await settled(id)).status, "idle", JSON.stringify((await store.listEvents(id)).at(-1)))
+})
+
+it("reports a turn as failed when the app restarted while it ran", async t => {
+  const { store, computer, enable, start, settled, until } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("SLOW")
+  const id = body.session.id as string
+  await until(async () => (await store.listEvents(id)).some(event => String(event.payload.text).includes("tick2")))
+  await computer.stopRunner(`local-${id}`)
+  const session = await settled(id)
+  assert.equal(session.status, "failed")
+  assert.match(String((await store.listEvents(id)).findLast(event => event.kind === "error")!.payload.message), /app on your computer restarted/)
+  assert.equal(session.sandboxId, `local-${id}`)
+})
+
+it("lets runners reach only Moyai's internal routes, without a browser session", async t => {
+  const { store, computer, enable, start, settled, reply } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("CALLBACK")
+  await settled(body.session.id)
+  const [slack, sessions, streams] = JSON.parse(String(reply(await store.listEvents(body.session.id))))
+  assert.notEqual(slack, 502)
+  assert.equal(sessions, 404)
+  assert.equal(streams, 404)
+})
+
+it("reaches a computer connected to another replica", async t => {
+  const { store, server, enable, computer, settled, reply, until } = await setup(t)
+  await enable()
+  const secret = "s".repeat(32)
+  const config = () => loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_SESSION_SECRET: secret })
+  const [holder, other] = await Promise.all([createServer({ store, config: config() }), createServer({ store, config: config() })])
+  t.after(async () => { await holder.close(); await other.close() })
+  computer.origin = await holder.app.listen({ port: 0, host: "0.0.0.0" }).then(url => url.replace("0.0.0.0", "127.0.0.1"))
+  const elsewhere = await other.app.listen({ port: 0, host: "127.0.0.1" })
+  await computer.connect()
+  const response = await fetch(elsewhere + "/api/sessions", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "SLOW", harnessId: "custom", modelId: "model", computer: { id: computer.id } }),
+  })
+  const { session } = await response.json() as { session: { id: string } }
+  await until(async () => (await store.listEvents(session.id)).some(event => String(event.payload.text).includes("tick2")))
+  await computer.drop()
+  await delay(300)
+  await computer.connect()
+  await settled(session.id)
+  assert.match(String(reply(await store.listEvents(session.id))), /^tick1 tick2 .*tick8/)
+  // Only a sealed grant from a replica opens a stream.
+  const stranger = new WebSocket(computer.origin.replace("http", "ws") + "/api/internal/computers/streams", { headers: { authorization: "Bearer nope" } })
+  assert.equal((await once(stranger, "close"))[0], 1008)
+  assert.ok(server)
+})
+
+it("keeps a computer with its owner and drops a replaced connection", async t => {
+  const { store, computer, enable } = await setup(t)
+  await enable()
+  await computer.connect()
+  const old = computer.socket!
+  const closed = once(old, "close")
+  await computer.connect()
+  assert.equal((await closed)[0], 4409)
+  assert.equal((await store.listComputers({ id: computer.id }))[0].online, true)
+  const other = { id: computer.id, userId: "someone-else", name: "x", platform: "x", callbackUrl: "http://127.0.0.1:1", connectionId: "c", replicaUrl: null }
+  assert.equal(await store.connectComputer(other), false)
+  assert.equal(await store.touchComputer(computer.id, "stale", true), false)
+})
+
+it("removes sandbox-only parts of a turn and rewrites callback addresses", () => {
+  const config = { internalUrl: "http://moyai.svc:8787", publicUrl: "https://moyai.example.com" }
+  const body = localizeRunnerRequest("/turns", Buffer.from(JSON.stringify({
+    env: { GITHUB_TOKEN: "t", MISE_DATA_DIR: "/workspace/x", ANTHROPIC_API_KEY: "k" }, gitHubRefresh: { capability: "c" }, workspacePreparation: {},
+    delegation: { url: "http://moyai.svc:8787/api/internal/delegation/1" }, prompt: "see https://moyai.example.com/sessions/1",
+  })), config, "http://127.0.0.1:5000")
+  assert.deepEqual(JSON.parse(body.toString()), {
+    env: { ANTHROPIC_API_KEY: "k" }, delegation: { url: "http://127.0.0.1:5000/api/internal/delegation/1" }, prompt: "see https://moyai.example.com/sessions/1",
+  })
+  const push = localizeRunnerRequest("/git/push", Buffer.from('{"relay":{"url":"https://moyai.example.com/api/internal/git/a/b.git"}}'), config, "http://127.0.0.1:5000")
+  assert.equal(push.toString(), '{"relay":{"url":"http://127.0.0.1:5000/api/internal/git/a/b.git"}}')
+})

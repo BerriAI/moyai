@@ -51,6 +51,8 @@ import { registerSessionRoutes } from "./routes/sessions.js"
 import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerLocalSessionRoutes } from "./routes/local-sessions.js"
+import { LocalSessions, withLocalSessions } from "./runtime/local-sessions.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
@@ -182,7 +184,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
     ? store.warmSlots(config.internalUrl)
     : undefined
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
+  const localSessions = new LocalSessions(store, config, () => {
+    const address = app.server.address()
+    return typeof address === "object" && address ? address.port : config.port
+  })
+  const sandboxes = withLocalSessions(
+    deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store)), localSessions, store)
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
@@ -358,6 +365,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
+  registerLocalSessionRoutes(app, config, store, localSessions, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())

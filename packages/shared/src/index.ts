@@ -30,6 +30,7 @@ export * from "./runtime-settings.js"
 export * from "./app-settings.js"
 export * from "./media.js"
 export * from "./desktop.js"
+export * from "./local-sessions.js"
 
 
 // Server-issued namespace. A rename must never change the access policy.
