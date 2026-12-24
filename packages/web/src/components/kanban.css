@@ -80,6 +80,7 @@
 }
 
 .kanban-layout button {
+  min-height: 24px;
   padding: 3px 8px;
   border-radius: 5px;
   color: var(--ui-muted);
@@ -421,8 +422,9 @@
 .kanban-card-menu {
   display: inline-grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  /* WCAG 2.5.8 asks for 24x24 minimum on pointer targets. */
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   background: var(--ui-background);
   color: var(--ui-muted);
@@ -825,4 +827,12 @@
   .board-nav-item.has-menu:hover .sidebar-link small {
     opacity: 1;
   }
+}
+
+/* Touch sizing, mirroring sidebar.css: the board's small controls grow to comfortable targets on coarse pointers. */
+@media (pointer: coarse), (max-width: 720px) {
+  .kanban-card-menu { width: 40px; height: 40px; }
+  .kanban-filter-toggle { width: 44px; height: 44px; }
+  .kanban-layout button { min-height: 40px; padding-inline: 12px; }
+  .board-nav-item.has-menu .board-project-menu { width: 40px; height: 40px; }
 }

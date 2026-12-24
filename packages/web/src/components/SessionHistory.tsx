@@ -28,9 +28,28 @@ export function timeAgo(at: Date, now = Date.now()) {
 const clockListeners = new Set<() => void>()
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let clockNow = Date.now()
+let clockHolds = 0
+let clockPending = false
+function tickClock() {
+  if (clockHolds) { clockPending = true; return }
+  clockPending = false
+  clockNow = Date.now()
+  clockListeners.forEach(notify => notify())
+}
+/** While held (pointer over the list), rows don't relabel or regroup under the cursor; deferred ticks flush on release. */
+export function holdClock() {
+  clockHolds++
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    clockHolds--
+    if (!clockHolds && clockPending) tickClock()
+  }
+}
 function subscribeClock(listener: () => void) {
   clockListeners.add(listener)
-  clockTimer ??= setInterval(() => { clockNow = Date.now(); clockListeners.forEach(notify => notify()) }, 60_000)
+  clockTimer ??= setInterval(tickClock, 60_000)
   return () => {
     clockListeners.delete(listener)
     if (!clockListeners.size && clockTimer) { clearInterval(clockTimer); clockTimer = undefined }
@@ -375,6 +394,10 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   const working = tones.filter(tone => tone === "working").length
   const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
   const open = familyOpen(choices.current.get(parent.session.id), active, working, blocked, rows.length)
+  React.useEffect(() => {
+    // Auto-expansion sticks: a family never collapses itself when its work goes quiet, only on the user's toggle.
+    if (open && choices.current.get(parent.session.id) === undefined) choices.current.set(parent.session.id, true)
+  }, [open, parent.session.id])
   // Blocked rows lead so the one child that needs you is never buried pages deep in a big fan-out.
   const isBlocked = (index: number) => tones[index] === "attention" || tones[index] === "failed"
   const ordered = blocked
