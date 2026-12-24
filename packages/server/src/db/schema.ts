@@ -69,6 +69,7 @@ export const runsTable = pgTable(
     executingAt: timestamp("executing_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
+    githubPermissionDenials: jsonb("github_permission_denials").$type<Record<string, string>>().notNull().default({}),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
 )
@@ -450,6 +451,7 @@ $$`,
 `CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (

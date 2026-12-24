@@ -251,6 +251,8 @@ export interface Store {
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
+  githubPermissionDenials(runId: string): Promise<Record<string, string>>
+  recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
   claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
@@ -1490,6 +1492,17 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
+  async githubPermissionDenials(runId: string) {
+    const [row] = await this.db.select({ denials: runsTable.githubPermissionDenials }).from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denials ?? {}
+  }
+
+  async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
+    await this.db.update(runsTable)
+      .set({ githubPermissionDenials: sql`${runsTable.githubPermissionDenials} || jsonb_build_object(${key}::text, ${permission}::text)` })
+      .where(eq(runsTable.id, runId))
+  }
+
   async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
     // Rows written before the per-run visible claim hold per-surface "web" /
     // "slack" keys; either one means the run's visible reply was already sampled.
@@ -2624,6 +2637,7 @@ export class MemoryStore implements Store {
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
   private runTimings = new Map<string, Set<string>>()
+  private runGitHubDenials = new Map<string, Record<string, string>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
   /** Pins on other people's sessions, by user and then session. */
   private memberPins = new Map<string, Map<string, boolean>>()
@@ -2869,6 +2883,12 @@ export class MemoryStore implements Store {
   async getRun(id: string): Promise<Run | null> {
     const r = this.runs.get(id)
     return r ? { ...r } : null
+  }
+  async githubPermissionDenials(runId: string) {
+    return this.runGitHubDenials.get(runId) ?? {}
+  }
+  async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
+    if (this.runs.has(runId)) this.runGitHubDenials.set(runId, { ...this.runGitHubDenials.get(runId), [key]: permission })
   }
   async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
     if (!this.runs.has(id)) return false
@@ -3520,7 +3540,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
-  const { ttfrObservations: _ttfrObservations, ...run } = r
+  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, ...run } = r
   return {
     ...run,
     status: r.status as Run["status"],
