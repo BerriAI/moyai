@@ -55,7 +55,7 @@ test("columnForSession prioritizes every runtime status over manual stages", () 
   assert.equal(columnForSession({ ...base, status: "allocating", boardStage: "backlog" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "waiting_approval", boardStage: "done" }), "needs_input")
-  assert.equal(columnForSession({ ...base, status: "idle" }), "backlog")
+  assert.equal(columnForSession({ ...base, status: "idle" }), "needs_input")
   assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "failed", boardStage: "backlog" }), "needs_input")
   assert.equal(columnForSession({ ...base, status: "archived", boardStage: "done" }), "archived")
@@ -67,7 +67,8 @@ test("columnForSession applies deliberate stages and otherwise derives progress 
   const open = [pr(1, "open"), pr(2, "merged")]
   assert.equal(columnForSession({ ...base, pullRequests: open }), "in_review")
   assert.equal(columnForSession({ ...base, boardStage: "done", pullRequests: open }), "done")
-  assert.equal(columnForSession({ ...base, boardStage: "backlog", pullRequests: open }), "backlog")
+  // There is no Backlog column: a saved draft waits on the user in Needs input.
+  assert.equal(columnForSession({ ...base, boardStage: "backlog", pullRequests: open }), "needs_input")
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [] }), "in_review")
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [pr(1, "merged"), pr(2, "merged")] }), "done")
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [pr(1, "closed"), pr(2, "closed")] }), "needs_input")
@@ -128,19 +129,19 @@ test("filterBoardTasks filters by project, unassigned, harness, search term, and
   )
 })
 
-test("groupBoardColumns always returns 5 primary columns and adds Archived only when present", () => {
+test("groupBoardColumns always returns 4 primary columns and adds Archived only when present", () => {
   const tasks = boardTasks([
     { ...base, id: "s-1", status: "running" },
     { ...base, id: "s-2", status: "idle" },
   ], [], new Set())
   const columns = groupBoardColumns(tasks)
-  assert.deepEqual(columns.map(c => c.id), ["backlog", "in_progress", "needs_input", "in_review", "done"])
+  assert.deepEqual(columns.map(c => c.id), ["in_progress", "needs_input", "in_review", "done"])
   assert.equal(columns[0].tasks.length, 1)
   assert.equal(columns[1].tasks.length, 1)
 
   const withArchived = boardTasks([{ ...base, id: "s-3", status: "archived" }], [], new Set())
   assert.deepEqual(groupBoardColumns(withArchived).map(c => c.id), [
-    "backlog", "in_progress", "needs_input", "in_review", "done", "archived",
+    "in_progress", "needs_input", "in_review", "done", "archived",
   ])
 })
 
@@ -208,9 +209,9 @@ test("project roll-ups count stages and order needs input oldest first, then mos
   const groups = groupBoardByProject(tasks, folders)
   assert.deepEqual(groups.map(group => group.name), ["Delivery", "Planning", "No project"])
   assert.deepEqual(groups[0].tasks.map(task => task.session.id), ["failed", "approved", "working", "done"])
-  assert.deepEqual(groups[0].counts, { backlog: 0, in_progress: 1, needs_input: 2, in_review: 0, done: 1 })
+  assert.deepEqual(groups[0].counts, { in_progress: 1, needs_input: 2, in_review: 0, done: 1 })
   assert.deepEqual(groups[1].tasks, [])
-  assert.equal(groups[2].counts.backlog, 1)
+  assert.equal(groups[2].counts.needs_input, 1)
   assert.deepEqual(groupBoardByProject([], []), [])
 })
 

@@ -1509,7 +1509,7 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
     boardStage: "backlog", backlogDraft: draft,
   })
   const { container, render, startBacklog, submit } = await sessionView(t)
-  const banner = () => container.querySelector('section[aria-label="Backlog draft"]')
+  const banner = () => container.querySelector('section[aria-label="Saved draft"]')
   const start = () => banner()?.querySelector<HTMLButtonElement>("button")
   await render(false, { ...session, backlogDraft: null })
   assert.equal(banner(), null)

@@ -12,7 +12,6 @@ import {
   FolderInput,
   FolderPlus,
   GitBranch,
-  Inbox,
   Layers,
   Minimize2,
   ListFilter,
@@ -59,7 +58,6 @@ import "./kanban.css"
 const DRAG_MIME = "text/x-moyai-session-id"
 const stageActions = [
   { stage: "done", label: "Mark done", Icon: CircleCheck },
-  { stage: "backlog", label: "Move to backlog", Icon: Inbox },
   { stage: "in_review", label: "Move to review", Icon: CircleDot },
 ] as const satisfies readonly { stage: ManualBoardStage; label: string; Icon: typeof CircleCheck }[]
 
@@ -78,8 +76,6 @@ function shortTaskKey(sessionId: string): string {
 
 function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
   switch (id) {
-    case "backlog":
-      return <Inbox size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
     case "in_progress":
       return <CircleDot size={14} className="kanban-col-icon" data-tone="active" aria-hidden />
     case "needs_input":
@@ -207,7 +203,7 @@ function KanbanCard({
           {formatRelativeTime(updated)}
         </time>
         {/* A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen. */}
-        {task.column === "backlog" && <span onClick={event => event.stopPropagation()}>
+        {!!session.backlogDraft && <span onClick={event => event.stopPropagation()}>
           <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
         </span>}
         <div className="kanban-task-actions">
@@ -271,7 +267,7 @@ function NewTaskDialog({
   modelError: string
   signedIn: boolean
   onFolderCreated: (folder: SessionFolder) => void
-  onCreated: (session: Session, folderCreated: boolean, backlog: boolean) => Promise<void>
+  onCreated: (session: Session, folderCreated: boolean) => Promise<void>
 }) {
   const [prompt, setPrompt] = React.useState("")
   const [folderChoice, setFolderChoice] = React.useState<string>(defaultFolderId ?? "")
@@ -324,7 +320,7 @@ function NewTaskDialog({
   const needsNewFolder = folderChoice === "__new__"
   const disabled = busy || catalogLoading || !prompt.trim() || (needsNewFolder && !newFolderName.trim())
 
-  async function submit(backlog: boolean) {
+  async function submit() {
     if (disabled) return
     setBusy(true)
     setError("")
@@ -348,10 +344,9 @@ function NewTaskDialog({
         modelId: options.modelId,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId,
-        ...(backlog && { boardStage: "backlog" }),
         operationKey: `op-${crypto.randomUUID()}`,
       })
-      await onCreated(created.session, folderCreated, backlog)
+      await onCreated(created.session, folderCreated)
       onOpenChange(false)
     } catch (err) {
       setError(errorMessage(err))
@@ -368,16 +363,15 @@ function NewTaskDialog({
       open={open}
       onOpenChange={next => { if (!next && !busy) onOpenChange(false) }}
       title="New task"
-      description="Start work now or save the task to start later."
+      description="Describe the task and start it right away."
       footer={<>
         <Button variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-        <Button variant="secondary" type="button" disabled={disabled} onClick={() => void submit(true)}>Add to backlog</Button>
         <Button form="kanban-new-task" type="submit" disabled={disabled}>
           {busy ? "Saving…" : "Start task"}
         </Button>
       </>}
     >
-      <form id="kanban-new-task" className="management-form" onSubmit={event => { event.preventDefault(); void submit(false) }}>
+      <form id="kanban-new-task" className="management-form" onSubmit={event => { event.preventDefault(); void submit() }}>
         <Field label="Task prompt">
           <textarea
             autoFocus
@@ -523,7 +517,7 @@ export function KanbanBoard({
   const [filtersOpen, setFiltersOpen] = React.useState(false)
   const [showArchived, setShowArchived] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
-  const [notice, setNotice] = React.useState<{ session: Session; backlog: boolean } | null>(null)
+  const [notice, setNotice] = React.useState<{ session: Session } | null>(null)
   const [moveError, setMoveError] = React.useState("")
   const [dropStage, setDropStage] = React.useState<ManualBoardStage | null>(null)
   const [draggedTaskId, setDraggedTaskId] = React.useState<string | null>(null)
@@ -556,7 +550,7 @@ export function KanbanBoard({
     if (!draft) return onOpenSession(session.id)
     void changeTask(session, async () => {
       await startBacklogTask(session.id, draft)
-      setNotice({ session, backlog: false })
+      setNotice({ session })
     })
   }
 
@@ -716,7 +710,7 @@ export function KanbanBoard({
       {moveError && <ErrorNotice>{moveError}</ErrorNotice>}
       {notice && (
         <div className="kanban-banner" role="status">
-          <span>{notice.backlog ? "Added to backlog:" : "Started"} “{notice.session.title}”.</span>
+          <span>Started “{notice.session.title}”.</span>
           <div className="kanban-banner-actions">
             <Button size="sm" variant="secondary" onClick={() => onOpenSession(notice.session.id)}>Open session</Button>
             <Button size="sm" variant="ghost" onClick={() => setNotice(null)}>Dismiss</Button>
@@ -742,7 +736,7 @@ export function KanbanBoard({
               title={resolvedScope.kind === "project" ? `No sessions in ${title} yet` : "No sessions yet"}
               description={resolvedScope.kind === "project"
                 ? "Start a new task in this project, or drag an existing session card onto it."
-                : "Start a task now or save it to the backlog for later."}
+                : "Start a task to see it on the board."}
             >
               <Button onClick={() => setCreating(true)}>
                 <Plus size={15} />New task
@@ -799,16 +793,6 @@ export function KanbanBoard({
                     <h2>{column.label}</h2>
                     <span className="kanban-column-count">{column.tasks.length}</span>
                   </div>
-                  {column.id === "backlog" && (
-                    <button
-                      className="kanban-column-add"
-                      aria-label="New task"
-                      title="New task"
-                      onClick={() => setCreating(true)}
-                    >
-                      <Plus size={14} />
-                    </button>
-                  )}
                 </header>
                 <div className="kanban-column-body">
                   {column.tasks.length === 0 ? (
@@ -836,8 +820,8 @@ export function KanbanBoard({
         modelError={modelError}
         signedIn={signedIn}
         onFolderCreated={onFolderCreated}
-        onCreated={async (session, folderCreated, backlog) => {
-          setNotice({ session, backlog })
+        onCreated={async (session, folderCreated) => {
+          setNotice({ session })
           if (folderCreated && session.folderId) {
             onSelectScope({ kind: "project", folderId: session.folderId })
           }

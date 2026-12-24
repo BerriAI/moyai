@@ -2,7 +2,8 @@ import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moya
 import type { AppRoute } from "../appRoute"
 import { autoArchived, historyRows } from "./SessionHistory"
 
-export type KanbanColumnId = BoardStage
+// The board has no Backlog column: saved drafts surface in "Needs input" with a Start action.
+export type KanbanColumnId = Exclude<BoardStage, "backlog">
 export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
 export type BoardLayout = "board" | "list"
 type ColumnId = KanbanColumnId | "archived"
@@ -19,7 +20,6 @@ export interface KanbanColumnSpec<Id extends ColumnId = ColumnId> {
 }
 
 export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
-  { id: "backlog", label: "Backlog", tone: "muted" },
   { id: "in_progress", label: "In progress", tone: "active" },
   { id: "needs_input", label: "Needs input", tone: "warning" },
   { id: "in_review", label: "In review", tone: "ready" },
@@ -74,13 +74,15 @@ export function columnForSession(session: Session): KanbanColumnId | "archived" 
   if (isWorkingStatus(status)) return "in_progress"
   if (status === "waiting_approval" || status === "failed") return "needs_input"
   // A stage someone set by hand is a placement to respect; anything else tucks away once it has sat quiet past the archive window.
-  if (boardStage === "done" || boardStage === "backlog") return boardStage
+  if (boardStage === "done") return "done"
+  // There is no Backlog column: a saved draft waits on the user to start it, which is "Needs input".
+  if (boardStage === "backlog") return "needs_input"
   if (autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt))) return "archived"
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
   if (boardStage === "in_review") return "in_review"
-  if (session.latestEventSeq === 0 && !session.lastUserMessage) return "backlog"
+  if (session.latestEventSeq === 0 && !session.lastUserMessage) return "needs_input"
   return "in_progress"
 }
 
@@ -241,7 +243,7 @@ export function groupBoardByProject(tasks: KanbanTask[], folders: SessionFolder[
     else unassigned.push(task)
   }
   function project(folderId: string | null, name: string, tasks: KanbanTask[]) {
-    const counts: Record<KanbanColumnId, number> = { backlog: 0, in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
+    const counts: Record<KanbanColumnId, number> = { in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
     for (const task of tasks) if (task.column !== "archived") counts[task.column]++
     return { folderId, name, counts, tasks: sortProjectTasks(tasks) }
   }

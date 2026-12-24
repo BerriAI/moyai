@@ -584,9 +584,9 @@ export function SessionView({
                 onOpenTab={selectTab} openArtifact={artifact}
                 onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} yoloAllowed={yoloAllowed} />}
           <div className="composer-wrap">
-            {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
+            {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">
-                <h2>Backlog draft</h2>
+                <h2>Saved draft</h2>
                 <Button type="button" size="sm" disabled={blocked || running || session.status === "archived"}
                   onClick={() => void perform(() => onStartBacklog(backlogDraft))}>Start task</Button>
               </div>

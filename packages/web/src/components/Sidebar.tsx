@@ -33,13 +33,12 @@ function SessionList({ children }: { children: React.ReactNode }) {
 }
 
 /* The full-screen sessions view is the docked list expanded; its own Columns/Rows switch picks the layout there
-   and its Dock button comes back. Both controls hold the top-left corner of their pane. */
+   and its Dock button comes back. The docked list keeps a single labeled action (New session), so Expand is icon-only. */
 function ExpandToggle({ onExpand }: { onExpand: () => void }) {
-  return <div className="view-toggle">
-    <button type="button" onClick={onExpand} title="Expand sessions to full screen">
-      <Maximize2 size={13} aria-hidden />Expand
-    </button>
-  </div>
+  return <button type="button" className="new-folder" onClick={onExpand}
+    title="Expand sessions to full screen" aria-label="Expand sessions to full screen">
+    <Maximize2 size={16} aria-hidden />
+  </button>
 }
 
 const destinations = [
@@ -316,14 +315,14 @@ export function Sidebar({
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
       header={<div className="recent-sessions-toolbar">
-      <ExpandToggle onExpand={() => onSelectTab("board")} />
       <button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
       </button>
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
-      </button></div>}>
+      </button>
+      <ExpandToggle onExpand={() => onSelectTab("board")} /></div>}>
       <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
         <Search size={14} />
         <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
