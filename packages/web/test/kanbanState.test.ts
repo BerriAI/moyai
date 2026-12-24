@@ -230,5 +230,5 @@ test("an idle session past the archive window (default 2 days) leaves the live c
   // A hand-set stage is a deliberate placement; a running status or a check-back timer means it is not done.
   assert.equal(columnForSession({ ...base, lastActiveAt: stale, boardStage: "done" }), "done")
   assert.equal(columnForSession({ ...base, status: "running", lastActiveAt: stale }), "in_progress")
-  assert.equal(columnForSession({ ...base, latestEventSeq: 1, lastActiveAt: stale, checkInAt: new Date(Date.now() + 3600_000).toISOString() }), "in_progress")
+  assert.equal(columnForSession({ ...base, latestEventSeq: 1, lastActiveAt: stale, checkIn: { at: new Date(Date.now() + 3600_000).toISOString() } }), "in_progress")
 })
