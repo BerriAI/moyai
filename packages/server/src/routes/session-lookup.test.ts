@@ -136,6 +136,18 @@ describe("session lookup MCP", () => {
     assert.deepEqual(await list({ query: "deploy", activeSince: at(24), limit: 2, offset: 2 }), { ids: [runs[2].id, recent.id], hasMore: false })
     assert.deepEqual((await list({ query: "deploy fix" })).ids, [recent.id, stale.id])
 
+    // Query-only pages come from one activity-ordered list: none repeats and none is skipped,
+    // even though the stale session is the most recently written.
+    const paged: string[] = []
+    for (let offset = 0; ; offset += 2) {
+      const page = await list({ query: "deploy", limit: 2, offset })
+      paged.push(...page.ids)
+      if (!page.hasMore) break
+      assert.ok(offset < 10, "paging ends")
+    }
+    assert.deepEqual(paged, [...runs.map(run => run.id), recent.id, stale.id])
+    assert.deepEqual((await list({ query: "deploy", limit: 1 })).ids, [runs[0].id])
+
     const invalid = await call("run-window", undefined, "search_sessions", { activeSince: "yesterday" })
     assert.equal(invalid.result!.isError, true)
   })

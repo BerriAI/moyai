@@ -65,17 +65,18 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     }, async ({ query, limit = 20, activeSince, offset = 0 }) => {
       try {
         const all = await store.listSessions(principal)
-        // A time window or a later page is cut from every match, so stale sessions
-        // and earlier pages never use up the store's result limit.
-        const matches = query
-          ? await store.searchSessions(principal, query, activeSince || offset ? Math.max(all.length, 1) : limit + 1 + all.filter(isDotSession).length)
-          : all.map(session => ({ session, match: null }))
         const since = activeSince ? Date.parse(activeSince) : undefined
-        // Drop Dots before applying the limit so they never take a result slot.
-        const eligible = matches
-          .filter(({ session }) => !isDotSession(session) && (since === undefined || Date.parse(session.lastActiveAt) >= since))
-          // The store orders by last write, which a checkpoint also bumps; rank by the activity time shown to the caller.
-          .sort((a, b) => b.session.lastActiveAt.localeCompare(a.session.lastActiveAt))
+        // Every page is cut from one activity-ordered list, so pages neither repeat
+        // nor skip a session. The store orders plain listings by last write, which a
+        // checkpoint also bumps; rank by the activity time shown to the caller.
+        // Ask for the Dots as extra rows, then drop them, so they never take a result slot.
+        const matches = query
+          ? await store.searchSessions(principal, query, offset + limit + 1 + all.filter(isDotSession).length, activeSince)
+          : all
+              .filter(session => since === undefined || Date.parse(session.lastActiveAt) >= since)
+              .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt) || b.id.localeCompare(a.id))
+              .map(session => ({ session, match: null }))
+        const eligible = matches.filter(({ session }) => !isDotSession(session))
         const sessions = eligible.slice(offset, offset + limit).map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
