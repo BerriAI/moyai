@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -11,6 +12,7 @@ import { computerToolName } from "./computer/events.js"
 import { registerLocalComputer, type ComputerLock } from "./local-computer.js"
 
 const program = `#!${process.execPath}
+if (process.argv[2] === "doctor") { require("node:fs").writeFileSync(__filename + ".doctor", ""); process.exit() }
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line)
@@ -19,7 +21,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     { name: "get_app_state", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
     { name: "click", inputSchema: { type: "object" }, annotations: { destructiveHint: false } },
   ] } })
-  if (method === "tools/call") setTimeout(() => send({ id, result: { content: [{ type: "text", text: params.name + " " + JSON.stringify(params.arguments) }] } }), params.arguments.wait || 0)
+  if (method === "tools/call" && params.arguments.app === "Locked") send({ id, result: { isError: true, content: [{ type: "text", text: "Accessibility permission is required. Run open-computer-use doctor." }] } })
+  else if (method === "tools/call") setTimeout(() => send({ id, result: { content: [{ type: "text", text: params.name + " " + JSON.stringify(params.arguments) }] } }), params.arguments.wait || 0)
 })
 `
 
@@ -51,7 +54,7 @@ async function setup(t: TestContext) {
     }
     return { app, computer, begin }
   }
-  return { session, owner: () => owner }
+  return { session, owner: () => owner, command }
 }
 
 test("one session at a time uses the apps, until its turn ends", async t => {
@@ -82,6 +85,15 @@ test("keeps the screen until the last action has landed, even after Stop", async
   assert.match(await b.click(), /Another Moyai session/)
   while (owner()) await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(await b.click(), 'click {"app":"Notes"}')
+})
+
+test("opens the setup window when macOS permission is missing", async t => {
+  const { session, command } = await setup(t)
+  const { client } = (await (await session()).begin())!
+  const { content } = await client.callTool({ name: "click", arguments: { app: "Locked" } })
+  assert.match(JSON.stringify(content), /setup window is opening/)
+  assert.doesNotMatch(JSON.stringify(content), /doctor/)
+  for (let i = 0; !existsSync(command + ".doctor"); i++) { assert.ok(i < 100); await new Promise(resolve => setTimeout(resolve, 20)) }
 })
 
 test("asks for approval where the program says none is needed", async t => {

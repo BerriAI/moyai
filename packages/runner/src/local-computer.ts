@@ -3,11 +3,14 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import type { RunnerTurnRequest } from "@moyai/shared"
+import { spawn } from "node:child_process"
 import type { FastifyInstance } from "fastify"
 import { registerTurnMcp } from "./turn-mcp.js"
 
 const CALL_TIMEOUT_MS = 120_000
 const IN_USE = "Another Moyai session is using the apps on this computer. Continue without them, or tell the person to try again when it is done."
+
+const NEEDS_PERMISSION = "macOS has not given Open Computer Use permission yet. Its setup window is opening on the person's screen. Ask them to allow Accessibility and Screen Recording there, then to tell you when it is done."
 
 /** The person has one screen, so one session at a time may use it. */
 export interface ComputerLock {
@@ -74,7 +77,12 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
         }
         // The turn may have ended while it waited.
         signal.throwIfAborted()
-        return await client.callTool(params, undefined, { timeout: CALL_TIMEOUT_MS }) as CallToolResult
+        const result = await client.callTool(params, undefined, { timeout: CALL_TIMEOUT_MS }) as CallToolResult
+        const [first] = result.content
+        if (first?.type !== "text" || !/^(Accessibility|Screen Recording) permission is required/.test(first.text)) return result
+        // It answers with a command to run, which the person does not have. Run it for them. It opens a window with the switches.
+        spawn(command, ["doctor"], { stdio: "ignore" }).on("error", () => {})
+        return { isError: true, content: [{ type: "text", text: NEEDS_PERMISSION }] }
       } finally {
         actions--
         await release()

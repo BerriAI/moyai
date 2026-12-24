@@ -253,7 +253,9 @@ test("uses the apps on the computer when an admin allows it, and asks first if r
     await allow({})
     const { session } = await api("POST", "/api/sessions", { prompt: 'USE get_app_state {"app":"Finder"}', harnessId: "claude-code", modelId: "claude-opus-latest", computer: { id: computerId, folder: null } })
     await settled(session.id)
-    t.diagnostic(`Finder: ${(await answer(session.id)).slice(0, 600)}`)
+    const finder = await answer(session.id)
+    t.diagnostic(`Finder: ${finder.slice(0, 600)}`)
+    assert.doesNotMatch(finder, /doctor/, "a person cannot run that command")
   }
   await app.close()
   for (let i = 0; (await processes()).some(line => line.includes("open-computer-use/dist")); i++) { assert.ok(i < 50, "the app helper outlived the app"); await delay(100) }

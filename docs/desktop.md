@@ -42,7 +42,7 @@ With local sessions, Claude Code and Codex run on your computer instead of in a 
 - Quitting the app stops sessions that are running. Closing the window does not. The computer stays awake while a session works, but closing the lid still puts it to sleep. The session continues when it wakes up.
 - Only you can work in a session on your computer, by writing to it in Moyai. Your other sessions can read the conversation and the files attached to it. They cannot send it messages, approve requests or open other files. Bots, Slack, automations and timers cannot start work there.
 - With approval required, read-only commands can still run without asking, and so can anything your own Claude Code settings allow.
-- Sessions can use the apps on your Mac, unless an admin turned that off. This needs macOS 14 or later. macOS asks you to give **Open Computer Use** Accessibility and Screen Recording access the first time. One session can use your apps at a time, until its turn ends. The others are told to try later.
+- Sessions can use the apps on your Mac, unless an admin turned that off. This needs macOS 14 or later. The first time, a setup window asks you to give **Open Computer Use** Accessibility and Screen Recording access. One session can use your apps at a time, until its turn ends. The others are told to try later.
 - Models still go through your Moyai gateway, even if your own Claude Code settings point somewhere else. Your other Claude Code settings, hooks and permissions apply.
 
 `npm run desktop` downloads the harnesses the first time, about 400 MB. If a session cannot start, look in `~/.moyai/logs`.
