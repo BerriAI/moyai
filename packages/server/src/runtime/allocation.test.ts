@@ -19,6 +19,7 @@ import { SecretBox } from "../workspace/messages.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { RunnerDisconnected, SessionOrchestrator, toolFirstProgress } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
+import { wakePrefix } from "./tasks.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -352,6 +353,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal((await store.getRun(fallback.id))?.status, "completed")
   assert.equal(submit.mock.callCount(), 5)
 
+  // A scheduled wake answers nobody, so its closing report is not a first reply.
+  const { run: wake } = await sessions.startTurn({
+    sessionId: session.id, userId: session.userId, prompt: "Poll", followup: true, operationKey: wakePrefix + randomUUID(),
+  })
+  await execute(wake.id)
+  assert.equal((await store.getRun(wake.id))?.status, "completed")
+
   for (const [id, mode] of [[run.id, "fresh"], [followUp.id, "fresh"], [reattach.id, "resumed"], [fallback.id, "fresh"]]) {
     const traced = exporter.getFinishedSpans().find(span => span.name === "moyai.session.run" && span.attributes["moyai.run_id"] === id)
     assert.equal(traced?.attributes["moyai.run.stream_mode"], mode)
@@ -361,7 +369,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       assert.ok(Number(traced?.attributes["moyai.run.runner_first_output_ms"]) >= 0)
     }
   }
-  for (const [id, count] of [[run.id, 1], [followUp.id, 0], [reattach.id, 0], [fallback.id, 1]] as const) {
+  for (const [id, count] of [[run.id, 1], [followUp.id, 0], [reattach.id, 0], [fallback.id, 1], [wake.id, 0]] as const) {
     const firstTokenTimes: number[] = []
     for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
       const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === id)
