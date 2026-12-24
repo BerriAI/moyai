@@ -272,6 +272,9 @@ export interface Store {
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
   lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  /** The newest publication of each file and preview these sessions made, newest first. */
+  listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
+  latestAnswers(sessionIds: string[]): Promise<Map<string, string>>
   previewSessionId(id: string, ownerId: string): Promise<string | undefined>
   previewIdByName(sessionId: string, name: string): Promise<string | undefined>
   consumePreviewTicket(nonce: string, expires: number): Promise<boolean>
@@ -1668,6 +1671,29 @@ export class PostgresStore implements Store {
     return event?.payload
   }
 
+  async listPublications(sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    const { rows } = await this.db.execute<{ sessionId: string; kind: SessionEventKind; payload: Record<string, unknown> }>(sql`
+      SELECT "sessionId", kind, payload FROM (
+        SELECT DISTINCT ON (session_id, kind, payload->>'id') session_id AS "sessionId", kind, payload, seq
+        FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
+          AND kind IN ('artifact_published', 'preview_published')
+        ORDER BY session_id, kind, payload->>'id', seq DESC
+      ) latest ORDER BY seq DESC`)
+    return rows
+  }
+
+  async latestAnswers(sessionIds: string[]) {
+    if (!sessionIds.length) return new Map<string, string>()
+    const { rows } = await this.db.execute<{ id: string; text: string | null }>(sql`
+      SELECT target.id, answer.text FROM unnest(${sql.param(sessionIds)}::text[]) AS target(id)
+      CROSS JOIN LATERAL (
+        SELECT left(payload->>'text', 4000) AS text FROM session_events
+        WHERE session_id = target.id AND kind = 'assistant_message' ORDER BY seq DESC LIMIT 1
+      ) answer`)
+    return new Map(rows.map(row => [row.id, row.text ?? ""]))
+  }
+
   async previewSessionId(id: string, ownerId: string) {
     const { rows: [event] } = await this.db.execute<{ session_id: string }>(sql`
       SELECT event.session_id FROM session_events event JOIN sessions session ON session.id = event.session_id
@@ -2426,6 +2452,24 @@ export class PostgresStore implements Store {
 export class MemoryStore implements Store {
   async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
+  }
+  async listPublications(sessionIds: string[]) {
+    const latest = new Map<string, SessionEvent>()
+    for (const sessionId of new Set(sessionIds)) for (const event of this.events.get(sessionId) ?? []) {
+      if (event.kind === "artifact_published" || event.kind === "preview_published") {
+        latest.set(`${sessionId}:${event.kind}:${event.payload.id}`, event)
+      }
+    }
+    return [...latest.values()].sort((a, b) => b.seq - a.seq)
+      .map(({ sessionId, kind, payload }) => ({ sessionId, kind, payload }))
+  }
+  async latestAnswers(sessionIds: string[]) {
+    const answers = new Map<string, string>()
+    for (const id of sessionIds) {
+      const answer = this.events.get(id)?.findLast(event => event.kind === "assistant_message")
+      if (answer) answers.set(id, typeof answer.payload.text === "string" ? answer.payload.text : "")
+    }
+    return answers
   }
   async previewSessionId(id: string, ownerId: string) {
     for (const [sessionId, events] of this.events) {
@@ -3438,7 +3482,7 @@ export class MemoryStore implements Store {
   }
 }
 
-function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string })[]) {
+export function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string })[]) {
   const bySession = new Map<string, SessionPullRequestSummary[]>()
   for (const { sessionId, repository, prNumber, branch, status } of rows) {
     const summaries = bySession.get(sessionId) ?? []

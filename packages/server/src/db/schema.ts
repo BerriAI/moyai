@@ -543,6 +543,8 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
 `CREATE INDEX IF NOT EXISTS consumed_preview_tickets_expiry ON consumed_preview_tickets (expires_at)`,
 `CREATE INDEX IF NOT EXISTS session_events_preview_id ON session_events ((payload->>'id'))
 WHERE kind = 'preview_published'`,
+`CREATE INDEX IF NOT EXISTS session_events_publications ON session_events (session_id, seq)
+WHERE kind IN ('artifact_published', 'preview_published')`,
 `DROP TABLE IF EXISTS session_feedback`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,

@@ -14,7 +14,7 @@ import "./artifact-panel.css"
 export function ArtifactPanel({ session, tabs, publications, active, expanded, onSelect, onRemove, onAdd, onExpand, onClose, onResume, resumeDisabled }: {
   session: Session; tabs: ArtifactTab[]; active: ArtifactTab; expanded: boolean; resumeDisabled: boolean
   publications: ArtifactTab[]
-  onSelect: (tab: ArtifactTab) => void; onRemove: (tab: ArtifactTab) => void; onAdd: () => void
+  onSelect: (tab: ArtifactTab) => void; onRemove: (tab: ArtifactTab) => void; onAdd?: () => void
   onExpand: () => void; onClose: () => void; onResume: (tab: ArtifactTab) => void
 }) {
   const uid = React.useId()
@@ -47,7 +47,7 @@ export function ArtifactPanel({ session, tabs, publications, active, expanded, o
           }}><X size={13} /></button>
         </div>)}
       </div>
-      <Control label="Open a file" onClick={onAdd}><Plus size={16} /></Control>
+      {onAdd && <Control label="Open a file" onClick={onAdd}><Plus size={16} /></Control>}
       <span className="artifact-expand"><Control label={expanded ? "Show chat" : "Expand panel"} onClick={onExpand}>
         {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</Control></span>
       <Button type="button" size="sm" variant="ghost" aria-label="Collapse panel" title="Collapse panel" onClick={onClose}>
