@@ -103,12 +103,11 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (status === "waiting_approval") return "in_progress"
   // A stage someone set by hand is a placement to respect: it never auto-archives out from under them.
   if (boardStage === "done") return "done"
-  // A failed run is over, whatever its goal, children or timers still say.
-  if (status === "failed") return boardStage === "in_review" || pullRequests?.some(pr => pr.status === "open") ? "in_review" : "done"
   // A goal still being worked or verified, or a running child whose result will wake this session, is the
   // agent's move between turns: such work stays live instead of archiving or following its pull requests.
   // A hand-set review stage wins over both — the user placed the card there knowing the work continues.
-  if (boardStage !== "in_review") {
+  // A failed run is over, whatever its goal, children or timers still say.
+  if (boardStage !== "in_review" && status !== "failed") {
     if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
     if (awaitingChild) return "in_progress"
     // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
@@ -120,7 +119,7 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (boardStage === "in_review") return "in_review"
   // A scheduled check-back also means the agent owns the next move. Any other quiet session is
   // finished: an agent that still needs the user says so through needsYou.
-  if (session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
+  if (status !== "failed" && session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
   return "done"
 }
 
