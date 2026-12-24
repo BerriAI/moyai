@@ -33,7 +33,8 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "./markdown.css"
 import "../home.css"
-import type { ModelItem, StreamState } from "../v2-api"
+import { api, type ModelItem, type StreamState } from "../v2-api"
+import { savePastedSecrets, vaultPaste } from "../secretPaste"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots } from "./BotsPanel"
@@ -251,6 +252,35 @@ export function SessionView({
   const desktopBusy = Boolean(computer.open || computer.state?.recording || computer.state?.controlled)
   const [busy, setBusy] = React.useState(false)
   const uploads = useComposerUploads(submitting)
+  const [vaulted, setVaulted] = React.useState<{ names: string[] } | { error: string }>()
+  // One paste at a time, so two pastes cannot claim the same secret name.
+  const vaulting = React.useRef(Promise.resolve())
+  // A pasted credential goes to the user's secrets. Only a reference to it enters the draft.
+  const paste = (event: React.ClipboardEvent<HTMLElement>) => {
+    const text = event.clipboardData.getData("text/plain")
+    if (!vaultPaste(text).secrets.length) {
+      if (!shared) uploads.paste?.(event)
+      return
+    }
+    event.preventDefault()
+    event.stopPropagation()
+    vaulting.current = vaulting.current.then(async () => {
+      try {
+        const saved = await savePastedSecrets(text, api.secretNames, api.changeSecret)
+        const input = promptRef.current
+        if (editor.current) editor.current.insertText(saved.text)
+        else if (input) {
+          const { selectionStart, selectionEnd } = input
+          setDraft(current => ({
+            text: current.text.slice(0, selectionStart) + saved.text + current.text.slice(selectionEnd), mentions: [],
+          }))
+        }
+        setVaulted({ names: saved.names })
+      } catch {
+        setVaulted({ error: "Could not save the pasted secret, so nothing was pasted. Try again, or add it in Settings." })
+      }
+    })
+  }
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
@@ -353,6 +383,7 @@ export function SessionView({
       if (uploads.hasFiles && !batch) return
       await onSubmitPrompt(trimmed, mentions, batch)
       uploads.clear()
+      setVaulted(undefined)
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
@@ -399,7 +430,12 @@ export function SessionView({
     {hint && <p className="composer-hint" role="status">{hint}</p>}
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
-    <form className="composer" onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
+    {vaulted && ("error" in vaulted ? <ErrorNotice>{vaulted.error}</ErrorNotice>
+      : <p className="composer-hint" role="status">
+        Saved {vaulted.names.map((name, i) => <React.Fragment key={name}>{i > 0 && ", "}<code>{name}</code></React.Fragment>)} to
+        your session secrets instead of pasting {vaulted.names.length > 1 ? "them" : "it"}. Moyai reads {vaulted.names.length > 1 ? "them" : "it"} from the reference in your message.
+      </p>)}
+    <form className="composer" onSubmit={submit} onPasteCapture={paste}>
       {uploads.previews}
       {input}
       <div className="composer-actions">

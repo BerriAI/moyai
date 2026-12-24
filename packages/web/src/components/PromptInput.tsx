@@ -50,6 +50,7 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
 export interface PromptEditor {
   focus: () => void
   insertTrigger: (symbol: "/" | "@") => void
+  insertText: (text: string) => void
 }
 
 interface PromptInputProps {
@@ -87,6 +88,13 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
         setMatch(undefined)
         setShortcut(symbol)
       })
+    },
+    insertText(text) {
+      editor.update(() => {
+        const selection = $getSelection()
+        ;($isRangeSelection(selection) ? selection : $getRoot().selectEnd()).insertRawText(text)
+      }, { tag: HISTORY_PUSH_TAG })
+      editor.focus()
     },
   }), [editor])
   const [match, setMatch] = React.useState<ReturnType<typeof $trigger>>()
