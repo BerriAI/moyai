@@ -139,6 +139,10 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .tool-card[open], .tool-preview { margin-bottom: 6px; }
 .tool-caption { padding-block: 4px; color: var(--ui-muted); font-size: 12px; }
 .tool-caption > span { margin-left: auto; }
+.tool-file { max-width: 100%; text-align: left; cursor: pointer; }
+.tool-file code { overflow-wrap: anywhere; }
+.tool-file:hover { color: var(--ui-foreground); }
+.tool-file:hover code { text-decoration: underline; text-underline-offset: 3px; }
 .tool-preview { border-radius: 8px; background: var(--ui-secondary); color: var(--ui-foreground); }
 .tool-preview .tool-caption { padding: 8px 12px 0; }
 .tool-preview pre, .thought-body {
@@ -323,7 +327,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .topbar { padding: 4px 16px; }
   .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
   .header-controls > button { padding-inline: 8px; }
-  .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary { min-height: 44px; min-width: 44px; }
+  .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary, .tool-file { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
 }

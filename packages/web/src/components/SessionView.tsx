@@ -11,7 +11,7 @@ import { ComputerPanel } from "./ComputerPanel"
 import { WorkspacePanel } from "./WorkspacePanel"
 import { SessionDetails, sessionDetailRows, SessionToggles } from "./SessionDetails"
 import { ArtifactPanel } from "./ArtifactPanel"
-import { tabFromHash, tabKey, type ArtifactTab } from "./artifactTabs"
+import { tabFromHash, tabKey, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
@@ -628,7 +628,7 @@ export function SessionView({
         </div>}
         {filesOpen && !active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
               timeline={timeline} expanded={panelExpanded} onExpand={setPanelExpanded}
-              startInFiles={openFileList.current} onOpenFile={file => selectTab({ kind: "workspace", id: file, name: file.split("/").at(-1) ?? file })}
+              startInFiles={openFileList.current} onOpenFile={file => selectTab(workspaceTab(file))}
               openTabs={displayTabs} onSelectTab={selectTab}
               onClose={closeFiles} />}
         {pullRequestOpen && <PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}

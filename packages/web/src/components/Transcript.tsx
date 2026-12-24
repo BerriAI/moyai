@@ -7,7 +7,7 @@ import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
-import { SessionActivity } from "./SessionActivity"
+import { SessionActivity, type OpenFile } from "./SessionActivity"
 import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
@@ -16,7 +16,7 @@ import { hasOtherSpeakers, transcriptRows, type TranscriptRow, type WorkRow } fr
 import { ErrorNotice } from "./ManagementUI"
 import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
-import { tabHref, type ArtifactTab } from "./artifactTabs"
+import { tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 
 function CopyResponse({ text }: { text: string }) {
@@ -141,6 +141,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
 
+  // Stable, so typing in the composer does not redraw every activity.
+  const openTab = React.useRef(onOpenTab)
+  React.useLayoutEffect(() => { openTab.current = onOpenTab })
+  const openFile = React.useCallback<OpenFile>((file, opener) => openTab.current(workspaceTab(file), opener), [])
+
   function jump() {
     const node = viewport.current
     if (node) node.scrollTop = node.scrollHeight
@@ -159,7 +164,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item}>{item.items.map(renderRow)}</TurnWork>
     if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
       active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
-      reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
+      reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={openFile} />
     if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image"
       url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />
     if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename}

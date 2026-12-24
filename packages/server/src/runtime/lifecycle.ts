@@ -1970,7 +1970,7 @@ export class SessionOrchestrator {
     return this.workspaceRead(session, `/workspace/file?${query}`, SessionWorkspaceFile)
   }
 
-  /** Reads a whole workspace file, up to SESSION_WORKSPACE_LIMITS.sharedFileBytes, to share with a child session. */
+  /** Reads a whole workspace file, up to SESSION_WORKSPACE_LIMITS.sharedFileBytes, to share with a child session or show an image. */
   async sharedWorkspaceFile(session: Session, file: string): Promise<SessionWorkspaceFile> {
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file, full: "1" })
     return this.workspaceRead(session, `/workspace/file?${query}`, SessionSharedFile)
