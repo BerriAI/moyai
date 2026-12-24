@@ -28,15 +28,18 @@ async function readZip(file?: File) {
 export const importModes = ["Paste Markdown", "Upload ZIP", "Repository"]
 
 // With `write`, a new skill also offers the from-scratch composer as its first choice.
-export function SkillEditor({ detail, actions, close, done, initialMode, write }: Props & {
-  detail?: SkillDetail; initialMode?: string; write?: () => void
+// A chosen ZIP is not kept: the file input cannot show it again.
+export interface EditorDraft { markdown: string; url: string; path: string; version: string }
+
+export function SkillEditor({ detail, actions, close, done, initialMode, write, draft }: Props & {
+  detail?: SkillDetail; initialMode?: string; write?: (draft: EditorDraft) => void; draft?: EditorDraft
 }) {
   const [mode, setMode] = React.useState(initialMode ?? (!detail || detail.files.length > 1 ? "Upload ZIP" : "Write"))
-  const [markdown, setMarkdown] = React.useState(detail?.instructions ?? "---\nname: \ndescription: \n---\n\n")
-  const [url, setUrl] = React.useState("")
-  const [path, setPath] = React.useState("")
+  const [markdown, setMarkdown] = React.useState(draft?.markdown ?? detail?.instructions ?? "---\nname: \ndescription: \n---\n\n")
+  const [url, setUrl] = React.useState(draft?.url ?? "")
+  const [path, setPath] = React.useState(draft?.path ?? "")
   const [file, setFile] = React.useState<File>()
-  const [version, setVersion] = React.useState("")
+  const [version, setVersion] = React.useState(draft?.version ?? "")
   const { busy, error, run } = useGatewayTask()
   const modes = detail ? detail.files.length > 1 ? ["Upload ZIP"] : ["Write", "Upload ZIP"] : importModes
   const writing = mode === "Write" || mode === "Paste Markdown"
@@ -62,7 +65,8 @@ export function SkillEditor({ detail, actions, close, done, initialMode, write }
         ? detail ? "Save changes" : "Add skill" : "Submit for review"}</Button></>}>
     <form className="gateway-form" id="skill-editor" onSubmit={e => { e.preventDefault(); void submit() }}>
       {modes.length > 1 && <div className="management-filters">
-        {write && <button type="button" aria-pressed={false} onClick={write}>Write</button>}
+        {write && <button type="button" aria-pressed={false} disabled={busy}
+          onClick={() => write({ markdown, url, path, version })}>Write</button>}
         {modes.map(item =>
         <button type="button" key={item} aria-pressed={item === mode} onClick={() => { if (item !== mode) setFile(undefined); setMode(item) }}>{item}</button>)}</div>}
       {writing ? <Field label="SKILL.md" hint="Include a lowercase name, description and instructions.">

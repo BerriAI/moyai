@@ -4,9 +4,9 @@ import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@mo
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
-import { SkillEditor, SkillOptions, SkillSubmissions, importModes } from "./SkillManagement"
+import { SkillEditor, SkillOptions, SkillSubmissions, importModes, type EditorDraft } from "./SkillManagement"
 import { useGatewayActions } from "./gatewayActions"
-import { SkillComposer } from "./SkillComposer"
+import { SkillComposer, type ComposerDraft } from "./SkillComposer"
 import { useSkillCatalog } from "./useSkillCatalog"
 import "./skills.css"
 
@@ -31,19 +31,25 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
   const done = (message: string) => {
     setMessage(message)
     setManaging(undefined)
-    setAdding(undefined)
+    stopAdding()
     setSubmissions(false)
     onPreviewChange(null)
     refresh()
   }
   // One dialog adds a skill: written from scratch, or imported when the gateway allows uploads.
   const [adding, setAdding] = React.useState<string>()
+  // Switching between writing and importing keeps what was entered on each side until the dialog closes.
+  const drafts = React.useRef<{ composer?: ComposerDraft; editor?: EditorDraft }>({})
+  const stopAdding = () => { drafts.current = {}; setAdding(undefined) }
   const canImport = actions?.includes("upload")
   const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
   const [tab, setTab] = React.useState<Tab>("all")
   const skills = page?.skills.filter(skill => tab === "all" || skill.visibility === tab) ?? []
+  // The hub pages by offset, not visibility, so a filtered tab reads the rest of the catalog.
+  const more = tab !== "all" && page && !page.loading && !page.error ? page.more : undefined
+  React.useEffect(() => more?.(), [more])
 
   return <div key={skillName} className="management-panel skills-panel">
     <div className="panel-content">
@@ -59,9 +65,11 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
         </PanelHeader>
         {actions && submissions && <SkillSubmissions actions={actions} done={done} close={() => setSubmissions(false)} />}
         {actions && canImport && adding && adding !== "Write" && <SkillEditor actions={actions} done={done}
-          initialMode={adding} write={() => setAdding("Write")} close={() => setAdding(undefined)} />}
-        {adding === "Write" && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(undefined)}
-          importModes={canImport ? importModes : undefined} onImport={setAdding}
+          initialMode={adding} draft={drafts.current.editor} close={stopAdding}
+          write={draft => { drafts.current.editor = draft; setAdding("Write") }} />}
+        {adding === "Write" && <SkillComposer hubUrl={hubUrl} onCancel={stopAdding} draft={drafts.current.composer}
+          importModes={canImport ? importModes : undefined}
+          onImport={(mode, draft) => { drafts.current.composer = draft; setAdding(mode) }}
           onSaved={(name, pending) => done(pending ? `Submitted "${name}" for admin approval.` : `Saved "${name}".`)} />}
         <div className="management-tabs">
           <nav aria-label="Skill categories">{(Object.keys(labels) as Tab[]).map(t =>

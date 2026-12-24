@@ -50,6 +50,7 @@ html[data-theme=dark] .knowledge-row :is(.fact,.source), html[data-theme=dark] .
 .knowledge-setup details[open] > summary svg { transform: rotate(90deg); }
 .knowledge-setup details p { margin: 12px 0; }
 @container management-panel (max-width: 790px) {
+  .knowledge-toolbar-embedded .management-search { width: 100%; }
   .knowledge-row { gap: 12px; grid-template-columns: minmax(0,1fr) 128px 78px 74px 32px; }
 }
 @container management-panel (max-width: 570px) {

@@ -11,8 +11,11 @@ interface SkillComposerProps {
   onCancel: () => void
   /** Other ways to add a skill, shown beside Write when the account can import. */
   importModes?: string[]
-  onImport?: (mode: string) => void
+  onImport?: (mode: string, draft: ComposerDraft) => void
+  /** What was written before switching to an import choice and back. */
+  draft?: ComposerDraft
 }
+export interface ComposerDraft { title: string; description: string; body: string }
 
 const blocks = [
   { label: "Text", hint: "Aa", tag: "p" },
@@ -25,15 +28,26 @@ const blocks = [
 
 // A Notion-style draft in a modal dialog: a titled page with markdown shortcuts
 // and a slash menu, saved to the LiteLLM Skills Hub as SKILL.md on ⌘S or Save.
-export function SkillComposer({ hubUrl, onSaved, onCancel, importModes, onImport }: SkillComposerProps) {
+export function SkillComposer({ hubUrl, onSaved, onCancel, importModes, onImport, draft }: SkillComposerProps) {
   const pageRef = React.useRef<HTMLDivElement>(null)
   const titleRef = React.useRef<HTMLDivElement>(null)
   const descriptionRef = React.useRef<HTMLDivElement>(null)
   const bodyRef = React.useRef<HTMLDivElement>(null)
-  const [name, setName] = React.useState("")
+  const [name, setName] = React.useState(draft ? skillNameFromTitle(draft.title) : "")
   const [menu, setMenu] = React.useState<{ block: Element; index: number } | null>(null)
   const [saving, setSaving] = React.useState(false)
   const [error, setError] = React.useState("")
+
+  // The dialog mounts its content after this component, so each field restores the draft as it appears.
+  const restore = (ref: React.RefObject<HTMLDivElement | null>, fill: (element: HTMLDivElement, draft: ComposerDraft) => void) =>
+    React.useCallback((element: HTMLDivElement | null) => {
+      ref.current = element
+      if (element && draft) fill(element, draft)
+    }, [])
+  const titleMount = restore(titleRef, (element, draft) => { element.textContent = draft.title })
+  const descriptionMount = restore(descriptionRef, (element, draft) => { element.textContent = draft.description })
+  // The user's own blocks, read back from this same editor before it closed.
+  const bodyMount = restore(bodyRef, (element, draft) => { element.innerHTML = draft.body })
 
   const save = async () => {
     const title = titleRef.current?.textContent?.trim() ?? ""
@@ -118,15 +132,18 @@ export function SkillComposer({ hubUrl, onSaved, onCancel, importModes, onImport
     <section className="skill-composer" onKeyDown={onKeyDown}>
       {importModes && onImport && <div className="management-filters">
         <button type="button" aria-pressed>Write</button>
-        {importModes.map(mode => <button type="button" key={mode} aria-pressed={false} onClick={() => onImport(mode)}>{mode}</button>)}
+        {importModes.map(mode => <button type="button" key={mode} aria-pressed={false} disabled={saving} onClick={() => onImport(mode, {
+          title: titleRef.current?.textContent ?? "", description: descriptionRef.current?.textContent ?? "",
+          body: bodyRef.current?.innerHTML ?? "",
+        })}>{mode}</button>)}
       </div>}
       <div ref={pageRef} className="skill-composer-page">
-        <div ref={titleRef} className="skill-composer-title" contentEditable suppressContentEditableWarning
+        <div ref={titleMount} className="skill-composer-title" contentEditable suppressContentEditableWarning
           role="textbox" aria-label="Skill title" data-placeholder="Untitled skill"
           onInput={event => setName(skillNameFromTitle(event.currentTarget.textContent ?? ""))} />
-        <div ref={descriptionRef} className="skill-composer-description" contentEditable suppressContentEditableWarning
+        <div ref={descriptionMount} className="skill-composer-description" contentEditable suppressContentEditableWarning
           role="textbox" aria-label="Skill description" data-placeholder="Add a one-line description…" />
-        <div ref={bodyRef} className="skill-composer-body" contentEditable suppressContentEditableWarning
+        <div ref={bodyMount} className="skill-composer-body" contentEditable suppressContentEditableWarning
           role="textbox" aria-label="Skill instructions" aria-multiline="true"
           data-placeholder="Write the instructions… Type / for blocks, # for a heading, - for a list"
           onKeyDown={onBodyKeyDown} onKeyUp={onBodyKeyUp}><p /></div>
