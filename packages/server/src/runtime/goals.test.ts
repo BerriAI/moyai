@@ -7,7 +7,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
-import { GoalManager, goalWakeId } from "./goals.js"
+import { GoalManager, MAX_MISSED_UPDATES, goalWakeId } from "./goals.js"
 
 function fixture(store: Store) {
   const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" })
@@ -187,6 +187,49 @@ it("re-arms a tick whose turn died without reporting, once the grace period pass
   clock.advance(10 * 60_000)
   await goals.sweep()
   assert.equal((await store.sessionWakes({ sessionId: session.id })).length, 1)
+})
+
+it("pauses a goal whose checks keep ending without goal_update, and a resume starts the count over", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, params)
+  await goals.update(session, run, { status: "continue", note: "waiting on review", nextCheckSeconds: 60 })
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  // Each delivered check ends without goal_update, the way a turn without the tool does.
+  async function missedCheck() {
+    await store.removeWake(session.id, goalWakeId(session.id))
+    clock.advance(11 * 60_000)
+    await goals.sweep()
+  }
+  for (let rearm = 1; rearm <= MAX_MISSED_UPDATES; rearm++) {
+    await missedCheck()
+    assert.equal((await store.sessionWakes({ sessionId: session.id })).length, 1, `re-arm ${rearm} still wakes the session`)
+    assert.equal((await store.sessionGoal(session.id))?.state, "active")
+  }
+  await missedCheck()
+  const stalled = await store.sessionGoal(session.id)
+  assert.equal(stalled?.state, "paused")
+  assert.match(stalled?.note ?? "", /^Paused by Moyai: 4 checks in a row ended without goal_update/)
+  assert.match(stalled?.note ?? "", /waiting on review$/, "the last reported note is kept")
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [], "a stalled goal stops waking the session")
+  clock.advance(24 * 60 * 60_000)
+  await goals.sweep()
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [], "and stays quiet until the owner acts")
+
+  // The owner's resume gives the goal a full new allowance.
+  const resumed = await goals.resume(session)
+  assert.equal(typeof resumed === "object" && resumed?.state, "active")
+  assert.equal((await store.sessionGoal(session.id))?.missedUpdates, undefined)
+  await missedCheck()
+  assert.equal((await store.sessionGoal(session.id))?.state, "active")
+
+  // A check that does report clears the count, so only consecutive misses pause a goal.
+  await goals.update(session, run, { status: "continue", note: "reported", nextCheckSeconds: 60 })
+  assert.equal((await store.sessionGoal(session.id))?.missedUpdates, undefined)
+  for (let rearm = 1; rearm <= MAX_MISSED_UPDATES; rearm++) await missedCheck()
+  assert.equal((await store.sessionGoal(session.id))?.state, "active")
 })
 
 it("pause removes the pending check; cancel closes the goal for good", async () => {
