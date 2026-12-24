@@ -351,12 +351,13 @@ test("the filter narrows Recent by the session that started each family, and lea
   const ids = (given: typeof rows) => given.map(row => row.session.id).sort()
   // The filter is offered families, not nested children or pinned sessions.
   assert.deepEqual(ids(filterableRows(rows, [])), ["mine", "theirs"])
-  // A child whose parent is filed in a folder stands alone in Recent; the filed parent is left to its folder.
+  // A child whose parent is filed in a folder stands alone in Recent; the filed parent heads its folder's
+  // families, and the filter is offered both so a teammate who only appears inside a project still separates.
   const filed = { ...first, id: "filed", title: "Filed parent", folderId: "work", sharedBy: "Olivia Owner" }
   const loose = { ...first, id: "loose", title: "Unfiled child", parentSessionId: "filed" }
   const folders = [{ id: "work", name: "Work" }]
   const withFolders = historyRows([filed, loose, mine, nested, theirsPinned], new Set())
-  assert.deepEqual(ids(filterableRows(withFolders, folders)), ["loose", "mine"])
+  assert.deepEqual(ids(filterableRows(withFolders, folders)), ["filed", "loose", "mine"])
   const foldered = history({ rows: withFolders, folders, matches: onlyMine, selected: "filed" })
   // A Started by filter narrows project contents too, so the teammate's filed parent steps out of its section.
   assert.match(foldered, /Their pinned thread.*folder-history.*<summary>Recent<small>2</s)

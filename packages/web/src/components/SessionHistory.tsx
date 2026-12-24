@@ -277,14 +277,17 @@ function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, ...action
   const [open, setOpen] = React.useState(active || Boolean(chosen))
   React.useEffect(() => { if (active) setOpen(true) }, [active, actions.selected])
   React.useEffect(() => { if (chosen) setOpen(true) }, [chosen])
+  // The header count and unread dot describe what the section will show, mirroring how DayGroups filters families.
+  const { recent: families, descendants } = groupFamilies(rows, false, !matches)
+  const shown = matches ? families.filter(matches).flatMap(head => [head, ...descendants(head.session.id)]) : rows
   return <>
     <div className="sidebar-session">
       <button className="sidebar-link folder-link" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<Folder size={15} />
         <span title={folder.name}>{folder.name}</span>
         {folder.isDefault && <Star size={12} aria-label="Default project" />}
-        <small>{rows.length}</small>
-        {!open && rows.some(row => unseen.has(row.session.id)) && unseenDot}
+        <small>{shown.length}</small>
+        {!open && shown.some(row => unseen.has(row.session.id)) && unseenDot}
       </button>
       <ActionsMenu name={folder.name}>
         <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename project", folder })}><Pencil size={15} />Rename project</DropdownMenu.Item>
@@ -295,7 +298,8 @@ function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, ...action
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {rows.length ? <DayGroups rows={rows} unlabeled matches={matches} {...actions} /> : <p>Choose “Move to project” on a session to add it here.</p>}
+      {shown.length ? <DayGroups rows={rows} unlabeled matches={matches} {...actions} />
+        : <p>{rows.length ? "Nothing in this project matches the filter." : "Choose “Move to project” on a session to add it here."}</p>}
     </div>}
   </>
 }
@@ -373,10 +377,12 @@ function splitFolders(rows: Row[], folders: SessionFolder[]) {
   return { pinned, groups, recent }
 }
 
-/** The sessions the sidebar filter narrows: every family under Recent, named by the session that started it.
- * Related pull-request sessions stay unclustered here so each one is filterable on its own. */
+/** The sessions the sidebar filter narrows: every family under Recent or a project section, named by the
+ * session that started it. Related pull-request sessions stay unclustered here so each one is filterable on its own. */
 export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
-  return groupFamilies(folders.length ? splitFolders(rows, folders).recent : rows, false, false).recent
+  if (!folders.length) return groupFamilies(rows, false, false).recent
+  const { groups, recent } = splitFolders(rows, folders)
+  return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
 export function SessionHistory({ rows, folders = [], flat, matches, inProject, openFolder, onToggleDefault, ...actions }: Actions & {
@@ -390,13 +396,16 @@ export function SessionHistory({ rows, folders = [], flat, matches, inProject, o
   /** Sets or clears a project as the default for new sessions. */
   onToggleDefault?(folder: SessionFolder): void
 }) {
-  if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} matches={flat ? undefined : matches} inProject={flat ? undefined : inProject} {...actions} />
-  const { pinned, groups, recent } = splitFolders(rows, folders)
+  // The project facet is about where each session is filed, so it narrows per session before families nest:
+  // a matching child stands alone when its parent is pinned, filed elsewhere, or filtered out. Search ignores it.
+  const shown = !flat && inProject ? rows.filter(inProject) : rows
+  if (flat || !folders.length) return <DayGroups rows={shown} flat={flat} matches={flat ? undefined : matches} {...actions} />
+  const { pinned, groups, recent } = splitFolders(shown, folders)
   return <>
-    {pinned.length > 0 && <DayGroups rows={pinned} inProject={inProject} {...actions} />}
+    {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} matches={matches}
       chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} {...actions} />)}
-    <DayGroups rows={recent} matches={matches} inProject={inProject} {...actions} />
+    <DayGroups rows={recent} matches={matches} {...actions} />
   </>
 }
 
@@ -471,8 +480,8 @@ export function autoArchived(session: Session, sent: Date, now = Date.now(), aft
   return rowState(session, sent, now).tone === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
 }
 
-function DayGroups({ rows, flat, unlabeled, matches, inProject, ...rowProps }: Actions & {
-  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean; inProject?(row: Row): boolean
+function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
 }) {
   const now = useMinuteClock() // A family moves between groups as its state changes, on the shared clock.
   const unseen = React.useContext(UnseenSessions)
@@ -480,11 +489,7 @@ function DayGroups({ rows, flat, unlabeled, matches, inProject, ...rowProps }: A
   // User expand/collapse choices outlive a family moving between the groups below.
   const openChoices = React.useRef(new Map<string, boolean>())
   // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
-  const { pinned: allPinned, recent: families, descendants: allDescendants, related } = groupFamilies(rows, flat, !matches)
-  // The project facet is about where a session is filed, so unlike the rest of the filter it applies per
-  // session: a pinned row or nested child from another project steps aside, as it does on the board.
-  const pinned = inProject ? allPinned.filter(inProject) : allPinned
-  const descendants = (id: string) => inProject ? allDescendants(id).filter(inProject) : allDescendants(id)
+  const { pinned, recent: families, descendants, related } = groupFamilies(rows, flat, !matches)
   // A family is judged by the session that started it, so a child follows its parent in or out.
   const recent = matches ? families.filter(matches) : families
   // Blocked and live families lead so the list answers "what needs me?" before "what happened?".

@@ -338,8 +338,11 @@ export function Sidebar({
       {folderError && <p role="alert">{folderError}</p>}
       <SessionList>
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {/* Filed sessions show under their project section, so the no-match message must look past Recent's rows. */}
-        {!term && filter?.label && !rows.some(filter.matches) && <p role="status">Nothing matches this filter.{" "}
+        {/* The notice tracks what the list displays: matching family heads anywhere, or a pinned row the
+            project facet lets through. A match hidden inside a non-matching family still counts as nothing shown. */}
+        {!term && filter?.label && !filterable.some(filter.matches)
+          && !rows.some(row => row.session.pinned && (filter.inProject ? filter.inProject(row) : true))
+          && <p role="status">Nothing matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
         {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
         <SessionHistory folders={filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}

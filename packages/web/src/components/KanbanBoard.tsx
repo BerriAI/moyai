@@ -209,8 +209,8 @@ function KanbanCard({
           {formatRelativeTime(updated)}
         </time>
         {/* A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen.
-            An archived card keeps its draft but doesn't offer to start it, matching the session view. */}
-        {!!session.backlogDraft && task.column !== "archived" && <span onClick={event => event.stopPropagation()}>
+            A session archived by hand doesn't offer its draft, matching the session view; one merely tucked away by age still does. */}
+        {!!session.backlogDraft && session.status !== "archived" && <span onClick={event => event.stopPropagation()}>
           <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
         </span>}
         <div className="kanban-task-actions">
