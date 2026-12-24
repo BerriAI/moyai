@@ -55,23 +55,33 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
 
     const server = new McpServer({ name: "sessions", version: "1.0.0" })
     server.registerTool("search_sessions", {
-      description: "Search the current requester's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions.",
+      description: "Search the current requester's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions. Pass activeSince to keep only sessions active at or after a time, such as the last 24 hours. When hasMore is true, call again with offset raised by the number of sessions returned.",
       inputSchema: {
         query: z.string().trim().min(1).max(200).optional(),
         limit: z.number().int().min(1).max(50).optional(),
+        activeSince: z.string().datetime({ offset: true }).optional().describe("ISO 8601 timestamp with UTC offset. Only sessions last active at or after it are returned."),
+        offset: z.number().int().min(0).max(10_000).optional().describe("Sessions to skip, for the next page."),
       },
-    }, async ({ query, limit = 20 }) => {
+    }, async ({ query, limit = 20, activeSince, offset = 0 }) => {
       try {
-        // Drop Dots before applying the limit so they never take a result slot.
         const all = await store.listSessions(principal)
+        const since = activeSince ? Date.parse(activeSince) : undefined
+        // Every page is cut from one activity-ordered list, so pages neither repeat
+        // nor skip a session. The store orders plain listings by last write, which a
+        // checkpoint also bumps; rank by the activity time shown to the caller.
+        // Ask for the Dots as extra rows, then drop them, so they never take a result slot.
         const matches = query
-          ? await store.searchSessions(principal, query, limit + all.filter(isDotSession).length)
-          : all.map(session => ({ session, match: null }))
-        const sessions = matches.filter(({ session }) => !isDotSession(session)).slice(0, limit).map(({ session, match }) => ({
+          ? await store.searchSessions(principal, query, offset + limit + 1 + all.filter(isDotSession).length, activeSince)
+          : all
+              .filter(session => since === undefined || Date.parse(session.lastActiveAt) >= since)
+              .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt) || b.id.localeCompare(a.id))
+              .map(session => ({ session, match: null }))
+        const eligible = matches.filter(({ session }) => !isDotSession(session))
+        const sessions = eligible.slice(offset, offset + limit).map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
         }))
-        return { content: [{ type: "text", text: JSON.stringify({ sessions }) }] }
+        return { content: [{ type: "text", text: JSON.stringify({ sessions, hasMore: eligible.length > offset + limit }) }] }
       } catch {
         return { isError: true, content: [{ type: "text", text: "Session search failed. Try again." }] }
       }

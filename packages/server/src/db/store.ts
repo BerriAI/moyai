@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -224,7 +224,8 @@ export interface Store {
   /** Pins a session in one person's sidebar. Pinning or unpinning someone else's session also joins it. */
   pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
-  searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Matches by title or conversation text, most recently active first, optionally only those active at or after `activeSince`. */
+  searchSessions(userId: string, query: string, limit: number, activeSince?: string): Promise<SessionTextMatch[]>
   /** Newest first, excluding non-conversation events. */
   conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
@@ -1369,7 +1370,7 @@ export class PostgresStore implements Store {
     }))
   }
 
-  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+  async searchSessions(userId: string, query: string, limit: number, activeSince?: string): Promise<SessionTextMatch[]> {
     const pattern = likePattern(query)
     // Drizzle drops column qualifiers in single-table projections. Keep the
     // outer sessions.id explicit so it never resolves to session_events.id.
@@ -1383,8 +1384,13 @@ export class PostgresStore implements Store {
     const rows = await this.db
       .select({ ...getTableColumns(sessionsTable), match })
       .from(sessionsTable)
-      .where(and(eq(sessionsTable.userId, userId), sql`(${sessionsTable.title} ILIKE ${pattern} OR ${match} IS NOT NULL)`))
-      .orderBy(desc(sessionsTable.updatedAt))
+      .where(and(
+        eq(sessionsTable.userId, userId),
+        activeSince ? gte(sessionsTable.lastActiveAt, new Date(activeSince)) : undefined,
+        sql`(${sessionsTable.title} ILIKE ${pattern} OR ${match} IS NOT NULL)`,
+      ))
+      // The id breaks ties so a caller paging with a larger limit sees a stable order.
+      .orderBy(desc(sessionsTable.lastActiveAt), desc(sessionsTable.id))
       .limit(limit)
     return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
   }
@@ -2779,10 +2785,14 @@ export class MemoryStore implements Store {
     return page
   }
 
-  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+  async searchSessions(userId: string, query: string, limit: number, activeSince?: string): Promise<SessionTextMatch[]> {
     const needle = query.toLowerCase()
     const results: SessionTextMatch[] = []
-    for (const session of await this.listSessions(userId)) {
+    const since = activeSince ? Date.parse(activeSince) : undefined
+    const sessions = (await this.listSessions(userId))
+      .filter(session => since === undefined || Date.parse(session.lastActiveAt) >= since)
+      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt) || b.id.localeCompare(a.id))
+    for (const session of sessions) {
       if (results.length >= limit) break
       const match = (this.events.get(session.id) ?? []).findLast(e =>
         (sessionSearchKinds as readonly string[]).includes(e.kind) &&
