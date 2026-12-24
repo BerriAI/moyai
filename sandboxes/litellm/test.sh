@@ -1,0 +1,11 @@
+#!/bin/bash
+# test.sh <image>: the checks an image must pass. Each runs in its own fresh machine with Moyai's limits, side by side.
+set -uo pipefail; image=$1; here=$(cd "$(dirname "$0")" && pwd); out=$(mktemp -d); chmod 777 $out
+box() { docker run --rm --cpus=1 --memory=16g --tmpfs /home/moyai-agent:uid=1001,gid=1001 --tmpfs /workspace:uid=1001,gid=1001,exec -u 1001:1001 -e HOME=/home/moyai-agent -e L=/opt/litellm -e R=/workspace/repositories/BerriAI/litellm -v "$here/hooks:/hooks:ro" -v $out:/out --entrypoint bash $image "$@"; }
+box /hooks/verify.sh > $out/verify.log 2>&1 & a=$!
+# A session is saved the way Moyai saves it (packages/runner/src/workspace.ts), then resumed on a new machine.
+( box -c 'set -e; litellm-sync --start main; cd $R; git checkout -q -b mine; echo "# mine" >> litellm/router.py; tar czf /out/ws.tgz --exclude=.env --exclude=".env.*" --exclude="*.pem" --exclude="*.key" --exclude="*.p12" --exclude=credentials --exclude=credentials.json --exclude=secrets.json --exclude=.netrc --exclude=.npmrc --exclude=node_modules -C /workspace .' &&
+  box -c 'set -e; tar xzf /out/ws.tgz -C /workspace; litellm-sync --start main; cd $R; test "$(git branch --show-current)" = mine; test "$(git status --porcelain)" = " M litellm/router.py"; s=$SECONDS; litellm-sync; echo "resumed in $((SECONDS-s))s, saved $(du -m /out/ws.tgz | cut -f1) MB"; tail -1 litellm/router.py | grep -q "# mine"; git status --porcelain; test "$(git status --porcelain)" = " M litellm/router.py"; python -c "import litellm.proxy.proxy_server"; echo OK: resumed on its own branch' ) > $out/resume.log 2>&1 & b=$!
+# A changed Rust, price or schema file must be noticed, and the build must match it.
+box -c 'set -e; litellm-sync; cd $R; for f in litellm/rust/crates/config/src/lib.rs model_prices_and_context_window.json; do before=$(sha256sum < $L/ready); echo >> $f; s=$SECONDS; litellm-sync; echo "$f: $((SECONDS-s))s"; test "$before" != "$(sha256sum < $L/ready)"; done; s=$SECONDS; litellm-sync; echo "again: $((SECONDS-s))s"; python -c "import litellm.proxy.proxy_server"; echo OK: changes noticed' > $out/change.log 2>&1 & c=$!
+fail=0; for j in "$a verify" "$b resume" "$c change"; do set -- $j; wait $1 && r=pass || { r=FAIL; fail=1; }; echo "== $2: $r"; tail -12 $out/$2.log; done; exit $fail
