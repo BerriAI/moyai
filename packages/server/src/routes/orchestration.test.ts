@@ -442,10 +442,14 @@ describe("control plane orchestration MCP", () => {
     const idleStatus = (await store.getSession(childId))!.status
     await store.updateSession(childId, { status: "running" })
     const busy = (await call("run-parent", undefined, "delete_session", { sessionId: childId })).result
-    assert.equal(busy?.isError, true)
-    assert.match(busy!.content[0]!.text, /orchestration\.operation_conflict/)
-    assert.match(busy!.content[1]!.text, /interrupt_session/)
-    assert.match(busy!.content[1]!.text, /checkpoint/)
+    assert.equal(busy?.isError, undefined)
+    assert.deepEqual(parseJson(busy), {
+      sessionId: childId,
+      deleted: false,
+      code: "operation_conflict",
+      retryable: true,
+      message: "Stop the active task before deleting this session. If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.",
+    })
     assert.notEqual(await store.getSession(childId), null)
     await store.updateSession(childId, { status: idleStatus })
 
@@ -550,13 +554,50 @@ describe("control plane orchestration MCP", () => {
     assert.equal(chunks, 2)
     assert.equal(content, large.toString())
 
-    const missing = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId: randomUUID() })
-    assert.equal(missing.result?.isError, true)
-    for (const [runId, sessionId] of [["run-attach-sibling", child.id], ["run-attach-parent", foreign.id]]) {
-      const denied = await call(runId, undefined, "read_attached_file", { sessionId, fileId: id })
-      assert.equal(denied.result?.isError, true)
-      assert.match(JSON.stringify(denied.result), /orchestration\.not_found_or_inaccessible/)
-    }
+    await t.test("returns the same non-error outcome for missing and out-of-scope sessions", async () => {
+      for (const [runId, sessionId] of [
+        ["run-attach-parent", randomUUID()], ["run-attach-sibling", child.id], ["run-attach-parent", foreign.id],
+      ]) {
+        const { result } = await call(runId, undefined, "read_attached_file", { sessionId, fileId: id })
+        assert.equal(result?.isError, undefined)
+        assert.deepEqual(parseJson(result), {
+          code: "not_found_or_inaccessible",
+          retryable: false,
+          message: "Session not found or inaccessible. Do not retry with this session ID.",
+        })
+      }
+    })
+
+    await t.test("returns a non-error lookup miss for an unknown file ID", async () => {
+      const fileId = randomUUID()
+      const { result } = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId })
+      assert.equal(result?.isError, undefined)
+      assert.deepEqual(parseJson(result), {
+        sessionId: child.id,
+        fileId,
+        code: "file_not_found",
+        retryable: false,
+        message: "Attached file not found. Call read_attached_file without fileId to list this session's attached files.",
+      })
+    })
+
+    await t.test("fails when published bytes are missing from storage", async () => {
+      const fileId = randomUUID()
+      await store.appendEvent(child.id, null, "artifact_published", { id: fileId, name: "lost.patch", path: "repo/lost.patch", size: 1 })
+      const { result } = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId })
+      assert.equal(result?.isError, true)
+      assert.match(result!.content[0]!.text, /orchestration\.operation_failed/)
+      assert.deepEqual(parseJson(result), { error: "Attached file content is missing from storage." })
+    })
+
+    await t.test("fails when publication metadata is invalid", async () => {
+      const fileId = randomUUID()
+      await store.appendEvent(child.id, null, "artifact_published", { id: fileId })
+      const { result } = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId })
+      assert.equal(result?.isError, true)
+      assert.match(result!.content[0]!.text, /orchestration\.operation_failed/)
+      assert.deepEqual(parseJson(result), { error: "Attached file metadata is invalid." })
+    })
   })
 
   it("lets a session keep its title current and keeps a title the user chose", async (t) => {

@@ -911,7 +911,11 @@ export function registerOrchestration(
       const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        return textResult({
+          code: "not_found_or_inaccessible",
+          retryable: false,
+          message: "Session not found or inaccessible. Do not retry with this session ID.",
+        })
       }
       if (!fileId) {
         const files = new Map<string, ArtifactPublication & { createdAt: string }>()
@@ -921,9 +925,20 @@ export function registerOrchestration(
         }
         return textResult({ session: summarizeSession(target), files: [...files.values()] })
       }
-      const meta = ArtifactPublication.safeParse(await store.lastPublication(target.id, "artifact_published", fileId))
-      const file = meta.success ? await store.attachments.readImport(target.id, `artifact:${fileId}`) : undefined
-      if (!meta.success || !file) return textResult({ error: "Attached file not found." }, "orchestration.not_found_or_inaccessible")
+      const rawMeta = await store.lastPublication(target.id, "artifact_published", fileId)
+      if (!rawMeta) {
+        return textResult({
+          sessionId: target.id,
+          fileId,
+          code: "file_not_found",
+          retryable: false,
+          message: "Attached file not found. Call read_attached_file without fileId to list this session's attached files.",
+        })
+      }
+      const meta = ArtifactPublication.safeParse(rawMeta)
+      if (!meta.success) return textResult({ error: "Attached file metadata is invalid." }, "orchestration.operation_failed")
+      const file = await store.attachments.readImport(target.id, `artifact:${fileId}`)
+      if (!file) return textResult({ error: "Attached file content is missing from storage." }, "orchestration.operation_failed")
       const bytes = await buffer(file.body)
       const binary = bytes.includes(0) || !Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)
       let end = Math.min(bytes.length, offset + ATTACHED_FILE_CHUNK_BYTES)
@@ -981,8 +996,12 @@ export function registerOrchestration(
         // checkpointing, which interrupt_session cannot stop.
         if ((error as { statusCode?: number }).statusCode === 409) {
           return textResult({
-            error: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
-          }, "orchestration.operation_conflict")
+            sessionId: target.id,
+            deleted: false,
+            code: "operation_conflict",
+            retryable: true,
+            message: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
+          })
         }
         return textResult({ error: message }, "orchestration.operation_failed")
       }
