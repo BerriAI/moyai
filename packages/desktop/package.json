@@ -11,7 +11,7 @@
     "build": "node build.mjs",
     "start": "node runtime/prepare.mjs --optional && npm run build && electron .",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --import tsx --test test/*.test.ts",
+    "test": "install-electron && npm run build && node --import tsx --test test/*.test.ts",
     "package": "npm run build && electron-builder --publish never"
   },
   "dependencies": {

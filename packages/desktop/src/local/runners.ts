@@ -32,6 +32,8 @@ export interface RunnersOptions {
 export class LocalRunners {
   private readonly runners = new Map<string, Promise<Runner>>()
   private readonly sweep = setInterval(() => void this.stopIdle(), SWEEP_MS)
+  /** Deleted sessions. A request that was already waiting must not bring one back. */
+  private readonly released = new Set<string>()
   private streams = 0
   private closed = false
 
@@ -73,6 +75,7 @@ export class LocalRunners {
 
   private async ensure(target: LocalRunnerTarget): Promise<Runner> {
     if (this.closed) throw new Error("The Moyai app on your computer is closing.")
+    if (this.released.has(target.sandboxId)) throw new Error("This session was deleted.")
     const current = this.runners.get(target.sandboxId)
     if (current) {
       const runner = await current.catch(() => undefined)
@@ -159,6 +162,7 @@ export class LocalRunners {
   /** The session was deleted. Removes the runner's own folder for it and nothing else. */
   async release(sandboxId: string) {
     const workspace = this.workspace(sandboxId)
+    this.released.add(sandboxId)
     await this.stop(sandboxId)
     // A link here would not be a folder this app made.
     if ((await lstat(workspace).catch(() => undefined))?.isDirectory()) await rm(workspace, { recursive: true, force: true })

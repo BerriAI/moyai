@@ -59,3 +59,14 @@ test("closing stops a runner that is still starting and refuses new ones", async
   assert.equal((await pids()).length, 1)
   assert.deepEqual(await alive(), [])
 })
+
+test("a request that was waiting does not bring a deleted session back", async t => {
+  const { runners, pids, alive, serve } = await setup(t)
+  await serve().done
+  const removed = runners.release("local-one")
+  const waiting = serve()
+  await Promise.all([removed, waiting.done])
+  assert.match(String(waiting.stream.read()), /^HTTP\/1\.1 503 [\s\S]*was deleted/)
+  assert.equal((await pids()).length, 1)
+  assert.deepEqual(await alive(), [])
+})

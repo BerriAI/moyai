@@ -50,6 +50,7 @@ class TestComputer {
   /** Moyai's id for it, known once connected. */
   id: string = randomUUID()
   readonly released: string[] = []
+  answersReleases = true
   readonly runners = new Map<string, Promise<{ port: number; process: ChildProcess }>>()
   socket?: WebSocket
   tunnel?: Tunnel
@@ -78,7 +79,11 @@ class TestComputer {
       open: (target, stream) => void this.serve(LocalRunnerTarget.parse(JSON.parse(target)), stream).catch(() => stream.destroy()),
       message: value => {
         const command = ComputerCommand.parse(value)
-        if (command.type === "release") return void this.released.push(command.sandboxId)
+        if (command.type === "release") {
+          this.released.push(command.sandboxId)
+          if (this.answersReleases) tunnel.message({ type: "released", sandboxId: command.sandboxId })
+          return
+        }
         this.id = command.computerId
         accepted()
       },
@@ -425,9 +430,15 @@ it("cleans up on the computer only after a session is deleted, even if it was aw
   // A release that did not come from a deletion, such as one for a sandbox binding that went stale.
   await store.requestLocalStop({ runId: `local-${kept}`, sandboxId: `local-${kept}`, computerId: computer.id })
   assert.equal((await api("DELETE", `/api/sessions/${deleted}`)).status, 200)
+  computer.answersReleases = false
   await computer.connect()
-  await until(async () => computer.released.length > 0)
-  assert.deepEqual(computer.released, [`local-${deleted}`])
+  await until(async () => computer.released.length === 1)
+  // It dropped before it could clean up, so it is asked again.
+  await computer.drop()
+  computer.answersReleases = true
+  await computer.connect()
+  await until(async () => (await store.listLocalStops(computer.id)).length === 1)
+  assert.deepEqual(computer.released, [`local-${deleted}`, `local-${deleted}`])
   assert.deepEqual((await store.listLocalStops(computer.id)).map(stop => stop.sandboxId), [`local-${kept}`])
 })
 

@@ -87,8 +87,14 @@ export class LocalComputer {
       cookies: async () => (await session.defaultSession.cookies.get({ url: origin })).map(({ name, value }) => `${name}=${value}`).join("; "),
     })
     // Set before anything is awaited, so stop() always finds it.
-    this.current = { origin, connection, runners }
-    await connection.start()
+    const created = this.current = { origin, connection, runners }
+    try {
+      await connection.start()
+    } catch (error) {
+      console.warn("Could not start local sessions:", error instanceof Error ? error.message : error)
+      // Start over next time.
+      if (this.current === created) await this.stop()
+    }
   }
 
   /** The screen can still turn off. Without this, a long task stops when the computer idles to sleep. */

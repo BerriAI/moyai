@@ -6,7 +6,7 @@ import type { Duplex } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import { createWebSocketStream, WebSocket, type RawData } from "ws"
 import {
-  CALLBACK_TARGET, COMPUTER_CLOSE, ComputerHello, LocalRunnerTarget, LocalSessionSettingsSchema, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER,
+  CALLBACK_TARGET, COMPUTER_CLOSE, ComputerHello, ComputerReleased, LocalRunnerTarget, LocalSessionSettingsSchema, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER,
   type Blueprint, type ComputerCommand, type LocalSessionSettings, type RunnerActivity, type Session,
 } from "@moyai/shared"
 import { Tunnel } from "@moyai/shared/tunnel"
@@ -142,7 +142,12 @@ export class LocalSessions {
         this.callbacks.emit("connection", stream)
       },
       message: value => {
-        if (connection) return
+        if (connection) {
+          const { data: released } = ComputerReleased.safeParse(value)
+          // Only an answer to something this connection was asked to clean up counts.
+          if (released && connection.delivering.delete(released.sandboxId)) void this.store.completeLocalStop(released.sandboxId).catch(() => {})
+          return
+        }
         const hello = ComputerHello.safeParse(value)
         if (!hello.success) return end(1008, "Invalid hello")
         void register(hello.data).catch(() => end(1011, "Could not register"))
@@ -383,14 +388,17 @@ export class LocalSessions {
   private async deliverStops({ computer, delivering, tunnel }: Connection) {
     const stops = (await this.store.listLocalStops(computer.computerId)).filter(stop => !delivering.has(stop.runId))
     await Promise.allSettled(stops.map(async ({ runId, sandboxId }) => {
+      const exists = Boolean(await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length)))
+      if (runId === sandboxId) {
+        // Its files go only once the session is gone. The app says when it has removed them.
+        if (exists) return
+        delivering.add(runId)
+        return tunnel.message({ type: "release", sandboxId } satisfies ComputerCommand)
+      }
+      if (delivering.has(runId)) return
       delivering.add(runId)
       try {
-        const exists = Boolean(await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length)))
-        if (runId === sandboxId) {
-          // Its files go only once the session is gone. Until then this waits.
-          if (exists) return
-          tunnel.message({ type: "release", sandboxId } satisfies ComputerCommand)
-        } else if (exists) {
+        if (exists) {
           const reply = await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, {}, Buffer.alloc(0))
           reply.on("error", () => {}).resume()
           if (reply.statusCode !== 200) return

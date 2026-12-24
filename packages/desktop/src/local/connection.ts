@@ -1,6 +1,6 @@
 import { createServer, type AddressInfo } from "node:net"
 import WebSocket from "ws"
-import { CALLBACK_TARGET, COMPUTER_CLOSE, ComputerCommand, LocalRunnerTarget, type ComputerHello } from "../../../shared/src/local-sessions"
+import { CALLBACK_TARGET, COMPUTER_CLOSE, ComputerCommand, LocalRunnerTarget, type ComputerHello, type ComputerReleased } from "../../../shared/src/local-sessions"
 import { Tunnel } from "../../../shared/src/tunnel"
 import type { LocalRunners } from "./runners"
 
@@ -108,7 +108,11 @@ export class ComputerConnection {
         // A newer server may send commands this version does not know.
         const { data: command } = ComputerCommand.safeParse(value)
         if (command?.type === "ready") { this.delay = FIRST_RETRY_MS; this.computerId = command.computerId; this.become("online") }
-        if (command?.type === "release") void runners.release(command.sandboxId).catch(error => console.warn("Could not clean up a session:", error?.message))
+        if (command?.type === "release") {
+          const { sandboxId } = command
+          void runners.release(sandboxId).then(() => tunnel.message({ type: "released", sandboxId } satisfies ComputerReleased))
+            .catch(error => console.warn("Could not clean up a session:", error?.message))
+        }
       },
     })
     socket.on("open", () => { heard(); tunnel.message({ type: "hello", ...identity, callbackUrl: this.callbackUrl } satisfies ComputerHello) })
