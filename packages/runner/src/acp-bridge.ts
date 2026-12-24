@@ -29,7 +29,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, readBrowserFailure, readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -471,7 +471,9 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
 
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
-}, permissionDenial?: string): { reason: string; type?: string; httpStatus?: number; detail?: string } {
+}, permissionDenial?: string): {
+  reason: string; type?: string; httpStatus?: number; detail?: string; browser?: ReturnType<typeof readBrowserFailure>
+} {
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
@@ -496,10 +498,13 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
   if (errorClass) {
+    const browser = isBrowserCall(tool.name)
+      ? boundedSignals.map(text => readBrowserFailure(text, errorClass)).find(result => result !== undefined)
+      : undefined
     if (errorClass === "computer.browser_navigation_network_error") {
       for (const text of boundedSignals) {
         const status = Number(/^Browser network error \(HTTP (\d{3})\)\.$/m.exec(text)?.[1])
-        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status }
+        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status, browser }
       }
     }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
@@ -514,7 +519,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
         if (match) return { reason: errorClass, type: errorClass, httpStatus: Number(match[1]) }
       }
     }
-    return { reason: errorClass, type: errorClass }
+    return { reason: errorClass, type: errorClass, browser }
   }
   if (isBrowserCall(tool.name)) {
     const type = "computer.browser_network_error"
@@ -2420,10 +2425,14 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 let deferSpanEnd = false
                 if (isError) {
-                  const { reason, type, httpStatus, detail } = toolCallFailure(update, tool, denial)
+                  const { reason, type, httpStatus, detail, browser } = toolCallFailure(update, tool, denial)
                   if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   if (detail) tool.span.setAttribute("moyai.tool.error.detail", detail)
+                  if (browser) tool.span.setAttributes({
+                    "moyai.tool.error.operation": browser.operation,
+                    "moyai.tool.error.reason": browser.cause,
+                  })
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })

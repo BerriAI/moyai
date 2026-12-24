@@ -6,7 +6,7 @@ import { errors, type Frame, type Page } from "playwright-core"
 import { z } from "zod"
 import { isNetworkError, isNetworkStatus, NetworkHttpError, retryNetworkRead } from "../network-errors.js"
 import { getRunnerTracer } from "../telemetry.js"
-import { failedTool, type BrowserErrorClass, type ComputerErrorClass } from "../tool-errors.js"
+import { failedTool, isBrowserFailureCause, type BrowserErrorClass, type BrowserOperation, type ComputerErrorClass } from "../tool-errors.js"
 import { RecordingError } from "./capture.js"
 import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
@@ -34,10 +34,11 @@ const browserInput = z.object({
 class BrowserActionError extends Error {
   override readonly name = "BrowserActionError"
 }
+class BrowserHandoffRequired extends Error {}
 class BrowserDeadlineError extends Error {}
 class PasswordCheckTimeoutError extends Error {}
 
-type BrowserStep = <T>(name: string, work: () => Promise<T>) => Promise<T>
+type BrowserStep = <T>(name: BrowserOperation, work: () => Promise<T>) => Promise<T>
 type BrowserInput = z.infer<typeof browserInput>
 
 function validateBrowserInput({ action, url, ref }: BrowserInput) {
@@ -46,7 +47,7 @@ function validateBrowserInput({ action, url, ref }: BrowserInput) {
     if (target.href !== "about:blank" && !["https:", "http:"].includes(target.protocol)) {
       throw new BrowserActionError("Use an http:// or https:// web address (or about:blank).")
     }
-    if (target.username || target.password) throw new BrowserActionError("Ask the user to sign in.")
+    if (target.username || target.password) throw new BrowserHandoffRequired("Ask the user to sign in.")
     return target
   }
   if ((action === "click" || action === "fill" || action === "select") && !ref) {
@@ -72,7 +73,7 @@ async function checkPasswordFields(page: Page) {
       throw error
     }
     if (hasPassword) {
-      throw new BrowserActionError("Sign-in is still open. Request a handoff and ask the user to finish or dismiss it.")
+      throw new BrowserHandoffRequired("Sign-in is still open. Request a handoff and ask the user to finish or dismiss it.")
     }
   }
   const checkFrames = async () => {
@@ -125,7 +126,7 @@ async function browser(
     if (action === "click") await step("locator.click", () => element.click({ signal }))
     if (action === "fill") {
       const type = await step("locator.getAttribute", () => element.getAttribute("type", { signal }))
-      if (type?.toLowerCase() === "password") throw new BrowserActionError("Request a private sign-in.")
+      if (type?.toLowerCase() === "password") throw new BrowserHandoffRequired("Request a private sign-in.")
       await step("locator.fill", () => element.fill(value ?? "", { signal }))
     }
     if (action === "select") await step("locator.selectOption", () => element.selectOption({ label: value ?? "" }, { signal }))
@@ -147,13 +148,10 @@ function isBrowserTimeout(error: unknown): boolean {
   return error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError || error instanceof PasswordCheckTimeoutError
 }
 
-function browserFailureReason(error: unknown, signal: AbortSignal, started: boolean, operation: string) {
+function browserFailureReason(error: unknown, signal: AbortSignal, started: boolean) {
   // Playwright messages and stacks can include browser inputs and process logs.
   if (error instanceof BrowserActionError) return error.message
   if (signal.aborted && error === signal.reason) return "Browser call cancelled."
-  if (error instanceof errors.TimeoutError && operation.startsWith("locator.")) {
-    return "Browser operation timed out waiting for the element. Take a fresh snapshot before retrying."
-  }
   if (error instanceof PasswordCheckTimeoutError) return "Could not verify the page was clear of private sign-in fields. Take a fresh snapshot."
   if (isBrowserTimeout(error)) return BROWSER_TIMEOUT_MESSAGE
   if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") {
@@ -170,11 +168,11 @@ function browserFailureCause(error: unknown) {
   if (error instanceof NetworkHttpError) return `HTTP ${error.status}`
   let name: string | undefined
   for (let depth = 0; depth < 4 && error instanceof Error; depth++, error = error.cause) {
-    const net = /\bnet::(ERR_[A-Z0-9_]{1,64})\b/.exec(error.message)?.[1]
+    const net = /^(?:[\w.]+: )?(?:Error: )?net::(ERR_[A-Z0-9_]{1,64})\b/.exec(error.message)?.[1]
     if (net) return "net::" + net
     const code = field(error, "code")
-    if (typeof code === "string" && /^(?:ERR_)?[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code
-    if (!name && error.name !== "Error" && /^[A-Za-z0-9_$.]{1,64}$/.test(error.name)) name = error.name
+    if (typeof code === "string" && isBrowserFailureCause(code)) return code
+    if (!name && error.name !== "Error" && isBrowserFailureCause(error.name)) name = error.name
   }
   return name
 }
@@ -193,7 +191,12 @@ function browserNavigationFailure(error: unknown, operation: string) {
 }
 
 function browserLocatorFailure(error: unknown, operation: string) {
-  if (!operation.startsWith("locator.") || !(error instanceof Error) || error instanceof BrowserActionError ||
+  if (!operation.startsWith("locator.")) return
+  if (error instanceof errors.TimeoutError) {
+    return { errorClass: "computer.browser_locator_timeout",
+      reason: "Browser operation timed out waiting for the element. Take a fresh snapshot before retrying." } as const
+  }
+  if (!(error instanceof Error) || error instanceof BrowserActionError ||
     isBrowserTimeout(error) || isDesktopControlError(error)) return
   const firstLine = error.message.split("\n", 1)[0]
   const withoutOperation = firstLine.startsWith(operation + ": ") ? firstLine.slice(operation.length + 2) : firstLine
@@ -300,12 +303,12 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
   const timer = setTimeout(() => deadline.abort(new BrowserDeadlineError(BROWSER_TIMEOUT_MESSAGE)), BROWSER_TIMEOUT_MS)
   let started = false
   let actionCompleted = false
-  let operation = "input.validate"
+  const stage: { operation: BrowserOperation } = { operation: "input.validate" }
   let target: URL | undefined
   let listener: ReturnType<typeof addAbortListener> | undefined
   const step: BrowserStep = async (name, work) => {
     active.throwIfAborted()
-    operation = name
+    stage.operation = name
     const result = await work()
     active.throwIfAborted()
     return result
@@ -319,7 +322,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     // Bound the reply, but keep desktop control until any in-flight command settles.
     const run = () => {
       started = false
-      operation = "desktop.acquire"
+      stage.operation = "desktop.acquire"
       return computer.agent(input.action === "snapshot", active, display => {
         started = true
         return browser(display, input, target, active, step, () => { actionCompleted = true })
@@ -327,45 +330,51 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     }
     const task = input.action === "snapshot"
       ? retryNetworkRead(active, run, error => isNetworkError(error) ||
-        (started && operation !== "display.page" && error instanceof errors.TimeoutError))
+        (started && stage.operation !== "display.page" && error instanceof errors.TimeoutError))
       : run()
     const result = await Promise.race([task, aborted])
     span.setStatus({ code: SpanStatusCode.OK })
     return result
   } catch (error) {
+    const { operation } = stage
     const cancelled = signal.aborted && error === signal.reason
+    if (!cancelled && error instanceof BrowserHandoffRequired) {
+      span.setAttribute("moyai.tool.outcome", "handoff_required")
+      span.setStatus({ code: SpanStatusCode.OK })
+      return text(error.message)
+    }
     const snapshotFailure = !cancelled && actionCompleted && !(error instanceof BrowserActionError)
     const locator = !cancelled && !snapshotFailure ? browserLocatorFailure(error, operation) : undefined
-    const network = !cancelled && isNetworkError(error)
+    const network = !cancelled && locator?.errorClass !== "computer.browser_locator_timeout" && isNetworkError(error)
     const classified = network
       ? operation === "page.goto" ? "computer.browser_navigation_network_error" : "computer.browser_network_error"
       : snapshotFailure
       ? isBrowserTimeout(error) ? "computer.browser_snapshot_timeout" : "computer.browser_snapshot_failed"
       : locator?.errorClass ?? (cancelled ? undefined : browserNavigationFailure(error, operation))
     const cause = cancelled ? undefined : browserFailureCause(error)
+    const safeCause = cause ?? computerFailureType(error, signal)
     let reason = snapshotFailure ? SNAPSHOT_RECOVERY
       : error instanceof NetworkHttpError ? `Browser network error (HTTP ${error.status}).`
       : network && operation !== "page.goto" ? "Browser operation failed due to a network error."
-      : locator?.reason ?? browserFailureReason(error, signal, started, operation)
+      : locator?.reason ?? browserFailureReason(error, signal, started)
     if (cause && (reason === "Browser operation failed." || reason === "Could not prepare the desktop.")) {
       reason = `${reason.slice(0, -1)} (${cause}).`
     }
     span.setAttributes({
       "moyai.tool.error.type": computerFailureType(error, signal, classified),
       "moyai.tool.error.operation": operation,
-      ...(cause && { "moyai.tool.error.reason": cause }),
+      "moyai.tool.error.reason": safeCause,
       ...(target && target.href !== "about:blank" && { "moyai.tool.route": target.host }),
     })
     if (error instanceof NetworkHttpError) span.setAttribute("http.response.status_code", error.status)
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
     span.recordException({ message: reason })
-    if (classified) return failedTool(classified, reason)
-    if (!cancelled && isBrowserTimeout(error)) {
-      return failedTool("computer.browser_timeout", reason)
-    }
-    const errorClass = started || operation === "input.validate"
-      ? "computer.browser_action_failed" : "computer.desktop_acquire_failed"
-    return computerFailure(error, signal, errorClass, isDesktopControlError(error) ? error.message : reason)
+    const errorClass = classified ?? (cancelled ? "computer.cancelled"
+      : isBrowserTimeout(error) ? "computer.browser_timeout"
+      : error instanceof DesktopConflict ? error.errorClass
+      : started || operation === "input.validate" ? "computer.browser_action_failed" : "computer.desktop_acquire_failed")
+    const message = cancelled ? "Computer call cancelled." : !classified && isDesktopControlError(error) ? error.message : reason
+    return failedTool(errorClass, `${message}\nBrowser failure: ${operation} (${safeCause})`)
   } finally {
     clearTimeout(timer)
     listener?.[Symbol.dispose]()
