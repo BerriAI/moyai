@@ -689,6 +689,7 @@ test("Session execution settings support per-section save/reset and unified blue
   let warmPoolMin = 2
   let warmPoolMinOverride: number | null = null
   let bpPoolId: string | undefined = "general"
+  let failNextPoolPut = false
   let bpCpu = "1"
   let bpCpuOverride: string | null = null
   let bpMemory: string | null = "16Gi"
@@ -756,6 +757,10 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as { blueprintOverrides?: Record<string, { poolId?: string }> }
         poolPuts.push(body)
+        if (failNextPoolPut) {
+          failNextPoolPut = false
+          return Response.json({ error: "Pool store unavailable" }, { status: 500 })
+        }
         bpPoolId = body.blueprintOverrides?.["portable-default"]?.poolId
       }
       return Response.json(poolsView())
@@ -886,6 +891,32 @@ test("Session execution settings support per-section save/reset and unified blue
   await click("Configure")
   assert.equal(field("Memory request").value, "")
   assert.match(field("Memory request").closest("label")?.textContent ?? "", /Currently inherited: 2Gi/)
+
+  await setInput(field("Memory limit"), "16Gi")
+  await setInput(field("Memory request"), "8Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[8], { blueprints: { "portable-default": { memory: "16Gi", memoryRequest: "8Gi" } } })
+
+  // A failed placement save after an automatic request reduction leaves the dialog retryable.
+  await click("Configure")
+  await setInput(field("Memory limit"), "4Gi")
+  const retryPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(retryPoolSelect)
+  await act(async () => {
+    retryPoolSelect.value = "general"
+    retryPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  const poolPutsBefore = poolPuts.length
+  await click("Save")
+  assert.deepEqual(runtimePuts[9], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "4Gi")
+  await click("Save")
+  assert.equal(runtimePuts.length, 10)
+  assert.equal(poolPuts.length, poolPutsBefore + 2)
+  assert.equal(bpPoolId, "general")
+  assert.equal(document.querySelector("[role=dialog]"), null)
 })
 
 test("Session execution settings ignore stale refresh and plugin-action pool reloads", async t => {

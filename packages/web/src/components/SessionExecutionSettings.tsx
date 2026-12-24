@@ -1063,13 +1063,19 @@ function BlueprintConfigDialog({
     setBusy(true)
     try {
       const runtimePatch = buildRuntimePatch()
+      const requestUntouched = memoryRequest.trim() === initialMemoryRequest.trim()
       let nextRuntime: RuntimeSettingsView | undefined
 
       // Save runtime settings first so server-side resource validation errors never partially mutate pool placement.
       if (runtimePatch) {
         nextRuntime = await onSaveRuntime({ blueprints: { [blueprint.id]: runtimePatch } })
         const updatedBp = nextRuntime.blueprints.find(item => item.id === blueprint.id)
-        if (updatedBp) setRuntimeBlueprint(updatedBp)
+        if (updatedBp) {
+          setRuntimeBlueprint(updatedBp)
+          // An untouched request may have been lowered with the limit. Show the saved
+          // value so a retry after a failed placement save does not resend the old one.
+          if (requestUntouched) setMemoryRequest(updatedBp.overrides.memoryRequest ?? "")
+        }
       }
 
       if (placementChanged) {
