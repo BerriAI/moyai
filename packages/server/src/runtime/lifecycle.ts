@@ -1720,9 +1720,12 @@ export class SessionOrchestrator {
     onQueued?: TurnInput["onQueued"]
     sessionId: string; userId: string; teamId: string | null;
     operationKey: string; prompt: string; modelId?: string; reasoningEffort?: TurnInput["reasoningEffort"]
+    /** Steer only this run; a different active run is left alone. */
+    expectedRunId?: string
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {
     const turn = await this.store.openTurn(params.sessionId)
     if (!turn || turn.run.status !== "running") return
+    if (params.expectedRunId && params.expectedRunId !== turn.run.id) return
     // Steering skips admission, so it cannot save a model switch or change
     // the effort already in use by the active run.
     if (params.modelId !== undefined && params.modelId !== turn.run.modelId) return

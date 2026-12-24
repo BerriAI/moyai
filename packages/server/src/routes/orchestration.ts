@@ -790,8 +790,12 @@ export function registerOrchestration(
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
         const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
-        if (steerIfRunning && interactive && await mayInject(target, (await store.openTurn(target.id))?.run.id)) {
+        // Steering is bound to the run that was checked, so a marked turn that
+        // starts in between cannot receive this message.
+        const activeRunId = steerIfRunning && interactive ? (await store.openTurn(target.id))?.run.id : undefined
+        if (activeRunId && await mayInject(target, activeRunId)) {
           const steered = await orchestrator.steerWebTurn({
+            expectedRunId: activeRunId,
             sessionId: target.id,
             userId: caller.userId,
             teamId: caller.teamId,
