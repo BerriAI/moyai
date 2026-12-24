@@ -4970,6 +4970,33 @@ describe("ACP process reuse", () => {
       await bridge.close()
     }
   })
+
+  for (const [status, type, detail, summary] of [
+    [401, "authentication_error", "Provider rejected the model credential", "was refused by the AI gateway"],
+    [429, "all_deployments_in_cooldown", "No healthy deployment", "request failed"],
+  ] as const) {
+    it(`reports the original HTTP ${status} and cause of a terminal model error`, async t => {
+      const upstream = createServer((_req, res) => {
+        res.writeHead(status, { "content-type": "application/json" })
+        res.end(JSON.stringify({ type: "error", error: { type, message: detail } }))
+      })
+      await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+      t.after(() => { upstream.closeAllConnections(); upstream.close() })
+      t.mock.method(console, "error", () => {})
+      const { port } = upstream.address() as { port: number }
+      const bridge = new AcpBridge({ idleMs: 60_000 })
+      t.after(() => bridge.close())
+      const req = {
+        ...request(),
+        prompt: "gateway-error",
+        gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1`,
+      }
+      await assert.rejects(
+        () => bridge.runTurn(req, root, AbortSignal.timeout(5000), () => {}),
+        { message: `Model '${req.modelId}' ${summary} (HTTP ${status}): ${detail}` },
+      )
+    })
+  }
 })
 
 describe("ACP prompt span timing events", () => {
