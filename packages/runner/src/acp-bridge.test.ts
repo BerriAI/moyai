@@ -3565,6 +3565,12 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
+      { name: "mcp__onepassword__list_onepassword", reason: "onepassword.no_match", errorClass: "onepassword.no_match", httpStatus: 404,
+        terminal: { content: content(output("Moyai tool error: onepassword.no_match\nNo unique match. List names and use the exact IDs.")) } },
+      { name: "onepassword: use_onepassword_field", reason: "onepassword.access_denied", errorClass: "onepassword.access_denied", httpStatus: 403,
+        terminal: { content: content(output("Moyai tool error: onepassword.access_denied\n1Password access was denied for this turn (HTTP 403).")) } },
+      { name: "mcp__onepassword__list_onepassword", reason: "onepassword.lookup_failed", errorClass: "onepassword.lookup_failed", httpStatus: undefined,
+        terminal: { content: content(output("Moyai tool error: onepassword.lookup_failed\nCould not retrieve the requested 1Password data.")) } },
       { name: "slack_files: send_file", reason: "tool call failed", errorClass: "mcp.tool_failed",
         terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "HTTP 404: not_found", errorClass: "mcp.not_found",
@@ -3597,7 +3603,7 @@ describe("ACP process reuse", () => {
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
@@ -3615,6 +3621,7 @@ describe("ACP process reuse", () => {
       if (errorClass?.startsWith("mcp.") && reason?.startsWith("HTTP ")) {
         assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)), name)
       }
+      if ("httpStatus" in outcome) assert.equal(span.attributes["http.response.status_code"], outcome.httpStatus, name)
       assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
       assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
@@ -3660,6 +3667,15 @@ describe("ACP process reuse", () => {
       ["Search", "HTTP 502 Bad Gateway", "upstream_error", "HTTP 502: upstream_error", 502],
       ["Search", "HTTP 429 Too Many Requests", "rate_limited", "HTTP 429: rate_limited", 429],
       ["Search", "HTTP 404 Not Found", "http_error", "HTTP 404", 404],
+      ["grafana-query_tempo_metrics", "query failed with status 400: parse error", "http_error", "HTTP 400", 400],
+      ["grafana-query_loki_logs", "request returned status code 502", "upstream_error", "HTTP 502: upstream_error", 502],
+      ["grafana-query_prometheus", "request failed: status=500", "upstream_error", "HTTP 500: upstream_error", 500],
+      ["grafana-query_prometheus", "request failed: status: 403", "upstream_auth", "HTTP 403: upstream_auth", 403],
+      ["grafana-query_loki_logs", "request failed: 500 Internal Server Error", "upstream_error", "HTTP 500: upstream_error", 500],
+      ["grafana-query_tempo_metrics", "504 Gateway Timeout", "upstream_timeout", "request timed out", 504],
+      ["grafana-query_tempo_metrics", "400 Bad Request", "http_error", "HTTP 400", 400],
+      ["grafana-query_tempo_metrics", "Query failed\n400 Bad Request", "tool_failed", "tool call failed"],
+      ["grafana-query_tempo_metrics", "Query failed: 400 Internal Server Error", "tool_failed", "tool call failed"],
       ["Search", "Search failed\n500: result identifier", "tool_failed", "tool call failed"],
       ["Search", "Search timed out\n404: result identifier", "upstream_timeout", "request timed out"],
       ["Search", "Search failed\n".repeat(400) + laterStatusLine, "tool_failed", "tool call failed"],
@@ -3676,7 +3692,7 @@ describe("ACP process reuse", () => {
       ["Search", "", "tool_failed", "tool call failed"],
     ] as const
     const outcomes = cases.map(([tool, text, , , , laterText]) => ({
-      name: "mcp__litellm__linear-" + tool,
+      name: "mcp__litellm__" + (tool.startsWith("grafana-") ? tool : "linear-" + tool),
       terminal: { status: "completed", rawOutput: { result: { isError: true, content: text
         ? [{ type: "text", text: text + "\n" + privateDetail }, ...(laterText ? [{ type: "text", text: laterText }] : [])] : [] } } },
     }))

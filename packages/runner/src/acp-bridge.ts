@@ -410,6 +410,13 @@ const TOOL_UNAVAILABLE = new RegExp("^\\s*(?:`{3,}\\w*\\r?\\n)?(?:"
 
 const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
+const MCP_FAILURE_STATUS_LABEL = /\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b/i
+const MCP_FAILURE_STATUS_PHRASE = /\b(?:400 Bad Request|401 Unauthorized|403 Forbidden|404 Not Found|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i
+
+function plainMcpFailureStatus(text: string) {
+  const line = text.trimStart().split(/\r?\n/, 1)[0]
+  return MCP_FAILURE_STATUS_LABEL.exec(line)?.[1] ?? MCP_FAILURE_STATUS_PHRASE.exec(line)?.[0].slice(0, 3)
+}
 
 function mcpHttpFailure(httpStatus: number) {
   if (httpStatus === 408 || httpStatus === 504) {
@@ -497,6 +504,16 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
     if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
+    if (errorClass === "onepassword.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
+    if (errorClass.startsWith("onepassword.")) {
+      const header = TOOL_ERROR_CLASS_PREFIX + errorClass + "\n"
+      for (const text of boundedSignals) {
+        const start = text.startsWith("```\n") ? 4 : 0
+        if (!text.startsWith(header, start)) continue
+        const match = /^1Password [^\r\n]* \(HTTP (\d{3})\)\.$/m.exec(text.slice(start + header.length).split("\n", 1)[0])
+        if (match) return { reason: errorClass, type: errorClass, httpStatus: Number(match[1]) }
+      }
+    }
     return { reason: errorClass, type: errorClass }
   }
   if (isBrowserCall(tool.name)) {
@@ -521,9 +538,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     // The tool is not registered for this turn. Checked first: the MCP SDK
     // reports it with the same -32602 code as a schema rejection.
     if (mcpCall && TOOL_UNAVAILABLE.test(text)) return { reason: "tool unavailable in this turn", type: TOOL_UNAVAILABLE_ERROR_CLASS }
-    const prefixStatus = mcpCall
-      ? MCP_FAILURE_STATUS_PREFIX.exec(nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1))?.[1] : undefined
-    const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1]
+    const head = mcpCall ? nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1) : ""
+    const prefixStatus = MCP_FAILURE_STATUS_PREFIX.exec(head)?.[1]
+    const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
     if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
     if (mcpCall && /\brequires authori[sz]ation\b/i.test(text)) return failure("upstream_auth", "upstream_auth")
     if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return failure("permission denied", "permission_denied")

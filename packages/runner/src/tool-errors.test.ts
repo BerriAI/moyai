@@ -44,7 +44,8 @@ it("reads upstream error classes only for the matching MCP tool", () => {
 
 it("reads 1Password error classes for both tools in every tool name form", () => {
   for (const tool of ["list_onepassword", "use_onepassword_field"]) {
-    for (const errorClass of ["onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled"]) {
+    for (const errorClass of ["onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled",
+      "onepassword.access_denied", "onepassword.invalid_request", "onepassword.upstream_error"]) {
       const { text } = toolErrorContent(errorClass, "safe guidance")
       assert.equal(readToolErrorClass(`mcp__onepassword__${tool}`, text), errorClass)
       assert.equal(readToolErrorClass(`onepassword: ${tool}`, text), errorClass)
