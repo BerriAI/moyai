@@ -1,17 +1,18 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import {
-  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, SessionPreferenceSchema,
+  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, gatewayUsageUrl, SessionPreferenceSchema,
   type AuthOptions,
 } from "@moyai/shared"
 import { sealSignIn } from "@moyai/shared/desktop-sign-in"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_LITELLM_API_BASE, type AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
 import { readResponsePreference, ResponsePreferenceText, writeResponsePreference } from "../response-preferences.js"
 import type { ProfileStore } from "../profiles.js"
@@ -34,6 +35,22 @@ export interface AuthRouteOptions {
   gatewaySettings?: GatewaySettings
   store?: Store
   profiles?: ProfileStore
+}
+
+/**
+ * Without admin gateway settings or a gateway login (dev, local, proxy modes), an explicitly
+ * configured API base still names the gateway; the unset in-cluster default does not. Only the
+ * origin and path reach the browser, so credentials or query secrets in the base stay server-side.
+ */
+function usageFallbackRoot(config: AppConfig): string | undefined {
+  if (!config.litellmApiBase || config.litellmApiBase === DEFAULT_LITELLM_API_BASE) return undefined
+  let url: URL
+  try {
+    url = new URL(config.litellmApiBase.trim())
+  } catch {
+    return undefined
+  }
+  return url.origin + stripTrailingSlashes(url.pathname).replace(/\/v1$/, "")
 }
 
 export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store, profiles }: AuthRouteOptions = {}): void {
@@ -71,6 +88,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         ? Boolean(gateway && (signIn === "sso" ? gateway.method !== "personal-key" : supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
+      usageUrl: (() => {
+        const root = gatewaySettings ? gateway?.url : login?.gatewayUiRoot ?? usageFallbackRoot(config)
+        return (root && gatewayUsageUrl(root)) || undefined
+      })(),
     }
   })
 

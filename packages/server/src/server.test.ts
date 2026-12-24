@@ -43,7 +43,7 @@ import {
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
-import { getMoyaiMetrics } from "./telemetry.js"
+import { getMoyaiMetrics, recordRunTiming } from "./telemetry.js"
 
 it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
@@ -605,6 +605,68 @@ describe("built web delivery", () => {
     } finally {
       await Promise.all(readers.map(reader => reader.cancel()))
     }
+  })
+
+  it("records one visible reply per run across surfaces with queue wait split out", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const at = Date.now()
+    const run = await server.store.createRun({
+      id: "ttfr-queued", sessionId: session.id, operationKey: "ttfr-queued", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      initiatorSource: "slack", startedAt: new Date(at - 30_000).toISOString(),
+      executingAt: new Date(at - 10_000).toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    // Let the web surface win the claim before the mirrored Slack confirmation
+    // arrives, so the surviving span's surface is deterministic.
+    recordRunTiming(server.store, run, "web", "assistant", at)
+    let spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    for (let i = 0; spans.length === 0 && i < 100; i++) {
+      await delay(5)
+      spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    }
+    recordRunTiming(server.store, run, "slack", "assistant", at + 5)
+    await delay(50)
+    spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    assert.equal(spans.length, 1)
+    assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+    assert.equal(spans[0].attributes["moyai.run.initiator_source"], "slack")
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_ms"], 30_000)
+    assert.equal(spans[0].attributes["moyai.run.queue_wait_ms"], 20_000)
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_executing_ms"], 10_000)
+  })
+
+  it("treats a legacy per-surface claim as an existing visible reply", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const run = await server.store.createRun({
+      id: "ttfr-legacy", sessionId: session.id, operationKey: "ttfr-legacy", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      startedAt: new Date().toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    // Rows claimed before this deploy hold the surface name, not "visible".
+    assert.equal(await server.store.claimRunTiming(run.id, "web" as unknown as "visible"), true)
+    recordRunTiming(server.store, run, "slack", "assistant", Date.now())
+    await delay(50)
+    assert.equal(exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply").length, 0)
+    // The legacy surface key blocks only the visible-reply sample.
+    assert.equal(await server.store.claimRunTiming(run.id, "model"), true)
   })
 })
 
@@ -1234,6 +1296,145 @@ describe("@moyai/server end-to-end lifecycle", () => {
     })
   })
 
+  it("keeps the idle checkpoint backoff across replicas and restarts, past half a lease", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("The operation was aborted due to timeout")
+    })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+    // Another replica, or this one after a deploy, sweeps with no process-local state.
+    const sweepFromAnotherReplica = async () => {
+      for (const value of Object.values(server.orchestrator)) if (value instanceof Map && value.has(sessionId)) value.delete(sessionId)
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    }
+
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // 30 seconds into the 60 second delay.
+    t.mock.timers.tick(30_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 1)
+    // Delays double per failure: 1, 2, 4 and 8 minutes, then stay at the 15 minute cap.
+    for (const [minutes, expected] of [[1, 2], [2, 3], [4, 4], [8, 5]] as const) {
+      t.mock.timers.tick(minutes * 60_000)
+      await sweepFromAnotherReplica()
+      assert.equal(attempts, expected)
+    }
+    // Half of this blueprint's 18 minute lease is 9 minutes. The cap is 15.
+    t.mock.timers.tick(14 * 60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 5)
+    t.mock.timers.tick(60_000)
+    await sweepFromAnotherReplica()
+    assert.equal(attempts, 6)
+    t.mock.timers.reset()
+  })
+
+  it("holds the idle checkpoint backoff when two replicas sweep at once or from a stale snapshot", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("The operation was aborted due to timeout")
+    })
+    const sessionId = await createSource("Start work")
+    const lastActiveAt = new Date(1).toISOString()
+    await server.store.updateSession(sessionId, { lastActiveAt })
+    t.mock.method(console, "warn", () => {})
+    // Both sweeps pass the retry check before either fails. The second is still asking the runner
+    // whether the sandbox can be released when the first fails and saves its delay.
+    const sandboxes = (server.orchestrator as unknown as { sandboxes: { checkActivity: (...args: unknown[]) => Promise<unknown> } }).sandboxes
+    const checkActivity = sandboxes.checkActivity.bind(sandboxes)
+    let secondArrived!: () => void
+    const bothChecked = new Promise<void>(resolve => { secondArrived = resolve })
+    let firstSweepDone!: Promise<unknown>
+    let checks = 0
+    const activity = t.mock.method(sandboxes, "checkActivity", async (...args: unknown[]) => {
+      const result = await checkActivity(...args)
+      if (++checks === 1) await bothChecked
+      else if (checks === 2) {
+        secondArrived()
+        await firstSweepDone
+      }
+      return result
+    })
+    const sweeps = [server.orchestrator.reapIdleSessions(), server.orchestrator.reapIdleSessions()]
+    firstSweepDone = Promise.race(sweeps)
+    assert.deepEqual(await Promise.all(sweeps), [0, 0])
+    activity.mock.restore()
+    assert.equal(checks, 2)
+    assert.equal(attempts, 1)
+    const failed = (await server.store.getSession(sessionId))!
+    assert.equal(failed.status, "idle")
+    assert.equal(failed.idleCheckpointRetry?.failures, 1)
+    assert.equal(failed.idleCheckpointRetry?.lastActiveAt, lastActiveAt)
+    assert.equal((await server.store.listEvents(sessionId)).filter(event => event.kind === "sandbox_checkpoint_failed").length, 1)
+
+    // A sweep whose snapshot predates the session's last activity and the failure still honors the delay
+    // and leaves it in place.
+    const stale = { ...failed, lastActiveAt: new Date(0).toISOString(), idleCheckpointRetry: null }
+    t.mock.method(server.store, "listSessions", async () => [stale], { times: 1 })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+
+    // The session is used again, goes idle, and is used once more while the next attempt is still asking
+    // the runner. That attempt's failure is not held against the newer activity.
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(2).toISOString() })
+    t.mock.method(sandboxes, "checkActivity", async () => {
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(3).toISOString() })
+      throw new Error("The runner did not answer")
+    }, { times: 1 })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    assert.deepEqual((await server.store.getSession(sessionId))!.idleCheckpointRetry, failed.idleCheckpointRetry)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
+  })
+
+  for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    it(`stops retrying a checkpoint the relay rejected as too large until the session is used again (${databaseUrl ? "postgres" : "memory"})`, async t => {
+      let attempts = 0
+      const { server, createSource } = await harnessSwitchFixture(t, async () => {
+        attempts++
+        throw new Error('Checkpoint upload failed (413): {"error":"Checkpoint exceeds the relay limit of 1073741824 bytes."}')
+      }, databaseUrl)
+      const sessionId = await createSource("Start work")
+      const session = (await server.store.getSession(sessionId))!
+      const lastActiveAt = new Date(0).toISOString()
+      await server.store.updateSession(sessionId, { lastActiveAt })
+      const warn = t.mock.method(console, "warn", () => {})
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 1)
+      // An hour of sweeps, well past the 15 minute cap for other failures.
+      for (let minute = 0; minute < 60; minute++) {
+        t.mock.timers.tick(60_000)
+        assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      }
+      assert.equal(attempts, 1)
+      const current = (await server.store.getSession(sessionId))!
+      assert.equal(current.status, "idle")
+      assert.equal(current.sandboxId, session.sandboxId)
+      assert.equal(current.lastActiveAt, lastActiveAt)
+      assert.equal(current.idleCheckpointRetry?.reason, "workspace_too_large")
+      assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[
+        `Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} ` +
+        `host=${new URL(session.sandboxEndpoint!).host} errorClass=CheckpointTooLarge`,
+      ]])
+
+      // New activity may have changed the workspace, so the next idle sweep tries again.
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(1).toISOString() })
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 2)
+      t.mock.timers.reset()
+    })
+  }
+
   it("recovers an abandoned checkpoint before a stalled idle sweep and counts it", async t => {
     const { server, createSource } = await harnessSwitchFixture(t)
     const stuckId = await createSource("Stuck checkpoint")
@@ -1255,11 +1456,27 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(current?.status, "idle")
     assert.equal(current?.checkpointStartedAt, null)
     assert.equal(current?.sandboxId, stuck.sandboxId, "recovery keeps the sandbox for the next turn")
+    // The abandoned attempt counts as a failure, so the idle sweep waits before it tries again.
+    assert.equal(current?.idleCheckpointRetry?.failures, 1)
+    assert.equal(current?.idleCheckpointRetry?.sandboxId, stuck.sandboxId)
+    assert.equal(current?.idleCheckpointRetry?.lastActiveAt, current?.lastActiveAt)
     const events = await server.store.listEvents(stuckId)
     assert.deepEqual(events.at(-1)?.payload, { status: "idle", code: "checkpoint_abandoned" })
     assert.deepEqual(abandoned.mock.calls.map(call => call.arguments), [[1, { harness: stuck.harnessId, profile: stuck.runtimeProfile }]])
     assert.equal(warn.mock.callCount(), 1)
     assert.match(String(warn.mock.calls[0].arguments[0]), new RegExp(`^Recovered abandoned checkpoint: sessionId=${stuckId} `))
+
+    // A checkpoint the reaper did not start, such as a pause, is abandoned while a long delay is waiting.
+    // Recovery keeps that delay.
+    const tooLarge = {
+      ...current!.idleCheckpointRetry!, retryAt: new Date(Date.now() + 6 * 60 * 60_000).toISOString(), reason: "workspace_too_large" as const,
+    }
+    await server.store.updateSession(stuckId, { status: "checkpointing", checkpointStartedAt: startedAt, idleCheckpointRetry: tooLarge })
+    void server.orchestrator.reapIdleSessions()
+    for (let i = 0; i < 100 && (await server.store.getSession(stuckId))?.status === "checkpointing"; i++) await delay(10)
+    const again = await server.store.getSession(stuckId)
+    assert.equal(again?.status, "idle")
+    assert.deepEqual(again?.idleCheckpointRetry, tooLarge)
   })
 
   it("leaves a checkpoint inside its window alone", async t => {
@@ -1688,13 +1905,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const server = await createServer({ config })
     t.after(() => server.close())
     if (blueprintResources) {
-      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string }> = {}
+      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string; memoryRequest?: string }> = {}
       for (const [id, spec] of Object.entries(blueprintResources)) {
-        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string }
+        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string; memoryRequest?: string }
         blueprints[id] = {
           ...(res.cpu !== undefined ? { cpu: String(res.cpu) } : {}),
           ...(res.cpuRequest !== undefined ? { cpuRequest: String(res.cpuRequest) } : {}),
           ...(res.memory !== undefined ? { memory: res.memory } : {}),
+          ...(res.memoryRequest !== undefined ? { memoryRequest: res.memoryRequest } : {}),
         }
       }
       const saved = await server.app.inject({
@@ -1722,22 +1940,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal("resourceRequests" in payload, false)
   })
 
-  it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
+  it("keeps a legacy cpu-only override requesting its explicit CPU limit", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
     assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
-    assert.equal("resourceRequests" in payload, false)
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "4Gi" })
   })
 
   it("keeps the default portable CPU request under a memory-only override", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { memory: "32Gi" } })
     assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "32Gi" })
-    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "32Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
   })
 
   it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
     assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
     assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
+  })
+
+  it("sends an explicit memory request even without a CPU request", async t => {
+    const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { memoryRequest: "2Gi" } }, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "2Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -2421,6 +2645,24 @@ describe("@moyai/server end-to-end lifecycle", () => {
         assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
       })
     }
+  })
+
+  it("hands off Dot tool and task outcomes after an in-place harness switch", async t => {
+    const { server, send, prompts, workspaceFor } = await harnessSwitchFixture(t)
+    const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+    const { id } = (await post("/api/dot")).json()
+    const run = await send(id, "Start the conversation")
+    await server.store.appendEvent(id, run.id, "tool_call", { callId: "read", name: "Read" })
+    await server.store.appendEvent(id, run.id, "tool_result", { callId: "read", isError: true })
+    await server.store.appendEvent(id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
+    const switched = await post(`/api/sessions/${id}/switch-harness`, { harnessId: "codex" })
+    assert.equal(switched.statusCode, 200, switched.body)
+    await send(id, "Continue from the switch")
+    const handoff = await readFile(join(await workspaceFor(id), ".moyai", "handoff-context.md"), "utf8")
+    assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
+    assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+    await send(id, "Continue on the same harness")
+    assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
   })
 
   it("hands off unfinished streamed replies before subsequent background tasks", async t => {

@@ -13,7 +13,7 @@ import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { SecretBox } from "../workspace/messages.js"
 import { usesDirectory } from "./auth.js"
-import { automationCreator } from "../credentials/grants.js"
+import { automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
 import { findDirectoryUser } from "./accounts.js"
 
 export { DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, type WorkloadSubjectKey }
@@ -293,6 +293,12 @@ export class WorkloadIdentity {
     if (!active) throw new WorkloadTokenDenied("Workload identity token request denied")
     // An automation's turn acts for its creator, rechecked on every token.
     if (run.initiatorSource === "automation" && !await automationCreator(this.store, run, session)) {
+      throw new WorkloadTokenDenied("Workload identity token request denied")
+    }
+    // A marked delegated child's tokens act for the automation creator too,
+    // so the stored automation and creator are rechecked on every token:
+    // deleting the automation stops the child minting cloud identity tokens.
+    if (await revokedDelegatedAutomation(this.store, run, session)) {
       throw new WorkloadTokenDenied("Workload identity token request denied")
     }
     let binding: WorkloadTurnBinding = grant

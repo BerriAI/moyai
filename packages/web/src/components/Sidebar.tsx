@@ -1,7 +1,9 @@
+import { dotTitle } from "./dotTitle"
+import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  CircleDot, PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -10,9 +12,8 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterableRows, filterHistoryRows, historyRows, SessionHistory, useMinuteClock, type OrganizationAction } from "./SessionHistory"
+import { filterableRows, filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
-import { UnopenedSessions } from "../desktop"
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
@@ -22,7 +23,6 @@ import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
-  ["sessions", "Sessions", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
   ["artifacts", "Artifacts", PanelsTopLeft],
@@ -53,6 +53,7 @@ interface SidebarProps {
   onExternalDeletingHandled?: () => void
 }
 
+// Settings needs an account, so without one the rail keeps the only way to change the theme.
 function AppearanceButton() {
   const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
   const dark = theme === "dark"
@@ -203,12 +204,21 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
+  // One Dot per user and team: label the rail with the Dot this account's team opens.
+  const dot = sessions.find(s => isDotSession(s) && (s.teamId ?? null) === (account?.teamId ?? null))
+  const [openingDot, setOpeningDot] = React.useState(false)
+  const [dotError, setDotError] = React.useState(false)
+  async function openDot() {
+    if (openingDot) return
+    setOpeningDot(true)
+    setDotError(false)
+    try { open((await api.openDot()).id) }
+    catch { setDotError(true) }
+    finally { setOpeningDot(false) }
+  }
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
-  const unopened = React.useContext(UnopenedSessions)
-  // The minute is a dependency because a result ages out of Active, and out of the filter, as time passes.
-  const minute = useMinuteClock()
-  const filterable = React.useMemo(() => filterableRows(rows, folders, unopened), [rows, folders, unopened, minute])
+  const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
   const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias })
   const boardSummary = React.useMemo(
     () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
@@ -243,6 +253,8 @@ export function Sidebar({
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
+  const dotLabel = dot ? dotTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
+  const dotActive = activeTab === "sessions" && !!activeSessionId?.startsWith(dotSessionPrefix)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
@@ -252,27 +264,28 @@ export function Sidebar({
             : <MoyaiBrand compact onClick={() => open(null)} />}
         </div>
         <nav aria-label="Main navigation">
+          <RailButton label="Sessions" active={activeTab === "sessions" && !botChat && !dotActive} onClick={() => open(null)}>
+            <House size={18} />
+          </RailButton>
+          <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
+            <CircleDot size={18} />
+          </RailButton>
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
-              onClick={() => {
-                if (id === "sessions") return open(null)
-                onSelectTab(id)
-              }}>
+              onClick={() => onSelectTab(id)}>
               <Icon size={18} />
             </RailButton>)}
         </nav>
         <footer>
-          <AppearanceButton />
+          {!account && <AppearanceButton />}
           <RailButton label="Customizations" active={activeTab === "customizations"} onClick={() => onSelectTab("customizations")}>
             <SlidersHorizontal size={18} />
           </RailButton>
-          {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
-            <SettingsIcon size={18} />
-          </RailButton>}
           {account && <AccountMenu account={account} onOpenSettings={() => onSelectTab("settings")} />}
         </footer>
       </div>
     </Tooltip.Provider>
+    {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
     {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
       <BoardSidebarContent
         folders={folders}
@@ -309,7 +322,7 @@ export function Sidebar({
       {!term && filter?.menu}</div>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Active or Recent matches this filter.{" "}
+        {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Recent matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)} matches={filter?.matches}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}

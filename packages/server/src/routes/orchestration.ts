@@ -1,9 +1,10 @@
+import { alwaysLoadTools, isDotSession } from "@moyai/shared"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
 import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePointSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -231,7 +232,7 @@ export function registerOrchestration(
     // children. Shared or participant-steered turns and turns that never held
     // the grant delegate nothing, and bot turns delegate only for the bot's
     // owner.
-    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
+    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean; automationId?: string } | undefined
     // A live turn from another chat surface doesn't record whether the owner
     // allowed personal tools there, so it passes no grant to its children.
     const unrecordedTools = !background && !!source && isChatSurfaceId(source.kind) && source.kind !== "slack"
@@ -249,9 +250,17 @@ export function registerOrchestration(
     // this session with that turn's access. Restricted, shared and delegated
     // turns leave their children's results unauthorized.
     const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
+    // A grant delegated from the admitted automation task turn records the
+    // automation id, so the child's turns keep acting for the creator — GitHub
+    // relays, repositories and Slack included — the way the automation turn
+    // itself does. Every use rechecks the automation and creator
+    // (delegatedAutomationCreator), and the id chains to grandchildren.
+    const automationGrantId = run.initiatorSource === "automation" && caller.taskKey === run.operationKey
+      ? caller.automationId
+      : callerOrigin?.delegateMcp === true ? callerOrigin.automationId : undefined
     const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
       ? {
-          taskOrigin: { parentRunId: run.id, delegateMcp: true, agentStarted: true },
+          taskOrigin: { parentRunId: run.id, delegateMcp: true, agentStarted: true, ...(automationGrantId && { automationId: automationGrantId }) },
           initiator: { source: "web" as const, userId: principal },
           ...(inheritInteractive ? { interactive: true, background: false } : {}),
         }
@@ -270,8 +279,9 @@ export function registerOrchestration(
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
-    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(orchestrator.git))
-    const server = new McpServer(
+    const catalog = await platformToolCatalog(orchestrator.git)
+    const registry = new PlatformToolRegistry(callerRole, undefined, catalog)
+    const server = alwaysLoadTools(new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: [
         ORCHESTRATION_INSTRUCTIONS,
@@ -282,7 +292,7 @@ export function registerOrchestration(
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
         outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
-    )
+    ))
     const registerTool = registry.registrar(server)
 
     const wakes = orchestrator.wakes
@@ -295,6 +305,14 @@ export function registerOrchestration(
       }
     }
 
+    // The owner's scheduled wake of their own personal session is told it keeps
+    // the access of the conversation that scheduled it (enqueueWake), and that
+    // conversation could manage automations. Bot, child, task, automation and
+    // shared sessions, GitHub watch wakes and other background turns stay
+    // read-only. The owner is still read from the wake's own run and turn, not
+    // from the saved prompt.
+    const ownerAutomationWake = ownerWake && !caller.botId && !delegated && !caller.isBotChat
+      && !caller.taskKey && !caller.automationId
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
@@ -304,7 +322,8 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId)
         return {
           automations: result.automations.map((auto) => ({
-            ...(restricted ? {
+            // A turn that can edit automations may read what it edits.
+            ...(restricted && !ownerAutomationWake ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
               timezone: auto.timezone, cronExpression: auto.cronExpression, lastRunAt: auto.lastRunAt,
             } : auto),
@@ -317,7 +336,10 @@ export function registerOrchestration(
       }))
     }
 
-    if (automations && turn && !restricted) {
+    if (automations && turn && (!restricted || ownerAutomationWake)) {
+      const registerTool = ownerAutomationWake
+        ? new PlatformToolRegistry("interactive_user", new Set(["automations"]), catalog).registrar(server)
+        : registry.registrar(server)
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone), webhook, Slack or GitHub event automation that spawns a fresh session on each run.",
@@ -665,7 +687,7 @@ export function registerOrchestration(
         limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional().describe("Max sessions to return (default 20)."),
       },
     }, async ({ scope = "children", query, limit = DEFAULT_LIST_LIMIT }) => {
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const descendants = collectDescendantIds(caller.id, owned)
       const effectiveScope = restricted && scope === "all" ? "descendants" : scope
       const needle = query?.toLowerCase()
@@ -711,7 +733,7 @@ export function registerOrchestration(
         sessionId: z.string().trim().min(1).describe("Target session id."),
       },
     }, async ({ sessionId }) => {
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({
@@ -753,7 +775,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -816,7 +838,7 @@ export function registerOrchestration(
         beforeSeq: z.number().int().positive().optional().describe("Return messages strictly before this sequence number."),
       },
     }, async ({ sessionId, limit = DEFAULT_MESSAGE_LIMIT, beforeSeq }) => {
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return terminalSessionLookup()
@@ -859,7 +881,7 @@ export function registerOrchestration(
         offset: z.number().int().nonnegative().optional().describe("Byte offset to read from; pass the previous nextOffset."),
       },
     }, async ({ sessionId, fileId, offset = 0 }) => {
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -899,7 +921,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot interrupt the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -918,7 +940,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot delete the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -927,7 +949,15 @@ export function registerOrchestration(
         const deleted = await orchestrator.deleteSession(target.id)
         return textResult({ sessionId: target.id, deleted })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
+        const message = error instanceof Error ? error.message : String(error)
+        // A busy session is refused, not broken: say how to proceed. The 409 also covers
+        // checkpointing, which interrupt_session cannot stop.
+        if ((error as { statusCode?: number }).statusCode === 409) {
+          return textResult({
+            error: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
+          }, "orchestration.operation_conflict")
+        }
+        return textResult({ error: message }, "orchestration.operation_failed")
       }
     })
 
@@ -1063,10 +1093,13 @@ export function registerOrchestration(
 
       registerTool("record_metric", {
         title: "Record metric values",
-        description: "Record dated values for a metric. A value for an existing date replaces it.",
+        description: "Record dated values for a metric you defined with define_metric. One call per metric: pass its id and a points array, even for a single value. A value for an existing date replaces it.",
         inputSchema: {
-          id: z.string(),
-          points: z.array(z.object({ date: z.string().describe("YYYY-MM-DD or ISO timestamp of the period."), value: z.number() })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
+          id: z.string().describe("Metric id from define_metric or outcome_state, not its name."),
+          points: z.array(OutcomePointSchema.extend({
+            date: OutcomePointSchema.shape.date.describe("Period as YYYY-MM-DD, or a UTC timestamp such as 2026-12-23T20:00:00Z. Numeric offsets like +00:00 are rejected."),
+            value: OutcomePointSchema.shape.value.describe("A JSON number, not a string."),
+          })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
         },
       }, async (input) => {
         const outcome = await writable()

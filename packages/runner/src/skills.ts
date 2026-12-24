@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { addManagement } from "./management.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
+import { alwaysLoadTools, GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { failedTool, type SkillsErrorClass } from "./tool-errors.js"
@@ -52,6 +52,16 @@ function hubFailure(status: number, action: "load" | "search") {
 
 // Writes that fail on the sandbox's own resources, not the archive's layout.
 const SANDBOX_FS_FAILURES = new Set(["ENOSPC", "EDQUOT", "EMFILE", "ENFILE", "ENOMEM", "EIO", "EACCES", "EPERM", "EROFS", "EBUSY", "EAGAIN"])
+
+// A schema rejection only tells the model "invalid arguments", so the name is
+// checked here instead. Skill names are lowercase, so undoing a slash-command
+// slash, one namespace prefix or capitals cannot select a different skill. A
+// longer path is not a name, so its last segment is never loaded.
+function skillName(input: string) {
+  const name = input.trim().replace(/^\/?(?:[A-Za-z0-9-]+[/:])?(?=[^/:]*$)/, "").toLowerCase()
+  if (SkillName.safeParse(name).success) return name
+  throw new SkillsError("skills.invalid_name", "That is not a skill name. Skill names use only lowercase letters, digits and hyphens, for example release-notes. Use search_skills to find the exact name.")
+}
 
 const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
 
@@ -234,17 +244,17 @@ async function result(call: () => Promise<string>) {
 }
 
 function skillsMcp(turn: TurnSkills) {
-  const server = new McpServer({ name: "skills", version: "1.0.0" }, {
+  const server = alwaysLoadTools(new McpServer({ name: "skills", version: "1.0.0" }, {
     instructions,
-  })
+  }))
   server.registerTool("search_skills", {
     description: "Find skills available to this user by keyword. Omit query to browse. Pass nextOffset as offset for more results.",
     inputSchema: { query: z.string().optional(), offset: z.number().int().nonnegative().optional() },
   }, ({ query = "", offset = 0 }) => result(() => turn.search(query, offset)))
   server.registerTool("load_skill", {
     description: "Read a LiteLLM skill and make its supporting files available in the sandbox for this turn.",
-    inputSchema: { name: SkillName },
-  }, ({ name }) => result(() => turn.load(name)))
+    inputSchema: { name: z.string().describe("Skill name from search_skills: lowercase letters, digits and hyphens, for example release-notes.") },
+  }, ({ name }) => result(async () => turn.load(skillName(name))))
   return server
 }
 

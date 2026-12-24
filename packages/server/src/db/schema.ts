@@ -39,6 +39,7 @@ export const sessionsTable = pgTable("sessions", {
   workspaceRestartNotice: text("workspace_restart_notice"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
   checkpointStartedAt: timestamp("checkpoint_started_at", { withTimezone: true }),
+  idleCheckpointRetry: jsonb("idle_checkpoint_retry").$type<NonNullable<Session["idleCheckpointRetry"]>>(),
   latestCheckpointKey: text("latest_checkpoint_key"),
   checkpointNativeSessionId: text("checkpoint_native_session_id"),
   latestEventSeq: integer("latest_event_seq").notNull().default(0),
@@ -65,6 +66,7 @@ export const runsTable = pgTable(
     traceId: text("trace_id"),
     error: text("error"),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    executingAt: timestamp("executing_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
   },
@@ -323,6 +325,7 @@ $$`,
   EXECUTE FUNCTION clear_session_checkpoint_start()`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS idle_checkpoint_retry JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,
@@ -444,6 +447,7 @@ $$`,
 `CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,
@@ -539,6 +543,8 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
 `CREATE INDEX IF NOT EXISTS consumed_preview_tickets_expiry ON consumed_preview_tickets (expires_at)`,
 `CREATE INDEX IF NOT EXISTS session_events_preview_id ON session_events ((payload->>'id'))
 WHERE kind = 'preview_published'`,
+`CREATE INDEX IF NOT EXISTS session_events_publications ON session_events (session_id, seq)
+WHERE kind IN ('artifact_published', 'preview_published')`,
 `DROP TABLE IF EXISTS session_feedback`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,

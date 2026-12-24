@@ -1908,7 +1908,10 @@ describe("OIDC recovery during a running turn", () => {
             assert.equal(response.statusCode, 200)
             assert.equal(response.headers["x-moyai-mcp-error"], undefined)
             assert.deepEqual(response.json(), { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{
-              type: "text", text: '{"error":{"code":"upstream_auth","status":401}}',
+              type: "text", text: JSON.stringify({ error: {
+                code: "upstream_auth", status: 401,
+                message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+              } }),
             }] } })
             assert.equal(refreshes, replay ? 1 : 0)
             assert.equal(requests, replay ? 3 : 2)

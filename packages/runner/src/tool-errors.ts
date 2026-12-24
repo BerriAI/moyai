@@ -28,10 +28,19 @@ const waitClasses = new Set<string>(waitErrorClasses)
 
 const skillsErrorClasses = [
   "skills.access_denied", "skills.not_found", "skills.rate_limited", "skills.hub_unavailable",
-  "skills.archive_invalid", "skills.load_failed",
+  "skills.archive_invalid", "skills.load_failed", "skills.invalid_name",
 ] as const
 export type SkillsErrorClass = typeof skillsErrorClasses[number]
 const skillsClasses = new Set<string>(skillsErrorClasses)
+
+// A no_match is the agent naming a vault, item or field that does not resolve.
+// A cancelled lookup is the turn ending first. The other two are the platform
+// failing to serve an authorized lookup.
+const onePasswordErrorClasses = [
+  "onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled",
+] as const
+export type OnePasswordErrorClass = typeof onePasswordErrorClasses[number]
+const onePasswordClasses = new Set<string>(onePasswordErrorClasses)
 
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
@@ -56,7 +65,7 @@ export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
@@ -77,6 +86,8 @@ const toolClasses = new Map([
     .map(name => [name, computerClasses] as const),
   ...["load_skill", "search_skills"].flatMap(name =>
     [["mcp__skills__" + name, skillsClasses], ["skills: " + name, skillsClasses], ["skills · " + name, skillsClasses]] as const),
+  ...["list_onepassword", "use_onepassword_field"].flatMap(name =>
+    [["mcp__onepassword__" + name, onePasswordClasses], ["onepassword: " + name, onePasswordClasses], ["onepassword · " + name, onePasswordClasses]] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
@@ -126,6 +137,43 @@ export function readToolErrorClass(name: string, text: string | undefined) {
       ((name === "mcp__orchestration__moyai_api" || name === "orchestration: moyai_api") && moyaiApiErrorClassPattern.test(errorClass))) {
     return errorClass
   }
+}
+
+const invalidArgumentsMarker = /\bInvalid arguments for tool [\w.-]{1,128}: /
+const invalidArgumentIssue = /^(.{1,200}) at ([A-Za-z_]\w*(?:\.\w+|\[\d+\])*)$/
+const maxInvalidArgumentIssues = 3
+
+// A name under another name can be a key the caller chose in a map, not a
+// schema field. Only the top-level field, array indexes and a letters-only
+// field of an array item are kept. The rest of the path becomes "*".
+function schemaFieldPath(path: string) {
+  const parts = path.match(/^\w+|\.\w+|\[\d+\]/g) ?? []
+  let kept = parts[0] ?? ""
+  for (let i = 1; i < parts.length; i++) {
+    const index = parts[i].startsWith("[")
+    if (!index && !(parts[i - 1].startsWith("[") && /^\.[A-Za-z_]{1,32}$/.test(parts[i]))) return kept + ".*"
+    kept += parts[i]
+  }
+  return kept
+}
+
+/**
+ * Field paths and expected types from an MCP input-schema rejection, for the
+ * tool span. Only schema field paths and type names are kept: free-form issue
+ * text can repeat what the caller sent, so it is reduced to "invalid".
+ */
+export function invalidArgumentFields(text: string) {
+  const marker = invalidArgumentsMarker.exec(text)
+  if (!marker) return
+  const fields: string[] = []
+  for (const line of text.slice(marker.index + marker[0].length).split("\n", maxInvalidArgumentIssues)) {
+    const issue = invalidArgumentIssue.exec(line.trimEnd())
+    if (!issue || issue[2].length > 64) break
+    const types = /^Expected (\w{1,32}), received (\w{1,32})$/.exec(issue[1])
+    fields.push(schemaFieldPath(issue[2]) + ": " + (issue[1] === "Required" ? "required"
+      : types ? `expected ${types[1]}, received ${types[2]}` : "invalid"))
+  }
+  return fields.length ? fields.join("; ") : undefined
 }
 
 export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {

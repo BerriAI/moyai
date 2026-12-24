@@ -3,7 +3,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
+import { alwaysLoadTools, BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
@@ -92,6 +92,9 @@ function pushRequestErrorCode(error: unknown) {
 }
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
+  // Held check waits end when this replica starts draining, before the drain cuts their connections.
+  const draining = new AbortController()
+  app.addHook("preClose", async () => draining.abort())
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
     const toolCall = delegationToolCall(request.body)
@@ -140,7 +143,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       }
     }
 
-    const server = new McpServer({ name: "moyai", version: "1.0.0" })
+    const server = alwaysLoadTools(new McpServer({ name: "moyai", version: "1.0.0" }))
 
     if (grant.repositories !== undefined && !grant.handoffOnly) {
       server.registerTool("export_local_handoff", {
@@ -232,7 +235,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     if (github && grant.repositories?.length) {
       registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
-        run.initiatorUserId, grant.repositories)
+        run.initiatorUserId, grant.repositories, draining.signal)
     }
 
     // Available only to bot chats with sub-task delegation configured.

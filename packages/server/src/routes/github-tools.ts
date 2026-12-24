@@ -1,6 +1,7 @@
 import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { trace } from "@opentelemetry/api"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, GitHubToolGuidanceError, githubAppPermissionError, githubAppPermissionLabel, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
@@ -139,6 +140,21 @@ function formatAcceptedPermissions(header: string | null): string | undefined {
   return alternatives.join(" or ") || undefined
 }
 
+// GitHub words its 403s differently for a missing App permission, a user without access and
+// a policy block. The wording travels with the error, so only the denial that fails the tool
+// reaches the span, as one matching pair and with anything shaped like a credential removed.
+const upstreamDenials = new WeakMap<object, { detail: string; accepted: string | null }>()
+
+function recordUpstreamDenial(error: unknown) {
+  const denial = error instanceof Error ? upstreamDenials.get(error) : undefined
+  const span = denial && trace.getActiveSpan()
+  if (!span) return
+  span.setAttribute("moyai.github.upstream_403_detail", denial.detail
+    .replace(/\b(?:gh[pousr]_|github_pat_)\w+|\bBearer\s+\S+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi, "[redacted]")
+    .replace(/\s+/g, " ").trim().slice(0, 200))
+  if (denial.accepted) span.setAttribute("moyai.github.accepted_permissions", denial.accepted.slice(0, 200))
+}
+
 export async function readApiJson<T = unknown>(response: Response, requiredPermission?: string): Promise<T> {
   const text = response.ok ? await response.text() : await response.text().catch(() => "")
   let parsed: unknown
@@ -152,12 +168,13 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
     const failureStatus = githubHttpFailureStatus(response, detail)
-    if (response.status === 403 && failureStatus === 403 && /resource not accessible by integration/i.test(detail)) {
-      const permission = formatAcceptedPermissions(response.headers.get("x-accepted-github-permissions")) ?? requiredPermission
-      throw githubAppPermissionError(permission, { errorClass: "http", statusCode: 403 })
-    }
-    throw new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
-      response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
+    const accepted = response.headers.get("x-accepted-github-permissions")
+    const error = response.status === 403 && failureStatus === 403 && /resource not accessible by integration/i.test(detail)
+      ? githubAppPermissionError(formatAcceptedPermissions(accepted) ?? requiredPermission, { errorClass: "http", statusCode: 403 })
+      : new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
+        response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
+    if (response.status === 403) upstreamDenials.set(error, { detail, accepted })
+    throw error
   }
   return parsed as T
 }
@@ -208,9 +225,17 @@ async function pollChecks(
   wait: "none" | "all" | "failure",
   deadline: number,
   pollIntervalSeconds: number,
+  draining?: AbortSignal,
 ) {
   const intervalMs = Math.min(Math.max(pollIntervalSeconds, 2), 60) * 1_000
   let lastSnap: Awaited<ReturnType<typeof fetchChecksSnapshot>> | undefined
+  // A draining replica cuts held requests when its drain window ends, which fails the whole call.
+  // Answer with the last snapshot first, so the caller's next wait lands on a live replica.
+  const interrupted = (snapshot: NonNullable<typeof lastSnap>) => {
+    trace.getActiveSpan()?.setAttribute("moyai.github.checks_wait_ended", "server_draining")
+    return { ...snapshot, timedOut: true }
+  }
+  const pause = (ms: number) => timers.setTimeout(ms, undefined, { signal: draining }).catch(() => {})
   for (;;) {
     const remainingAtPollStart = deadline - Date.now()
     const signal = lastSnap
@@ -218,11 +243,18 @@ async function pollChecks(
       : undefined
     try {
       const snapshot = fetchChecksSnapshot(github, userId, repository, ref, signal)
-      lastSnap = await (signal ? Promise.race([
+      const next = await (signal ? Promise.race([
         snapshot,
         aborted(signal, snapshot).then(() => { throw signal.reason }),
+        ...(draining ? [aborted(draining, snapshot).then(() => undefined)] : []),
       ]) : snapshot)
+      if (!next) {
+        snapshot.catch(() => {})
+        return interrupted(lastSnap!)
+      }
+      lastSnap = next
     } catch (error) {
+      if (lastSnap && draining?.aborted) return interrupted(lastSnap)
       const pollAborted = signal?.aborted
       const deadlineReached = (pollAborted && remainingAtPollStart <= MAX_POLL_REQUEST_TIMEOUT_MS) || Date.now() >= deadline
       if (lastSnap && deadlineReached && (pollAborted ||
@@ -232,15 +264,18 @@ async function pollChecks(
       throw error
     }
     if (wait === "none" || (wait === "failure" && lastSnap.failed) || !lastSnap.pending) return lastSnap
+    if (draining?.aborted) return interrupted(lastSnap)
     const remaining = deadline - Date.now()
     if (remaining <= 0) return { ...lastSnap, timedOut: true }
     if (remaining <= intervalMs) {
       for (let left = remaining; left > 0; left = deadline - Date.now()) {
-        await timers.setTimeout(left)
+        await pause(left)
+        if (draining?.aborted) return interrupted(lastSnap)
       }
       return { ...lastSnap, timedOut: true }
     }
-    await timers.setTimeout(intervalMs)
+    await pause(intervalMs)
+    if (draining?.aborted) return interrupted(lastSnap)
     if (Date.now() >= deadline) return { ...lastSnap, timedOut: true }
   }
 }
@@ -304,7 +339,7 @@ async function requireReviewThread(
 // Owner write checks, shared across the separate tool calls of one run. Each
 // entry expires so a changed GitHub permission takes effect within minutes.
 const OWNER_WRITE_TTL_MS = 5 * 60_000
-const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean> }>()
+const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean | undefined> }>()
 
 export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: string): GitHubAccess {
   const canWrite = (repository: string) => {
@@ -315,11 +350,11 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
     if (cached) return cached.allowed
     // Cache a definite answer only. A failed lookup denies every caller waiting
     // on it, then drops out of the cache so the next call retries.
-    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve(false) }
+    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve<boolean | undefined>(false) }
     entry.allowed = github.linkedUserPermissions(ownerId, repository)
       .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => {
         if (ownerWriteChecks.get(key) === entry) ownerWriteChecks.delete(key)
-        return false
+        return undefined
       })
     ownerWriteChecks.set(key, entry)
     return entry.allowed
@@ -327,8 +362,13 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
     const method = (options.method ?? "GET").toUpperCase()
     const write = path === "/graphql" ? !!options.graphqlMutation : method !== "GET" && method !== "HEAD"
-    if (write && !await canWrite(options.repository)) {
-      throw new GitHubAccessError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App.", 403)
+    const allowed = write ? await canWrite(options.repository) : true
+    // A failed lookup is not a denial: the next call checks again, so the agent may retry.
+    if (allowed === undefined) {
+      throw new GitHubToolGuidanceError("The bot owner's write access to this repository could not be checked. Try again shortly.", 503)
+    }
+    if (!allowed) {
+      throw new GitHubToolGuidanceError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App. Ask a repository maintainer to grant the owner write access. Do not retry until access changes.", 403, "repo_write_denied")
     }
     return github.apiRequest(undefined, path, options)
   }
@@ -339,7 +379,9 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   })
 }
 
-export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
+export function registerGitHubTools(
+  server: McpServer, github: GitHubAccess, userId: string, repositories: string[], draining?: AbortSignal,
+): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
   const register = <T extends z.ZodRawShape>(action: Exclude<GitHubToolAction, "open_pull_request">,
     config: { description: string; inputSchema: T }, fn: (input: z.output<z.ZodObject<T>>) => Promise<unknown>) =>
@@ -350,6 +392,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
         }
         return ok(await fn(input as z.output<z.ZodObject<T>>))
       } catch (error) {
+        recordUpstreamDenial(error)
         return githubToolFailure(action, error)
       }
     })
@@ -709,7 +752,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/labels`, {
       repository, method: "POST", body: JSON.stringify({ labels }),
     })
-    const result = await readApiJson<Array<{ name: string }>>(res)
+    const result = await readApiJson<Array<{ name: string }>>(res, "Issues: write")
     return { number, labels: result.map(l => l.name) }
   })
 
@@ -725,7 +768,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/labels/${encodeURIComponent(label)}`, {
         repository, method: "DELETE",
       })
-      if (res.status !== 404 && !res.ok) await readApiJson(res)
+      if (res.status !== 404 && !res.ok) await readApiJson(res, "Issues: write")
     }
     return { number, removed: labels }
   })
@@ -761,7 +804,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/assignees`, {
       repository, method: "POST", body: JSON.stringify({ assignees }),
     })
-    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res)
+    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res, "Issues: write")
     return { number, assignees: (data.assignees ?? []).map(a => a.login) }
   })
 
@@ -776,7 +819,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${number}/assignees`, {
       repository, method: "DELETE", body: JSON.stringify({ assignees }),
     })
-    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res)
+    const data = await readApiJson<{ assignees?: Array<{ login: string }> }>(res, "Issues: write")
     return { number, assignees: (data.assignees ?? []).map(a => a.login) }
   })
 
@@ -938,7 +981,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const deadline = checksDeadline(timeoutSeconds)
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ head: { sha: string } }>(prRes, "Pull requests: read")
-    return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds)
+    return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds, draining)
   })
 
   register("commit_checks", {
@@ -951,7 +994,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       pollIntervalSeconds: z.number().int().min(2).max(60).optional().default(15),
     },
   }, async ({ repository, ref, wait, timeoutSeconds, pollIntervalSeconds }) =>
-    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds))
+    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds, draining))
 
   register("ci_job_logs", {
     description: "Fetch plain-text logs for a GitHub Actions job by jobId.",
@@ -1078,7 +1121,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       method: "POST",
       body: JSON.stringify({ title, ...(body !== undefined ? { body } : {}), ...(labels ? { labels } : {}), ...(assignees ? { assignees } : {}) }),
     })
-    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res)
+    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res, "Issues: write")
     return { number: i.number, title: i.title, state: i.state, htmlUrl: i.html_url }
   })
 
@@ -1105,7 +1148,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${issueNumber}`, {
       repository, method: "PATCH", body: JSON.stringify(payload),
     })
-    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res)
+    const i = await readApiJson<{ number: number; html_url: string; title: string; state: string }>(res, "Issues: write")
     return { number: i.number, title: i.title, state: i.state, htmlUrl: i.html_url }
   })
 
@@ -1120,7 +1163,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${issueNumber}/comments`, {
       repository, method: "POST", body: JSON.stringify({ body }),
     })
-    const c = await readApiJson<{ id: number; html_url: string }>(res)
+    const c = await readApiJson<{ id: number; html_url: string }>(res, "Issues: write")
     return { id: c.id, htmlUrl: c.html_url }
   })
 
@@ -1148,7 +1191,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const res = await github.apiRequest(userId, `${repoPath(repository)}/labels`, {
       repository, method: "POST", body: JSON.stringify({ name, color, ...(description ? { description } : {}) }),
     })
-    const l = await readApiJson<{ name: string; color: string; description: string | null }>(res)
+    const l = await readApiJson<{ name: string; color: string; description: string | null }>(res, "Issues: write")
     return { name: l.name, color: l.color, description: l.description ?? "" }
   })
 

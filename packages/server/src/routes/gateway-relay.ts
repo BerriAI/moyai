@@ -8,7 +8,7 @@ import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isDotSession, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -23,7 +23,7 @@ import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type Lo
 import { earlyParentContext, extractTraceContext, getActiveRecordingSpan, getTracer, injectTraceHeaders, recordRunTiming, startEarlyParent, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { withUpstreamRequest } from "../gateway/upstream.js"
-import { activeCredentialGrant, automationCreator } from "../credentials/grants.js"
+import { activeCredentialGrant, automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
 
 interface RunAccess extends LoginRef {
@@ -300,6 +300,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           if (!creator || (mcp ? !access.task || access.teamId === undefined || creator.teamId !== access.teamId
             : access.teamId !== undefined && creator.teamId !== access.teamId)) return refuseInactive("automation_access")
         }
+        // A marked delegated child holds creator-backed credentials the same
+        // way, and its grant passed with creatorOptional above, so the stored
+        // automation and creator are rechecked here on each request: deleting
+        // the automation ends the child's gateway access mid-run.
+        if (!automation && !access.service && await revokedDelegatedAutomation(store, run, session)) {
+          return refuseInactive("automation_access")
+        }
         if (gemini && run.harnessId !== "antigravity") {
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
         }
@@ -518,7 +525,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           endSpan()
           return reply.code(200).header("cache-control", "no-store").send({
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
-              type: "text", text: JSON.stringify({ error: { code, status } }),
+              type: "text", text: JSON.stringify({ error: {
+                code, status, ...(code === "upstream_auth" && {
+                  message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+                }),
+              } }),
             }] },
           })
         }
@@ -569,7 +580,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const input = ImageRequestSchema.parse(request.body)
             const image = await context.with(relayCtx, () =>
-              generateImage(login, access, run.modelId, input, headers, abort.signal))
+              generateImage(login, access, run.modelId, input, headers, abort.signal, isDotSession(session)))
             // Generation can take minutes. Check revocation and sandbox ownership
             // again before a late result can enter the session or workspace.
             const live = await store.getRun(run.id)
@@ -657,6 +668,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               const endpoint = gemini ? "gemini/streamGenerateContent" : path.slice("/v1/".length)
               const params = request.body as Record<string, unknown>
               const forwarded = applyModelPolicy(endpoint, gemini ? params : { ...params, model: modelId }, policy)
+              if (isDotSession(session)) forwarded["no-log"] = true
               if (endpoint === "messages" || endpoint === "responses" || endpoint === "chat/completions") {
                 const effort = modelThinkingEffort(endpoint, forwarded)
                 relaySpan.setAttributes({

@@ -17,6 +17,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable"
 import {
   applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -28,7 +29,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -396,6 +397,31 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
   }
 }
 
+// A failure that opens with the line from Moyai's own turn servers (serveMcp),
+// from an MCP SDK server that never registered the tool, or from a harness
+// that no longer lists it (which may explain why on the same line). A
+// registered tool's error that only mentions these phrases later keeps its
+// own class.
+const TOOL_UNAVAILABLE = new RegExp("^\\s*(?:`{3,}\\w*\\r?\\n)?(?:"
+  + `${TOOL_ERROR_CLASS_PREFIX}${TOOL_UNAVAILABLE_ERROR_CLASS.replace(".", "\\.")}`
+  + "|(?:Error: )?(?:MCP error -32602: ){1,2}Tool [\\w.-]{1,128} not found"
+  + "|(?:<tool_use_error>)?(?:Error: )?No such tool available\\b[^\\n]*"
+  + ")\\s*(?:\\n|$)")
+
+const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i
+const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
+
+function mcpHttpFailure(httpStatus: number) {
+  if (httpStatus === 408 || httpStatus === 504) {
+    return { reason: "request timed out", type: "mcp.upstream_timeout", httpStatus }
+  }
+  const code = httpStatus === 401 || httpStatus === 403 ? "upstream_auth"
+    : httpStatus === 429 ? "rate_limited"
+    : httpStatus >= 500 ? "upstream_error" : "http_error"
+  const reason = code === "http_error" ? `HTTP ${httpStatus}` : `HTTP ${httpStatus}: ${code}`
+  return { reason, type: "mcp." + code, httpStatus }
+}
+
 function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
   const attributes: Record<string, string> = {}
   const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
@@ -438,7 +464,7 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
 
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
-}, permissionDenial?: string): { reason: string; type?: string; httpStatus?: number } {
+}, permissionDenial?: string): { reason: string; type?: string; httpStatus?: number; detail?: string } {
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
@@ -457,7 +483,8 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  const boundedSignals = signals.filter((signal): signal is string => !!signal).map(signal =>
+  const nonemptySignals = signals.filter((signal): signal is string => !!signal)
+  const boundedSignals = nonemptySignals.map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
@@ -489,24 +516,35 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const structured = structuredMcpFailure(signals)
     if (structured) return structured
   }
-  for (const text of boundedSignals) {
-    const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
-    if (httpStatus) return { reason: `HTTP ${httpStatus}` }
-    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return { reason: "permission denied" }
-    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
-    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return { reason: "request cancelled" }
+  const failure = (reason: string, code: string) => ({ reason, ...(mcpCall && { type: "mcp." + code }) })
+  for (const [index, text] of boundedSignals.entries()) {
+    // The tool is not registered for this turn. Checked first: the MCP SDK
+    // reports it with the same -32602 code as a schema rejection.
+    if (mcpCall && TOOL_UNAVAILABLE.test(text)) return { reason: "tool unavailable in this turn", type: TOOL_UNAVAILABLE_ERROR_CLASS }
+    const prefixStatus = mcpCall
+      ? MCP_FAILURE_STATUS_PREFIX.exec(nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1))?.[1] : undefined
+    const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1]
+    if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
+    if (mcpCall && /\brequires authori[sz]ation\b/i.test(text)) return failure("upstream_auth", "upstream_auth")
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return failure("permission denied", "permission_denied")
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) {
+      return tool.shell ? { reason: "request timed out", type: "TimeoutError" } : failure("request timed out", "upstream_timeout")
+    }
+    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return failure("request cancelled", "cancelled")
     // MCP input-schema rejections never carry a server-emitted error class, so
     // label them here; the call failed before the tool handler could classify it.
     if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) {
-      const mcpCall = !tool.shell && (tool.name.startsWith("mcp__") || /^[\w.-]+(?:: | · )/.test(tool.name) || tool.name === "Computer")
-      return { reason: "invalid arguments", ...(mcpCall && { type: "mcp.invalid_arguments" }) }
+      const mcpInput = mcpCall || (!tool.shell && (/^[\w.-]+(?:: | · )/.test(tool.name) || tool.name === "Computer"))
+      const detail = mcpInput ? invalidArgumentFields(text) : undefined
+      return { reason: "invalid arguments", ...(mcpInput && { type: "mcp.invalid_arguments" }), ...(detail && { detail }) }
     }
-    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return { reason: "credential handoff required" }
-    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return { reason: "not found" }
-    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
-    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
+    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return failure("credential handoff required", "credential_handoff_required")
+    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return failure("not found", "not_found")
+    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return failure("rate or quota limit exceeded", "rate_limited")
+    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text) ||
+        (mcpCall && /\bECONN[A-Z]+\b/.test(text))) return failure("network error", "upstream_connection_error")
   }
-  return { reason: "tool call failed", ...(mcpCall && { type: "mcp.tool_failed" }) }
+  return failure("tool call failed", "tool_failed")
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -2361,9 +2399,10 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 let deferSpanEnd = false
                 if (isError) {
-                  const { reason, type, httpStatus } = toolCallFailure(update, tool, denial)
+                  const { reason, type, httpStatus, detail } = toolCallFailure(update, tool, denial)
                   if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
+                  if (detail) tool.span.setAttribute("moyai.tool.error.detail", detail)
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })

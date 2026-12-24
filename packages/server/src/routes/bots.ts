@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, canEditBot, Mentions, sharedBot, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
+import {
+  ArtifactPublication, BotSchema, canEditBot, Mentions, PreviewPublication, sharedBot, UploadIds,
+  type Bot, type BotActivity, type BotWorkOutput, type Session,
+} from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
-import type { Store } from "../db/store.js"
+import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
 import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
@@ -49,6 +52,39 @@ const DelegationSchema = z.object({
   uploadIds: UploadIds,
 })
 
+const RESULT_CHARS = 280
+const MAX_OUTPUTS = 6
+
+/** The opening paragraph of an answer, without Markdown, short enough for a list. */
+export function resultSummary(answer: string) {
+  const paragraph = answer.replace(/^(`{3,}|~{3,})[\s\S]*?(^\1|$(?![\s\S]))/gm, "").split(/\n\s*\n/)
+    .map(block => block.split("\n").filter(line => !/^\s*(#{1,6}\s|\||([-*_]\s*){3,}$)/.test(line)).join(" ").trim())
+    .find(Boolean) ?? ""
+  const text = paragraph
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|`)(.+?)\1/g, "$2")
+    .replace(/^([-*+]|\d+\.|>)\s+/, "")
+    .replace(/\s+/g, " ").trim()
+  return text.length > RESULT_CHARS ? `${text.slice(0, RESULT_CHARS - 1).trimEnd()}…` : text
+}
+
+async function workOutputs(store: Store, sessionIds: string[]) {
+  const outputs = new Map<string, BotWorkOutput[]>()
+  for (const { sessionId, kind, payload } of await store.listPublications(sessionIds)) {
+    const artifact = kind === "artifact_published" ? ArtifactPublication.safeParse(payload) : undefined
+    const preview = kind === "preview_published" ? PreviewPublication.safeParse(payload) : undefined
+    const output: BotWorkOutput | undefined = artifact?.success ? { kind: "artifact", ...artifact.data }
+      : preview?.success ? { kind: "preview", ...preview.data } : undefined
+    if (!output) continue
+    const list = outputs.get(sessionId) ?? []
+    // Attaching a file again publishes a new copy, so keep only the newest of each path.
+    const same = (item: BotWorkOutput) => item.kind === "artifact" && output.kind === "artifact" && item.path === output.path
+    if (list.length < MAX_OUTPUTS && !list.some(same)) list.push(output)
+    outputs.set(sessionId, list)
+  }
+  return outputs
+}
+
 async function botActivity(store: Store, userId: string, botId: string, offset: number, limit: number): Promise<BotActivity> {
   const sessions = await store.listSessions(userId)
   const children = new Map<string, Session[]>()
@@ -73,14 +109,21 @@ async function botActivity(store: Store, userId: string, botId: string, offset: 
   const work = sessions.filter(session => !session.isBotChat && members.has(session.id))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
   const page = work.slice(offset, offset + limit)
-  const [statuses, approvals] = await Promise.all([
-    store.latestRunStatuses(page.map(session => session.id)),
+  const ids = page.map(session => session.id)
+  const [statuses, approvals, outputs, pullRequests] = await Promise.all([
+    store.latestRunStatuses(ids),
     store.listPendingApprovals([...members.keys()]),
+    workOutputs(store, ids),
+    store.listSessionPullRequests(ids).then(groupPullRequestSummaries),
   ])
+  const answers = await store.latestAnswers(ids.filter(id => statuses.get(id) === "completed"))
   const awaiting = new Set(approvals.map(approval => approval.sessionId))
   return {
     work: page.map(({ id, title, automationId, updatedAt }) => ({
       id, title, automationId, updatedAt,
+      result: resultSummary(answers.get(id) ?? "") || undefined,
+      pullRequests: pullRequests.get(id) ?? [],
+      outputs: outputs.get(id) ?? [],
       status: awaiting.has(id) ? "waiting_approval" : statuses.get(id) ?? "not_started",
     })),
     workCount: work.length,

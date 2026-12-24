@@ -28,6 +28,10 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
     || session.writerEpoch !== grant.writerEpoch || run.sandboxId !== grant.sandboxId
     || session.sandboxId !== grant.sandboxId) return
   if (!creatorOptional && run.initiatorSource === "automation" && !await automationCreator(store, run, session)) return
+  // A turn delegated from an automation task turn is rechecked the same way:
+  // losing the automation ends its inherited grants too. A delegated child
+  // without the automation mark keeps its narrower grant untouched.
+  if (!creatorOptional && await revokedDelegatedAutomation(store, run, session)) return
   return { run, session }
 }
 
@@ -66,15 +70,58 @@ export async function runPrincipal(store: Store, run: Run) {
 }
 
 /**
+ * The automation creator behind a background child turn whose grant was
+ * delegated from the admitted automation task turn. The automation id comes
+ * from the server-recorded task origin, never agent input, and the automation
+ * and creator are rechecked on every use, like automationCreator: losing the
+ * automation, the account or the team ends the inherited access mid-run.
+ */
+export async function delegatedAutomationCreator(store: Store, run: Run, session: Session) {
+  if (!run.initiatorUserId || run.initiatorSource === "automation" || run.sessionId !== session.id
+    || !session.parentSessionId || session.botId || session.taskKey || session.automationId) return
+  const start = await store.turnStart(run.sessionId, run.id)
+  const origin = start?.taskOrigin as { delegateMcp?: boolean; automationId?: string } | undefined
+  if (origin?.delegateMcp !== true || !origin.automationId) return
+  const [automation, creator] = await Promise.all([
+    store.getAutomation(origin.automationId), findDirectoryUser(store, run.initiatorUserId),
+  ])
+  if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
+      !creator || creator.disabled || creator.teamId !== session.teamId) return
+  return creator
+}
+
+/**
+ * True for a marked delegated child turn whose inherited automation grant no
+ * longer stands: the server-recorded task origin names an automation, but the
+ * per-use recheck (delegatedAutomationCreator) now fails. A turn without the
+ * mark holds no creator-backed authority and is never revoked here. Every
+ * path that honors the mark (credential grants, the gateway relay, workload
+ * identity tokens) must apply this recheck on each use.
+ */
+export async function revokedDelegatedAutomation(store: Store, run: Run, session: Session) {
+  if (run.initiatorSource === "automation" || run.sessionId !== session.id || !session.parentSessionId
+    || session.botId || session.taskKey || session.automationId) return false
+  const origin = (await store.turnStart(run.sessionId, run.id))?.taskOrigin as { automationId?: string } | undefined
+  return !!origin?.automationId && !await delegatedAutomationCreator(store, run, session)
+}
+
+/**
  * A background child turn that inherited its parent turn's task-scoped grant
  * (taskOrigin.delegateMcp) carries the owner principal only so its connector
  * token passes the relay's run-initiator check. Owner-bound extras - personal
  * secrets, repositories, GitHub relays - stay withheld, matching what its
- * background parent held.
+ * background parent held. The exception is a grant delegated from an admitted
+ * automation task turn: that parent held the creator's full access, so its
+ * children keep it, rechecked against the automation on every use.
  */
 export async function inheritedTaskScope(store: Store, run: Run) {
   if (!run.initiatorUserId || run.initiatorSource === "automation") return false
   const start = await store.turnStart(run.sessionId, run.id)
-  const origin = start?.taskOrigin as { delegateMcp?: boolean } | undefined
-  return origin?.delegateMcp === true && start?.background === true
+  const origin = start?.taskOrigin as { delegateMcp?: boolean; automationId?: string } | undefined
+  if (origin?.delegateMcp !== true || start?.background !== true) return false
+  if (origin.automationId) {
+    const session = await store.getSession(run.sessionId)
+    if (session && await delegatedAutomationCreator(store, run, session)) return false
+  }
+  return true
 }

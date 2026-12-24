@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
+import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -138,7 +139,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
-      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onOpenSession: noop,
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {},
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     })))
   }
@@ -168,7 +169,7 @@ test("Customizations explains why Knowledge is unavailable without an account an
   assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)
 })
 
-test("Customizations opens from directly below the sidebar theme toggle, not the main navigation", async t => {
+test("Customizations opens from the sidebar footer, not the main navigation", async t => {
   const { container, renderSidebar } = await sessionView(t)
   const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
   const onSelectTab = t.mock.fn()
@@ -176,12 +177,11 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "Board", "All Bots"])
-  const theme = container.querySelector('footer button[aria-label="Light mode"]')
-  assert.ok(theme)
+    ["Sessions", "alex-dot", "Board", "All Bots"])
+  assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
+    ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
   assert.ok(entry)
-  assert.equal(theme.nextElementSibling, entry)
   await act(async () => entry.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
   await renderSidebar({ account, activeTab: "customizations", onSelectTab })
@@ -689,8 +689,12 @@ test("Session execution settings support per-section save/reset and unified blue
   let warmPoolMin = 2
   let warmPoolMinOverride: number | null = null
   let bpPoolId: string | undefined = "general"
+  let failNextPoolPut = false
   let bpCpu = "1"
   let bpCpuOverride: string | null = null
+  let bpMemory: string | null = "16Gi"
+  let bpMemoryRequest: string | null = "8Gi"
+  let runtimePutGate: Promise<void> | null = null
 
   const runtimeView = () => ({
     sandboxIdleTimeoutSeconds: 900,
@@ -725,9 +729,9 @@ test("Session execution settings support per-section save/reset and unified blue
       id: "portable-default",
       name: "Portable Kubernetes (Default)",
       description: "Warm Pod pool",
-      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
-      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: null, idleTimeoutSeconds: null, prepareCommands: null },
-      effective: { cpu: bpCpu, cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, idleTimeoutSeconds: null, prepareCommands: null },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), idleTimeoutSeconds: 900, prepareCommands: [] },
     }],
     updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
   })
@@ -754,6 +758,10 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as { blueprintOverrides?: Record<string, { poolId?: string }> }
         poolPuts.push(body)
+        if (failNextPoolPut) {
+          failNextPoolPut = false
+          return Response.json({ error: "Pool store unavailable" }, { status: 500 })
+        }
         bpPoolId = body.blueprintOverrides?.["portable-default"]?.poolId
       }
       return Response.json(poolsView())
@@ -762,13 +770,21 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>
         runtimePuts.push(body)
+        if (runtimePutGate) await runtimePutGate
         if ("openSandboxWarmPoolMin" in body) {
           warmPoolMinOverride = body.openSandboxWarmPoolMin as number | null
           warmPoolMin = warmPoolMinOverride ?? 2
         }
-        const bps = body.blueprints as Record<string, { cpu?: string | null } | null> | undefined
+        const bps = body.blueprints as Record<string, BlueprintOverrideInput | null> | undefined
         if (bps && "portable-default" in bps) {
           const patch = bps["portable-default"]
+          const nextMemory = patch === null ? null : patch?.memory === undefined ? bpMemory : patch.memory
+          const nextRequest = patch === null ? null : patch?.memoryRequest === undefined ? bpMemoryRequest : patch.memoryRequest
+          if ((nextMemory ?? "4Gi") === "4Gi" && nextRequest === "8Gi") {
+            return Response.json({ error: "Memory request must not exceed its memory limit (4Gi)." }, { status: 400 })
+          }
+          bpMemory = nextMemory
+          bpMemoryRequest = nextRequest
           bpCpuOverride = patch === null ? null : (patch?.cpu ?? bpCpuOverride)
           bpCpu = bpCpuOverride ?? "1"
         }
@@ -833,6 +849,101 @@ test("Session execution settings support per-section save/reset and unified blue
   assert.equal(poolPuts.length, 1)
   assert.equal(bpPoolId, "gpu")
   assert.deepEqual(runtimePuts[2], { blueprints: { "portable-default": { cpu: "4", cpuRequest: "500m" } } })
+
+  await click("Configure")
+  const field = (name: string) => {
+    const input = Array.from(document.querySelectorAll("[role=dialog] label"))
+      .find(label => label.textContent?.startsWith(name))?.querySelector("input")
+    assert.ok(input, `Missing input: ${name}`)
+    return input
+  }
+  assert.equal(field("Memory request").value, "8Gi")
+  await setInput(field("Memory limit"), "4Gi")
+  // Lowering the limit under an untouched stored request clamps the request in the same save.
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Saving lowers this request to the 4Gi memory limit/)
+  await click("Save")
+  assert.deepEqual(runtimePuts[3], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  // An explicitly entered request above the limit still surfaces the server rejection.
+  await setInput(field("Memory request"), "8Gi")
+  await click("Save")
+  assert.match(document.body.textContent!, /Memory request must not exceed its memory limit/)
+  assert.deepEqual(runtimePuts[4], { blueprints: { "portable-default": { memoryRequest: "8Gi" } } })
+
+  await setInput(field("Memory request"), "2Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[5], { blueprints: { "portable-default": { memoryRequest: "2Gi" } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "2Gi")
+  await setInput(field("Memory request"), "")
+  await click("Save")
+  assert.deepEqual(runtimePuts[6], { blueprints: { "portable-default": { memoryRequest: null } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  await setInput(field("Memory limit"), "2Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[7], { blueprints: { "portable-default": { memory: "2Gi" } } })
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "")
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Currently inherited: 2Gi/)
+
+  await setInput(field("Memory limit"), "16Gi")
+  await setInput(field("Memory request"), "8Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[8], { blueprints: { "portable-default": { memory: "16Gi", memoryRequest: "8Gi" } } })
+
+  // A failed placement save after an automatic request reduction leaves the dialog retryable.
+  await click("Configure")
+  await setInput(field("Memory limit"), "4Gi")
+  const retryPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(retryPoolSelect)
+  await act(async () => {
+    retryPoolSelect.value = "general"
+    retryPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  const poolPutsBefore = poolPuts.length
+  await click("Save")
+  assert.deepEqual(runtimePuts[9], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "4Gi")
+  await click("Save")
+  assert.equal(runtimePuts.length, 10)
+  assert.equal(poolPuts.length, poolPutsBefore + 2)
+  assert.equal(bpPoolId, "general")
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  // A request typed while the runtime save is in flight survives the clamp sync and is resent on retry.
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  await setInput(field("Memory limit"), "2Gi")
+  const gatedPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(gatedPoolSelect)
+  await act(async () => {
+    gatedPoolSelect.value = "gpu"
+    gatedPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  let openRuntimePutGate!: () => void
+  runtimePutGate = new Promise<void>(resolve => { openRuntimePutGate = resolve })
+  await click("Save")
+  assert.deepEqual(runtimePuts[10], { blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2Gi" } } })
+  await setInput(field("Memory request"), "1Gi")
+  runtimePutGate = null
+  await act(async () => { openRuntimePutGate() })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "1Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[11], { blueprints: { "portable-default": { memoryRequest: "1Gi" } } })
+  assert.equal(bpPoolId, "gpu")
+  assert.equal(document.querySelector("[role=dialog]"), null)
 })
 
 test("Session execution settings ignore stale refresh and plugin-action pool reloads", async t => {
@@ -1823,6 +1934,62 @@ test("refreshing loaded bot work keeps older tasks and updates their status", as
   assert.doesNotMatch(container.textContent, /Task 60/)
 })
 
+test("finished bot work shows its result and opens its pull request and files beside the chat", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  const task = { ...session, id: "task", title: "Fix retries", isBotChat: false, taskKey: "task-key", parentSessionId: session.id }
+  const report = { kind: "artifact", id: "0f8fad5b-d9cb-469f-a165-70867728950e", name: "report.md", path: "report.md", size: 4 }
+  const outcome = { id: "goal", ownerId: bot.ownerId, botId: bot.id, statement: "Fewer dropped connections", state: "active", automationId: null,
+    cronExpression: "0 9 * * *", timezone: "UTC", createdAt: bot.createdAt, updatedAt: bot.updatedAt }
+  const requested: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    requested.push(path)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/outcomes") return Response.json({ outcomes: [
+      { ...outcome, botName: bot.name, primary: null, lastPostAt: null },
+      { ...outcome, id: "other", botId: "another-bot", statement: "Someone else's goal", botName: "Other", primary: null, lastPostAt: null },
+    ] })
+    if (path === "/api/outcomes/goal") return Response.json({ outcome, botName: bot.name, sessions: [], nextRunAt: null,
+      data: { dashboards: [], metrics: [{ id: "drops", name: "Dropped", unit: "", howComputed: "logs", target: 5, isPrimary: true, updatedAt: "",
+        points: [{ date: "2026-12-01", value: 19 }, { date: "2026-12-20", value: 9 }] }] },
+      feed: [
+        { id: "latest", outcomeId: "goal", kind: "update", text: "Watching the rollout", metricId: null, sessionId: null, createdAt: "2026-12-21T00:00:00Z" },
+        { id: "win", outcomeId: "goal", kind: "win", text: "Retry backoff halved drops", metricId: "drops", sessionId: task.id, createdAt: "2026-12-20T00:00:00Z" },
+        { id: "same-day", outcomeId: "goal", kind: "finding", text: "Two regions still drop", metricId: "drops", sessionId: null, createdAt: "2026-12-20T00:00:00Z" },
+      ] })
+    if (path.includes("/activity")) return Response.json({ workCount: 1, pendingApprovals: [], work: [{
+      id: task.id, title: task.title, status: "completed", automationId: null, updatedAt: bot.updatedAt, result: "Retries now back off.",
+      pullRequests: [{ repository: "acme/app", prNumber: 7, branch: "fix", status: "open" }], outputs: [report],
+    }] })
+    return Response.json({ error: "Unavailable" }, { status: 404 })
+  })
+  const { container, render } = await sessionView(t)
+  const open = t.mock.fn()
+  await render(false, session, [], undefined, [session, task], { onOpenOutcome: open })
+  const panel = () => container.querySelector('aside[aria-label="Results"]')
+  assert.match(panel()!.textContent!, /Getting closer to target.*19 to 9.*target 5/)
+  assert.match(panel()!.textContent!, /Watching the rollout/)
+  assert.doesNotMatch(panel()!.textContent!, /Someone else/)
+  await act(async () => { container.querySelector('circle[role="button"]')!.dispatchEvent(new window.MouseEvent("click", { bubbles: true })) })
+  assert.equal(container.querySelectorAll('circle[role="button"]').length, 1)
+  assert.match(panel()!.querySelector(".bot-goal-posts")!.textContent!, /Retry backoff halved drops.*Two regions still drop/)
+  assert.match(panel()!.querySelector('[aria-label="Ready for review"]')!.textContent!, /Retries now back off\./)
+  await clickButton(container, "All updates and dashboards")
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [["goal"]])
+
+  await clickButton(container, "app#7 open")
+  assert.equal(panel(), null)
+  assert.ok(container.querySelector('aside[aria-label="Pull request"]'))
+  assert.ok(requested.some(path => path.startsWith("/api/sessions/task/")))
+  await clickButton(container, "Results")
+  await clickButton(container, "report.md")
+  assert.ok(container.querySelector(".artifact-split aside[aria-label=\"Session previews\"]"))
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Collapse panel"]')!.click())
+  assert.ok(panel())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.equal(document.activeElement?.textContent, "report.md")
+})
+
 test("empty details never reserve chat space or displace bot work", async t => {
   const { bot, chat } = botChat()
   const session = chat(bot.ownerId)
@@ -1837,16 +2004,16 @@ test("empty details never reserve chat space or displace bot work", async t => {
   assert.equal(container.querySelector(".details-open"), null)
   assert.equal(details(), null)
   await render(false, session)
-  await clickButton(container, "Work0")
-  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  await clickButton(container, "Results")
+  assert.ok(container.querySelector('aside[aria-label="Results"]'))
   assert.equal(details(), null)
 
   await render(false, { ...session, botPersonalTools: true, sandboxId: "sandbox" })
   await act(async () => details()!.click())
   assert.ok(container.querySelector(".details-open"))
-  assert.equal(container.querySelector('aside[aria-label="Work"]'), null)
-  await clickButton(container, "Work0")
-  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  assert.equal(container.querySelector('aside[aria-label="Results"]'), null)
+  await clickButton(container, "Results")
+  assert.ok(container.querySelector('aside[aria-label="Results"]'))
   assert.equal(details()?.getAttribute("aria-pressed"), "false")
 })
 
@@ -1927,7 +2094,7 @@ test("Needs you opens from Workspace and routes an approval only for the review 
   assert.equal(window.document.activeElement, workspace)
   await act(async () => workspace.click())
   assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
-  await clickButton(container, "Needs you1")
+  await clickButton(container, "Results1 needs you")
   assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)
   await clickButton(container, "Review approval")
   assert.deepEqual(open.mock.calls.map(call => call.arguments), [[child.id, approval.id]])
@@ -1958,7 +2125,7 @@ test("Slack return opens Settings without focusing the bot composer", async t =>
   assert.notEqual(document.activeElement, container.querySelector("textarea"))
 })
 
-test("a late bot session opens its Slack return ahead of Work and permits revocation during an update", async t => {
+test("a late bot session opens its Slack return ahead of Results and permits revocation during an update", async t => {
   const { bot, chat } = botChat()
   const session = chat(bot.ownerId)
   t.mock.method(globalThis, "fetch", async (path: string) => {
@@ -2170,7 +2337,7 @@ test("a bot webhook trigger shows its dedicated URL and token once", async t => 
   assert.match(document.body.textContent ?? "", /"prompt":/)
 })
 
-test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
+test("a failed bot lookup offers a retry that restores Results without losing the draft", async t => {
   const { bot, chat } = botChat()
   let attempts = 0
   t.mock.method(globalThis, "fetch", async (path: string) => {
@@ -2180,7 +2347,7 @@ test("a failed bot lookup offers a retry that restores Work without losing the d
   })
   const { window, container, form, render } = await sessionView(t)
   await render(false, chat(bot.ownerId))
-  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Work"))!
+  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Results"))!
   assert.equal(work.getAttribute("aria-expanded"), "false")
   await act(async () => work.click())
   const retry = container.querySelector<HTMLButtonElement>('.bot-work-panel [role="alert"] button')
@@ -2513,6 +2680,47 @@ test("Session presets label the runtime as a harness", async t => {
   assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
   await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
+})
+
+test("Settings Profile changes the theme, saves the choice, and follows appearance changes", async t => {
+  const { renderSettings, container, window } = await sessionView(t)
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage })
+  t.after(() => storage ? Object.defineProperty(globalThis, "localStorage", storage) : Reflect.deleteProperty(globalThis, "localStorage"))
+  const { setAppearance } = await import("../src/appearance")
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  const root = window.document.documentElement
+  root.dataset.theme = "light"
+  await renderSettings({ account, section: "profile", onSelectSection: () => {} })
+  const theme = () => container.querySelector<HTMLSelectElement>('select[aria-label="Theme"]')!
+  assert.equal(theme().value, "light")
+
+  await act(() => {
+    theme().value = "dark"
+    theme().dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  assert.equal(root.dataset.theme, "dark")
+  assert.ok(root.classList.contains("dark"))
+  assert.equal(window.localStorage.getItem("moyai-appearance"), "dark")
+  assert.equal(theme().value, "dark")
+
+  await act(() => setAppearance("light"))
+  assert.equal(theme().value, "light")
+
+  await renderSettings({ account, section: "connections", onSelectSection: () => {} })
+  assert.equal(container.querySelector('select[aria-label="Theme"]'), null)
+})
+
+test("The sidebar keeps the theme toggle only when there is no account to open Settings", async t => {
+  const { container, renderSidebar, window } = await sessionView(t)
+  const root = window.document.documentElement
+  root.dataset.theme = "light"
+  const footer = () => [...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label"))
+  await renderSidebar({ account: undefined, activeTab: "sessions", onSelectTab: () => {} })
+  assert.deepEqual(footer(), ["Dark mode", "Customizations"])
+  await act(async () => container.querySelector<HTMLButtonElement>('footer button[aria-label="Dark mode"]')!.click())
+  assert.equal(root.dataset.theme, "dark")
+  assert.deepEqual(footer(), ["Light mode", "Customizations"])
 })
 
 test("Settings groups the same authorized sections in the sidebar and mobile picker", async t => {

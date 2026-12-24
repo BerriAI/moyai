@@ -110,6 +110,18 @@ export class BotPolicy {
     return this.isPrivateChat || (this.kind === "owner-thread" && this.isOwnedBy(principal))
   }
 
+  /**
+   * Slack tools scoped to the bot's own managed Slack app, for its automation's
+   * admitted task turn only. Posts are authored by that app and limited to the
+   * channels its owner allowed, never the workspace app or the owner's
+   * identity. The caller must still verify the admitted task turn
+   * (automationCreator) and the managed app's installation and channel access
+   * on every use.
+   */
+  canUseSlackToolsAsBot(principal: string | null | undefined) {
+    return this.kind === "automation" && this.isOwnedBy(principal)
+  }
+
   /** Image generation stays limited to the private chat. */
   get canGenerateImages() {
     return this.isPrivateChat

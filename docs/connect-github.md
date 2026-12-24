@@ -52,6 +52,6 @@ Restrict access to Moyai and grant the app only the repositories and permissions
 
 Event providers do not have a browser identity. Expose only the hook paths you use outside interactive proxy authentication, and leave Moyai's request verification enabled.
 
-- The [Slack workspace bot](../README.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Settings → Connections → Workspace apps → Communication → Slack**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if enabled. Both check the original body, request timestamp, and signed URL-verification challenges.
+- The [Slack workspace bot](slack-and-teams.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Settings → Connections → Workspace apps → Communication → Slack**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if enabled. Both check the original body, request timestamp, and signed URL-verification challenges.
 - GitHub App deliveries use `/hooks/github`. Moyai verifies the original body against GitHub's signature using the signing secret saved in **Settings → Connections → Workspace apps → Git providers → GitHub**.
 - The generic `/hooks/webhook` automation trigger uses `MOYAI_WEBHOOK_SECRET`. Pass the secret as a bearer credential, not in a URL or browser code.

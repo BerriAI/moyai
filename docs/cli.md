@@ -51,9 +51,10 @@ Inside the terminal:
 | Up, Down | Earlier messages |
 | `/` | List the commands. Up and Down choose one, Tab completes it, Enter runs it |
 | `/new` | Start a new session |
-| `/resume` | Pick one of your recent sessions |
+| `/resume` | Pick one of your sessions. Type to filter the list |
 | `/rename` | Give this session a title |
-| `/model` | Choose the model for your next messages |
+| `/model` | Choose the model for your next messages. Type to filter the list, or name one: `/model <id>` |
+| `/harness` | Choose the harness. Before the first message it sets the new session's harness. After that it continues the conversation in a linked session on the new harness, once the current turn has finished |
 | `/open` | Open the session in the browser |
 | `/status` | Show the server, account and session |
 | Ctrl+C twice, Ctrl+D or `/exit` | Quit. The session keeps running |
