@@ -26,7 +26,7 @@ export function registerOnePassword(app: FastifyInstance, serverUrl?: string) {
     let directory: string | undefined
     return mcp.begin(signal, active => {
       const server = new McpServer({ name: "onepassword", version: "1.0.0" })
-      const text = (text: string) => ({ content: [{ type: "text" as const, text }] })
+      const text = (text: string) => ({ isError: false, content: [{ type: "text" as const, text }] })
       async function request(input: z.infer<typeof OnePasswordRequest>) {
         try {
           const response = await fetch(`${origin}/api/internal/onepassword`, {
@@ -56,6 +56,7 @@ export function registerOnePassword(app: FastifyInstance, serverUrl?: string) {
           writeFileSync(path, value, { flag: "wx", mode: agentFileMode })
           return text(JSON.stringify({ path }))
         } catch {
+          if (active.aborted) return failedTool("onepassword.cancelled", "The turn ended before the 1Password lookup finished.")
           return failedTool("onepassword.lookup_failed", "Could not retrieve the requested 1Password data.")
         }
       }
