@@ -36,8 +36,12 @@ export function registerOnePassword(app: FastifyInstance, serverUrl?: string) {
           })
           if (!response.ok) {
             await response.body?.cancel()
-            if (response.status === 404) return failedTool("onepassword.no_match", "No unique match. List names and use the exact IDs.")
-            return failedTool("onepassword.unavailable", "1Password access is unavailable for this turn.")
+            const { status } = response
+            if (status === 404) return failedTool("onepassword.no_match", "No unique match. List names and use the exact IDs.")
+            if (status === 401 || status === 403) return failedTool("onepassword.access_denied", `1Password access was denied for this turn (HTTP ${status}).`)
+            if (status === 400) return failedTool("onepassword.invalid_request", `1Password lookup request was invalid (HTTP ${status}).`)
+            if (status >= 500) return failedTool("onepassword.upstream_error", `1Password lookup failed upstream (HTTP ${status}).`)
+            return failedTool("onepassword.unavailable", `1Password access is unavailable for this turn (HTTP ${status}).`)
           }
           const data: unknown = await response.json()
           active.throwIfAborted()

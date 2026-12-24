@@ -34,10 +34,10 @@ export type SkillsErrorClass = typeof skillsErrorClasses[number]
 const skillsClasses = new Set<string>(skillsErrorClasses)
 
 // A no_match is the agent naming a vault, item or field that does not resolve.
-// A cancelled lookup is the turn ending first. The other two are the platform
-// failing to serve an authorized lookup.
+// A cancelled lookup is the turn ending first.
 const onePasswordErrorClasses = [
   "onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled",
+  "onepassword.access_denied", "onepassword.invalid_request", "onepassword.upstream_error",
 ] as const
 export type OnePasswordErrorClass = typeof onePasswordErrorClasses[number]
 const onePasswordClasses = new Set<string>(onePasswordErrorClasses)
