@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Rows3, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -21,7 +21,6 @@ import "./sidebar.css"
 
 const destinations = [
   ["sessions", "Sessions", House],
-  ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
   ["artifacts", "Artifacts", PanelsTopLeft],
 ] as const
@@ -259,7 +258,11 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
+    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen &&
+      <div className="recent-sessions-toolbar"><h2>Board</h2>
+        <button className="new-folder" title="List view" aria-label="List view" onClick={() => open(null)}>
+          <Rows3 size={16} />
+        </button></div>}>
       <BoardSidebarContent
         folders={folders}
         summary={boardSummary}
@@ -280,6 +283,10 @@ export function Sidebar({
       </button>
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
+      </button>
+      {/* The board is the list expanded full-screen, so its toggle lives here rather than in the rail. */}
+      <button className="new-folder" title="Board view" aria-label="Board view" onClick={() => onSelectTab("board")}>
+        <Columns3 size={16} />
       </button></div>}>
       <label className="sidebar-link sidebar-search">
         <Search size={14} />
