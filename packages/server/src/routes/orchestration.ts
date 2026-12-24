@@ -51,6 +51,8 @@ const ORCHESTRATION_INSTRUCTIONS = [
 
 const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after reading any linked issue or PR, call set_session_title with a 2 to 6 word title that says what the work is, such as \"Fix Slack session titles\". Keep it current: call it again when the goal of the work changes, for example when a question turns into a fix or the user redirects the session. Do not rename for progress updates, and never more than once per turn."
 
+const NEEDS_YOU_INSTRUCTIONS = "Before you end a turn that leaves the user something to do before you can continue, such as answering a question, making a choice or granting access, call set_needs_you with one short line saying what, such as \"Pick whether removed members stay removed\". It shows on their board, and their next message clears it. Skip it when the work is done, when an open pull request only awaits review or merge, or when your result goes to a parent session. If a later turn settles it without them, call it with an empty reason."
+
 const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
 function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass | `orchestration.moyai_api.${string}`, message = "") {
@@ -297,6 +299,7 @@ export function registerOrchestration(
           ? "For anything else the owner can do in the Moyai web app, such as creating or editing bots, profiles or admin settings, call moyai_api_routes and then moyai_api."
           : "",
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
+        registry.allows("set_needs_you") ? NEEDS_YOU_INSTRUCTIONS : "",
         outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
     ))
@@ -732,6 +735,18 @@ export function registerOrchestration(
       // a rename by the user sets it and wins from then on.
       await store.updateSession(caller.id, { title: clean })
       return textResult({ updated: true, title: clean })
+    })
+
+    registerTool("set_needs_you", {
+      title: "Set what this session needs from the user",
+      description: "Say in one line what the user has to do before this session can continue. It puts the session under Needs you on their board until they reply. An empty reason clears it.",
+      inputSchema: {
+        reason: z.string().trim().max(140).regex(/^[^\x00-\x1f]*$/).describe("What the user has to do, for example \"Pick whether removed members stay removed\". Empty clears it."),
+      },
+    }, async ({ reason }) => {
+      const needsYou = reason || null
+      if (!await store.updateSession(caller.id, { needsYou })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      return textResult({ needsYou })
     })
 
     registerTool("get_session", {

@@ -127,6 +127,11 @@
           "name": "set_session_title",
           "access": "write",
           "description": "Give this session a short sidebar title unless the user already renamed it."
+        },
+        {
+          "name": "set_needs_you",
+          "access": "write",
+          "description": "Say in one line what this session is waiting on the user for."
         }
       ]
     },

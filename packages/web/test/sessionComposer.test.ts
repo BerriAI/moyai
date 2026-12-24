@@ -235,6 +235,37 @@ test("the mobile drawer's logo includes its visible brand in the accessible name
   assert.equal(logo.getAttribute("aria-expanded"), "true")
 })
 
+test("the board says why a session needs you, opens or finishes it from the card, and folds long finished work", async t => {
+  const patches: object[] = []
+  t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
+    if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)))
+    return Response.json({ ok: true })
+  })
+  const { container, renderBoard } = await sessionView(t, "/board")
+  const now = new Date().toISOString()
+  const session = (id: string, extra: object = {}) => SessionSchema.parse({
+    id, title: `Task ${id}`, userId: "alex", harnessId: "codex", blueprintId: "test", modelId: "gpt", latestEventSeq: 2,
+    lastUserMessage: { at: now, text: "Go" }, createdAt: now, updatedAt: now, lastActiveAt: now, ...extra,
+  })
+  const onOpenSession = t.mock.fn()
+  await renderBoard({ onOpenSession, sessions: [
+    session("asked", { needsYou: "Pick a region", pullRequests: [{ repository: "example/web", prNumber: 7, branch: "work", status: "merged" }] }),
+    ...Array.from({ length: 8 }, (_, i) => session(`finished-${i}`)),
+  ] })
+  const columns = [...container.querySelectorAll(".kanban-column")]
+  assert.deepEqual(columns.map(column => column.getAttribute("aria-label")), ["Needs you", "Working", "Open PRs", "Finished"])
+  assert.equal(columns[0].querySelector(".kanban-card-reason")?.textContent, "Pick a region")
+  assert.match(columns[0].querySelector(".kanban-pr")!.textContent!, /example\/web#7 merged/)
+  await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Open Task asked"]')!.click())
+  assert.deepEqual(onOpenSession.mock.calls.map(call => call.arguments), [["asked"]])
+  await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Mark done: Task asked"]')!.click())
+  assert.deepEqual(patches, [{ boardStage: "done" }])
+
+  assert.equal(columns[3].querySelectorAll(".kanban-card").length, 6)
+  await clickButton(container, "Show 2 more")
+  assert.equal(columns[3].querySelectorAll(".kanban-card").length, 8)
+})
+
 test("a board task waits for the personal profile and submits its harness and model", async t => {
   const requests: object[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {

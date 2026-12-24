@@ -3,6 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import {
   Archive,
   Bot,
+  Check,
   CircleAlert,
   CircleCheck,
   CircleDot,
@@ -12,6 +13,7 @@ import {
   FolderInput,
   FolderPlus,
   GitBranch,
+  GitPullRequest,
   Layers,
   Minimize2,
   ListFilter,
@@ -32,7 +34,7 @@ import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draf
 import { HarnessLogo } from "./HarnessLogo"
 import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
-import { SlackSyncAction, UnseenDot, useMinuteClock, type OrganizationAction } from "./SessionHistory"
+import { prStates, SlackSyncAction, UnseenDot, useMinuteClock, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import { UnseenSessions } from "../desktop"
 import {
@@ -46,6 +48,7 @@ import {
   isStaleNeedsInput,
   isWorkingStatus,
   liveBoardTask,
+  needsYouReason,
   PRIMARY_COLUMNS,
   resolveBoardScope,
   scopeHeading,
@@ -58,9 +61,10 @@ import {
 import "./kanban.css"
 
 const DRAG_MIME = "text/x-moyai-session-id"
+const FINISHED_PREVIEW = 6
 const stageActions = [
   { stage: "done", label: "Mark done", Icon: CircleCheck },
-  { stage: "in_review", label: "Move to review", Icon: CircleDot },
+  { stage: "in_review", label: "Move to Open PRs", Icon: GitPullRequest },
 ] as const satisfies readonly { stage: ManualBoardStage; label: string; Icon: typeof CircleCheck }[]
 
 function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): string {
@@ -77,13 +81,6 @@ function selectionClick(event: React.MouseEvent): boolean {
   return Boolean(selection && !selection.isCollapsed)
 }
 
-function shortTaskKey(sessionId: string): string {
-  // Hash the whole id: child sessions share their parent's id prefix, so a prefix key showed duplicates.
-  let hash = 0
-  for (let i = 0; i < sessionId.length; i++) hash = (hash * 31 + sessionId.charCodeAt(i)) >>> 0
-  return `MOY-${hash.toString(36).slice(-4).toUpperCase().padStart(4, "0")}`
-}
-
 function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
   switch (id) {
     case "in_progress":
@@ -91,7 +88,7 @@ function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
     case "needs_input":
       return <CircleAlert size={14} className="kanban-col-icon" data-tone="warning" aria-hidden />
     case "in_review":
-      return <CircleDot size={14} className="kanban-col-icon" data-tone="ready" aria-hidden />
+      return <GitPullRequest size={14} className="kanban-col-icon" data-tone="ready" aria-hidden />
     case "done":
       return <CircleCheck size={14} className="kanban-col-icon" data-tone="done" aria-hidden />
     case "archived":
@@ -134,16 +131,56 @@ function KanbanCard({
   const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : MessageSquare
   const agentName = harnessDisplayName(session.harnessId, harnesses)
   // A card reads as live exactly when its placement says so: a goal or an awaited child holds it in
-  // In progress between turns, while hand stages, approval, failure and the archive keep their own labels.
+  // Working between turns, while hand stages, approval, failure and the archive keep their own labels.
   const working = liveBoardTask(task)
-  const statusLabel = working ? (!isWorkingStatus(session.status) && session.goal?.state === "verifying" ? "Verifying" : "Working") :
-    session.status === "waiting_approval" ? "Approval" :
-    session.status === "failed" ? "Failed" : session.status === "paused" ? "Paused" :
-    task.column === "archived" ? "Archived" : "Idle"
-  const statusTone = working ? "active" : session.status === "waiting_approval" ? "warning" :
-    session.status === "failed" ? "danger" : "muted"
   const updated = new Date(session.updatedAt)
   const list = layout === "list"
+  const reason = needsYouReason(task)
+  const time = <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
+    {formatRelativeTime(updated)}
+  </time>
+  const agent = <span className="kanban-card-agent" title={agentName}>
+    <HarnessLogo harnessId={session.harnessId} size={13} />
+    {list && <span>{agentName}</span>}
+  </span>
+  const project = showProjectTag && folderName && session.folderId && (
+    <button className="kanban-project-link" onClick={() => onSelectProject(session.folderId!)} title={`Project: ${folderName}`}>
+      <span>·</span>
+      <span>{folderName}</span>
+    </button>
+  )
+  // A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen.
+  // A session archived by hand doesn't offer its draft, matching the session view; one merely tucked away by age still does.
+  const start = !!session.backlogDraft && session.status !== "archived" && <span onClick={event => event.stopPropagation()}>
+    <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
+  </span>
+  const menu = <DropdownMenu.Root>
+    <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
+      <Ellipsis size={14} />
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+        <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
+          <MessageSquare size={15} />Open session
+        </DropdownMenu.Item>
+        {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
+          <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
+            <Icon size={15} />{label}
+          </DropdownMenu.Item>
+        ))}
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
+          <Pencil size={15} />Rename session
+        </DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}>
+          <FolderInput size={15} />Move to project
+        </DropdownMenu.Item>
+        <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+        <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
+          <Trash2 size={15} />Delete session
+        </DropdownMenu.Item>
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>
   // A press starting on card text disarms dragging for that gesture, so the text stays selectable and copyable.
   const [dragArmed, setDragArmed] = React.useState(true)
 
@@ -153,7 +190,7 @@ function KanbanCard({
       draggable={dragArmed && !pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
       onPointerDown={event => setDragArmed(
-        !(event.target as HTMLElement).closest(".kanban-card-title, .kanban-pr, .kanban-card-agent, .kanban-card-key"),
+        !(event.target as HTMLElement).closest(".kanban-card-title, .kanban-pr, .kanban-card-agent, .kanban-card-reason"),
       )}
       // The whole card opens the session (and the view returns to the list); inner controls keep their own actions.
       onClick={event => {
@@ -172,18 +209,16 @@ function KanbanCard({
       <div className="kanban-card-meta">
         {list ? <span aria-label={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}
           title={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}><ColumnIcon id={task.column} /></span>
-        : <span className="kanban-card-key">
-          <SourceIcon size={11} aria-hidden />
-          <span>{shortTaskKey(session.id)}</span>
-        </span>}
+        : <span className="kanban-card-footer-left"><SourceIcon size={12} aria-hidden />{agent}{project}</span>}
         <div className="kanban-card-meta-right">
-          {isStaleNeedsInput(task) && <span className="kanban-status-tag" data-tone="warning" title="Needs input for at least 24 hours">
+          {isStaleNeedsInput(task) && <span className="kanban-status-tag" data-tone="warning" title="Waiting on you for at least 24 hours">
             <Clock3 size={11} aria-hidden />24h+
           </span>}
-          {!list && <span className="kanban-status-tag" data-tone={statusTone}>
-            {working && <LoaderCircle size={11} className="spinning" aria-hidden />}
-            {statusLabel}
-          </span>}
+          {!list && (working ? <span className="kanban-status-tag" data-tone="active">
+            <LoaderCircle size={11} className="spinning" aria-hidden />
+            {!isWorkingStatus(session.status) && session.goal?.state === "verifying" ? "Verifying" : "Working"}
+          </span> : time)}
+          {!list && menu}
         </div>
       </div>
 
@@ -191,72 +226,29 @@ function KanbanCard({
         <button className="kanban-card-title" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
           <span>{title}</span><UnseenDot id={session.id} />
         </button>
+        {reason && <p className="kanban-card-reason">{reason}</p>}
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
-          return <a className="kanban-pr" key={`${pr.repository}#${pr.prNumber}`}
+          const { Icon } = prStates[pr.status as keyof typeof prStates] ?? prStates.open
+          return <a className="kanban-pr" data-state={pr.status} key={`${pr.repository}#${pr.prNumber}`}
             href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`}
             onClick={event => { if (selectionClick(event)) event.preventDefault() }}
             title={`Pull request · ${pr.status}`} target="_blank" rel="noopener noreferrer">
-            <GitBranch size={12} aria-hidden />{pr.repository}#{pr.prNumber}
+            <Icon size={12} aria-hidden />{pr.repository}#{pr.prNumber}{pr.status !== "open" && ` ${pr.status}`}
           </a>
         })}</div>}
       </div>
 
-      <div className="kanban-card-footer">
-        <div className="kanban-card-footer-left">
-          <span className="kanban-card-agent" title={agentName}>
-            <HarnessLogo harnessId={session.harnessId} size={13} />
-            <span>{agentName}</span>
-          </span>
-          {showProjectTag && folderName && session.folderId && (
-            <button
-              className="kanban-project-link"
-              onClick={() => onSelectProject(session.folderId!)}
-              title={`Project: ${folderName}`}
-            >
-              <span>·</span>
-              <span>{folderName}</span>
-            </button>
-          )}
-        </div>
-        <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
-          {formatRelativeTime(updated)}
-        </time>
-        {/* A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen.
-            A session archived by hand doesn't offer its draft, matching the session view; one merely tucked away by age still does. */}
-        {!!session.backlogDraft && session.status !== "archived" && <span onClick={event => event.stopPropagation()}>
-          <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
-        </span>}
-        <div className="kanban-task-actions">
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
-              <Ellipsis size={14} />
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
-                <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
-                  <MessageSquare size={15} />Open session
-                </DropdownMenu.Item>
-                {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
-                  <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
-                    <Icon size={15} />{label}
-                  </DropdownMenu.Item>
-                ))}
-                <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
-                  <Pencil size={15} />Rename session
-                </DropdownMenu.Item>
-                <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}>
-                  <FolderInput size={15} />Move to project
-                </DropdownMenu.Item>
-                <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
-                <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
-                  <Trash2 size={15} />Delete session
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
-        </div>
-      </div>
+      {list ? <div className="kanban-card-footer">
+        <div className="kanban-card-footer-left">{agent}{project}</div>
+        {time}
+        {start}
+        <div className="kanban-task-actions">{menu}</div>
+      </div> : (reason || start) && <div className="kanban-card-footer">
+        {start || <Button size="sm" variant="secondary" aria-label={`Open ${title}`} onClick={() => onOpen(session.id)}>Open</Button>}
+        {canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
+          disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}
+      </div>}
     </article>
   )
 }
@@ -537,6 +529,7 @@ export function KanbanBoard({
   const slack = React.useContext(SlackSessions)
   const [filtersOpen, setFiltersOpen] = React.useState(false)
   const [showArchived, setShowArchived] = React.useState(false)
+  const [showFinished, setShowFinished] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
   const [notice, setNotice] = React.useState<{ session: Session } | null>(null)
   const [moveError, setMoveError] = React.useState("")
@@ -818,12 +811,18 @@ export function KanbanBoard({
                     <h2>{column.label}</h2>
                     <span className="kanban-column-count">{column.tasks.length}</span>
                   </div>
+                  {column.hint && <p>{column.hint}</p>}
                 </header>
                 <div className="kanban-column-body">
                   {column.tasks.length === 0 ? (
                     <div className="kanban-column-empty">No sessions</div>
                   ) : (
-                    column.tasks.map(renderTask)
+                    column.tasks.slice(0, column.id === "done" && !showFinished && !hasFilters ? FINISHED_PREVIEW : undefined).map(renderTask)
+                  )}
+                  {column.id === "done" && !hasFilters && column.tasks.length > FINISHED_PREVIEW && (
+                    <button type="button" className="kanban-show-more" aria-expanded={showFinished} onClick={() => setShowFinished(shown => !shown)}>
+                      {showFinished ? "Show fewer" : `Show ${column.tasks.length - FINISHED_PREVIEW} more`}
+                    </button>
                   )}
                 </div>
               </section>

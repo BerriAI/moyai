@@ -261,12 +261,14 @@
 }
 
 .kanban-column-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   padding: 2px 4px 10px;
   flex-shrink: 0;
+}
+
+.kanban-column-header p {
+  margin: 3px 0 0 21px;
+  font-size: 12px;
+  color: var(--ui-muted);
 }
 
 .kanban-column-title {
@@ -331,6 +333,19 @@
   opacity: 0.72;
 }
 
+.kanban-show-more {
+  flex-shrink: 0;
+  min-height: 36px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--ui-muted);
+}
+
+.kanban-show-more:hover {
+  background: var(--ui-hover);
+  color: var(--ui-foreground);
+}
+
 .kanban-card {
   position: relative;
   display: flex;
@@ -363,16 +378,6 @@
   gap: 8px;
   min-height: 18px;
   font-size: 11.5px;
-  color: var(--ui-muted);
-}
-
-.kanban-card-key {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 11px;
-  letter-spacing: 0.01em;
   color: var(--ui-muted);
 }
 
@@ -450,12 +455,24 @@
 /* A press on these disarms card dragging, so selection has to be allowed here too. */
 .kanban-pr,
 .kanban-card-agent,
-.kanban-card-key {
+.kanban-card-reason {
   user-select: text;
 }
 
 .kanban-card-content {
   min-width: 0;
+}
+
+.kanban-card-reason {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ui-muted);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .kanban-prs {
@@ -473,6 +490,10 @@
   overflow-wrap: anywhere;
   color: var(--ui-accent);
   font-size: 11.5px;
+}
+
+.kanban-pr:is([data-state="merged"], [data-state="closed"]) {
+  color: var(--ui-muted);
 }
 
 .kanban-pr:hover {

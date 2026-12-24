@@ -1347,6 +1347,7 @@ export class SessionOrchestrator {
         ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
         ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
         ...((params.background || params.followup) && { background: true }),
+        ...(params.userAuthored && { userAuthored: true }),
         // Restart recovery rebuilds the actor from this event, so an interactive
         // wake must record the grant it was admitted with.
         ...(params.followup && interactive && { interactive: true }),
@@ -1502,8 +1503,11 @@ export class SessionOrchestrator {
         // A running run with no trace was claimed pre-execution and never
         // started, so its pickup is still the execution start.
         await tx.updateRun(run.id, { status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) })
+        // A message queued behind another turn cleared needsYou when it was sent, but that turn may have set it again.
+        const answered = run.status === "queued" && (await tx.turnStart(session.id, run.id))?.userAuthored === true
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
+          ...(answered && { needsYou: null }),
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
         })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
