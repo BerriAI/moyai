@@ -32,8 +32,9 @@ import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draf
 import { HarnessLogo } from "./HarnessLogo"
 import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
-import { SlackSyncAction, UnseenDot, type OrganizationAction } from "./SessionHistory"
+import { SlackSyncAction, UnseenDot, useMinuteClock, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
+import { UnseenSessions } from "../desktop"
 import {
   boardTasks,
   canMoveToStage,
@@ -555,9 +556,13 @@ export function KanbanBoard({
   }
 
   const resolvedScope = React.useMemo(() => resolveBoardScope(scope, folders), [scope, folders])
-  // The configured auto-archive window moves tasks in and out of the archived column.
+  // The configured auto-archive window moves tasks in and out of the archived column,
+  // the shared minute clock ages quiet sessions across the deadline even when no new data arrives,
+  // and an unread update keeps a session visible, like the sidebar keeping unseen families out of its Archive.
   const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
-  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack), [sessions, folders, slack, archiveAfter])
+  const clock = useMinuteClock()
+  const unseen = React.useContext(UnseenSessions)
+  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack, clock, unseen), [sessions, folders, slack, archiveAfter, clock, unseen])
   const summary = React.useMemo(() => summarizeBoard(allTasks, folders), [allTasks, folders])
   const visibleTasks = React.useMemo(
     () => filterBoardTasks(allTasks, resolvedScope, search, harnessFilter, showArchived),

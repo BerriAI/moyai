@@ -18,13 +18,18 @@ function saved(): ArchiveAfterDays {
 
 let preference = saved()
 
+let subscribers = 0
+
 export function archiveAfterDays(): ArchiveAfterDays {
+  // With no subscribers nothing listens for another tab's change, so an idle page rereads the saved choice.
+  if (!subscribers) preference = saved()
   return preference
 }
 
 /** Milliseconds of quiet before auto-archiving, or null when it is turned off. */
 export function archiveAfterMs(): number | null {
-  return preference === 0 ? null : preference * 24 * 3600_000
+  const days = archiveAfterDays()
+  return days === 0 ? null : days * 24 * 3600_000
 }
 
 export function setArchiveAfterDays(days: ArchiveAfterDays) {
@@ -34,6 +39,7 @@ export function setArchiveAfterDays(days: ArchiveAfterDays) {
 }
 
 export function subscribeArchiveAfter(onChange: () => void) {
+  subscribers++
   const onStorage = (event: StorageEvent) => {
     if (event.key !== storageKey && event.key !== null) return
     preference = saved()
@@ -42,6 +48,7 @@ export function subscribeArchiveAfter(onChange: () => void) {
   window.addEventListener(changeEvent, onChange)
   window.addEventListener("storage", onStorage)
   return () => {
+    subscribers--
     window.removeEventListener(changeEvent, onChange)
     window.removeEventListener("storage", onStorage)
   }

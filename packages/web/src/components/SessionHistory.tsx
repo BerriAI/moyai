@@ -49,8 +49,6 @@ export function holdClock() {
   }
 }
 function subscribeClock(listener: () => void) {
-  // The clock stops with no listeners (e.g. the list swapped for a bot pane), so a returning list catches up first.
-  if (!clockListeners.size && !clockHolds) clockNow = Date.now()
   clockListeners.add(listener)
   clockTimer ??= setInterval(tickClock, 60_000)
   return () => {
@@ -58,8 +56,15 @@ function subscribeClock(listener: () => void) {
     if (!clockListeners.size && clockTimer) { clearInterval(clockTimer); clockTimer = undefined }
   }
 }
-function useMinuteClock() {
-  return React.useSyncExternalStore(subscribeClock, () => clockNow, () => clockNow)
+function readClock() {
+  // The clock stops with no listeners (e.g. the list swapped for a bot pane), so the first render back reads live.
+  // Rounded to the minute, the read is stable across one render pass, which useSyncExternalStore requires.
+  if (!clockListeners.size && !clockHolds) clockNow = Date.now() - (Date.now() % 60_000)
+  return clockNow
+}
+/** The shared minute clock: one tick for every relative label and time-based grouping, pausable while pointed at. */
+export function useMinuteClock() {
+  return React.useSyncExternalStore(subscribeClock, readClock, readClock)
 }
 
 /** A session that went quiet within this window still reads as freshly finished. */

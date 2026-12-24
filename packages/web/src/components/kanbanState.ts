@@ -68,16 +68,20 @@ export function canMoveToStage(session: Session, stage: ManualBoardStage): boole
   return true
 }
 
-export function columnForSession(session: Session): KanbanColumnId | "archived" {
+const NO_UNSEEN: ReadonlySet<string> = new Set()
+
+export function columnForSession(session: Session, now = Date.now(), unseen: ReadonlySet<string> = NO_UNSEEN): KanbanColumnId | "archived" {
   const { status, boardStage, pullRequests } = session
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
   if (status === "waiting_approval" || status === "failed") return "needs_input"
-  // A stage someone set by hand is a placement to respect; anything else tucks away once it has sat quiet past the archive window.
+  // A stage someone set by hand is a placement to respect: it never auto-archives out from under them.
   if (boardStage === "done") return "done"
   // There is no Backlog column: a saved draft waits on the user to start it, which is "Needs input".
   if (boardStage === "backlog") return "needs_input"
-  if (autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt))) return "archived"
+  // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
+  if (boardStage !== "in_review" && !unseen.has(session.id)
+    && autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt), now)) return "archived"
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
@@ -90,12 +94,14 @@ export function boardTasks(
   sessions: Session[],
   folders: SessionFolder[],
   slack: ReadonlySet<string>,
+  now = Date.now(),
+  unseen: ReadonlySet<string> = NO_UNSEEN,
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
   const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
-    column: columnForSession(row.session),
+    column: columnForSession(row.session, now, unseen),
     folderName: row.session.folderId ? (folderNames.get(row.session.folderId) ?? null) : null,
   }))
 }
@@ -140,7 +146,8 @@ export function filterBoardTasks(
   const term = search.trim().toLowerCase()
   return tasks.filter(task => {
     if (!matchesBoardScope(task, scope)) return false
-    if (!showArchived && task.column === "archived") return false
+    // Search looks through everything, like the sidebar's: an archived match must not silently vanish from results.
+    if (!showArchived && !term && task.column === "archived") return false
     if (harnessId && task.session.harnessId !== harnessId) return false
     if (!term) return true
     return [

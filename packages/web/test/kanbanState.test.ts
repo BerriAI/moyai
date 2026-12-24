@@ -75,6 +75,16 @@ test("columnForSession applies deliberate stages and otherwise derives progress 
   assert.equal(columnForSession({ ...base, latestEventSeq: 1, pullRequests: [pr(1, "closed"), pr(2, "merged")] }), "in_progress")
 })
 
+test("a hand-set review placement and an unread update survive the auto-archive window; time alone ages a quiet task", () => {
+  const stale = { ...base, latestEventSeq: 1, lastUserMessage: { at: base.updatedAt, text: "Go" }, lastActiveAt: "2026-12-01T10:00:00Z" }
+  const justQuiet = Date.parse(stale.lastActiveAt) + 3600_000
+  const longQuiet = Date.parse(stale.lastActiveAt) + 3 * 24 * 3600_000
+  assert.equal(columnForSession(stale, justQuiet), "in_progress")
+  assert.equal(columnForSession(stale, longQuiet), "archived")
+  assert.equal(columnForSession({ ...stale, boardStage: "in_review" }, longQuiet), "in_review")
+  assert.equal(columnForSession(stale, longQuiet, new Set([stale.id])), "in_progress")
+})
+
 test("boardTasks excludes bot DM chats, preserves delegated bot tasks, and attaches project names", () => {
   const folders = [{ id: "f-api", name: "API Platform" }]
   const sessions = [
@@ -123,9 +133,10 @@ test("filterBoardTasks filters by project, unassigned, harness, search term, and
     filterBoardTasks(tasks, { kind: "all" }, "postgres", null).map(t => t.session.id),
     ["s-apr"],
   )
+  // Search looks through everything, like the sidebar's: an archived match surfaces without "Show archived".
   assert.deepEqual(
     filterBoardTasks(tasks, { kind: "all" }, "bug triage", null).map(t => t.session.id),
-    ["s-fail"],
+    ["s-archived", "s-fail"],
   )
 })
 
