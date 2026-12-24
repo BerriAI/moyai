@@ -854,7 +854,8 @@ export function KanbanBoard({
           )}
         </div>
       ) : layout === "list" ? (
-        <div className="kanban-board-scroll kanban-list">
+        /* Keyed by layout so switching Columns/Rows remounts the pane and the appear fade actually plays. */
+        <div className="kanban-board-scroll kanban-list" key="rows">
           {projectGroups.filter(group => group.tasks.length > 0).map(group => (
             <section className="kanban-list-group" key={group.folderId ?? "unassigned"} aria-label={group.name}>
               <header><h2>{group.name}</h2>
@@ -869,7 +870,7 @@ export function KanbanBoard({
           ))}
         </div>
       ) : (
-        <div className="kanban-board-scroll">
+        <div className="kanban-board-scroll" key="columns">
           <div className="kanban-columns">
             {columns.map(column => {
               const stage = stageActions.find(action => action.stage === column.id)?.stage

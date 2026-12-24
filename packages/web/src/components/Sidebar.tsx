@@ -10,7 +10,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { filterHistoryRows, historyRows, holdClock, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
@@ -218,6 +218,10 @@ export function Sidebar({
     onSelectSession(id)
   }
 
+  // Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
+  const releaseClock = React.useRef<(() => void) | null>(null)
+  React.useEffect(() => () => { releaseClock.current?.(); releaseClock.current = null }, [])
+
   async function remove() {
     if (!activeDeleting || busy) return
     setBusy(true)
@@ -272,7 +276,8 @@ export function Sidebar({
     </Tooltip.Provider>
     {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen &&
       <div className="recent-sessions-toolbar">
-        <ViewToggle view="board" onList={() => open(null)} onBoard={() => {}} />
+        {/* Returning to the list keeps the session that was open, instead of dropping to the home screen. */}
+        <ViewToggle view="board" onList={() => open(activeSessionId)} onBoard={() => {}} />
       </div>}>
       <BoardSidebarContent
         folders={folders}
@@ -306,7 +311,9 @@ export function Sidebar({
             if (event.key === "Enter" && results.length) open(results[0].session.id)
           }} />
       </label>
-      <div className="session-list">
+      <div className="session-list"
+        onPointerEnter={() => { releaseClock.current ??= holdClock() }}
+        onPointerLeave={() => { releaseClock.current?.(); releaseClock.current = null }}>
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}

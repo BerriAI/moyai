@@ -44,7 +44,8 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; align-items: center; gap: 6px; }
 /* The list/board switch: same segmented style as the board's layout toggle, pinned top-left in both panes. */
 .view-toggle { display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--ui-subtle); font-size: 12px; flex: none; }
-.view-toggle button { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 5px; color: var(--ui-muted); white-space: nowrap; transition: color 120ms, background 120ms; }
+/* WCAG 2.5.8 asks for 24x24 minimum on pointer targets. */
+.view-toggle button { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 3px 8px; border-radius: 5px; color: var(--ui-muted); white-space: nowrap; transition: color 120ms, background 120ms; }
 .recent-sessions-toolbar .sidebar-link { white-space: nowrap; }
 .view-toggle button[aria-pressed="true"] { background: var(--ui-background); color: var(--ui-foreground); box-shadow: 0 1px 2px color-mix(in srgb, var(--ui-border) 60%, transparent); }
 .recent-sessions-toolbar .sidebar-link { flex: 1; }
@@ -97,6 +98,10 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%;
   background: var(--ui-accent); vertical-align: middle; margin-right: 3px;
 }
+/* Forced-colors mode strips backgrounds, which would erase the background-only unread dot. */
+@media (forced-colors: active) {
+  .session-unseen { forced-color-adjust: none; background: Highlight; opacity: 1; }
+}
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
 .session-byline > * + *::before { content: "·"; margin-right: 6px; color: var(--ui-muted); }
 .session-source { display: inline-flex; align-items: center; }
@@ -124,7 +129,7 @@ html[data-theme="dark"] .session-prs { color: #b392f0; }
 .session-actions:hover, .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
 .sidebar-session-pin:hover { color: var(--ui-accent); }
 .sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
-.new-folder { display: grid; place-items: center; flex: none; width: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
+.new-folder { display: grid; place-items: center; flex: none; width: 32px; min-height: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
 .folder-link { flex: 1; min-width: 0; }
 .folder-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-link small { margin-left: auto; color: var(--ui-muted); }
@@ -152,6 +157,8 @@ html[data-theme="dark"] .session-prs { color: #b392f0; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
+  .new-folder { width: 44px; min-height: 44px; }
+  .view-toggle button { min-height: 38px; padding-inline: 12px; }
   .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }
