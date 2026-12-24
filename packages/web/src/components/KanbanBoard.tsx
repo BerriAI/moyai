@@ -10,6 +10,7 @@ import {
   Ellipsis,
   Folder,
   FolderInput,
+  FolderPlus,
   GitBranch,
   Inbox,
   Layers,
@@ -20,6 +21,7 @@ import {
   Pencil,
   Plus,
   Slack,
+  SquarePen,
   Trash2,
   X,
 } from "lucide-react"
@@ -477,6 +479,7 @@ export function KanbanBoard({
   harnessFilter,
   layout,
   onDock,
+  onNewSession,
   onSelectScope,
   onSearchChange,
   onHarnessFilterChange,
@@ -503,6 +506,8 @@ export function KanbanBoard({
   layout: BoardLayout
   /** Returns to the docked sessions list, restoring the session that was open. */
   onDock?: () => void
+  /** Opens the home composer, the same place the list's New session goes. */
+  onNewSession?: () => void
   onSelectScope: (scope: BoardScope) => void
   onSearchChange: (search: string) => void
   onHarnessFilterChange: (agent: string | null) => void
@@ -629,6 +634,10 @@ export function KanbanBoard({
             ))}
             <option value="unassigned">No project ({summary.counts.unassigned})</option>
           </select>
+          <button type="button" className="kanban-filter-toggle" title="New project" aria-label="New project"
+            onClick={() => onAction({ kind: "New project" })}>
+            <FolderPlus size={14} aria-hidden />
+          </button>
           <button
             type="button"
             className="kanban-filter-toggle"
@@ -656,6 +665,9 @@ export function KanbanBoard({
               <span>{summary.workingCount} {summary.workingCount === 1 ? "task" : "tasks"} working</span>
             </span>
           )}
+          {onNewSession && <Button size="sm" variant="secondary" onClick={onNewSession}>
+            <SquarePen size={14} />New session
+          </Button>}
           <Button size="sm" onClick={() => setCreating(true)}>
             <Plus size={14} />New task
           </Button>

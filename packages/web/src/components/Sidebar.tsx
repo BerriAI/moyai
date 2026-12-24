@@ -236,7 +236,7 @@ export function Sidebar({
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
   const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
-  const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias })
+  const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias }, folders)
 
   function open(id: string | null) {
     setSearch("")
@@ -342,7 +342,7 @@ export function Sidebar({
         {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Recent matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
         {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
-        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+        <SessionHistory folders={filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
           matches={filter?.label ? filter.matches : undefined}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
           onTogglePin={session => void onTogglePinSession(session)}

@@ -1059,6 +1059,10 @@ function App({ account, onAccountChange }: {
               setSessionsCollapsed(false)
               selectSession(activeSessionId)
             }}
+            onNewSession={() => {
+              setSessionsCollapsed(false)
+              selectSession(null)
+            }}
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}
