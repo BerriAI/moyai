@@ -19,7 +19,7 @@ function count(row: Record<string, unknown> | undefined, key: string): number {
  */
 export async function collectHeartbeat(
   client: Query, deploymentId: string, version: string, since: Date, until: Date,
-  { consumeUsage = false }: { consumeUsage?: boolean } = {},
+  { consumeUsage = false, lateUsage = false }: { consumeUsage?: boolean; lateUsage?: boolean } = {},
 ): Promise<HeartbeatPayload> {
   // One pooled client cannot run queries in parallel, so these run in order.
   const activity = (await client.query(
@@ -35,9 +35,10 @@ export async function collectHeartbeat(
     [[USAGE_KEYS.mcp, USAGE_KEYS.skills]],
   )
   // A throttled use is written up to one write interval after it happened, so it can land
-  // after the window it belongs to was claimed. Stamps a heartbeat reports are deleted, so
-  // looking back that far only picks up such late uses, never one already reported.
-  const earliest = since.getTime() - (consumeUsage ? USAGE_WRITE_INTERVAL_MS : 0)
+  // after the window it belongs to was claimed. With `lateUsage` (the previous window was
+  // collected with `consumeUsage`, which deleted every stamp it saw), looking back that far
+  // only picks up such late uses, never one already reported.
+  const earliest = since.getTime() - (lateUsage ? USAGE_WRITE_INTERVAL_MS : 0)
   const usedSince = (key: string) => usage.rows.some(row => row.key === key && Date.parse(row.at) >= earliest)
   if (consumeUsage) {
     for (const row of usage.rows) {

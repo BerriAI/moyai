@@ -120,7 +120,11 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     } else {
       const until = new Date(now.getTime() - SETTLE_MS)
       const since = windowStart(state, until, stateRow ? new Date(stateRow.updated_at) : undefined)
-      const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until, { consumeUsage: true })
+      const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until, {
+        consumeUsage: true,
+        // Only a window that follows one collected by this code had its stamps cleared.
+        lateUsage: Boolean(state.windowEnd),
+      })
       // Days before `until`'s are now in this event, so they are no longer needed.
       await prunePageUsage(client, until)
       const uuid = randomUUID()

@@ -265,10 +265,13 @@ describe("usage heartbeat", () => {
       await store.putSetting("telemetry.heartbeat", { deploymentId: "legacy", firstSeenAt: "2025-07-01T00:00:00Z", lastSentDay: "2025-07-02" })
       // The old code counted the 24 hours before it claimed the day, when it wrote this row.
       await pool.query("UPDATE app_settings SET updated_at = '2025-07-02T12:00:00Z' WHERE key = 'telemetry.heartbeat'")
+      // The legacy send already reported this use and didn't clear it.
+      await store.putSetting(USAGE_KEYS.skills, { at: "2025-07-02T11:55:00.000Z" })
       const { sent, fetch } = recorder()
       const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => new Date("2025-07-03T12:00:00Z") }
       assert.ok(await sendHeartbeat(pool, options))
       assert.equal(sent[0].body.properties.window_hours, 23.8, "from the legacy send at 07-02 12:00 to 07-03 11:50")
+      assert.equal(sent[0].body.properties.uses_skills_gateway, false, "a use before the first window is not reported again")
 
       // A legacy send long before the upgrade is continued from too, so the gap isn't skipped.
       await pool.query("DELETE FROM app_settings WHERE key = 'telemetry.heartbeat'")
@@ -277,6 +280,7 @@ describe("usage heartbeat", () => {
       assert.ok(await sendHeartbeat(pool, options))
       assert.equal(sent[1].body.properties.window_hours, 119.8, "from 06-28 12:00 to 07-03 11:50")
     } finally {
+      await pool.query("DELETE FROM app_settings WHERE key = ANY($1)", [[USAGE_KEYS.mcp, USAGE_KEYS.skills]])
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()
     }
