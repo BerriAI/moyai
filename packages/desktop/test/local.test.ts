@@ -189,7 +189,8 @@ test("picks this computer in the composer", { skip: skip || skipPage, timeout: 1
   const opened = app.waitForEvent("window")
   await app.evaluate(({ BrowserWindow }, url) => { void new BrowserWindow({ width: 1280, height: 800 }).loadURL(url) }, page.url())
   const browser = await opened
-  await browser.getByText("Online", { exact: true }).waitFor({ state: "attached" })
+  await browser.getByRole("textbox", { name: "Follow-up message" }).waitFor()
+  await delay(1_000)
   assert.equal(await browser.getByRole("button", { name: /^Runs? on:/ }).count(), 0)
   await browser.getByRole("button", { name: "New session" }).click()
   await browser.getByRole("heading", { name: "What are we building?" }).waitFor()
