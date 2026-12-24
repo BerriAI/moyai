@@ -76,11 +76,11 @@ export async function avatarPng(bot: Bot) {
     if (error.code !== "ENOENT") throw error
     return readFile(new URL(`../../../web/src/public/${file}`, import.meta.url))
   })
-  // The art ships with transparent padding that Slack flattens onto white,
-  // which read as a white border. Trim it so the art fills the frame.
+  // Slack flattens any transparency onto white, so the avatar must be a fully
+  // opaque square: trim the art's built-in padding, crop it to cover the whole
+  // frame, and fill the silhouette gaps with the tint (black when untinted).
   const art = await sharp(bytes).trim().toBuffer()
-  const tint = tints[bot.avatarColor]
-  const background = tint ?? "#00000000"
-  const image = sharp(art).resize(512, 512, { fit: "contain", background })
-  return (tint ? image.flatten({ background: tint }) : image).png().toBuffer()
+  const background = tints[bot.avatarColor] ?? "#000000"
+  const image = sharp(art).resize(512, 512, { fit: "cover" })
+  return image.flatten({ background }).png().toBuffer()
 }
