@@ -5,8 +5,9 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter, once } from "node:events"
 import { Readable } from "node:stream"
 import { describe, it } from "node:test"
+import { isDeepStrictEqual } from "node:util"
 import Fastify from "fastify"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
@@ -205,8 +206,10 @@ describe("control plane orchestration MCP", () => {
 
       const listed = await request("tools/list", {})
       assert.equal(listed.statusCode, 200)
-      const tools = listed.json<{ result: { tools: { name: string; description: string }[] } }>().result.tools
+      const tools = listed.json<{ result: { tools: { name: string; description: string; _meta?: unknown }[] } }>().result.tools
       const names = tools.map(tool => tool.name)
+      // Prompts name these tools, so Claude Code must get their schemas up front.
+      assert.deepEqual(tools.filter(tool => !isDeepStrictEqual(tool._meta, ALWAYS_LOAD_TOOL_META)).map(tool => tool.name), [])
       assert.equal(names.includes("watch"), configured)
       assert.ok(names.includes("schedule_task"))
       assert.match(tools.find(tool => tool.name === "get_session")!.description, /not_found_or_inaccessible result is final; do not retry or poll/)
