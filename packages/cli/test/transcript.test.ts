@@ -154,6 +154,8 @@ test("Option+Backspace deletes the word before the cursor, stopping at punctuati
   screen.input = ""
   screen.cursor = 0
   assert.equal(await press("un cafe\u0301\x1b\x7f"), "un ", "a combining accent goes with its word")
+  assert.equal(await press("ok =\u0338\x1b\x7f"), "un ok ", "and with the symbol it marks")
+  assert.equal(await press("\x1b\x7f"), "un ")
 
   const long = "a".repeat(50_000)
   screen.input = `${long}!`
