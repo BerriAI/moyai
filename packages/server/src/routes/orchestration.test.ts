@@ -605,18 +605,6 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await store.getSession(session.id))!.needsYou, "Pick a region")
     assert.deepEqual(parseJson((await set("")).result), { needsYou: null })
     assert.equal((await store.getSession(session.id))!.needsYou, null)
-
-    // A wake waiting behind this turn is not an answer; a message the user queued is.
-    const queue = async (id: string, payload: object) => {
-      await store.createRun({ ...(await store.getRun("run-needs"))!, id, operationKey: `op-${id}`, status: "queued" })
-      await store.appendEvent(session.id, id, "user_message", { text: "us-east", ...payload })
-    }
-    await queue("run-wake", { automatic: true, background: true })
-    assert.deepEqual(parseJson((await set("Pick a region")).result), { needsYou: "Pick a region" })
-    await set("")
-    await queue("run-reply", { userId: "alex" })
-    assert.equal(parseJson((await set("Pick a region")).result).needsYou, null)
-    assert.equal((await store.getSession(session.id))!.needsYou, null)
   })
 
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {

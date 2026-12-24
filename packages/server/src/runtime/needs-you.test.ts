@@ -1,0 +1,41 @@
+import assert from "node:assert/strict"
+import { it } from "node:test"
+import { loadConfig } from "../config.js"
+import { PostgresStore } from "../db/store.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+for (const background of [false, true]) {
+  it(`${background ? "a queued wake keeps" : "a queued reply clears"} what the turn before it still needed`, { skip: !databaseUrl }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    let sessionId: string | undefined
+    t.after(async () => {
+      try { if (sessionId) await store.deleteSession(sessionId) } finally { await store.close() }
+    })
+    await store.init()
+    t.mock.method(globalThis, "fetch", async () => Response.json({ data: [] }))
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true", DATABASE_URL: databaseUrl })
+    const sandboxes = {
+      async allocate(): Promise<never> { throw new Error("No sandbox in this test") },
+      async release() {}, async close() {},
+      async checkActivity() {
+        return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
+      },
+      status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 0, boundActive: 0, totalCapacity: 0 } },
+    }
+    const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
+    const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, new LiteLLMGateway(config))
+    const { id } = await orchestrator.createSession({ userId: "user-test" })
+    sessionId = id
+    const { run } = await orchestrator.startTurn({
+      sessionId: id, userId: "user-test", prompt: "us-east", userAuthored: !background, background,
+      initiator: { source: "web", userId: "user-test" },
+    })
+    await store.updateSession(id, { needsYou: "Pick a region" })
+    await orchestrator.recoverTurn({ id: run.id, kind: "turn", sessionId: id, runId: run.id }, new AbortController().signal).catch(() => {})
+    assert.ok((await store.getRun(run.id))?.executingAt)
+    assert.equal((await store.getSession(id))?.needsYou, background ? "Pick a region" : null)
+  })
+}
