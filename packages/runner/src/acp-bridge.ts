@@ -397,14 +397,15 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
   }
 }
 
-// The whole first line of a failure from Moyai's own turn servers (serveMcp),
-// an MCP SDK server that never registered the tool, or a harness that no
-// longer lists it. A registered tool's error that only mentions these phrases
-// keeps its own class.
+// A failure that opens with the line from Moyai's own turn servers (serveMcp),
+// from an MCP SDK server that never registered the tool, or from a harness
+// that no longer lists it (which may explain why on the same line). A
+// registered tool's error that only mentions these phrases later keeps its
+// own class.
 const TOOL_UNAVAILABLE = new RegExp("^\\s*(?:`{3,}\\w*\\r?\\n)?(?:"
   + `${TOOL_ERROR_CLASS_PREFIX}${TOOL_UNAVAILABLE_ERROR_CLASS.replace(".", "\\.")}`
   + "|(?:Error: )?(?:MCP error -32602: ){1,2}Tool [\\w.-]{1,128} not found"
-  + "|(?:<tool_use_error>)?(?:Error: )?No such tool available: [\\w.-]{1,256}(?:</tool_use_error>)?"
+  + "|(?:<tool_use_error>)?(?:Error: )?No such tool available\\b[^\\n]*"
   + ")\\s*(?:\\n|$)")
 
 const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i

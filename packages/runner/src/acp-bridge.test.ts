@@ -3668,6 +3668,7 @@ describe("ACP process reuse", () => {
       ["Search", "MCP error -32601", "not_found", "not found"],
       // Only a whole first line names an unavailable tool; a mention inside another failure does not.
       ["Search", "MCP error -32602: Tool Search not found", "tool_unavailable", "tool unavailable in this turn"],
+      ["Search", "<tool_use_error>Error: No such tool available: mcp__litellm__linear-Search. It exists but is not enabled in this context.</tool_use_error>", "tool_unavailable", "tool unavailable in this turn"],
       ["Search", "HTTP 502 Bad Gateway: No such tool available: Search", "upstream_error", "HTTP 502: upstream_error", 502],
       ["Search", "Search timed out after the index said MCP error -32602: Tool Search not found", "upstream_timeout", "request timed out"],
       ["Search", "Invalid arguments: No such tool available: Search", "invalid_arguments", "invalid arguments"],
