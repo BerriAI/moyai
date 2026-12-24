@@ -1237,7 +1237,9 @@ function BlueprintConfigDialog({
           </Field>
           <Field
             label="Memory request (optional, e.g. 4Gi)"
-            hint={fieldHint(runtimeBlueprint.overrides.memoryRequest != null, runtimeBlueprint.defaults.memoryRequest ?? "memory limit")}
+            hint={runtimeBlueprint.overrides.memoryRequest != null
+              ? fieldHint(true, runtimeBlueprint.defaults.memoryRequest ?? "memory limit")
+              : `Currently inherited: ${runtimeBlueprint.effective.memoryRequest ?? runtimeBlueprint.effective.memory}`}
           >
             <input className="management-input" value={memoryRequest} placeholder="Leave blank to inherit"
               onChange={e => setMemoryRequest(e.target.value)} />

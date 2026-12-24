@@ -730,7 +730,7 @@ test("Session execution settings support per-section save/reset and unified blue
       description: "Warm Pod pool",
       defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
       overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, idleTimeoutSeconds: null, prepareCommands: null },
-      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), idleTimeoutSeconds: 900, prepareCommands: [] },
     }],
     updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
   })
@@ -868,6 +868,15 @@ test("Session execution settings support per-section save/reset and unified blue
   await click("Save")
   assert.deepEqual(runtimePuts[5], { blueprints: { "portable-default": { memoryRequest: null } } })
   assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  await setInput(field("Memory limit"), "2Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[6], { blueprints: { "portable-default": { memory: "2Gi" } } })
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "")
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Currently inherited: 2Gi/)
 })
 
 test("Session execution settings ignore stale refresh and plugin-action pool reloads", async t => {
