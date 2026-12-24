@@ -65,7 +65,9 @@ export function isWorkingStatus(status: Session["status"]): boolean {
 
 export function canMoveToStage(session: Session, stage: ManualBoardStage): boolean {
   const { status, pullRequests } = session
-  if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval" || status === "failed") return false
+  if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval") return false
+  // A failure can be acknowledged, but there is nothing to review.
+  if (status === "failed") return stage === "done"
   if (stage === "in_review" && pullRequests?.length &&
     (pullRequests.every(pr => pr.status === "merged") || pullRequests.every(pr => pr.status === "closed"))) return false
   return true
@@ -99,9 +101,10 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   const { status, boardStage, pullRequests } = session
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
-  if (status === "waiting_approval" || status === "failed") return "needs_input"
+  if (status === "waiting_approval") return "needs_input"
   // A stage someone set by hand is a placement to respect: it never auto-archives out from under them.
   if (boardStage === "done") return "done"
+  if (status === "failed") return "needs_input"
   // There is no Backlog column: a saved draft waits on the user to start it.
   if (boardStage === "backlog" || session.needsYou) return "needs_input"
   // A goal still being worked or verified, or a running child whose result will wake this session, is the

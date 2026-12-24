@@ -33,7 +33,7 @@ const base = SessionSchema.parse({
 test("manual stage moves are available only for idle or paused sessions", () => {
   for (const status of SessionStatusSchema.options) {
     for (const stage of ManualBoardStageSchema.options) {
-      assert.equal(canMoveToStage({ ...base, status }, stage), status === "idle" || status === "paused", `${status} -> ${stage}`)
+      assert.equal(canMoveToStage({ ...base, status }, stage), status === "idle" || status === "paused" || (status === "failed" && stage === "done"), `${status} -> ${stage}`)
     }
   }
 })
@@ -51,7 +51,7 @@ test("all merged or all closed PRs prevent only a manual move to review", () => 
   assert.equal(canMoveToStage({ ...base, pullRequests: [pr(1, "merged"), pr(2, "closed")] }, "in_review"), true)
 })
 
-test("columnForSession prioritizes every runtime status over manual stages", () => {
+test("columnForSession prioritizes runtime statuses over manual stages, except an acknowledged failure", () => {
   assert.equal(columnForSession({ ...base, status: "running", boardStage: "done" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "allocating", boardStage: "backlog" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_progress")
@@ -59,6 +59,9 @@ test("columnForSession prioritizes every runtime status over manual stages", () 
   assert.equal(columnForSession({ ...base, status: "idle" }), "needs_input")
   assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "done")
   assert.equal(columnForSession({ ...base, status: "failed", boardStage: "backlog" }), "needs_input")
+  // Marking a failure done acknowledges it; without that it keeps asking.
+  assert.equal(columnForSession({ ...base, status: "failed" }), "needs_input")
+  assert.equal(columnForSession({ ...base, status: "failed", boardStage: "done" }), "done")
   assert.equal(columnForSession({ ...base, status: "archived", boardStage: "done" }), "archived")
   // An idle session has answered unless its agent said otherwise; a scheduled check-back keeps it working.
   assert.equal(columnForSession({ ...base, lastUserMessage: { at: base.updatedAt, text: "Investigate" } }), "done")

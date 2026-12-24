@@ -35,9 +35,10 @@ for (const [sender, options] of Object.entries({
       sessionId: id, userId: "user-test", prompt: "us-east", ...options,
       initiator: { source: "web", userId: "user-test" },
     })
-    await store.updateSession(id, { needsYou: "Pick a region" })
+    await store.updateSession(id, { needsYou: "Pick a region", boardStage: "done" })
     await orchestrator.recoverTurn({ id: run.id, kind: "turn", sessionId: id, runId: run.id }, new AbortController().signal).catch(() => {})
     assert.ok((await store.getRun(run.id))?.executingAt)
+    assert.equal((await store.getSession(id))?.boardStage, null, "a queued turn reopens a session marked done")
     assert.equal((await store.getSession(id))?.needsYou, sender === "user" ? null : "Pick a region")
   })
 }

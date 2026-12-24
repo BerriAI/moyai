@@ -1508,6 +1508,8 @@ export class SessionOrchestrator {
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
           ...(answered && { needsYou: null }),
+          // Likewise a session marked done while this turn was queued: its outcome is news again.
+          ...(run.status === "queued" && session.boardStage === "done" && { boardStage: null }),
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
         })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })

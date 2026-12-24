@@ -87,13 +87,16 @@ function checkInLabel(at: string, now: number) {
 
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
+  // Marked done by hand: the user has seen the problem, so it stops asking for them. The next turn clears the mark.
+  const handled = session.boardStage === "done"
   switch (session.status) {
     case "allocating": case "running": case "checkpointing": return { tone: "working", label: "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
-    case "failed": return { tone: "failed", label: "Failed" }
+    case "failed": return { tone: handled ? "quiet" : "failed", label: "Failed" }
     case "archived": return { tone: "quiet", label: "Archived" }
   }
   const goal = session.goal?.state
+  if (goal === "blocked" && handled) return { tone: "quiet", label: "Goal blocked" }
   if (goal === "blocked") return { tone: "attention", label: goalStateLabel.blocked }
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
   if (goal === "paused") return { tone: "quiet", label: "Goal paused" }
@@ -104,6 +107,17 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
   if (session.status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
   return { tone: "quiet", label: timeAgo(sent, now) }
+}
+
+function needsUser(tone: RowTone) {
+  return tone === "attention" || tone === "failed"
+}
+
+/** The sessions a row's checkmark clears. None when something in the family would still need the user afterwards:
+    an approval has to be answered, and only its owner can clear a shared session. */
+function clearableSessions(family: Row[], now: number): Session[] {
+  const waiting = family.filter(row => needsUser(rowState(row.session, row.sent, now).tone)).map(row => row.session)
+  return waiting.some(session => session.status === "waiting_approval" || session.sharedBy) ? [] : waiting
 }
 
 function displayTitle(title: string, slack: boolean, preview: string) {
@@ -184,6 +198,7 @@ type Actions = {
   onOpen(id: string): void
   onDelete(session: Session): void
   onTogglePin(session: Session): void
+  onMarkDone(sessions: Session[]): void
   onAction(action: OrganizationAction): void
 }
 
@@ -217,13 +232,17 @@ function pullRequestState(pullRequests: Session["pullRequests"]) {
   return pullRequests.some(pr => pr.status === "merged") ? "merged" : "closed"
 }
 
-function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
+function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTogglePin, onMarkDone, onAction }: Actions & {
   row: Row; child?: boolean
+  /** Sessions grouped under this row, which can hold it in Needs you. */
+  nested?: Row[]
 }) {
+  const { session, title, preview, isSlack, sent, day, clock } = row
   const showSlackSource = isSlack && !child
   // The shared clock is the row's only time source, so a held clock keeps labels still through unrelated rerenders.
   const now = useMinuteClock()
   const { tone, label } = rowState(session, sent, now)
+  const clearable = clearableSessions([row, ...nested], now)
   const prs = session.pullRequests?.length ?? 0
   const prState = pullRequestState(session.pullRequests)
   const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
@@ -247,6 +266,8 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
+    {clearable.length > 0 && <button className="sidebar-session-done" aria-label={`Mark done: ${title}`} title="Mark done"
+      onClick={() => onMarkDone(clearable)}><Check size={15} aria-hidden /></button>}
     <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {/* A filled pin marks the pinned state; the slashed icon read as "not pinned". The label still says Unpin. */}
@@ -444,14 +465,14 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   // a small family with live or blocked work stays visible, expanding when the work turns live later.
   const tones = rows.map(row => rowState(row.session, row.sent, now).tone)
   const working = tones.filter(tone => tone === "working").length
-  const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
+  const blocked = tones.filter(needsUser).length
   const open = familyOpen(choices.current.get(parent.session.id), active, working, blocked, rows.length)
   React.useEffect(() => {
     // Auto-expansion sticks: a family never collapses itself when its work goes quiet, only on the user's toggle.
     if (open && choices.current.get(parent.session.id) === undefined) choices.current.set(parent.session.id, true)
   }, [open, parent.session.id])
   // Blocked rows lead so the one child that needs you is never buried pages deep in a big fan-out.
-  const isBlocked = (index: number) => tones[index] === "attention" || tones[index] === "failed"
+  const isBlocked = (index: number) => needsUser(tones[index])
   const ordered = blocked
     ? [...rows.filter((_, index) => isBlocked(index)), ...rows.filter((_, index) => !isBlocked(index))]
     : rows
@@ -512,7 +533,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     // Nested work counts too: a quiet head whose child is blocked or running surfaces with it.
     const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
     const tones = family.map(member => rowState(member.session, member.sent, now).tone)
-    if (tones.includes("attention") || tones.includes("failed")) needsYou.push(row)
+    if (tones.some(needsUser)) needsYou.push(row)
     else if (tones.includes("working")) working.push(row)
     // A family whose work ended long ago archives itself, children and all, so Recent stays short.
     // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
@@ -530,7 +551,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   const list = (items: Row[]) => items.map(row => {
     const nested = descendants(row.session.id)
     return <React.Fragment key={row.session.id}>
-      <SessionRow row={row} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
+      <SessionRow row={row} nested={nested} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
       {nested.length > 0 && <ChildGroup parent={row} rows={nested} openChoices={openChoices}
         kind={nested.every(item => related.has(item.session.id)) ? "related" : "child"} {...rowProps} />}
     </React.Fragment>

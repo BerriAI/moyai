@@ -19,6 +19,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The pin button is hover-revealed like the row actions menu, but stays visible and accent-colored while pinned (`aria-pressed="true"`).
 - The toggle applies optimistically and rolls back with an error toast if the request fails.
 
+## Clearing Needs you
+
+- A row held in Needs you by a failed run or a blocked goal has a "Mark done" checkmark beside the pin, hover-revealed the same way. It sets `boardStage: "done"`, so the board moves the card to Finished too.
+- On a family head it clears every blocked session in the family. A family waiting on an approval, or on someone else's shared session, has no checkmark.
+- A cleared session keeps its muted "Failed" or "Goal blocked" label and follows the normal Recent and Archive rules. Its next turn clears the mark, so a new failure returns to Needs you.
+
 ## Search
 
 - Search matches the session title and last user message; Enter opens the first result.
