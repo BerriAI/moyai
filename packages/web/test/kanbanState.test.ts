@@ -250,3 +250,14 @@ test("an idle session past the archive window (default 2 days) leaves the live c
   assert.equal(columnForSession({ ...base, status: "running", lastActiveAt: stale }), "in_progress")
   assert.equal(columnForSession({ ...base, latestEventSeq: 1, lastActiveAt: stale, checkInAt: new Date(Date.now() + 3600_000).toISOString() }), "in_progress")
 })
+
+test("a session working toward a goal stays In progress between turns", () => {
+  const between = { ...base, latestEventSeq: 3, lastUserMessage: { at: base.updatedAt, text: "Go" } }
+  const goal = (state: "active" | "verifying" | "blocked") => ({
+    state, objective: "Ship it", updatedAt: base.updatedAt, criteria: [], note: "", ticks: 0, maxTicks: null, expiresAt: null,
+  })
+  assert.equal(columnForSession(between), "needs_input")
+  assert.equal(columnForSession({ ...between, goal: goal("active") }), "in_progress")
+  assert.equal(columnForSession({ ...between, goal: goal("verifying") }), "in_progress")
+  assert.equal(columnForSession({ ...between, goal: goal("blocked") }), "needs_input")
+})

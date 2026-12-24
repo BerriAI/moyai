@@ -68,6 +68,12 @@ function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): strin
   return harnessId.split("-").map(part => part ? part[0].toUpperCase() + part.slice(1) : "").join(" ")
 }
 
+/** A pointer release that ends a text selection is a copy gesture, not an activation. */
+function selectingText(): boolean {
+  const selection = window.getSelection()
+  return Boolean(selection && !selection.isCollapsed)
+}
+
 function shortTaskKey(sessionId: string): string {
   // Hash the whole id: child sessions share their parent's id prefix, so a prefix key showed duplicates.
   let hash = 0
@@ -146,6 +152,7 @@ function KanbanCard({
       // The whole card opens the session (and the view returns to the list); inner controls keep their own actions.
       onClick={event => {
         if ((event.target as HTMLElement).closest("button, a, [role='menu'], input")) return
+        if (selectingText()) return
         onOpen(session.id)
       }}
       onDragStart={event => {
@@ -175,13 +182,14 @@ function KanbanCard({
       </div>
 
       <div className="kanban-card-content">
-        <button className="kanban-card-title" onClick={() => onOpen(session.id)} title={title}>
+        <button className="kanban-card-title" onClick={() => { if (!selectingText()) onOpen(session.id) }} title={title}>
           <span>{title}</span><UnseenDot id={session.id} />
         </button>
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
           return <a className="kanban-pr" key={`${pr.repository}#${pr.prNumber}`}
             href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`}
+            onClick={event => { if (selectingText()) event.preventDefault() }}
             title={`Pull request · ${pr.status}`} target="_blank" rel="noopener noreferrer">
             <GitBranch size={12} aria-hidden />{pr.repository}#{pr.prNumber}
           </a>
