@@ -238,11 +238,29 @@ it("stops a turn while the computer is away, and tells the computer when it retu
   await settled(id)
   assert.match(String((await store.listEvents(id)).at(-1)!.payload.message), /Test Mac is offline/)
   await computer.connect()
-  await delay(6000)
+  await delay(1500)
   assert.ok((await readFile(join(root, "home", "ticks.txt"), "utf8")).length <= 16)
   await api("POST", `/api/sessions/${id}/messages`, { content: "write it" })
   await delay(100)
   assert.equal((await settled(id)).status, "idle", JSON.stringify((await store.listEvents(id)).at(-1)))
+})
+
+it("still stops a turn that reconnects before it sees the stop", async t => {
+  const { root, store, computer, api, enable, start, settled, until } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("SLOW")
+  const id = body.session.id as string
+  await until(async () => (await store.listEvents(id)).some(event => String(event.payload.text).includes("tick2")))
+  // The waiting turn never learns about the stop, as if it had reconnected just before it was recorded.
+  t.mock.method(store, "hasWebhookDelivery", async () => false)
+  await computer.drop()
+  await delay(200)
+  assert.equal((await api("POST", `/api/sessions/${id}/interrupt`)).status, 200)
+  await computer.connect()
+  await settled(id)
+  assert.equal((await store.listRuns(id))[0].status, "interrupted")
+  assert.ok((await readFile(join(root, "home", "ticks.txt"), "utf8")).length < 16)
 })
 
 it("ends a turn whose computer sends an endless event", async t => {

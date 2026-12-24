@@ -272,7 +272,10 @@ export class LocalSessions {
     } catch (error) {
       if (!interrupt || !(error instanceof ComputerUnavailable) || !error.retry) throw error
       // The computer is asleep or offline. Whichever replica is waiting for it ends the turn.
-      await this.store.recordWebhookDelivery(stopKey(decodeURIComponent(interrupt[1])), "local_stop")
+      const runId = decodeURIComponent(interrupt[1])
+      await this.store.recordWebhookDelivery(stopKey(runId), "local_stop")
+      // Its runner is still working. Tell it as soon as the computer is back, even if the turn has already reconnected.
+      this.stopLater(sandboxId, runId, headers)
       return void response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}')
     }
     const { [RUNNER_BOOT_ID_HEADER]: _boot, connection: _connection, "keep-alive": _keepAlive, ...reply } = upstream.headers
@@ -354,13 +357,13 @@ export class LocalSessions {
         clearInterval(keepalive)
       }
       if (stopped) {
-        this.stopLater(sandboxId, turn.runId, headers)
+        upstream?.destroy()
         return giveUp({ type: "interrupted" })
       }
     }
   }
 
-  /** Stops a turn that was cancelled while its computer was away, as soon as the computer is back. */
+  /** Delivers a Stop that arrived while the computer was away, as soon as it is back. */
   private stopLater(sandboxId: string, runId: string, headers: OutgoingHttpHeaders) {
     void (async () => {
       const deadline = Date.now() + 24 * 60 * 60_000
@@ -371,7 +374,7 @@ export class LocalSessions {
         } catch (error) {
           if (error instanceof ComputerUnavailable && !error.retry) return
         }
-        await delay(OFFLINE_POLL_MS * 5, undefined, { ref: false })
+        await delay(OFFLINE_POLL_MS, undefined, { ref: false })
       }
     })()
   }
