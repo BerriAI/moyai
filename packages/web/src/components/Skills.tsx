@@ -4,7 +4,7 @@ import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@mo
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
-import { SkillEditor, SkillOptions, SkillSubmissions } from "./SkillManagement"
+import { SkillEditor, SkillOptions, SkillSubmissions, importModes } from "./SkillManagement"
 import { useGatewayActions } from "./gatewayActions"
 import { SkillComposer } from "./SkillComposer"
 import { useSkillCatalog } from "./useSkillCatalog"
@@ -31,14 +31,14 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
   const done = (message: string) => {
     setMessage(message)
     setManaging(undefined)
-    setAdding(false)
-    setImporting(false)
+    setAdding(undefined)
     setSubmissions(false)
     onPreviewChange(null)
     refresh()
   }
-  const [adding, setAdding] = React.useState(false)
-  const [importing, setImporting] = React.useState(false)
+  // One dialog adds a skill: written from scratch, or imported when the gateway allows uploads.
+  const [adding, setAdding] = React.useState<string>()
+  const canImport = actions?.includes("upload")
   const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
@@ -53,14 +53,15 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
             onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
           {actions?.includes("submissions") && <Button variant="outline" onClick={() => setSubmissions(true)}>Submissions</Button>}
-          {actions?.includes("upload") && <Button variant="outline" onClick={() => setImporting(true)}>Import</Button>}
-          {(!actions || actions.includes("upload")) && <Button aria-haspopup="dialog" onClick={() => setAdding(true)}>
+          {(!actions || canImport) && <Button aria-haspopup="dialog" onClick={() => setAdding("Write")}>
             <Plus />Add skill
           </Button>}
         </PanelHeader>
         {actions && submissions && <SkillSubmissions actions={actions} done={done} close={() => setSubmissions(false)} />}
-        {actions && importing && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setImporting(false)} />}
-        {adding && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(false)}
+        {actions && canImport && adding && adding !== "Write" && <SkillEditor actions={actions} done={done}
+          initialMode={adding} write={() => setAdding("Write")} close={() => setAdding(undefined)} />}
+        {adding === "Write" && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(undefined)}
+          importModes={canImport ? importModes : undefined} onImport={setAdding}
           onSaved={(name, pending) => done(pending ? `Submitted "${name}" for admin approval.` : `Saved "${name}".`)} />}
         <div className="management-tabs">
           <nav aria-label="Skill categories">{(Object.keys(labels) as Tab[]).map(t =>

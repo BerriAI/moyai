@@ -9,6 +9,9 @@ interface SkillComposerProps {
   hubUrl?: string
   onSaved: (name: string, pending: boolean) => void
   onCancel: () => void
+  /** Other ways to add a skill, shown beside Write when the account can import. */
+  importModes?: string[]
+  onImport?: (mode: string) => void
 }
 
 const blocks = [
@@ -22,7 +25,7 @@ const blocks = [
 
 // A Notion-style draft in a modal dialog: a titled page with markdown shortcuts
 // and a slash menu, saved to the LiteLLM Skills Hub as SKILL.md on ⌘S or Save.
-export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps) {
+export function SkillComposer({ hubUrl, onSaved, onCancel, importModes, onImport }: SkillComposerProps) {
   const pageRef = React.useRef<HTMLDivElement>(null)
   const titleRef = React.useRef<HTMLDivElement>(null)
   const descriptionRef = React.useRef<HTMLDivElement>(null)
@@ -101,7 +104,7 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
   }
 
   return <ManagementDialog open onOpenChange={next => { if (!next) onCancel() }} wide
-    title="New skill" description="Write it like a doc. Type / for blocks."
+    title="Add skill" description="Write it like a doc. Type / for blocks."
     onOpenAutoFocus={event => { event.preventDefault(); titleRef.current?.focus() }}
     onEscapeKeyDown={event => { if (menu) { event.preventDefault(); setMenu(null) } }}
     footer={<>
@@ -113,6 +116,10 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
       <Button onClick={() => void save()} disabled={saving}>{saving ? "Saving…" : "Save"}</Button>
     </>}>
     <section className="skill-composer" onKeyDown={onKeyDown}>
+      {importModes && onImport && <div className="management-filters">
+        <button type="button" aria-pressed>Write</button>
+        {importModes.map(mode => <button type="button" key={mode} aria-pressed={false} onClick={() => onImport(mode)}>{mode}</button>)}
+      </div>}
       <div ref={pageRef} className="skill-composer-page">
         <div ref={titleRef} className="skill-composer-title" contentEditable suppressContentEditableWarning
           role="textbox" aria-label="Skill title" data-placeholder="Untitled skill"
