@@ -306,6 +306,7 @@ test("a mentioned person shows by name in a reply, and code keeps the raw text",
   assert.match(render("ask <@U999>"), />Slack user<\/span>/)
   assert.match(render("`<@U123>`"), /<code>&lt;@U123&gt;<\/code>/)
   assert.match(render("see <@U123 not finished"), /see &lt;@U123 not finished/)
+  assert.match(render("<@U123><@C5><#U5>"), /@Taylor<\/span>&lt;@C5&gt;&lt;#U5&gt;/)
 })
 
 test("other people's messages carry their picture, and the reader's and bots' do not", () => {

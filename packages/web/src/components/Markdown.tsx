@@ -86,7 +86,7 @@ function slackMentions() {
           return [child]
         }
         return child.value!.split(/(<(?:#[CG]|@[UW])[A-Z0-9]+(?:\|[^<>]*)?>)/).filter(Boolean).map((value): TextNode => {
-          const [, kind, id, name] = /^<([#@])([A-Z0-9]+)(?:\|([^<>]*))?>$/.exec(value) ?? []
+          const [, kind, id, name] = /^<([#@])((?:(?<=#)[CG]|(?<=@)[UW])[A-Z0-9]+)(?:\|([^<>]*))?>$/.exec(value) ?? []
           return id ? { type: "slackMention", data: { hName: kind === "#" ? "slack-channel" : "slack-user", hProperties: { id, name } } }
             : { type: "text", value }
         })
