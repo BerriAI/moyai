@@ -6080,3 +6080,20 @@ test("a mentioned channel is named for linked viewers, and a private one only fo
   assert.equal(await name("../users"), undefined)
   assert.equal(await name("CPUBLIC", { ...user, id: "unlinked" }), undefined)
 })
+
+test("a mentioned person is named only for linked viewers", async t => {
+  const { send, signIn, link, workspace } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    assert.equal(method, "users.info")
+    if (body.user === "UGONE") throw new Error("user_not_found")
+    return { ok: true, user: { id: body.user, name: "taylor", profile: { real_name: "Taylor Reed" } } }
+  })
+  const name = (id: string, viewer = user) => workspace.mentionedUserName(viewer, id)
+  assert.equal(await name("U3"), "Taylor Reed")
+  assert.equal(await name("UGONE"), undefined)
+  assert.equal(await name("../channels"), undefined)
+  assert.equal(await name("U3", { ...user, id: "unlinked" }), undefined)
+})
