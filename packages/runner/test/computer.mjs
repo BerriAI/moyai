@@ -2,6 +2,8 @@
 // MCP over HTTP without model calls or any external accounts.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { once } from "node:events"
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -10,6 +12,7 @@ import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
+import websocket from "@fastify/websocket"
 import { WebSocket } from "ws"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -26,6 +29,31 @@ async function eventually(read, condition) {
   } while (Date.now() < deadline)
   assert.fail("Desktop state did not converge")
 }
+
+it("reaps a detached sign-in browser before deleting the terminal home", async t => {
+  // Replace only the interactive CLI so the offline test reaches Chromium.
+  const launch = Display.prototype.launch
+  t.mock.method(Display.prototype, "launch", function (name, args, cwd) {
+    if (args.at(-1) === "/usr/local/bin/claude") {
+      args = [...args.slice(0, -1), "sh", "-c",
+        'setsid "$BROWSER" --no-first-run --disable-dev-shm-usage about:blank & echo $! > "$HOME/browser.pid"; wait']
+    }
+    return launch.call(this, name, args, cwd)
+  })
+  const display = await Display.start({ command: "claude", workspace: "/workspace" })
+  let pid
+  try {
+    await eventually(() => display.run("xdotool", "search", "--onlyvisible", "--class", "chromium")
+      .catch(() => ""), Boolean)
+    pid = Number(await readFile(join(display.dir, "browser.pid"), "utf8"))
+    assert.ok(pid > 1)
+    process.kill(pid, 0)
+  } finally {
+    await display.close()
+  }
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+  await assert.rejects(readdir(display.dir), { code: "ENOENT" })
+})
 
 it("clears stale display files before launching Xvfb and closes it cleanly", async t => {
   const lock = "/tmp/.X99-lock"
@@ -117,6 +145,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
   t.after(() => page.close())
   const url = `http://localhost:${page.address().port}/`
   const app = Fastify()
+  await app.register(websocket)
   const computer = registerComputer(app)
   const base = await app.listen({ port: 0, host: "localhost" })
   const computerKey = randomUUID()
@@ -163,6 +192,63 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     assert.equal(submissions, 0)
   })
 
+  for (const provider of ["claude", "codex"]) {
+    await t.test(provider + " has its own temporary desktop under exclusive control", async () => {
+      const profiles = async () => (await readdir("/tmp")).filter(name => name.startsWith("moyai-desktop-"))
+      const before = await profiles()
+      const stream = base.replace(/^http/, "ws") + "/computer/stream?mode=" + provider + "&epoch=1&clientId=" + clientId
+      const owner = new WebSocket(stream, { headers })
+      await once(owner, "message")
+      await eventually(state, s => s.controlled)
+      const added = (await profiles()).filter(name => !before.includes(name))
+      assert.equal(added.length, 1)
+      const env = { DISPLAY: ":98", XAUTHORITY: join("/tmp", added[0], "Xauthority") }
+      const visible = () => promisify(execFile)("xdotool", ["search", "--onlyvisible", "--class", "XTerm"], { env })
+        .then(result => result.stdout.trim(), () => "")
+      await eventually(visible, Boolean)
+      const handoff = await call("request_handoff", { reason: "Check the order" })
+      assert.equal(handoff.isError, true)
+      assert.match(handoff.content[0].text, /computer\.desktop_busy/)
+      assert.equal((await state()).request, null)
+      assert.equal((await command({ action: "screenshot" })).statusCode, 409)
+      assert.equal((await command({ action: "paste", text: "test", clientId: randomUUID() })).statusCode, 409)
+      owner.terminate()
+      await eventually(state, s => !s.controlled)
+      assert.deepEqual(await profiles(), before)
+      assert.match(await browser("snapshot"), /Demo/)
+    })
+  }
+
+  for (const phase of ["startup", "disconnect"]) {
+    await t.test("capture resumes despite failed subscription cleanup during " + phase, async t => {
+      const resume = t.mock.method(Capture.prototype, "endPause")
+      const start = Display.start
+      t.mock.method(Display, "start", async options => {
+        if (phase === "startup") {
+          if (owner.readyState === WebSocket.CONNECTING) await once(owner, "open")
+          owner.terminate()
+        }
+        const screen = await start(options)
+        const close = screen.close.bind(screen)
+        screen.close = async () => {
+          await close()
+          throw new Error("Profile cleanup failed")
+        }
+        return screen
+      })
+      const stream = base.replace(/^http/, "ws") + "/computer/stream?mode=claude&epoch=1&clientId=" + clientId
+      const owner = new WebSocket(stream, { headers })
+      if (phase === "disconnect") {
+        await once(owner, "message")
+        owner.terminate()
+      }
+      await eventually(() => resume.mock.callCount(), count => count === 1)
+      assert.deepEqual(resume.mock.calls[0].arguments, ["resume"])
+      assert.equal((await state()).controlled, false)
+      assert.match(await browser("snapshot"), /Demo/)
+    })
+  }
+
   await t.test("exclusive control, pause, answer exactly once and require a fresh observation", async () => {
     await tool("capture", "start_recording")
     await delay(1000)
@@ -172,6 +258,9 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     assert.equal((await command({ action: "screenshot" })).statusCode, 409)
     assert.equal((await call("capture", { action: "inspect" })).isError, true)
     const stream = `${base.replace(/^http/, "ws")}/computer/stream?mode=control&epoch=1&clientId=`
+    const subscription = new WebSocket(stream.replace("mode=control", "mode=codex") + clientId, { headers })
+    assert.equal((await once(subscription, "close"))[0], 1008)
+    assert.equal((await state()).request.id, request.id)
     const owner = new WebSocket(stream + clientId, { headers })
     const [hello] = await once(owner, "message")
     assert.match(hello.toString(), /^RFB /)
@@ -264,7 +353,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     await once(owner, "message")
     const handoff = call("request_handoff", {})
     const { request } = await eventually(state, s => s.request)
-    assert.equal(request.reason, "Review the desktop before continuing.")
+    assert.equal(request.reason, "Complete the step that requires your input.")
     assert.equal((await command({ action: "release", clientId })).statusCode, 200)
     assert.equal((await state()).request.id, request.id)
     assert.equal((await call("browser", { action: "snapshot" })).isError, true)

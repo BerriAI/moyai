@@ -7,8 +7,8 @@ import { computerMcp } from "./mcp.js"
 
 // The human connection uses a separate capability bound to this session and
 // writer epoch. The adapter receives only the short-lived MCP capability.
-export function registerComputer(app: FastifyInstance) {
-  let computer = new Computer()
+export function registerComputer(app: FastifyInstance, workspaceDir = "/workspace") {
+  let computer = new Computer(workspaceDir)
   let ownerKey: string | undefined
   let epoch: number | undefined
   let turn: AbortSignal | undefined
@@ -58,7 +58,7 @@ export function registerComputer(app: FastifyInstance) {
       if (!params.success || epoch !== params.data.epoch) return socket.close(1008)
       const { clientId, mode } = params.data
       socket.on("error", () => socket.terminate())
-      void computer.connect(socket, clientId, mode === "control").catch(() => socket.close(1008))
+      void computer.connect(socket, clientId, mode).catch(() => socket.close(1008))
     })
   })
   app.addHook("onClose", async () => computer.close())
@@ -74,7 +74,7 @@ export function registerComputer(app: FastifyInstance) {
       mcp.end()
       turn = undefined
       await computer.close()
-      computer = new Computer()
+      computer = new Computer(workspaceDir)
     },
     begin(req: RunnerTurnRequest, signal: AbortSignal) {
       if (!req.computerKey) return

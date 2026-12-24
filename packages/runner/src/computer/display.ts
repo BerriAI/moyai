@@ -1,7 +1,7 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -15,8 +15,9 @@ const exec = promisify(execFile)
 export const screen = { width: 1280, height: 800 }
 export const resolution = `${screen.width}x${screen.height}`
 
-async function removeStaleDisplayLock() {
-  const lock = "/tmp/.X99-lock"
+async function removeStaleDisplayLock(display: string) {
+  const id = display.slice(1)
+  const lock = `/tmp/.X${id}-lock`
   const contents = await readFile(lock, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error
     return ""
@@ -31,7 +32,7 @@ async function removeStaleDisplayLock() {
     const code = (error as NodeJS.ErrnoException).code
     if (code === "EPERM") return
     if (code !== "ESRCH") throw error
-    await rm("/tmp/.X11-unix/X99", { force: true })
+    await rm(`/tmp/.X11-unix/X${id}`, { force: true })
     await rm(lock, { force: true })
   }
 }
@@ -42,22 +43,25 @@ export class Display {
   private readonly children = new Map<ChildProcess, boolean>()
   private browser?: BrowserContext
   private ocu?: Client
+  private terminal?: ChildProcess
   private accessDir?: string
   readonly env: Record<string, string>
 
-  private constructor(readonly dir: string, private readonly helpers: Set<number>) {
+  private constructor(readonly dir: string, private readonly helpers: Set<number>, screenId: string) {
     this.env = {
-      HOME: dir, PATH: process.env.PATH!, LANG: "C.UTF-8", DISPLAY: ":99",
+      HOME: dir, PATH: process.env.PATH!, LANG: "C.UTF-8", DISPLAY: screenId,
       XAUTHORITY: join(dir, "Xauthority"), XDG_RUNTIME_DIR: dir,
       DBUS_SESSION_BUS_ADDRESS: `unix:path=${dir}/bus`, NO_AT_BRIDGE: "0", GTK_A11Y: "always",
     }
   }
 
-  static async start(helpers = new Set<number>()) {
-    const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")), helpers)
+  static async start(options: Set<number> | { command: "claude" | "codex"; workspace: string } = new Set<number>()) {
+    const subscription = options instanceof Set ? undefined : options
+    const helpers = options instanceof Set ? options : new Set<number>()
+    const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")), helpers, subscription ? ":98" : ":99")
     try {
       const { env } = display
-      if (agentIsolation) {
+      if (agentIsolation && !subscription) {
         display.accessDir = await mkdtemp(join(tmpdir(), "moyai-display-access-"))
         await chmod(display.accessDir, 0o710)
         env.XAUTHORITY = join(display.accessDir, "Xauthority")
@@ -65,15 +69,15 @@ export class Display {
       const auth = spawn("xauth", ["-q"], { env, stdio: ["pipe", "ignore", "ignore"] })
       auth.stdin.end(`add ${env.DISPLAY} . ${randomBytes(16).toString("hex")}\n`)
       if ((await once(auth, "exit"))[0] !== 0) throw new Error("Could not authorize the display")
-      if (agentIsolation) {
+      if (agentIsolation && !subscription) {
         await chmod(env.XAUTHORITY, 0o640)
       }
-      await removeStaleDisplayLock()
+      await removeStaleDisplayLock(env.DISPLAY)
       const xvfb = await display.launch("Xvfb", [
         env.DISPLAY, "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
       ])
       await display.launch("dbus-daemon", ["--session", "--nofork", `--address=${env.DBUS_SESSION_BUS_ADDRESS}`])
-      if (agentIsolation) {
+      if (agentIsolation && !subscription) {
         env.AT_SPI_BUS_ADDRESS = `unix:path=${join(display.accessDir!, "a11y")}`
         const config = join(display.dir, "a11y.conf")
         await writeFile(config, `<busconfig>
@@ -84,7 +88,21 @@ export class Display {
       }
       await display.waitForXvfb(xvfb)
       await display.launch("openbox", ["--sm-disable"])
-      await display.page()
+      if (subscription) {
+        // Keep both native sign-in and browser state outside the workspace checkpoint.
+        env.BROWSER = "/usr/bin/chromium"
+        // Codex requires its helper binaries to live outside its temporary directory.
+        env.TMPDIR = join(display.dir, "tmp")
+        await mkdir(env.TMPDIR)
+        display.terminal = await display.launch("python3", [
+          "-I", "/usr/local/lib/moyai-terminal.py",
+          "-geometry", "120x36", "-fa", "Liberation Mono", "-fs", "12",
+          "-bg", "black", "-fg", "white", "-xrm", "XTerm*VT100.translations: #override Ctrl <Key>v: insert-selection(CLIPBOARD)",
+          "-e", "/usr/local/bin/" + subscription.command,
+        ], subscription.workspace)
+      } else {
+        await display.page()
+      }
       return display
     } catch (error) {
       await display.close()
@@ -120,19 +138,19 @@ export class Display {
     }
   }
 
-  private async launch(name: string, args: string[]) {
-    return this.spawn(name, args, false, "ignore", this.helpers)
+  private async launch(name: string, args: string[], cwd = this.dir) {
+    return this.spawn(name, args, false, "ignore", this.helpers, cwd)
   }
 
   async launchAgentApp(name: string, args: string[], stderr: "ignore" | "inherit" = "ignore") {
     return this.spawn(name, args, agentIsolation, stderr)
   }
 
-  private async spawn(name: string, args: string[], isolated: boolean, stderr: "ignore" | "inherit" = "ignore", helpers?: Set<number>) {
+  private async spawn(name: string, args: string[], isolated: boolean, stderr: "ignore" | "inherit" = "ignore", helpers?: Set<number>, cwd = this.dir) {
     const command = isolated ? isolatedHarness(name, args) : { executable: name, args }
     const child = spawn(command.executable, command.args, {
       env: isolated ? { ...this.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" } : this.env,
-      cwd: isolated ? "/" : this.dir, detached: true, stdio: ["ignore", "ignore", stderr],
+      cwd: isolated ? "/" : cwd, detached: true, stdio: ["ignore", "ignore", stderr],
     })
     this.children.set(child, isolated)
     child.once("close", () => this.children.delete(child))
@@ -143,6 +161,12 @@ export class Display {
     }
     await once(child, "spawn")
     return child
+  }
+
+  onTerminalExit(close: () => void) {
+    if (!this.terminal) return
+    if (this.terminal.exitCode !== null || this.terminal.signalCode) close()
+    else this.terminal.once("close", close)
   }
 
   async run(name: string, ...args: string[]) {
@@ -204,6 +228,12 @@ export class Display {
   }
 
   async close() {
+    // Let the supervisor reap the CLI and its browser before removing HOME.
+    if (this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode) {
+      const stopped = once(this.terminal, "close")
+      this.terminal.kill("SIGTERM")
+      await stopped
+    }
     await this.ocu?.close().catch(() => {})
     await this.browser?.close().catch(() => {})
     await Promise.all([...this.children].map(async ([child, isolated]) => {
@@ -219,7 +249,8 @@ export class Display {
       if (child.exitCode === null && !child.signalCode) signalGroup("SIGKILL")
       await stopped
     }))
-    await rm(this.dir, { recursive: true, force: true })
+    // Native clients can finish writing their profile while X shuts down.
+    await rm(this.dir, { recursive: true, force: true, maxRetries: 5 })
     if (this.accessDir) await rm(this.accessDir, { recursive: true, force: true })
   }
 }

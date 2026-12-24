@@ -609,7 +609,7 @@ export function SessionView({
             onCheckpoint={() => void perform(onCheckpoint)} onSelectSession={onSelectSession}
             onOpenPullRequest={shared ? undefined : openPullRequest} />
         </React.Activity>}
-        {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
+        {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
         {active && <div className="artifact-panel-slot" hidden={!filesOpen}>
           <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
               expanded={panelExpanded} onSelect={selectTab} onAdd={() => { openFileList.current = true; setActiveTab(undefined) }}
