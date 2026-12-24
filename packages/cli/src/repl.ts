@@ -150,11 +150,11 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     refresh()
   }
 
-  async function resume(id: string) {
+  /** Opens a session. False when another one was chosen while it loaded, which then stays the current one. */
+  async function resume(id: string): Promise<boolean> {
     const move = ++moves
     const detail = await client.session(id)
-    // A session chosen while this one loaded stays the current one.
-    if (move !== moves) return
+    if (move !== moves) return false
     reset()
     session = detail.session
     const lines = detail.events.flatMap(event => transcript.push(event))
@@ -163,6 +163,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     show(lines.slice(-REPLAY_LINES))
     refresh()
     follow(id)
+    return true
   }
 
   async function pickSession() {
@@ -226,11 +227,12 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       }
       if (session.harnessId === chosen.id) return say(`This session already runs on ${chosen.name}.`)
       // The server continues the conversation in a session of its own for the new harness.
-      const move = moves, sent = sends
-      const switched = await client.switchHarness(session.id, { harnessId: chosen.id, modelId })
-      // The switch can take a while. Whatever the person moved on to in the meantime stays the current session.
-      if (move !== moves || sent !== sends) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
-      await resume(switched.id)
+      const source = session.id, move = moves, sent = sends
+      const switched = await client.switchHarness(source, { harnessId: chosen.id, modelId })
+      // The switch can take a while. Whatever the person moved on to in the meantime stays the current session,
+      // including a session that was still loading when the switch began.
+      const overtaken = () => session?.id !== source || move !== moves || sent !== sends
+      if (overtaken() || !await resume(switched.id)) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
       return say(`Switched to ${chosen.name}.`)
     }
     say(`Unknown command ${name}. Try /help.`)
