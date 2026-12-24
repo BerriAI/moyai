@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { Readable } from "node:stream"
 import type { ReadableStream } from "node:stream/web"
 import { test, type TestContext } from "node:test"
-import { _electron } from "playwright-core"
+import { _electron, type ElectronApplication } from "playwright-core"
 import { scriptedModel } from "./scripted-model"
 
 const packageRoot = resolve(import.meta.dirname, "..")
@@ -47,7 +47,10 @@ async function setup(t: TestContext) {
   } })
   let log = ""
   for (const stream of [server.stdout, server.stderr]) stream.on("data", chunk => { log = (log + chunk).slice(-20_000) })
+  const apps: ElectronApplication[] = []
   t.after(async () => {
+    // The app and its runners write below root until they have quit.
+    await Promise.all(apps.map(app => app.close().catch(() => {})))
     model.close()
     server.kill("SIGKILL")
     await rm(root, { recursive: true, force: true, maxRetries: 5 })
@@ -83,7 +86,7 @@ async function setup(t: TestContext) {
       executablePath: electronPath, args: [...(process.platform === "linux" ? ["--no-sandbox"] : []), packageRoot],
       env: { ...process.env as Record<string, string>, HOME: home, SHELL: "/bin/sh", MOYAI_DESKTOP_USER_DATA: join(root, "app"), MOYAI_DESKTOP_URL: origin },
     })
-    t.after(() => app.close().catch(() => {}))
+    apps.push(app)
     await app.evaluate(({ dialog }) => {
       const asked: string[] = (globalThis as any).asked = [];
       (dialog as any).showMessageBox = async (...args: any[]) => { asked.push(args.at(-1).message); return { response: (globalThis as any).answer ?? 0 } }

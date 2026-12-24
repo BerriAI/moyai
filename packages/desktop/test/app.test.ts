@@ -34,13 +34,16 @@ async function fakeServer(t: TestContext, port = 0) {
 
 async function launch(t: TestContext, userData?: string) {
   const directory = userData ?? await mkdtemp(join(tmpdir(), "moyai-desktop-"))
-  if (!userData) t.after(() => rm(directory, { recursive: true, force: true }))
   const app = await _electron.launch({
     executablePath: electronPath,
     args: [...(process.platform === "linux" ? ["--no-sandbox"] : []), resolve(import.meta.dirname, "..")],
     env: { ...process.env as Record<string, string>, MOYAI_DESKTOP_USER_DATA: directory },
   })
-  t.after(() => app.close().catch(() => {}))
+  // The app writes there until it has quit. A failed cleanup would also skip closing the app, and the tests would never end.
+  t.after(async () => {
+    await app.close().catch(() => {})
+    if (!userData) await rm(directory, { recursive: true, force: true, maxRetries: 5 })
+  })
   await app.evaluate(({ shell }) => {
     const opened: string[] = (globalThis as any).opened = []
     shell.openExternal = async url => { opened.push(url) }
