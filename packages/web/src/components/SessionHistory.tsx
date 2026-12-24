@@ -256,7 +256,7 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
 }
 
 /** Pinned rows, then the top-level rows below them, with child and related sessions grouped under their family head. */
-function groupFamilies(rows: Row[], flat?: boolean) {
+function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
   // A child whose parent is not listed stays top-level.
   // Search results stay flat so the displayed order matches the ranked order Enter opens.
   const listed = new Set(rows.map(row => row.session.id))
@@ -278,7 +278,7 @@ function groupFamilies(rows: Row[], flat?: boolean) {
       children.get(parentId)!.push(row)
       continue
     }
-    const keys = flat ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
+    const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
     const headId = keys.map(key => prHeads.get(key)).find(id => id && id !== row.session.id)
     if (headId) {
       if (!children.has(headId)) children.set(headId, [])
@@ -328,9 +328,10 @@ function splitFolders(rows: Row[], folders: SessionFolder[]) {
   return { pinned, groups, recent }
 }
 
-/** The sessions the sidebar filter narrows: every family under Recent, named by the session that started it. */
+/** The sessions the sidebar filter narrows: every family under Recent, named by the session that started it.
+ * Related pull-request sessions stay unclustered here so each one is filterable on its own. */
 export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
-  return groupFamilies(folders.length ? splitFolders(rows, folders).recent : rows).recent
+  return groupFamilies(folders.length ? splitFolders(rows, folders).recent : rows, false, false).recent
 }
 
 export function SessionHistory({ rows, folders = [], flat, matches, ...actions }: Actions & {
@@ -352,24 +353,45 @@ const AUTO_OPEN_CHILDREN = 3
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
 const CHILD_PAGE = 20
 
-function ChildGroup({ parent, rows, kind = "child", ...rowProps }: Actions & { parent: Row; rows: Row[]; kind?: "child" | "related" }) {
+/** Whether a family shows its rows: an explicit user choice wins, otherwise it follows the live state. */
+export function familyOpen(choice: boolean | undefined, active: boolean, live: number, size: number) {
+  return choice ?? (active || (live > 0 && size <= AUTO_OPEN_CHILDREN))
+}
+
+function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: Actions & {
+  parent: Row; rows: Row[]; kind?: "child" | "related"
+  /** User toggle choices, held by the list so they survive the family moving between groups. */
+  openChoices?: React.MutableRefObject<Map<string, boolean>>
+}) {
   useMinuteClock() // The toggle summary and auto-expansion follow each row's live state.
+  const [, rerender] = React.useReducer((n: number) => n + 1, 0)
+  const localChoices = React.useRef(new Map<string, boolean>())
+  const choices = openChoices ?? localChoices
+  const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === rowProps.selected)
   // Finished and idle families tuck away so a big fan-out doesn't flood the list;
-  // a small family with live or blocked work stays visible.
+  // a small family with live or blocked work stays visible, expanding when the work turns live later.
   const tones = rows.map(row => rowState(row.session, row.sent).tone)
   const working = tones.filter(tone => tone === "working").length
   const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
-  const [open, setOpen] = React.useState(active || (working + blocked > 0 && rows.length <= AUTO_OPEN_CHILDREN))
+  const open = familyOpen(choices.current.get(parent.session.id), active, working + blocked, rows.length)
   const [limit, setLimit] = React.useState(CHILD_PAGE)
-  React.useEffect(() => { if (active) setOpen(true) }, [active, rowProps.selected])
+  React.useEffect(() => {
+    // Opening a session inside the family overrides an earlier collapse.
+    if (active && choices.current.get(parent.session.id) === false) {
+      choices.current.delete(parent.session.id)
+      rerender()
+    }
+  }, [active, rowProps.selected])
   const activeIndex = rows.findIndex(row => row.session.id === rowProps.selected)
   const shown = rows.slice(0, Math.max(limit, activeIndex + 1))
   const label = `${rows.length} ${kind} session${rows.length === 1 ? "" : "s"}`
     + (working ? ` · ${working} working` : "") + (blocked ? ` · ${blocked} need${blocked === 1 ? "s" : ""} you` : "")
   return <div className="session-children" role="group" aria-label={`${kind === "related" ? "Related" : "Child"} sessions of ${parent.session.title}`}>
-    <button className="session-children-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <button className="session-children-toggle" aria-expanded={open}
+      onClick={() => { choices.current.set(parent.session.id, !open); rerender() }}>
       {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}{label}
+      {!open && rows.some(row => unseen.has(row.session.id)) && unseenDot}
     </button>
     {open && shown.map(childRow => <SessionRow key={childRow.session.id} row={childRow} child {...rowProps} />)}
     {open && shown.length < rows.length &&
@@ -383,7 +405,10 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
 }) {
   useMinuteClock() // A family moves between groups as its state changes; rowState reads the current time itself.
-  const { pinned, recent: families, descendants, related } = groupFamilies(rows, flat)
+  // User expand/collapse choices outlive a family moving between the groups below.
+  const openChoices = React.useRef(new Map<string, boolean>())
+  // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
+  const { pinned, recent: families, descendants, related } = groupFamilies(rows, flat, !matches)
   // A family is judged by the session that started it, so a child follows its parent in or out.
   const recent = matches ? families.filter(matches) : families
   // Blocked and live families lead so the list answers "what needs me?" before "what happened?".
@@ -391,9 +416,11 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   const working: Row[] = []
   const rest: Row[] = []
   for (const row of recent) {
-    const { tone } = flat || unlabeled ? { tone: "quiet" as RowTone } : rowState(row.session, row.sent)
-    if (tone === "attention" || tone === "failed") needsYou.push(row)
-    else if (tone === "working") working.push(row)
+    // Nested work counts too: a quiet head whose child is blocked or running surfaces with it.
+    const tones = flat || unlabeled ? []
+      : [row, ...descendants(row.session.id)].map(member => rowState(member.session, member.sent).tone)
+    if (tones.includes("attention") || tones.includes("failed")) needsYou.push(row)
+    else if (tones.includes("working")) working.push(row)
     else rest.push(row)
   }
   const groups: [string, Row[]][] = [
@@ -406,7 +433,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     const nested = descendants(row.session.id)
     return <React.Fragment key={row.session.id}>
       <SessionRow row={row} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
-      {nested.length > 0 && <ChildGroup parent={row} rows={nested}
+      {nested.length > 0 && <ChildGroup parent={row} rows={nested} openChoices={openChoices}
         kind={nested.every(item => related.has(item.session.id)) ? "related" : "child"} {...rowProps} />}
     </React.Fragment>
   })

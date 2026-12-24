@@ -944,9 +944,11 @@ function App({ account, onAccountChange }: {
             slackReplies={repliesShared}
             session={activeSession && listed ? {
               ...activeSession,
-              // Only the sidebar response includes pull request summaries.
+              // Only the sidebar response includes pull request summaries, and it is also the
+              // live source for titles: agent renames update it without setting titleEdited.
               pullRequests: listed.pullRequests,
-              ...(listed.titleEdited && { title: listed.title, titleEdited: true }),
+              title: listed.title,
+              titleEdited: listed.titleEdited,
             } : activeSession}
             sessions={sessions}
             timeline={timeline}

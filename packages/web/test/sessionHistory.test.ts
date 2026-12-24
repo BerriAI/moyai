@@ -4,8 +4,9 @@ import test from "node:test"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
-import { SessionSchema } from "@moyai/shared"
+import { SessionSchema, type Session } from "@moyai/shared"
 import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { UnseenSessions } from "../src/desktop"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -359,4 +360,80 @@ test("a sleeping session with a timer says when it checks back instead of Finish
   assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "running" }).label, "Working")
   assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "waiting_approval" }).label, "Needs approval")
   assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "failed" }).label, "Failed")
+})
+
+test("a blocked or live child surfaces its quiet family under Needs you or Working", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const blockedKid = { ...first, id: "kid", title: "Blocked kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, blockedKid], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Needs you<small>1<.*Fan out/s)
+  assert.doesNotMatch(markup, /<summary>Recent/)
+})
+
+test("a collapsed family shows the unread dot for updates tucked inside", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kids = [1, 2, 3, 4].map(n => ({ ...first, id: `kid-${n}`, title: `Kid ${n}`, parentSessionId: "parent" }))
+  const markup = renderToStaticMarkup(createElement(UnseenSessions.Provider, { value: new Set(["kid-2"]) },
+    createElement(SessionHistory, {
+      rows: historyRows([parent, ...kids], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    })))
+  assert.match(markup, /aria-expanded="false"[^>]*>.*4 child sessions.*session-unseen/s)
+})
+
+test("while a filter is active, a related pull-request session stands on its own and is filterable", () => {
+  const pr = { repository: "o/r", prNumber: 7, branch: "fix", status: "open" }
+  const head = { ...first, id: "head", title: "Fix the retry loop", pullRequests: [pr], lastUserMessage: { at: later, text: "Fix the retry loop" } }
+  const followUp = { ...first, id: "follow", title: "Address review comments", pullRequests: [pr], sharedBy: "Olivia Owner" }
+  const rows = historyRows([head, followUp], new Set())
+  // Both sessions are offered to the filter, not just the cluster head.
+  assert.deepEqual(filterableRows(rows, []).map(row => row.session.id), ["head", "follow"])
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows, matches: row => Boolean(row.session.sharedBy),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // The matching follow-up shows even though its cluster head is filtered out.
+  assert.match(markup, /Address review comments/)
+  assert.doesNotMatch(markup, /Fix the retry loop|session-children/)
+})
+
+test("a quiet family opens on its own when nested work turns live, and the user's collapse sticks", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kid = { ...first, id: "kid", title: "The kid", parentSessionId: "parent" }
+  const render = (sessions: Session[]) => act(() => root.render(createElement(SessionHistory, {
+    rows: historyRows(sessions, new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  })))
+  const toggle = () => container.querySelector<HTMLButtonElement>("button.session-children-toggle")!
+  try {
+    render([parent, kid])
+    assert.equal(toggle().getAttribute("aria-expanded"), "false")
+    // The child starts running: the family opens without waiting for a remount.
+    render([parent, { ...kid, status: "running" as const }])
+    assert.equal(toggle().getAttribute("aria-expanded"), "true")
+    // The user tucks it away; their choice outlives the family moving between groups.
+    act(() => toggle().click())
+    assert.equal(toggle().getAttribute("aria-expanded"), "false")
+    render([parent, { ...kid, status: "waiting_approval" as const }])
+    assert.equal(toggle().getAttribute("aria-expanded"), "false")
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
 })

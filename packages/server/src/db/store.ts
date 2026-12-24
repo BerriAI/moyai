@@ -86,6 +86,8 @@ export interface SessionPullRequest {
   repository: string
   prNumber: number
   sessionId: string
+  /** Every session that ever published this pull request, current owner included. */
+  sessionIds: string[]
   branch: string
   headSha: string
   status: "open" | "clean" | "merged" | "closed"
@@ -93,7 +95,7 @@ export interface SessionPullRequest {
   updatedAt: string
 }
 
-export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "updatedAt">>
+export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "sessionIds" | "updatedAt">>
 type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status" | "closeCheckAt">
 const CLOSE_CHECK_BATCH_SIZE = 25
 
@@ -335,7 +337,7 @@ export interface Store {
   deleteWebhookDelivery(deliveryId: string): Promise<void>
 
   // Pull requests opened by sessions, keyed by (lowercased repository, prNumber)
-  upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
+  upsertSessionPullRequest(pr: Omit<SessionPullRequest, "sessionIds" | "updatedAt">): Promise<SessionPullRequest>
   getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
   updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null>
   duePullRequestCloses(now: string): Promise<SessionPullRequest[]>
@@ -1332,9 +1334,10 @@ export class PostgresStore implements Store {
       lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
     }).from(sessionsTable).where(where).orderBy(...(first ? [desc(first)] : []), desc(sessionsTable.updatedAt))
     const rows = limit === undefined ? await query : await query.limit(limit)
-    const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
-      SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
-      FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
+    const ids = sql.param(rows.map(row => row.id))
+    const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string; sessionIds: string[] | null }>(sql`
+      SELECT session_id AS "sessionId", session_ids AS "sessionIds", repository, pr_number AS "prNumber", branch, status
+      FROM session_pull_requests WHERE session_id = ANY(${ids}::text[]) OR session_ids && ${ids}::text[]
       ORDER BY updated_at DESC, repository, pr_number`)
     const bySession = groupPullRequestSummaries(pullRequests.rows)
     return rows.map(({ lastUserMessage, ...row }) => ({
@@ -2196,11 +2199,11 @@ export class PostgresStore implements Store {
     await this.db.delete(webhookDeliveriesTable).where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
   }
 
-  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "sessionIds" | "updatedAt">): Promise<SessionPullRequest> {
     const sameHead = sql`${sessionPullRequestsTable.headSha} = excluded.head_sha`
     const [row] = await this.db
       .insert(sessionPullRequestsTable)
-      .values({ ...pr, repository: pr.repository.toLowerCase(), closeCheckAt: pr.closeCheckAt ? new Date(pr.closeCheckAt) : null })
+      .values({ ...pr, repository: pr.repository.toLowerCase(), sessionIds: [pr.sessionId], closeCheckAt: pr.closeCheckAt ? new Date(pr.closeCheckAt) : null })
       .onConflictDoUpdate({
         target: [sessionPullRequestsTable.repository, sessionPullRequestsTable.prNumber],
         // Publishing can finish after a close webhook. Keep its queued check on
@@ -2208,6 +2211,11 @@ export class PostgresStore implements Store {
         setWhere: ne(sessionPullRequestsTable.status, "merged"),
         set: {
           sessionId: pr.sessionId,
+          // Keep every past publisher: rows from before session_ids existed fold their owner in first.
+          sessionIds: sql`array_append(array_remove(
+            CASE WHEN ${sessionPullRequestsTable.sessionId} = ANY(${sessionPullRequestsTable.sessionIds}) THEN ${sessionPullRequestsTable.sessionIds}
+                 ELSE array_append(${sessionPullRequestsTable.sessionIds}, ${sessionPullRequestsTable.sessionId}) END,
+            excluded.session_id), excluded.session_id)`,
           branch: pr.branch,
           headSha: pr.headSha,
           status: sql`CASE WHEN ${sameHead} THEN ${sessionPullRequestsTable.status} ELSE excluded.status END`,
@@ -2261,7 +2269,9 @@ export class PostgresStore implements Store {
     if (sessionIds && sessionIds.length === 0) return []
     const query = this.db.select().from(sessionPullRequestsTable)
     const rows = sessionIds
-      ? await query.where(inArray(sessionPullRequestsTable.sessionId, sessionIds)).orderBy(desc(sessionPullRequestsTable.updatedAt))
+      ? await query.where(sql`${sessionPullRequestsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])
+          OR ${sessionPullRequestsTable.sessionIds} && ${sql.param(sessionIds)}::text[]`)
+        .orderBy(desc(sessionPullRequestsTable.updatedAt))
       : await query.orderBy(desc(sessionPullRequestsTable.updatedAt))
     return rows.map(mapSessionPullRequest)
   }
@@ -3279,7 +3289,7 @@ export class MemoryStore implements Store {
 
   private pullRequests = new Map<string, SessionPullRequest>()
 
-  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "sessionIds" | "updatedAt">): Promise<SessionPullRequest> {
     const repository = pr.repository.toLowerCase()
     const existing = this.pullRequests.get(`${repository}#${pr.prNumber}`)
     if (existing?.status === "merged") return { ...existing }
@@ -3287,6 +3297,8 @@ export class MemoryStore implements Store {
     const saved: SessionPullRequest = {
       ...pr,
       repository,
+      // Every past publisher keeps its link when a newer session takes over.
+      sessionIds: [...(existing?.sessionIds ?? []).filter(id => id !== pr.sessionId), pr.sessionId],
       status: current?.status ?? pr.status,
       closeCheckAt: existing ? existing.closeCheckAt : isoCloseCheck(pr.closeCheckAt),
       updatedAt: new Date().toISOString(),
@@ -3326,7 +3338,7 @@ export class MemoryStore implements Store {
     if (sessionIds && sessionIds.length === 0) return []
     const wanted = sessionIds ? new Set(sessionIds) : null
     return [...this.pullRequests.values()]
-      .filter(pr => !wanted || wanted.has(pr.sessionId))
+      .filter(pr => !wanted || wanted.has(pr.sessionId) || pr.sessionIds.some(id => wanted.has(id)))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map(pr => ({ ...pr }))
   }
@@ -3482,12 +3494,15 @@ export class MemoryStore implements Store {
   }
 }
 
-export function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string })[]) {
+export function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string; sessionIds?: string[] | null })[]) {
   const bySession = new Map<string, SessionPullRequestSummary[]>()
-  for (const { sessionId, repository, prNumber, branch, status } of rows) {
-    const summaries = bySession.get(sessionId) ?? []
-    summaries.push({ repository, prNumber, branch, status: status === "clean" ? "open" : status })
-    bySession.set(sessionId, summaries)
+  for (const { sessionId, sessionIds, repository, prNumber, branch, status } of rows) {
+    // Every session that ever published the pull request keeps its link, not just the current owner.
+    for (const id of new Set([...(sessionIds ?? []), sessionId])) {
+      const summaries = bySession.get(id) ?? []
+      summaries.push({ repository, prNumber, branch, status: status === "clean" ? "open" : status })
+      bySession.set(id, summaries)
+    }
   }
   return bySession
 }
@@ -3547,6 +3562,8 @@ function isoCloseCheck(value?: string | null) {
 function mapSessionPullRequest(r: typeof sessionPullRequestsTable.$inferSelect): SessionPullRequest {
   return {
     ...r,
+    // Rows from before session_ids existed know only their current owner.
+    sessionIds: r.sessionIds.includes(r.sessionId) ? r.sessionIds : [...r.sessionIds, r.sessionId],
     status: r.status as SessionPullRequest["status"],
     closeCheckAt: r.closeCheckAt?.toISOString() ?? null,
     updatedAt: toIso(r.updatedAt),
