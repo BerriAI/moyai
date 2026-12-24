@@ -32,7 +32,6 @@ const ACTIVITY_TIMEOUT_MS = 30_000
 /** The runner keeps at most this much of a turn, so no single event is larger. */
 const MAX_EVENT_BYTES = 32 * 1024 * 1024
 const MAX_ACTIVITY_BYTES = 1024 * 1024
-const stopKey = (runId: string) => `local-stop:${runId}`
 /** Runner requests that carry callback addresses. Everything else, such as a preview upload, passes through untouched. */
 const CALLBACK_REQUESTS = new Set(["/turns", "/git/push", "/git/rebase", "/acp/prepared-mcp-attach"])
 const TERMINAL = new Set(["complete", "error", "interrupted"])
@@ -156,6 +155,7 @@ export class LocalSessions {
       connection = created
       this.connections.set(computerId, created)
       tunnel.message({ type: "ready" })
+      await this.deliverStops(computerId).catch(() => {})
     }
     socket.on("message", (data: RawData, binary) => {
       if (binary) tunnel.receive(Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data))
@@ -169,8 +169,10 @@ export class LocalSessions {
       try {
         if (!await stillAllowed()) return end(COMPUTER_CLOSE.signedOut, "Signed out")
         if (!(await readLocalSessionSettings(this.store)).enabled) return end(COMPUTER_CLOSE.disabled, "Local sessions are turned off")
-        if (connection && !await this.store.touchComputer(connection.computer.computerId, connection.id, true)) end(COMPUTER_CLOSE.replaced, "Connected again")
-      } catch { /* A database blip should not drop the computer. The next beat checks again. */ }
+        if (connection && !await this.store.touchComputer(connection.computer.computerId, connection.id, true)) return end(COMPUTER_CLOSE.replaced, "Connected again")
+        // Another replica may have accepted a Stop just as this computer came back.
+        if (connection) await this.deliverStops(connection.computer.computerId)
+      } catch { /* A database blip or a busy runner should not drop the computer. The next beat tries again. */ }
     }, HEARTBEAT_MS)
     const introduction = setTimeout(() => { if (!connection) end(1008, "Expected a hello") }, DIAL_TIMEOUT_MS)
     socket.once("close", () => {
@@ -272,10 +274,8 @@ export class LocalSessions {
     } catch (error) {
       if (!interrupt || !(error instanceof ComputerUnavailable) || !error.retry) throw error
       // The computer is asleep or offline. Whichever replica is waiting for it ends the turn.
-      const runId = decodeURIComponent(interrupt[1])
-      await this.store.recordWebhookDelivery(stopKey(runId), "local_stop")
-      // Its runner is still working. Tell it as soon as the computer is back, even if the turn has already reconnected.
-      this.stopLater(sandboxId, runId, headers)
+      const { computer } = await this.session(sandboxId)
+      await this.store.requestLocalStop({ runId: decodeURIComponent(interrupt[1]), sandboxId, computerId: computer.id })
       return void response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}')
     }
     const { [RUNNER_BOOT_ID_HEADER]: _boot, connection: _connection, "keep-alive": _keepAlive, ...reply } = upstream.headers
@@ -343,7 +343,7 @@ export class LocalSessions {
         while (!upstream && !closed && !stopped) {
           await delay(OFFLINE_POLL_MS, undefined, { signal: wake.signal }).catch(() => {})
           if (closed) break
-          stopped = await this.store.hasWebhookDelivery(stopKey(turn.runId)).catch(() => false)
+          stopped = await this.store.hasLocalStop(turn.runId).catch(() => false)
           if (stopped) break
           const resume = new URLSearchParams({ sessionId: turn.sessionId, epoch: String(turn.writerEpoch), after: String(seen) })
           const { "content-type": _type, ...rest } = headers
@@ -363,20 +363,19 @@ export class LocalSessions {
     }
   }
 
-  /** Delivers a Stop that arrived while the computer was away, as soon as it is back. */
-  private stopLater(sandboxId: string, runId: string, headers: OutgoingHttpHeaders) {
-    void (async () => {
-      const deadline = Date.now() + 24 * 60 * 60_000
-      while (!this.closed && Date.now() < deadline) {
-        try {
-          (await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, headers, Buffer.alloc(0))).resume()
-          return
-        } catch (error) {
-          if (error instanceof ComputerUnavailable && !error.retry) return
-        }
-        await delay(OFFLINE_POLL_MS, undefined, { ref: false })
+  /**
+   * Delivers the Stops that arrived while this computer was away. They stay in the database until its runner has
+   * them, so they survive a restart of any replica, and whether or not the turn has already reconnected.
+   */
+  private async deliverStops(computerId: string) {
+    for (const { runId, sandboxId } of await this.store.listLocalStops(computerId)) {
+      if (await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length))) {
+        const reply = await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, {}, Buffer.alloc(0))
+        reply.resume()
+        if (reply.statusCode !== 200) continue
       }
-    })()
+      await this.store.completeLocalStop(runId)
+    }
   }
 
   /** Copies whole events only, so a drop mid-line is replayed rather than corrupted. */

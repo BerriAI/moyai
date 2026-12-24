@@ -345,6 +345,13 @@ $$`,
   last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE INDEX IF NOT EXISTS computers_user_idx ON computers (user_id)`,
+`CREATE TABLE IF NOT EXISTS local_stops (
+  run_id TEXT PRIMARY KEY,
+  sandbox_id TEXT NOT NULL,
+  computer_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE INDEX IF NOT EXISTS local_stops_computer_idx ON local_stops (computer_id)`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS idle_checkpoint_retry JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,

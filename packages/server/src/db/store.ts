@@ -375,7 +375,14 @@ export interface Store {
   /** Keeps a connection alive or ends it. False when a newer connection has replaced it. */
   touchComputer(id: string, connectionId: string, connected: boolean): Promise<boolean>
   listComputers(filter: { id: string } | { userId: string }): Promise<Computer[]>
+  /** Remembers a Stop for a computer that is away, until its runner has received it. */
+  requestLocalStop(stop: LocalStop): Promise<void>
+  hasLocalStop(runId: string): Promise<boolean>
+  listLocalStops(computerId: string): Promise<LocalStop[]>
+  completeLocalStop(runId: string): Promise<void>
 }
+
+export interface LocalStop { runId: string; sandboxId: string; computerId: string }
 
 /** A connection that stops without closing counts as offline after this long. */
 export const COMPUTER_STALE_SECONDS = 45
@@ -2511,6 +2518,23 @@ export class PostgresStore implements Store {
       replicaUrl: row.replica_url as string | null, online: row.online === true,
     }))
   }
+
+  async requestLocalStop({ runId, sandboxId, computerId }: LocalStop): Promise<void> {
+    await this.db.execute(sql`INSERT INTO local_stops (run_id, sandbox_id, computer_id) VALUES (${runId}, ${sandboxId}, ${computerId}) ON CONFLICT DO NOTHING`)
+  }
+
+  async hasLocalStop(runId: string): Promise<boolean> {
+    return (await this.db.execute(sql`SELECT 1 FROM local_stops WHERE run_id = ${runId}`)).rows.length > 0
+  }
+
+  async listLocalStops(computerId: string): Promise<LocalStop[]> {
+    const { rows } = await this.db.execute(sql`SELECT run_id, sandbox_id FROM local_stops WHERE computer_id = ${computerId} ORDER BY created_at LIMIT 100`)
+    return rows.map(row => ({ runId: String(row.run_id), sandboxId: String(row.sandbox_id), computerId }))
+  }
+
+  async completeLocalStop(runId: string): Promise<void> {
+    await this.db.execute(sql`DELETE FROM local_stops WHERE run_id = ${runId}`)
+  }
 }
 
 export class MemoryStore implements Store {
@@ -3572,6 +3596,12 @@ export class MemoryStore implements Store {
         ...computer, online: computer.connectionId !== null && Date.now() - lastSeen < COMPUTER_STALE_SECONDS * 1000,
       }))
   }
+
+  private localStops = new Map<string, LocalStop>()
+  async requestLocalStop(stop: LocalStop): Promise<void> { this.localStops.set(stop.runId, stop) }
+  async hasLocalStop(runId: string): Promise<boolean> { return this.localStops.has(runId) }
+  async listLocalStops(computerId: string): Promise<LocalStop[]> { return [...this.localStops.values()].filter(stop => stop.computerId === computerId) }
+  async completeLocalStop(runId: string): Promise<void> { this.localStops.delete(runId) }
 }
 
 export function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string; sessionIds?: string[] | null })[]) {
