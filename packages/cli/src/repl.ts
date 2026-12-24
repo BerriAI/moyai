@@ -202,7 +202,9 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
         `Harness: ${session?.harnessId ?? harnessId ?? "the server default"}`, `Model: ${modelId ?? session?.modelId ?? "the server default"}`)
     }
     if (resolved === "/model") {
-      const models = await client.models()
+      // The server may have to ask the gateway, which can take seconds.
+      screen.flash("Loading models…", 30_000)
+      const models = await client.models().finally(() => screen.flash(""))
       const choice = argument ? models.indexOf(argument) : await screen.ask("Choose a model", [], models, true)
       if (choice === null) return
       if (choice < 0) return say(`No model named ${argument}. Try /model on its own.`)

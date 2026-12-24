@@ -27,6 +27,8 @@ export interface ModelEntry {
 
 interface ModelCapabilities extends ModelPolicy {
   chat: boolean | undefined
+  /** True when a deployment is a LiteLLM auto router. The public name alone cannot tell. */
+  autoRouter?: boolean
   /** Effort levels the model accepts, in ascending order. Absent when unknown or unsupported. */
   supportedEfforts?: ReasoningEffort[]
 }
@@ -97,7 +99,7 @@ function modelCapabilities(body: unknown) {
   const rows = record(body).data
   const deployments = new Map<string, ModelCapabilities[]>()
   if (Array.isArray(rows)) for (const row of rows) {
-    const { model_name: id, model_info } = record(row)
+    const { model_name: id, model_info, litellm_params } = record(row)
     const {
       mode, supported_endpoints: endpoints, blocked, supports_reasoning: reasoning,
       supports_adaptive_thinking: adaptive, max_output_tokens: max,
@@ -107,8 +109,10 @@ function modelCapabilities(body: unknown) {
       (Array.isArray(endpoints) && endpoints.some(endpoint => typeof endpoint === "string" &&
         chatEndpoints.has(endpoint.replace(/^\/?(?:v1\/)?/, "")))) ? true
       : typeof mode === "string" && nonChatModes.has(mode) ? false : undefined
+    const underlying = record(litellm_params).model
     const entry: ModelCapabilities = {
       chat,
+      ...(typeof underlying === "string" && underlying.startsWith(AUTO_ROUTER_MODEL_PREFIX) && { autoRouter: true }),
       reasoningEffort: reasoning === true ? "medium" : undefined,
       ...(adaptive === true && { adaptiveThinking: true }),
       maxOutputTokens: typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined,
@@ -124,6 +128,7 @@ function modelCapabilities(body: unknown) {
     const limits = eligible.flatMap(entry => entry.maxOutputTokens ?? [])
     models.set(id, {
       chat: eligible.some(entry => entry.chat) ? true : eligible.length ? undefined : false,
+      ...(entries.some(entry => entry.autoRouter) && { autoRouter: true }),
       reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort && entry.supportedEfforts?.includes("medium"))
         ? "medium" : undefined,
       ...(eligible.length > 0 && eligible.every(entry => entry.adaptiveThinking) && { adaptiveThinking: true }),
@@ -177,7 +182,7 @@ const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-
 
 function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): ModelPolicy | undefined {
   if (!model || model.chat === false) return
-  const { chat: _, supportedEfforts, ...policy } = model
+  const { chat: _, autoRouter: __, supportedEfforts, ...policy } = model
   if (effort && supportedEfforts?.includes(effort)) {
     return { ...policy, reasoningEffort: effort, reasoningEffortPinned: true }
   }
@@ -490,20 +495,23 @@ export class LiteLLMGateway {
             if (!res.ok) throw new Error("Unable to load models")
             const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
             const entries = data.data ?? []
-            const known = includeAutoRouterLabels && entries.length > 0 ? await this.autoRouterModelNames(userId, requestRevision) : null
-            if (includeAutoRouterLabels && entries.length > 0 && !known) preventCaching()
             const models: ModelEntry[] = entries.map((m) => ({
               id: m.id,
               provider: m.owned_by ?? "litellm",
               ownedBy: m.owned_by,
-              ...(includeAutoRouterLabels && (known?.has(m.id) || looksLikeAutoRouterModel(m.id)) ? { isAutoRouter: true } : {}),
             }))
+            // Labels and the non-chat filter share one lookup: the gateway's model info can be tens of megabytes.
+            const describe = async (listed: ModelEntry[], owner?: string, ownerRevision?: string) => {
+              const metadata = await this.modelMetadata(owner, ownerRevision, includeAutoRouterLabels ? METADATA_FETCH_MS : METADATA_WAIT_MS)
+              if (!metadata) preventCaching()
+              return listed.filter(({ id }) => metadata?.get(id)?.chat !== false).map(model => ({
+                ...model,
+                ...(includeAutoRouterLabels && (metadata?.get(model.id)?.autoRouter || looksLikeAutoRouterModel(model.id)) && { isAutoRouter: true }),
+              }))
+            }
             if (this.login) {
               const visible = models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
-              if (!visible.length) return []
-              const metadata = await this.modelMetadata(userId, requestRevision)
-              if (!metadata) preventCaching()
-              return visible.filter(({ id }) => metadata?.get(id)?.chat !== false)
+              return visible.length ? describe(visible, userId, requestRevision) : []
             }
             let isOpenAiDirect = false
             try {
@@ -521,9 +529,7 @@ export class LiteLLMGateway {
               }
             }
             if (!models.length) return fallback ? this.fallbackModels(fallbackDefaultModel) : []
-            const metadata = await this.modelMetadata()
-            if (!metadata) preventCaching()
-            return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
+            return describe(models)
           })
           return models.map(model => ({ ...model }))
         } catch (error) {
@@ -551,29 +557,6 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
-  }
-
-  /**
-   * Names of model groups whose deployments are LiteLLM auto routers
-   * (litellm_params.model under "auto_router/"). The public alias is free-form,
-   * so /v1/models alone cannot identify them. Best effort: null when the
-   * gateway does not expose /v1/model/info to this caller.
-   */
-  private async autoRouterModelNames(userId?: string, revision?: string): Promise<Set<string> | null> {
-    try {
-      const res = await this.catalog(userId, "/v1/model/info", revision)
-      if (!res.ok) return null
-      const data = (await res.json()) as { data?: Array<{ model_name?: string; litellm_params?: { model?: string } }> }
-      if (!Array.isArray(data.data)) return null
-      const names = new Set<string>()
-      for (const entry of data.data) {
-        if (typeof entry?.model_name !== "string" || !entry.model_name) continue
-        if (entry.litellm_params?.model?.startsWith(AUTO_ROUTER_MODEL_PREFIX)) names.add(entry.model_name)
-      }
-      return names
-    } catch {
-      return null
-    }
   }
 
   private async connectorCatalog(userId: string | undefined, path: string, revision?: string) {
