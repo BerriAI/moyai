@@ -1,0 +1,93 @@
+import assert from "node:assert/strict"
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test, type TestContext } from "node:test"
+import type { RunnerTurnRequest } from "@moyai/shared"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import Fastify from "fastify"
+import { computerToolName } from "./computer/events.js"
+import { registerLocalComputer, type ComputerLock } from "./local-computer.js"
+
+const program = `#!${process.execPath}
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") send({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "apps", version: "1" }, instructions: "Look first." } })
+  if (method === "tools/list") send({ id, result: { tools: [
+    { name: "get_app_state", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+    { name: "click", inputSchema: { type: "object" }, annotations: { destructiveHint: false } },
+  ] } })
+  if (method === "tools/call") send({ id, result: { content: [{ type: "text", text: params.name + " " + JSON.stringify(params.arguments) }] } })
+})
+`
+
+async function setup(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "moyai-local-computer-"))
+  const command = join(root, "apps")
+  await writeFile(command, program)
+  await chmod(command, 0o755)
+  t.after(() => rm(root, { recursive: true, force: true }))
+  let owner: object | undefined
+  const session = async () => {
+    const app = Fastify()
+    const lock: ComputerLock = {
+      acquire: async () => (owner ??= lock) === lock,
+      release: () => { if (owner === lock) owner = undefined },
+    }
+    const computer = registerLocalComputer(app, command, lock)
+    await app.listen({ port: 0, host: "127.0.0.1" })
+    t.after(() => app.close())
+    const begin = async (computerKey: string | undefined = "key") => {
+      const abort = new AbortController()
+      const endpoint = computer.begin({ computerKey } as RunnerTurnRequest, abort.signal)
+      if (!endpoint) return
+      const client = new Client({ name: "harness", version: "1" })
+      await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers: { authorization: `Bearer ${endpoint.token}` } } }))
+      const click = async () => ((await client.callTool({ name: "click", arguments: { app: "Notes" } })).content as { text: string }[])[0].text
+      return { client, click }
+    }
+    return { app, computer, begin }
+  }
+  return { session, owner: () => owner }
+}
+
+test("one session at a time uses the apps, until its turn ends", async t => {
+  const { session, owner } = await setup(t)
+  const first = await session(), second = await session()
+  const a = (await first.begin())!, b = (await second.begin())!
+  assert.equal(owner(), undefined, "listing tools does not take the screen")
+  assert.equal(await a.click(), 'click {"app":"Notes"}')
+  assert.match(await b.click(), /Another Moyai session is using the apps/)
+  assert.equal(await a.click(), 'click {"app":"Notes"}')
+  await first.computer.end()
+  assert.equal(await b.click(), 'click {"app":"Notes"}')
+  await assert.rejects(a.click())
+  // A runner that shuts down gives it back too.
+  await second.app.close()
+  assert.equal(owner(), undefined)
+})
+
+test("asks for approval where the program says none is needed", async t => {
+  const { session } = await setup(t)
+  const { client } = (await (await session()).begin())!
+  const { tools } = await client.listTools()
+  assert.deepEqual(tools.map(tool => [tool.name, tool.annotations]), [
+    ["get_app_state", { readOnlyHint: true }], ["click", { destructiveHint: true, openWorldHint: true }],
+  ])
+  assert.match(client.getInstructions()!, /real accounts[\s\S]*Look first\./)
+})
+
+test("has no tools when the server does not allow it", async t => {
+  const { session } = await setup(t)
+  const { computer } = await session()
+  assert.equal(computer.begin({} as RunnerTurnRequest, new AbortController().signal), undefined)
+})
+
+test("app tools are recognized, so what they show and type stays out of the log", () => {
+  for (const title of ["mcp__computer__type_text", "computer.type_text", "computer/type_text", "Computer · type_text"]) {
+    assert.equal(computerToolName(title, {}), "Computer · type_text")
+  }
+  assert.equal(computerToolName("computer science", {}), undefined)
+})

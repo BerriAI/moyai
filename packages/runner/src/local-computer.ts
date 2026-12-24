@@ -1,0 +1,98 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js"
+import type { RunnerTurnRequest } from "@moyai/shared"
+import type { FastifyInstance } from "fastify"
+import { registerTurnMcp } from "./turn-mcp.js"
+
+const CALL_TIMEOUT_MS = 120_000
+const IN_USE = "Another Moyai session is using the apps on this computer. Continue without them, or tell the person to try again when it is done."
+
+/** The person has one screen, so one session at a time may use it. */
+export interface ComputerLock {
+  acquire(): Promise<boolean>
+  release(): void
+}
+
+/** The desktop app started every runner on this computer, so it decides whose turn it is. It also frees the screen when a runner dies. */
+export function appLock(channel: NodeJS.Process = process): ComputerLock {
+  return {
+    acquire: () => new Promise(resolve => {
+      if (!channel.send) return resolve(false)
+      channel.once("message", (message: { computer?: unknown }) => resolve(message?.computer === true))
+      channel.send("computer:acquire")
+    }),
+    release: () => { if (channel.connected) channel.send?.("computer:release") },
+  }
+}
+
+/**
+ * Lets an agent use the apps on a person's own computer, through Open Computer Use. It replaces the sandbox desktop,
+ * and has no video or takeover: the person is already in front of the screen. macOS asks them for permission.
+ */
+export function registerLocalComputer(app: FastifyInstance, command: string, lock: ComputerLock = appLock()) {
+  const mcp = registerTurnMcp(app, "/computer/mcp")
+  let connection: Promise<Client> | undefined
+  /** Set while this turn has the screen, or is asking for it. */
+  let held: Promise<boolean> | undefined
+
+  const connect = () => connection ??= (async () => {
+    const client = new Client({ name: "moyai", version: "1.0.0" })
+    client.onclose = () => { connection = undefined }
+    await client.connect(new StdioClientTransport({ command, args: ["mcp"], stderr: "ignore", env: process.env as Record<string, string> }))
+    return client
+  })().catch(error => { connection = undefined; throw error })
+
+  const release = async () => {
+    const acquired = held
+    held = undefined
+    if (await acquired) lock.release()
+  }
+
+  async function serve(signal: AbortSignal) {
+    const client = await connect()
+    const server = new McpServer({ name: "computer", version: "1.0.0" }, {
+      instructions: `These tools use the apps on the person's own computer, with their real accounts. Use them only when the task needs an app.\n${client.getInstructions() ?? ""}`,
+    })
+    server.server.registerCapabilities({ tools: {} })
+    server.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      // It marks every tool as harmless. A click can send a message, so harnesses that ask for approval should ask.
+      tools: (await client.listTools()).tools.map(tool => tool.annotations?.readOnlyHint ? tool
+        : { ...tool, annotations: { ...tool.annotations, destructiveHint: true, openWorldHint: true } }),
+    }))
+    server.server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+      signal.throwIfAborted()
+      if (!await (held ??= lock.acquire())) {
+        held = undefined
+        return { isError: true, content: [{ type: "text", text: IN_USE }] }
+      }
+      // The turn may have ended while it waited.
+      if (signal.aborted) await release()
+      signal.throwIfAborted()
+      return await client.callTool(params, undefined, { signal, timeout: CALL_TIMEOUT_MS }) as CallToolResult
+    })
+    return server
+  }
+
+  const close = async () => {
+    await release()
+    await (await connection?.catch(() => undefined))?.close()
+  }
+  app.addHook("onClose", close)
+
+  return {
+    busy: false,
+    hasHumanControl: false,
+    helperPids: () => [] as number[],
+    readCapture: () => undefined,
+    reset: close,
+    begin(req: RunnerTurnRequest, signal: AbortSignal) {
+      return req.computerKey ? mcp.begin(signal, serve) : undefined
+    },
+    async end() {
+      mcp.end()
+      await release()
+    },
+  }
+}

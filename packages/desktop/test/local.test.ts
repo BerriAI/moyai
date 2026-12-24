@@ -173,6 +173,41 @@ test("asks before changing anything when an admin requires it", { skip, timeout:
   assert.ok(!existsSync(join(home, "sneaky.txt")))
 })
 
+test("uses the apps on the computer when an admin allows it, and asks first if required", { skip, timeout: 240_000 }, async t => {
+  const { api, settled, answer, launch, log } = await setup(t)
+  const allow = (settings: object) => api("PUT", "/api/admin/settings/local-sessions", { enabled: true, ...settings })
+  await allow({})
+  const { computerId } = await (await launch()).enable()
+  for (const [harnessId, modelId] of [["claude-code", "claude-opus-latest"], ["codex", "gpt-astra-latest"]]) {
+    const start = async (prompt: string) => (await api("POST", "/api/sessions", { prompt, harnessId, modelId, computer: { id: computerId, folder: null } })).session.id as string
+    await allow({})
+    const look = await start("USE list_apps {}")
+    assert.equal(await settled(look), "idle", `${await answer(look)}\n${log()}`)
+    // Without a real desktop the program answers that it needs one, which still shows that the call reached it.
+    t.diagnostic(`${harnessId}: ${(await answer(look)).slice(0, 300)}`)
+    assert.match(await answer(look), /^Used: /)
+    assert.doesNotMatch(await answer(look), /Another Moyai session/)
+
+    await allow({ computerUse: false })
+    const refused = await start("USE list_apps {}")
+    await settled(refused)
+    assert.doesNotMatch(await answer(refused), /^Used: /)
+
+    await allow({ requireApproval: true })
+    const click = await start('USE press_key {"app":"Moyai test","key":"a"}')
+    let approval: { id: string } | undefined
+    for (let i = 0; !approval; i++) {
+      assert.ok(i < 600, `${harnessId} did not ask: ${await answer(click)}\n${log()}`)
+      await delay(100)
+      approval = (await api("GET", "/api/approvals")).approvals.find((item: { sessionId: string; status: string }) => item.sessionId === click && item.status === "pending")
+    }
+    // The person has to see what they are allowing.
+    assert.match(JSON.stringify(approval), /Computer · press_key.*Moyai test/)
+    await api("POST", `/api/approvals/${approval.id}/decide`, { approved: false })
+    await settled(click)
+  }
+})
+
 test("picks this computer in the composer", { skip: skip || skipPage, timeout: 180_000 }, async t => {
   const { home, api, settled, answer, launch, log } = await setup(t)
   const { app, page } = await launch()

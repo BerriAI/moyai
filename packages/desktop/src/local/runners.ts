@@ -1,5 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process"
-import { createWriteStream } from "node:fs"
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { createWriteStream, existsSync } from "node:fs"
 import { lstat, mkdir, rm, stat } from "node:fs/promises"
 import { connect } from "node:net"
 import { delimiter, join } from "node:path"
@@ -13,6 +13,11 @@ const STOP_MS = 5_000
 const IDLE_MS = 2 * 60 * 60_000
 const SWEEP_MS = 5 * 60_000
 const ACCESS_KEY_HEADER = "x-moyai-runner-key"
+/** Open Computer Use, started directly rather than through its launcher, which needs a global install. */
+const COMPUTER_USE: Record<string, string> = {
+  "darwin-arm64": "Open Computer Use.app/Contents/MacOS/OpenComputerUse", "darwin-x64": "Open Computer Use.app/Contents/MacOS/OpenComputerUse",
+  "linux-x64": "linux/amd64/open-computer-use", "linux-arm64": "linux/arm64/open-computer-use",
+}
 const SANDBOX_ID = /^local-[\w-]{1,80}$/
 
 interface Runner { process: ChildProcess; port: number; accessKey: string; streams: number; lastUsed: number; stopping?: Promise<void> }
@@ -35,6 +40,8 @@ export class LocalRunners {
   /** Deleted sessions. A request that was already waiting must not bring one back. */
   private readonly released = new Set<string>()
   private streams = 0
+  /** The runner whose session is using the screen. The others wait for its turn to end. */
+  private atScreen?: ChildProcess
   private closed = false
 
   constructor(private readonly options: RunnersOptions) { this.sweep.unref() }
@@ -105,15 +112,24 @@ export class LocalRunners {
     await mkdir(logs, { recursive: true, mode: 0o700 })
     const shell = await shellEnvironment()
     const bin = join(this.options.runtime, "bin")
+    const computer = join(this.options.runtime, "node_modules/open-computer-use/dist", COMPUTER_USE[`${process.platform}-${process.arch}`] ?? "none")
     const child = spawn(join(bin, "moyai-runner"), [], {
-      cwd: this.options.root, stdio: ["pipe", "pipe", "pipe"],
+      cwd: this.options.root, stdio: ["pipe", "pipe", "pipe", "ipc"],
       env: {
         ...shell, HOME: this.options.home, PATH: [bin, shell.PATH ?? "/usr/bin:/bin"].join(delimiter),
         PORT: "0", HOST: "127.0.0.1", MOYAI_PROJECT_DIR: project, MOYAI_WORKSPACE_DIR: workspace, MOYAI_RUNNER_ACCESS_KEY: accessKey,
         MOYAI_INTERNAL_URL: this.options.callbackUrl(), OPENSANDBOX_ID: sandboxId,
         MOYAI_CODEX_BUILTIN_CATALOG: join(this.options.runtime, "codex-models.json"),
+        ...(existsSync(computer) && { MOYAI_LOCAL_COMPUTER: computer }),
       },
+    }) as ChildProcessWithoutNullStreams
+    child.on("message", message => {
+      if (message === "computer:acquire") {
+        this.atScreen ??= child
+        child.send({ computer: this.atScreen === child }, () => {})
+      } else if (message === "computer:release") this.freeScreen(child)
     })
+    child.once("exit", () => this.freeScreen(child))
     const log = createWriteStream(join(logs, `${sandboxId}.log`), { mode: 0o600 })
     log.on("error", () => {})
     child.stdout.pipe(log, { end: false })
@@ -140,6 +156,10 @@ export class LocalRunners {
       void current?.then(live => { if (live === runner && this.runners.get(sandboxId) === current) this.runners.delete(sandboxId) }, () => {})
     })
     return runner
+  }
+
+  private freeScreen(child: ChildProcess) {
+    if (this.atScreen === child) this.atScreen = undefined
   }
 
   /** Stops one particular runner, never the one that replaced it. */
