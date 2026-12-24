@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
+import { injectAsUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
@@ -51,6 +52,43 @@ function toolCaller(app: { inject: (opts: object) => Promise<{ statusCode: numbe
 }
 
 describe("session lookup MCP", () => {
+  it("opens one Dot across concurrent clicks and renames", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    async function open() {
+      const response = await app.inject({ method: "POST", url: "/api/dot" })
+      assert.equal(response.statusCode, 200, response.body)
+      return response.json().id
+    }
+    const [id, again] = await Promise.all([open(), open()])
+    assert.match(id, /^sess-dot-/)
+    assert.equal(again, id)
+    const switched = await app.inject({
+      method: "POST", url: `/api/sessions/${id}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(switched.statusCode, 200, switched.body)
+    assert.equal(switched.json().session.id, id)
+    assert.equal((await store.listSessions()).length, 1)
+    await store.updateSession(id, { title: "Atlas" })
+    assert.equal(await open(), id)
+    assert.equal((await store.getSession(id))?.title, "Atlas")
+    // Another session acting as the owner cannot list the Dot's approvals.
+    const dot = (await store.getSession(id))!
+    const run = await store.createRun({
+      id: "run-dot", sessionId: id, operationKey: "op-run-dot", status: "running", prompt: "edit", harnessId: dot.harnessId,
+      modelId: dot.modelId, sandboxId: null, writerEpoch: 0, traceId: null, error: null,
+      initiatorUserId: dot.userId, initiatorSource: "web", startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    await store.createApproval({
+      id: "ap-dot", sessionId: id, runId: run.id, toolName: "write_file", summary: "private", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    const list = (headers: Record<string, string> = {}) => app.inject({ method: "GET", url: "/api/approvals", headers })
+    assert.deepEqual((await list()).json().approvals.map((a: { id: string }) => a.id), ["ap-dot"])
+    const acting = await injectAsUser({ id: dot.userId, email: "", name: "", role: "admin", teamId: dot.teamId ?? null }, list)
+    assert.deepEqual(acting.json().approvals, [])
+  })
+
   it("requires the active run credential without a browser session in proxy mode", async t => {
     const { app, store, orchestrator, config, close } = await fixture("proxy")
     t.after(close)
@@ -68,6 +106,7 @@ describe("session lookup MCP", () => {
     const call = toolCaller(app, config, store)
 
     const mine = await orchestrator.createSession({ userId: "alex", title: "Fix kubernetes deploy" })
+    const dot = await orchestrator.createSession({ userId: "alex", conversation: { key: "dot:alex" }, title: "private" })
     const other = await orchestrator.createSession({ userId: "alex", title: "Investigate flaky tests" })
     const foreign = await orchestrator.createSession({ userId: "sam", title: "Secret kubernetes work" })
     await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky" })
@@ -92,6 +131,15 @@ describe("session lookup MCP", () => {
     // Title and transcript search stay within the owner's scope.
     const byTitle = await call("run-mine", undefined, "search_sessions", { query: "kubernetes" })
     assert.deepEqual(JSON.parse(byTitle.result!.content[0].text).sessions.map((s: { id: string }) => s.id), [mine.id])
+    // A more recent matching Dot never takes a result slot from an ordinary session.
+    await store.appendEvent(dot.id, null, "user_message", { text: "dot note about kubernetes" })
+    await store.updateSession(dot.id, { updatedAt: new Date(Date.now() + 60_000).toISOString() })
+    for (const args of [{ query: "kubernetes", limit: 1 }, { limit: 1 }]) {
+      const limited = await call("run-mine", undefined, "search_sessions", args)
+      const ids = JSON.parse(limited.result!.content[0].text).sessions.map((s: { id: string }) => s.id)
+      assert.equal(ids.length, 1)
+      assert.notEqual(ids[0], dot.id)
+    }
     const byContent = await call("run-mine", undefined, "search_sessions", { query: "temporal timeout" })
     const contentMatches = JSON.parse(byContent.result!.content[0].text).sessions as Array<{ id: string; match?: string }>
     assert.deepEqual(contentMatches.map(s => s.id), [other.id])
@@ -111,10 +159,14 @@ describe("session lookup MCP", () => {
     assert.deepEqual(JSON.parse(paged.result!.content[0].text).messages.map((m: { role: string }) => m.role), ["user"])
 
     // Another user's session reads as missing, exactly like a nonexistent one.
-    for (const sessionId of [foreign.id, "sess-missing"]) {
+    for (const sessionId of [foreign.id, dot.id, "sess-missing"]) {
       const denied = await call("run-mine", undefined, "read_session", { sessionId })
-      assert.equal(denied.result!.isError, true)
-      assert.match(denied.result!.content[0].text, /not found/i)
+      assert.notEqual(denied.result!.isError, true)
+      assert.deepEqual(JSON.parse(denied.result!.content[0].text), {
+        code: "not_found_or_inaccessible",
+        retryable: false,
+        message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+      })
     }
 
     // Finished runs and bots configured by another user cannot use private lookup.
@@ -129,7 +181,8 @@ describe("session lookup MCP", () => {
     const own = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
     await activeRun(store, own.id, "run-private")
     assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 200)
-    assert.equal((await call("run-private", undefined, "read_session", { sessionId: chat.id })).result?.isError, true)
+    const denied = await call("run-private", undefined, "read_session", { sessionId: chat.id })
+    assert.equal(JSON.parse(denied.result!.content[0].text).retryable, false)
     await store.upsertBot({ ...bot, enabled: false })
     assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 403)
   })

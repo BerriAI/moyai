@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -16,13 +16,20 @@ function cpuMillicores(quantity: string): bigint | undefined {
   return millicores ? BigInt(whole) : BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"))
 }
 
-const MemoryLimit = z.string()
-  .regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi")
+export const MemoryLimit = z.string()
+  .regex(memoryQuantityPattern, "Include a memory unit, e.g. 512Mi or 32Gi")
   .refine(value => parseFloat(value) > 0, "Memory must be positive")
+
+export { memoryRequestExceedsLimit }
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.object({ cpu: CpuQuantity.optional(), cpuRequest: CpuQuantity.optional(), memory: MemoryLimit.optional() }).strict(),
+  z.object({
+    cpu: CpuQuantity.optional(),
+    cpuRequest: CpuQuantity.optional(),
+    memory: MemoryLimit.optional(),
+    memoryRequest: MemoryLimit.optional(),
+  }).strict(),
 ).superRefine((overrides, ctx) => {
   for (const blueprint of DEFAULT_BLUEPRINTS) {
     const override = overrides[blueprint.id]
@@ -91,13 +98,10 @@ function sandboxTestServices(env: NodeJS.ProcessEnv) {
   return { blueprints, bots, databaseUrl, temporalAddress }
 }
 
-const HindsightEndpoint = McpEndpointSchema.extend({
-  url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
-    .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
-    .transform(url => `${url}/`),
-})
-
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
+
+/** In-cluster placeholder, not an operator-chosen gateway, so no browser-facing links derive from it. */
+export const DEFAULT_LITELLM_API_BASE = "http://litellm-gateway.litellm.svc.cluster.local:4000/v1"
 
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
@@ -135,7 +139,6 @@ const ConfigSchema = z.object({
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
-  hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
@@ -143,7 +146,7 @@ const ConfigSchema = z.object({
   sandboxIdleTimeoutSeconds: z.coerce.number().int().default(900),
 
   // AI Gateway (LiteLLM default)
-  litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
+  litellmApiBase: z.string().default(DEFAULT_LITELLM_API_BASE),
   litellmApiUrl: z.string().optional(),
   /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
   litellmSeedBase: z.string().optional(),
@@ -169,6 +172,15 @@ const ConfigSchema = z.object({
     clientSecret: z.string().min(1),
     signingSecret: z.string().min(1),
   }).optional(),
+  /** Microsoft Teams bot (Azure Bot registration). Off unless both ID and password are set. */
+  teams: z.object({
+    appId: z.string().min(1),
+    appPassword: z.string().min(1),
+    tenantId: z.string().min(1).optional(),
+    allowedTenants: z.array(z.string().min(1)),
+  }).optional(),
+  /** Overrides the public client "Add to Microsoft Teams" signs in with. */
+  teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
   a2aSecret: z.string().min(1).optional(),
@@ -302,6 +314,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
       : undefined,
+    teams: env.TEAMS_APP_ID?.trim() && env.TEAMS_APP_PASSWORD
+      ? {
+        appId: env.TEAMS_APP_ID.trim(), appPassword: env.TEAMS_APP_PASSWORD,
+        tenantId: env.TEAMS_TENANT_ID?.trim() || undefined,
+        // The home tenant is always accepted; TEAMS_ALLOWED_TENANTS adds others.
+        allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
+      }
+      : undefined,
+    teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,

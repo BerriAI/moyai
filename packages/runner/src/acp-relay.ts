@@ -3,11 +3,12 @@ import { once } from "node:events"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, SCRIPT_GATEWAY_PATHS, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, isArtifactTool, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
+import { createParser, type EventSourceParser } from "eventsource-parser"
 import { Agent } from "undici"
 import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
-import { artifactHttpErrorClass, isArtifactTool } from "./artifact-tool-errors.js"
+import { artifactHttpErrorClass, isShareArtifactTool, shareArtifactDenial, shareArtifactOutcome } from "./artifact-tool-errors.js"
 import { failedTool } from "./tool-errors.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
@@ -25,7 +26,7 @@ type Route = {
   initialized?: string
   localId?: string
 }
-type GatewayError = { status: number; message: string }
+type GatewayError = { status: number; message: string; type?: string }
 type ActiveTurn = {
   gateway?: Gateway
   mcp: Map<string, Endpoint>
@@ -37,8 +38,18 @@ type ActiveTurn = {
   discoveryOnly?: boolean
   blockedMcp?: Map<string, GatewayMcpAuthFailure>
   lastGatewayError?: GatewayError
+  modelDenied?: GatewayError
   modelGate?: { holds: number; ready: AbortController }
 }
+
+// A 401 or 403 on a model invocation means the gateway credential cannot call
+// the model at all (for example a Bedrock bedrock:InvokeModel denial). Nothing
+// within the turn can change that, but harnesses treat these statuses as
+// transient and retry, hammering the provider with requests that can only be
+// denied again. After the first denial the relay answers later model calls
+// itself with HTTP 400, which every harness treats as permanent. Catalog reads
+// are exempt: a credential can be refused GET /models yet invoke its model.
+const isPermanentModelDenial = (status: number) => status === 401 || status === 403
 
 async function* tapStream(
   body: ReadableStream<Uint8Array>,
@@ -50,32 +61,95 @@ async function* tapStream(
   }
 }
 
+function shareArtifactEvents(body: ReadableStream<Uint8Array>, id: string | number) {
+  let parser: EventSourceParser
+  const events = new TransformStream<string, string>({
+    start(controller) {
+      parser = createParser({
+        maxBufferSize: GATEWAY_REQUEST_BYTES,
+        onComment: text => controller.enqueue(`: ${text}\n`),
+        onError: error => { if (error.type === "max-buffer-size-exceeded") controller.error(error) },
+        onRetry: ms => controller.enqueue(`retry: ${ms}\n`),
+        onEvent(event) {
+          const fields = [
+            ...(event.id === undefined ? [] : [`id: ${event.id}`]),
+            ...(event.event === undefined ? [] : [`event: ${event.event}`]),
+            ...shareArtifactOutcome(event.data, id).split("\n").map(line => `data: ${line}`),
+          ]
+          controller.enqueue(fields.join("\n") + "\n\n")
+        },
+      })
+    },
+    transform(chunk) { parser.feed(chunk) },
+  })
+  return body.pipeThrough(new TextDecoderStream()).pipeThrough(events).pipeThrough(new TextEncoderStream())
+}
+
 const MAX_RELAY_ERROR_BYTES = 16 * 1024
 const MAX_RELAY_ERROR_CHARS = 300
+export const ALL_DEPLOYMENTS_IN_COOLDOWN = "all_deployments_in_cooldown"
+const cooldownMessage = "All deployments for selected model are in cooldown"
 const waitDispatcher = new Agent({ headersTimeout: BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS })
 
-function extractErrorMessage(raw: string): string {
+function parseGatewayError(raw: string): { message: string; cooldown: boolean } {
   const trimmed = raw.trim()
-  if (!trimmed) return ""
+  if (!trimmed) return { message: "", cooldown: false }
   let message = ""
+  let type: unknown
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>
     const err = parsed.error
-    if (err && typeof err === "object" && !Array.isArray(err) && typeof (err as Record<string, unknown>).message === "string") {
-      message = (err as Record<string, unknown>).message as string
+    type = parsed.type
+    if (err && typeof err === "object" && !Array.isArray(err)) {
+      const details = err as Record<string, unknown>
+      type = details.type ?? type
+      if (typeof details.message === "string") message = details.message
     } else if (typeof err === "string") {
       message = err
-    } else if (typeof parsed.message === "string") {
-      message = parsed.message
-    } else if (typeof parsed.detail === "string") {
-      message = parsed.detail
     }
+    if (!message && typeof parsed.message === "string") message = parsed.message
+    else if (!message && typeof parsed.detail === "string") message = parsed.detail
   } catch {
     message = trimmed
   }
   const firstLine = message.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? ""
   const cleaned = firstLine.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()
-  return cleaned.length > MAX_RELAY_ERROR_CHARS ? `${cleaned.slice(0, MAX_RELAY_ERROR_CHARS - 1)}…` : cleaned
+  return {
+    message: cleaned.length > MAX_RELAY_ERROR_CHARS ? `${cleaned.slice(0, MAX_RELAY_ERROR_CHARS - 1)}…` : cleaned,
+    cooldown: type === ALL_DEPLOYMENTS_IN_COOLDOWN || message.includes(cooldownMessage),
+  }
+}
+
+async function readErrorPrefix(body: ReadableStream<Uint8Array> | null): Promise<string> {
+  if (!body) return ""
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  try {
+    while (bytes < MAX_RELAY_ERROR_BYTES) {
+      const { value, done } = await reader.read()
+      if (done) break
+      const chunk = value.subarray(0, MAX_RELAY_ERROR_BYTES - bytes)
+      chunks.push(chunk)
+      bytes += chunk.byteLength
+    }
+  } catch {
+    // The prefix may already identify a cooldown even if the upstream body was interrupted.
+  } finally {
+    void reader.cancel().catch(() => {})
+  }
+  return Buffer.concat(chunks).toString("utf8")
+}
+
+function sendModelDenial(reply: ServerResponse, model: string, denied: GatewayError) {
+  const error = {
+    type: denied.type ?? "model_permission_denied",
+    message: denied.type === ALL_DEPLOYMENTS_IN_COOLDOWN
+      ? `${cooldownMessage} (HTTP ${denied.status}): ${denied.message}`
+      : `Model request already failed with a permanent permission denial (HTTP ${denied.status}): ${denied.message}`,
+  }
+  reply.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" })
+    .end(JSON.stringify(model === "messages" ? { type: "error", error } : { error }))
 }
 
 const modelPaths = new Map([
@@ -103,13 +177,15 @@ function mcpAuthFailure(endpoint: Endpoint, response: Response): GatewayMcpAuthF
   if (code === GATEWAY_MCP_CREDENTIAL_REJECTED.code) return GATEWAY_MCP_CREDENTIAL_REJECTED
 }
 
-function sendMcpAuthFailure(reply: ServerResponse, failure: GatewayMcpAuthFailure, method?: string, id?: unknown, artifact?: boolean) {
+function sendMcpAuthFailure(reply: ServerResponse, failure: GatewayMcpAuthFailure, method?: string, id?: unknown, artifact?: boolean, shareArtifact?: boolean) {
   const headers = { "content-type": "application/json", "cache-control": "no-store" }
   if (method === "tools/call" && (typeof id === "number" || typeof id === "string")) {
     // A tool failure is a result for the agent, not a broken MCP transport.
+    // A sharing denial only a person can clear is a plain outcome, not an error.
+    const denial = shareArtifact ? shareArtifactDenial(`artifact.${failure.code}`, failure.error) : undefined
     reply.writeHead(200, headers).end(JSON.stringify({
-      jsonrpc: "2.0", id, result: artifact ? failedTool(`artifact.${failure.code}`, failure.error)
-        : { isError: true, content: [{ type: "text", text: failure.error }] },
+      jsonrpc: "2.0", id, result: denial ?? (artifact ? failedTool(`artifact.${failure.code}`, failure.error)
+        : { isError: true, content: [{ type: "text", text: failure.error }] }),
     }))
   } else {
     reply.writeHead(401, { ...headers, [GATEWAY_MCP_ERROR_HEADER]: failure.code })
@@ -204,7 +280,9 @@ export class AcpRelaySession {
   }
 
   lastGatewayError(): GatewayError | undefined {
-    return this.active?.lastGatewayError
+    // A permanent denial stays the turn's failure cause even when a later
+    // catalog read succeeds and clears the ordinary last-error slot.
+    return this.active?.modelDenied ?? this.active?.lastGatewayError
   }
 
   end(): Promise<void> | undefined {
@@ -260,14 +338,17 @@ export class AcpRelaySession {
     return id
   }
 
-  async handleScript(endpoint: string, request: IncomingMessage, reply: ServerResponse): Promise<void> {
+  async handleScript(request: IncomingMessage, reply: ServerResponse): Promise<void> {
     const turn = this.active
     const gateway = turn?.gateway
     if (!turn || turn.discoveryOnly || turn.signal.aborted || !gateway?.scriptToken) {
       reply.writeHead(403).end()
       return
     }
-    if (!SCRIPT_GATEWAY_PATHS.includes(endpoint) || request.method !== (endpoint === "models" ? "GET" : "POST")) {
+    // The server decides which gateway routes a script may call.
+    const scripts = new URL("scripts/", gateway.url)
+    const target = new URL(scripts.href.slice(0, -1) + request.url)
+    if (!target.href.startsWith(scripts.href)) {
       reply.writeHead(404).end()
       return
     }
@@ -277,9 +358,9 @@ export class AcpRelaySession {
     for (const [name, value] of Object.entries(turn.traceHeaders)) headers.set(name, value)
     headers.set("authorization", `Bearer ${gateway.scriptToken}`)
     turn.onActivity?.()
-    const response = await fetch(new URL(`scripts/v1/${endpoint}`, gateway.url), {
+    const response = await fetch(target, {
       method: request.method, headers, redirect: "error", signal: AbortSignal.any([turn.signal, disconnected.signal]),
-      ...(request.method === "POST" && { body: Readable.toWeb(request), duplex: "half" }),
+      ...(!["GET", "HEAD"].includes(request.method ?? "") && { body: Readable.toWeb(request), duplex: "half" }),
     } as RequestInit)
     for (const name of responseHeaders) {
       const value = response.headers.get(name)
@@ -322,9 +403,10 @@ export class AcpRelaySession {
     let rpc: string | undefined
     let rpcId: unknown
     let artifact = false
+    let shareArtifact = false
     const blockMcp = (failure: GatewayMcpAuthFailure) => {
       (turn.blockedMcp ??= new Map()).set(name, failure)
-      sendMcpAuthFailure(reply, failure, rpc, rpcId, artifact)
+      sendMcpAuthFailure(reply, failure, rpc, rpcId, artifact, shareArtifact)
     }
     if (name) {
       route = this.routes.get(name) ?? {}
@@ -337,6 +419,7 @@ export class AcpRelaySession {
           rpc = message?.method
           rpcId = message?.id
           artifact = rpc === "tools/call" && endpoint.url.endsWith(gatewayMcpPath) && isArtifactTool(message?.params?.name)
+          shareArtifact = artifact && isShareArtifactTool(message?.params?.name)
         } catch {
           reply.writeHead(400).end()
           return
@@ -349,7 +432,7 @@ export class AcpRelaySession {
       }
       const blocked = turn.blockedMcp?.get(name)
       if (blocked) {
-        sendMcpAuthFailure(reply, blocked, rpc, rpcId, artifact)
+        sendMcpAuthFailure(reply, blocked, rpc, rpcId, artifact, shareArtifact)
         return
       }
       if (supplied !== undefined && (!route.localId || supplied !== route.localId)) {
@@ -392,6 +475,11 @@ export class AcpRelaySession {
       await once(turn.modelGate.ready.signal, "abort", { signal })
     }
     signal.throwIfAborted()
+    const denied = model && method === "POST" ? turn.modelDenied : undefined
+    if (denied) {
+      sendModelDenial(reply, model, denied)
+      return
+    }
     const upstream = geminiModel
       ? endpoint.url.replace(/\/v1\/?$/, "") + `/v1beta/models/${encodeURIComponent(geminiModel)}:streamGenerateContent?alt=sse`
       : model ? endpoint.url + "/" + model : endpoint.url
@@ -400,6 +488,21 @@ export class AcpRelaySession {
       ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
       ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),
     } as RequestInit)
+    const fallbackError = { status: response.status, message: `HTTP ${response.status}` }
+    const authDenial = model && method === "POST" && isPermanentModelDenial(response.status)
+      ? fallbackError : undefined
+    if (authDenial) turn.modelDenied ??= authDenial
+    if (model && method === "POST" && response.status === 429) {
+      const parsed = parseGatewayError(await readErrorPrefix(response.clone().body))
+      if (parsed.cooldown) {
+        turn.modelDenied ??= {
+          status: response.status, type: ALL_DEPLOYMENTS_IN_COOLDOWN, message: parsed.message || cooldownMessage,
+        }
+        void response.body?.cancel().catch(() => {})
+        sendModelDenial(reply, model, turn.modelDenied)
+        return
+      }
+    }
     const failure = name ? mcpAuthFailure(endpoint, response) : undefined
     if (failure) {
       await response.body?.cancel()
@@ -464,6 +567,15 @@ export class AcpRelaySession {
     reply.flushHeaders()
     turn.onActivity?.()
     if (model && response.ok) turn.lastGatewayError = undefined
+    let body = response.body
+    if (shareArtifact && response.ok && body && (typeof rpcId === "string" || typeof rpcId === "number")) {
+      const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase()
+      if (contentType === "application/json") {
+        reply.end(shareArtifactOutcome(await response.text(), rpcId))
+        return
+      }
+      if (contentType === "text/event-stream") body = shareArtifactEvents(body, rpcId)
+    }
     if (model && !response.ok && response.body) {
       const reader = response.body.getReader()
       const captured: Uint8Array[] = []
@@ -485,17 +597,16 @@ export class AcpRelaySession {
         reader.releaseLock()
         if (!reply.destroyed) reply.end()
       }
-      const message = extractErrorMessage(Buffer.concat(captured).toString("utf8"))
-      turn.lastGatewayError = { status: response.status, message: message || `HTTP ${response.status}` }
-    } else if (response.body) {
+      const { message } = parseGatewayError(Buffer.concat(captured).toString("utf8"))
+      if (message) fallbackError.message = message
+      turn.lastGatewayError = fallbackError
+    } else if (body) {
       await pipeline(
-        turn.onActivity ? Readable.from(tapStream(response.body, turn.onActivity)) : Readable.fromWeb(response.body),
+        turn.onActivity ? Readable.from(tapStream(body, turn.onActivity)) : Readable.fromWeb(body),
         reply,
       )
     } else {
-      if (model && !response.ok) {
-        turn.lastGatewayError = { status: response.status, message: `HTTP ${response.status}` }
-      }
+      if (model && !response.ok) turn.lastGatewayError = fallbackError
       reply.end()
     }
   }
@@ -550,15 +661,15 @@ export class AcpRelay {
       return
     }
     const [, secret, ...parts] = path.split("/")
-    const script = secret === "v1"
     const auth = req.headers.authorization
-    const session = script ? this.scripts.get(auth?.startsWith("Bearer ") ? auth.slice(7) : "") : this.sessions.get(secret)
-    if (!session) {
-      res.writeHead(script ? 401 : 404).end()
+    const session = this.sessions.get(secret)
+    const script = session ? undefined : this.scripts.get(auth?.startsWith("Bearer ") ? auth.slice(7) : "")
+    if (!session && !script) {
+      res.writeHead(secret === "v1" ? 401 : 404).end()
       return
     }
     const endpoint = parts.join("/")
-    const result = script ? session.handleScript(endpoint, req, res) : session.handle(endpoint, req, res)
+    const result = session ? session.handle(endpoint, req, res) : script!.handleScript(req, res)
     void result.catch(fail)
   })
   private listening?: Promise<string>

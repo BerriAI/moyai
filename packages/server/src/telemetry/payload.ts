@@ -1,5 +1,7 @@
+import { PAGES, type Page } from "@moyai/shared"
+
 // The only data Moyai's usage telemetry sends. Every field is a count, a boolean,
-// a version string, a harness id, or the random deployment id. Adding a field here
+// a version string, a harness id, a fixed page name, or the random deployment id. Adding a field here
 // is the only way to send more, so review changes to this file carefully.
 
 export const HEARTBEAT_EVENT = "moyai_heartbeat"
@@ -32,6 +34,19 @@ export class DeploymentActivity {
   ) {}
 }
 
+/** How often each web app page was opened on the last full UTC day. Totals only: nothing says who opened it. */
+export class PageUsage {
+  constructor(private readonly pages: ReadonlyMap<Page, { views: number; visitors: number }>) {}
+
+  /** Every page is listed, so an unused page shows up as 0 rather than missing. */
+  properties(): Record<`page_views_${Page}` | `page_visitors_${Page}`, number> {
+    return Object.fromEntries(PAGES.flatMap(page => [
+      [`page_views_${page}`, this.pages.get(page)?.views ?? 0],
+      [`page_visitors_${page}`, this.pages.get(page)?.visitors ?? 0],
+    ])) as Record<`page_views_${Page}` | `page_visitors_${Page}`, number>
+  }
+}
+
 /** One daily event for one deployment. */
 export class HeartbeatPayload {
   constructor(
@@ -40,6 +55,7 @@ export class HeartbeatPayload {
     readonly moyaiVersion: string,
     readonly gateways: GatewayUsage,
     readonly activity: DeploymentActivity,
+    readonly pages: PageUsage,
     /** Hours since the previous heartbeat, so windows line up back to back. Usually about 24. */
     readonly windowHours = 24,
   ) {}
@@ -62,6 +78,7 @@ export class HeartbeatPayload {
       automations: a.automations,
       bots: a.bots,
       harnesses: [...a.harnesses].sort(),
+      ...this.pages.properties(),
     }
   }
 

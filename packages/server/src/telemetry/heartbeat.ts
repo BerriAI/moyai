@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import type pg from "pg"
 import { collectHeartbeat } from "./collector.js"
 import type { HeartbeatPayload } from "./payload.js"
+import { prunePageUsage } from "./pages.js"
 import { TELEMETRY_SETTINGS_KEY } from "./settings.js"
 
 // LiteLLM's PostHog project key. Capture keys are write-only and public by design;
@@ -121,6 +122,8 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
       const until = new Date(now.getTime() - SETTLE_MS)
       const since = windowStart(state, until, stateRow ? new Date(stateRow.updated_at) : undefined)
       const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until, { consumeUsage: true })
+      // Days before `until`'s are now in this event, so they are no longer needed.
+      await prunePageUsage(client, until)
       const uuid = randomUUID()
       const { api_key: _key, ...event } = payload.toCaptureEvent("", now, uuid)
       pending = { day, event: { ...event, uuid } }

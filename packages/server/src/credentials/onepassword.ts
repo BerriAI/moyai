@@ -8,7 +8,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { assertWorkspaceEncryptionSecret, type SecretBox } from "../workspace/messages.js"
-import { activeCredentialGrant, humanRunPrincipal, type CredentialGrant } from "./grants.js"
+import { activeCredentialGrant, runPrincipal, type CredentialGrant } from "./grants.js"
 
 const connectionKey = "organization:onepassword"
 const grantPurpose = "onepassword-turn"
@@ -101,7 +101,7 @@ export class OnePasswordSecrets {
   }
 
   async forTurn(session: Session, run: Run) {
-    const userId = humanRunPrincipal(run)
+    const userId = await runPrincipal(this.store, run)
     if (!usesDirectory(this.config) || !userId || !session.sandboxId) return
     const connection = await this.connection()
     if (!connection) return
@@ -114,7 +114,7 @@ export class OnePasswordSecrets {
 
   private async authorized(grant: Grant) {
     const live = await activeCredentialGrant(this.store, grant)
-    if (!live || !grant.userId || humanRunPrincipal(live.run) !== grant.userId ||
+    if (!live || !grant.userId || await runPrincipal(this.store, live.run) !== grant.userId ||
         !await isActiveDirectoryUser(this.store, grant.userId)) return
     const connection = await this.connection()
     return connection?.id === grant.connectionId ? connection : undefined

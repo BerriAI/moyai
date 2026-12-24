@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "../db/store.js"
-import { collectHeartbeat, DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload, readTelemetryEnabled, recordGatewayUse, sendHeartbeat, USAGE_KEYS, writeTelemetryEnabled } from "./index.js"
+import { collectHeartbeat, DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload, PageUsage, readPageUsage, readTelemetryEnabled, recordPageView, recordGatewayUse, sendHeartbeat, USAGE_KEYS, writeTelemetryEnabled } from "./index.js"
 
 const DAY = 86_400_000
 
@@ -27,7 +27,8 @@ describe("telemetry setting", () => {
 
 describe("usage heartbeat", () => {
   it("builds the PostHog capture body from the payload classes", () => {
-    const payload = new HeartbeatPayload("dep", "2.0.0", new GatewayUsage(3, false, true), new DeploymentActivity(2, 1, 5, 0, 0, 0, ["codex", "claude"]))
+    const payload = new HeartbeatPayload("dep", "2.0.0", new GatewayUsage(3, false, true), new DeploymentActivity(2, 1, 5, 0, 0, 0, ["codex", "claude"]),
+      new PageUsage(new Map([["board", { views: 4, visitors: 2 }]])))
     const event = payload.toCaptureEvent("phc_test", new Date("2026-12-21T00:00:00Z"))
     assert.equal(event.event, HEARTBEAT_EVENT)
     assert.equal(event.distinct_id, "dep")
@@ -35,6 +36,9 @@ describe("usage heartbeat", () => {
     assert.equal(event.properties.uses_ai_gateway, true)
     assert.equal(event.properties.uses_mcp_gateway, false)
     assert.equal(event.properties.uses_skills_gateway, true)
+    assert.equal(event.properties.page_views_board, 4)
+    assert.equal(event.properties.page_visitors_board, 2)
+    assert.equal(event.properties.page_views_knowledge, 0, "unused pages are reported as 0")
     assert.equal(event.properties.$process_person_profile, false)
   })
 
@@ -116,6 +120,42 @@ describe("usage heartbeat", () => {
     } finally {
       await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
       await pool.query("DELETE FROM app_settings WHERE key = ANY($1)", [[USAGE_KEYS.mcp, USAGE_KEYS.skills]])
+      await store.close()
+    }
+  })
+
+  it("sends the last full day of page totals, then drops older days", async t => {
+    const database = process.env.MOYAI_TEST_DATABASE_URL
+    if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const pool = new pg.Pool({ connectionString: database, max: 2 })
+    const store = new PostgresStore(pool)
+    await store.init()
+    try {
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
+      const { sent, fetch } = recorder()
+      let now = new Date("2001-01-01T12:00:00Z")
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => now }
+      await sendHeartbeat(pool, options)
+      const db = pool as never
+      await recordPageView(db, "skills", true, new Date("2001-01-01T23:59:00Z"))
+      await Promise.all([true, false, true].map(first => recordPageView(db, "board", first, new Date("2001-01-02T00:01:00Z"))))
+      await recordPageView(db, "board", true, new Date("2001-01-03T00:01:00Z"))
+      now = new Date("2001-01-03T12:00:00Z")
+      assert.ok(await sendHeartbeat(pool, options))
+      const { properties } = sent[0].body
+      assert.equal(properties.page_views_board, 3)
+      assert.equal(properties.page_visitors_board, 2)
+      assert.equal(properties.page_views_skills, 0, "an earlier day does not count")
+      assert.equal((await readPageUsage(db, new Date("2001-01-01T12:00:00Z"))).properties().page_views_skills, 0, "pruned")
+      assert.equal((await readPageUsage(db, now)).properties().page_views_board, 1, "today is kept for the next event")
+      // The next event starts where this one ended, so it picks up exactly that day.
+      now = new Date("2001-01-04T12:00:00Z")
+      assert.ok(await sendHeartbeat(pool, options))
+      assert.equal(sent[1].body.properties.page_views_board, 1)
+      assert.equal(sent[1].body.properties.page_visitors_board, 1)
+    } finally {
+      await pool.query("DELETE FROM page_usage WHERE day < '2002-01-01'")
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()
     }
   })

@@ -1,4 +1,5 @@
 import React from "react"
+import { isChunkLoadError } from "../chunkReload"
 
 export function ErrorFallback({ error, onReload }: { error: unknown; onReload: () => void }) {
   const message = error instanceof Error ? error.message : String(error ?? "Unknown error")
@@ -48,8 +49,8 @@ export function ErrorFallback({ error, onReload }: { error: unknown; onReload: (
   )
 }
 
-type ErrorBoundaryProps = { children: React.ReactNode; onError?: (error: unknown) => void }
-type ErrorBoundaryState = { failed: boolean; error: unknown }
+type ErrorBoundaryProps = { children: React.ReactNode; onError?: (error: unknown) => boolean | void }
+type ErrorBoundaryState = { failed: boolean; error: unknown; reloading?: boolean }
 
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = { failed: false, error: undefined }
@@ -59,12 +60,19 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo) {
-    this.props.onError?.(error)
+    if (this.props.onError?.(error)) {
+      this.setState({ reloading: true })
+      return
+    }
+    if (this.props.onError && isChunkLoadError(error)) this.setState({ reloading: false })
     console.error("Unhandled render error", error, info.componentStack)
   }
 
   render() {
     if (this.state.failed) {
+      if (this.state.reloading ?? (this.props.onError && isChunkLoadError(this.state.error))) {
+        return <p role="status">Reloading Moyai…</p>
+      }
       return <ErrorFallback error={this.state.error} onReload={() => window.location.reload()} />
     }
     return this.props.children

@@ -3,26 +3,48 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
+import { alwaysLoadTools, BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubAppPermissionDenial, type GitHubAccess } from "../github.js"
+import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
+import { applyEdit } from "../runtime/bot-access.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
-import { registerGitHubTools } from "./github-tools.js"
+import { actAsGitHubApp, githubToolErrorResult, githubToolFailure, registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
+const prWriteDenialReasons = new Set(["repo_write_denied", "app_not_installed", "app_missing_contents_write", "user_lacks_push"])
+const prPathGuidance = "the workspace-relative checkout directory containing .git, e.g. repositories/owner/name"
+const prCommitCommand = '`git -C <path> rev-parse HEAD`'
+const prCommitGuidance = `run ${prCommitCommand} after committing`
+const prCommitFormat = "full 40- or 64-character lowercase hex SHA"
 const openPullRequestInputSchema = {
-  path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
-  repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
+  path: z.string({
+    required_error: `Missing checkout path (use ${prPathGuidance})`,
+    invalid_type_error: `Expected a string (use ${prPathGuidance})`,
+  }).min(1, `Expected a nonempty path (use ${prPathGuidance})`).describe(`Use ${prPathGuidance}.`),
+  repository: GitRepoName.describe("Repository from .moyai/repositories.json: GitHub owner/name, or GitLab host/group/project"),
   branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
-  commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
+  commit: z.string({
+    errorMap: (issue, ctx) => {
+      if (issue.code === "invalid_type") {
+        const reason = ctx.data === undefined ? "Missing commit SHA" : "Expected a string"
+        return { message: `${reason} (${prCommitGuidance})` }
+      }
+      if (issue.code === "invalid_string") {
+        const reason = ctx.data === "" ? "Empty commit SHA, expected" : "Expected"
+        return { message: `${reason} a ${prCommitFormat} (${prCommitGuidance})` }
+      }
+      return { message: ctx.defaultError }
+    },
+  }).regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe(`The ${prCommitFormat} of HEAD. After committing, run ${prCommitCommand}.`),
   title: z.string().trim().min(1).max(256).describe("Pull request title"),
   body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
   baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
@@ -35,11 +57,21 @@ const OpenPullRequestToolInput = z.object(openPullRequestInputSchema)
 const prInputFields = new Set(Object.keys(openPullRequestInputSchema))
 const knownDelegationTools = new Set(["open_pull_request", "update_bot_instructions", "delegate_task"])
 
-function delegationToolCall(body: unknown): { name: string; arguments: unknown } | undefined {
+function invalidPullRequestArgumentsHint(error: z.ZodError) {
+  const details = [...new Set(error.issues.flatMap(issue => {
+    const field = issue.path[0]
+    return typeof field === "string" && prInputFields.has(field) ? [`${field}: ${issue.message}`] : []
+  }))]
+  if (details.length) return `Invalid pull request arguments:\n${details.join("\n")}`
+  return "Check the pull request arguments."
+}
+
+function delegationToolCall(body: unknown): { id?: string | number; name: string; arguments: unknown } | undefined {
   if (!body || typeof body !== "object") return
-  const payload = body as { method?: unknown; params?: { name?: unknown; arguments?: unknown } }
+  const payload = body as { id?: unknown; method?: unknown; params?: { name?: unknown; arguments?: unknown } }
   if (payload.method !== "tools/call" || typeof payload.params?.name !== "string") return
-  return { name: payload.params.name, arguments: payload.params.arguments }
+  const id = typeof payload.id === "string" || typeof payload.id === "number" ? payload.id : undefined
+  return { id, name: payload.params.name, arguments: payload.params.arguments }
 }
 
 function recordDelegationRejection(reason: string, toolName?: string) {
@@ -47,6 +79,11 @@ function recordDelegationRejection(reason: string, toolName?: string) {
   if (!span) return
   span.setAttribute("moyai.delegation.failure_reason", reason)
   if (toolName && knownDelegationTools.has(toolName)) span.setAttribute("moyai.delegation.tool", toolName)
+  if (toolName === "open_pull_request") span.setAttributes({
+    "moyai.pull_request.stage": "authorize",
+    "moyai.pull_request.failure_reason": reason,
+    "moyai.pull_request.error_class": "DelegationRejection",
+  })
 }
 
 function pushRequestErrorCode(error: unknown) {
@@ -56,6 +93,9 @@ function pushRequestErrorCode(error: unknown) {
 }
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
+  // Held check waits end when this replica starts draining, before the drain cuts their connections.
+  const draining = new AbortController()
+  app.addHook("preClose", async () => draining.abort())
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
     const toolCall = delegationToolCall(request.body)
@@ -80,57 +120,128 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       return reply.code(403).send()
     }
 
-    if (toolCall?.name === "open_pull_request") {
+    if (!grant.localHandoffOnly && toolCall?.name === "open_pull_request") {
       const checked = OpenPullRequestToolInput.safeParse(toolCall.arguments)
       if (!checked.success) {
         const fields = [...new Set(checked.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
         await withSpan("moyai.open_pull_request", {
           "moyai.pull_request.stage": "validate",
           "moyai.pull_request.failure_reason": "invalid_arguments",
+          "moyai.pull_request.error_class": "ValidationError",
+          "moyai.pull_request.status_code": 400,
           ...(fields.length ? { "moyai.pull_request.invalid_fields": fields.join(",") } : {}),
         }, async span => {
           span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
         })
+        // The MCP SDK would reject these arguments with a bare protocol error before the tool
+        // handler runs; answer with the classified tool error instead so telemetry can read it.
+        if (toolCall.id !== undefined) {
+          const result = githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
+            invalidPullRequestArgumentsHint(checked.error))
+          return reply.code(200).header("content-type", "application/json")
+            .send({ jsonrpc: "2.0", id: toolCall.id, result })
+        }
       }
     }
 
-    const server = new McpServer({ name: "moyai", version: "1.0.0" })
+    const server = alwaysLoadTools(new McpServer({ name: "moyai", version: "1.0.0" }))
+
+    if (grant.repositories !== undefined && !grant.handoffOnly) {
+      server.registerTool("export_local_handoff", {
+        description: "Save a private, session-scoped patch for committed local-only changes when explicitly requested by the session owner. Exports one base-to-HEAD binary-capable patch per turn; does not push or create a pull request. The download remains available to the owner after pause. Include the returned link, exact base, branch and full HEAD SHA in your final response.",
+        inputSchema: LocalHandoffInput.shape,
+      }, async input => {
+        try {
+          const url = await sessions.exportLocalHandoff(run, input)
+          return { content: [{ type: "text", text: `Saved local handoff for ${input.repository}\nBase: ${input.base}\nBranch: ${input.branch}\nHEAD: ${input.commit}\n[Download patch](${url})\nApply from the exact base with git apply --index.` }] }
+        } catch (error) {
+          const message = error instanceof GitHubAccessError ? error.message : "Could not save the local handoff. Try again."
+          return { isError: true, content: [{ type: "text", text: message }] }
+        }
+      })
+    }
+
+    if (grant.localHandoffOnly) return serveMcp(server, request, reply)
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {
-      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session.",
-      inputSchema: openPullRequestInputSchema,
-    }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
+      description: grant.handoffOnly
+        ? "This turn is handoff-only for GitHub pull requests. To request approval from the original requester, pass asOriginalRequester: true and an explicit baseBranch."
+        : Array.isArray(grant.repositories) && grant.repositories.length === 0
+          ? "No GitHub repositories are granted on this turn, so open_pull_request calls will be rejected."
+          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
+      inputSchema: {
+        ...openPullRequestInputSchema,
+        baseBranch: openPullRequestInputSchema.baseBranch.describe(grant.handoffOnly
+          ? "Exact base branch to merge into. Required on handoff-only turns."
+          : "Base branch to merge into (defaults to the repository default branch). Required when asOriginalRequester is true."),
+        asOriginalRequester: grant.handoffOnly
+          ? openPullRequestInputSchema.asOriginalRequester.describe("Required (true) on this handoff-only turn to request approval from the original requester.")
+          : openPullRequestInputSchema.asOriginalRequester,
+      },
+    }, async (input) => withGitHubPermissionDenials(store, run.id, "open_pull_request", () =>
+      withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {
-        const parsed = OpenSessionPullRequest.parse(input)
+        const parsed = OpenSessionPullRequest.safeParse(input)
+        if (!parsed.success) {
+          const fields = [...new Set(parsed.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
+          span.setAttributes({
+            "moyai.pull_request.failure_reason": "invalid_arguments",
+            "moyai.pull_request.error_class": "ValidationError",
+            "moyai.pull_request.status_code": 400,
+            ...(fields.length ? { "moyai.pull_request.invalid_fields": fields.join(",") } : {}),
+          })
+          span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
+          return githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
+            invalidPullRequestArgumentsHint(parsed.error))
+        }
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
-        const result = await sessions.openPullRequestFromRun(run, parsed, scope)
+        const result = await sessions.openPullRequestFromRun(run, parsed.data, scope)
         if ("code" in result) {
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
+          span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")
           span.setStatus({ code: SpanStatusCode.ERROR, message: result.code })
-          return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
-            content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
+          return { ...githubToolErrorResult("open_pull_request", result.code),
+            structuredContent: { code: result.code, actionId: result.actionId } }
         }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
+        if (error instanceof GitHubAppPermissionDenial) {
+          return { content: [{ type: "text", text: JSON.stringify(reportGitHubPermissionDenial(error.denial, error.message)) }] }
+        }
         if (error instanceof GitHubAccessError) {
-          span.setAttribute("moyai.pull_request.failure_reason", error.reason ?? `http_${error.statusCode}`)
+          span.setAttributes({
+            "moyai.pull_request.failure_reason": error.reason ?? `http_${error.statusCode}`,
+            "moyai.pull_request.error_class": "GitHubAccessError",
+            "moyai.pull_request.status_code": error.statusCode,
+          })
+          if (error.reason && prWriteDenialReasons.has(error.reason)) {
+            span.setAttribute("moyai.pull_request.repository", input.repository)
+          }
+          if (error.upstream) {
+            span.setAttribute("moyai.pull_request.upstream_error_class", error.upstream.errorClass)
+            if (error.upstream.statusCode !== undefined) span.setAttribute("moyai.pull_request.upstream_status_code", error.upstream.statusCode)
+          }
           span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
-          return { isError: true, content: [{ type: "text", text: error.message }] }
+          return githubToolFailure("open_pull_request", error)
         }
         const className = error instanceof Error ? error.constructor?.name : "NonError"
         const name = error instanceof Error && !prErrorClasses.has(className) ? "Error" : className
         const code = pushRequestErrorCode(error) ?? (error instanceof Error ? pushRequestErrorCode(error.cause) : undefined)
         const message = `Unexpected pull request error (${name})`
         span.setAttribute("moyai.pull_request.failure_reason", code ? `unexpected_error:${code}` : "unexpected_error")
+        span.setAttribute("moyai.pull_request.error_class", name)
         span.setStatus({ code: SpanStatusCode.ERROR, message })
         span.recordException({ name, message: code ? `${message}: ${code}` : message })
-        return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
+        return githubToolFailure("open_pull_request", error)
       }
-    }))
+    })))
 
-    if (github && grant.repositories?.length) registerGitHubTools(server, github, run.initiatorUserId, grant.repositories)
+    if (github && grant.repositories?.length) {
+      registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
+        run.initiatorUserId, grant.repositories, { store, id: run.id }, draining.signal)
+    }
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
@@ -154,7 +265,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
+              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions }, true, updatedAt)))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {

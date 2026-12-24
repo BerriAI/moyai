@@ -13,6 +13,9 @@ export type WebSync = Pick<Destination, "installation" | "linkId" | "target">
 export const webSyncKey = (sessionId: string) => `slack:web-sync:${sessionId}`
 
 // How a session's Slack binding names its conversation: a thread, or a whole DM.
+/** Stands in for a thread in the control IDs of a DM reply that has none. */
+export const unthreadedDM = "0.0"
+
 export const slackConversationId = (channel: string, threadTs?: string) => threadTs ? `${channel}:${threadTs}` : channel
 
 export function slackDestinationUrl(workspaceId: string, channel: string, threadTs?: string) {
@@ -63,13 +66,21 @@ export async function postSessionThread(bot: WebClient, channel: string, senderI
   return { channel: sent.channel, ts: sent.ts }
 }
 
+const escapeSlack = (text: string) => text.replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!)
+
+// Slack posts files under the bot's own name, so a message with nothing else says whose they are.
+export async function webFilesComment(bot: WebClient, senderId: string) {
+  const author = await slackUserAuthorship(bot, senderId)
+  return author ? `Files from ${escapeSlack(author.username)}` : "Files from the web chat"
+}
+
 // plain_text keeps what the owner typed as typed: Slack parses no mention, broadcast or link in it.
 // Notifications and thread readers get the fallback text, where escaping &, < and > does the same.
 export async function postWebMessage(bot: WebClient, { channel, threadTs, senderId }: SlackTarget, text: string, sessionId: string) {
   // A section holds 3,000 characters. Slack does not say how it counts them, so stay under it either way.
   // The u flag cuts between characters, never inside an emoji.
   const parts = text.match(/[\s\S]{1,1500}/gu) ?? []
-  const escaped = parts.slice(0, 2).join("").replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!)
+  const escaped = escapeSlack(parts.slice(0, 2).join(""))
   const author = await slackUserAuthorship(bot, senderId)
   const sent = await withSlackAuthorship(author, identity => bot.chat.postMessage({
     channel, thread_ts: threadTs, text: escaped,

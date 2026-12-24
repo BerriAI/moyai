@@ -1,3 +1,3 @@
 export { BotsPanel } from "./BotsPanel"
-export { IntegrationsPanel } from "./IntegrationsPanel"
-export { OutcomesPanel } from "./OutcomesPanel"
+export { ConnectorsPanel } from "./ConnectorsPanel"
+export { OutcomeDetailPanel } from "./OutcomesPanel"

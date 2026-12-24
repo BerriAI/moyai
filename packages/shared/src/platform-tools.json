@@ -109,6 +109,11 @@
           "description": "Read bounded conversation messages from a session in scope."
         },
         {
+          "name": "read_attached_file",
+          "access": "read",
+          "description": "List or read files a session in scope attached with attach_file, even while its sandbox is paused."
+        },
+        {
           "name": "interrupt_session",
           "access": "write",
           "description": "Interrupt an active turn in another session."
@@ -117,6 +122,16 @@
           "name": "delete_session",
           "access": "write",
           "description": "Delete an idle session in scope."
+        },
+        {
+          "name": "set_session_title",
+          "access": "write",
+          "description": "Give this session a short sidebar title unless the user already renamed it."
+        },
+        {
+          "name": "set_needs_you",
+          "access": "write",
+          "description": "Say in one line what this session is waiting on the user for."
         }
       ]
     },
@@ -178,6 +193,24 @@
           "name": "post_feed",
           "access": "write",
           "description": "Post an update, finding, blocker, win or lesson to the outcome's feed."
+        }
+      ]
+    },
+    "api": {
+      "label": "Moyai API",
+      "description": "Do anything the session owner can do in the Moyai web app, including bots, profiles, automations and admin settings, through the same API the UI uses.",
+      "readAllowed": ["interactive_user"],
+      "writeAllowed": ["interactive_user"],
+      "tools": [
+        {
+          "name": "moyai_api_routes",
+          "access": "read",
+          "description": "List the Moyai web API routes this session can call."
+        },
+        {
+          "name": "moyai_api",
+          "access": "write",
+          "description": "Call a Moyai web API route as the session owner, with the owner's own permissions."
         }
       ]
     }

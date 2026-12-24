@@ -1,32 +1,48 @@
+import { dotTitle } from "./dotTitle"
+import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Target, TrendingUp,
+  CircleDot, Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Initials, MoyaiBrand, SidebarToggle } from "../brand"
+import { Initials, MoyaiBrand, SidebarLogo } from "../brand"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, goalSessions, goalStateLabel, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
-import { BoardSidebarContent } from "./KanbanBoard"
-import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
+import { filterableRows, filterHistoryRows, historyRows, holdClock, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { useSessionFilter } from "./SessionFilter"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
 import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
+/* Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
+   The hold lives with the list itself: swapping the list out (bot pane, collapse) releases it even without a leave event. */
+function SessionList({ children }: { children: React.ReactNode }) {
+  const release = React.useRef<(() => void) | null>(null)
+  React.useEffect(() => () => { release.current?.(); release.current = null }, [])
+  return <div className="session-list"
+    onPointerEnter={() => { release.current ??= holdClock() }}
+    onPointerLeave={() => { release.current?.(); release.current = null }}>
+    {children}
+  </div>
+}
+
+/* The full-screen sessions view is the docked list expanded; its own Columns/Rows switch picks the layout there
+   and its Dock button comes back. The docked list keeps a single labeled action (New session), so Expand is icon-only. */
+function ExpandToggle({ onExpand }: { onExpand: () => void }) {
+  return <button type="button" className="new-folder" onClick={onExpand}
+    title="Expand sessions to full screen" aria-label="Expand sessions to full screen">
+    <Maximize2 size={16} aria-hidden />
+  </button>
+}
+
 const destinations = [
-  ["sessions", "Home", House],
-  ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
-  ["outcomes", "Outcomes", TrendingUp],
-  ["skills", "Skills", BookOpen],
-  ["artifacts", "Artifacts", PanelsTopLeft],
-  ["integrations", "Integrations", Plug],
 ] as const
 
 interface SidebarProps {
@@ -37,7 +53,7 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
-  onOpenBots: () => void
+  onOpenSlackConnection: (workspace: boolean) => void
   folders: SessionFolder[]
   onOrganized(): Promise<void>
   sessions: Session[]
@@ -45,8 +61,6 @@ interface SidebarProps {
   onSelectSession: (id: string | null) => void
   onDeleteSession: (id: string) => Promise<void>
   onTogglePinSession: (session: Session) => Promise<void>
-  boardScope: BoardScope
-  onSelectBoardScope: (scope: BoardScope) => void
   onMoveSessionToFolder: (sessionId: string, folderId: string | null) => Promise<void>
   externalAction?: OrganizationAction
   onExternalActionHandled?: () => void
@@ -54,6 +68,7 @@ interface SidebarProps {
   onExternalDeletingHandled?: () => void
 }
 
+// Settings needs an account, so without one the rail keeps the only way to change the theme.
 function AppearanceButton() {
   const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
   const dark = theme === "dark"
@@ -62,7 +77,7 @@ function AppearanceButton() {
   </RailButton>
 }
 
-function AccountMenu({ account }: { account: GatewayAccount }) {
+function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onOpenSettings: () => void }) {
   const [failed, setFailed] = React.useState(false)
 
   async function signOut() {
@@ -82,6 +97,7 @@ function AccountMenu({ account }: { account: GatewayAccount }) {
           <DropdownMenu.Label className="account-name">
             {account.name}{account.teamId && <small>{account.teamAlias ?? account.teamId}</small>}
           </DropdownMenu.Label>
+          <DropdownMenu.Item onSelect={onOpenSettings}><SettingsIcon size={16} />Settings</DropdownMenu.Item>
           {account.canSignOut && <DropdownMenu.Item onSelect={() => void signOut()}><LogOut size={16} />Sign out</DropdownMenu.Item>}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -171,22 +187,25 @@ function PaneResizer({ width, onResize }: { width: number | null; onResize: (wid
     }} />
 }
 
-export function SidebarPane({ title, className, style, onCollapse, header, children }: {
-  title: string; className: string; style?: React.CSSProperties; onCollapse?: () => void; header?: React.ReactNode; children: React.ReactNode
+export function SidebarPane({ title, className, style, header, children }: {
+  title: string; className: string; style?: React.CSSProperties; header?: React.ReactNode; children: React.ReactNode
 }) {
   return <nav aria-label={title} className={`sidebar-pane ${className}`} style={style}>
-    {(header || onCollapse) && <header>
-      {header || <h2>{title}</h2>}
-      {onCollapse && <SidebarToggle collapsed={false} onToggle={onCollapse} />}
-    </header>}
+    {header && <header>{header}</header>}
     {children}
   </nav>
 }
 
+// A session whose sidebar is its bot's pane instead of the general session list:
+// bot chats, bot tasks, and parentless bot-attributed sessions (e.g. Slack threads).
+export function showsBotPane(session: Session): boolean {
+  return Boolean(session.botId && (session.isBotChat || session.taskKey || !session.parentSessionId))
+}
+
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenBots,
+  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
-  boardScope, onSelectBoardScope, onMoveSessionToFolder,
+  onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
@@ -200,18 +219,38 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
+  // One Dot per user and team: label the rail with the Dot this account's team opens.
+  const dot = sessions.find(s => isDotSession(s) && (s.teamId ?? null) === (account?.teamId ?? null))
+  const [openingDot, setOpeningDot] = React.useState(false)
+  const [dotError, setDotError] = React.useState(false)
+  async function openDot() {
+    if (openingDot) return
+    setOpeningDot(true)
+    setDotError(false)
+    try { open((await api.openDot()).id) }
+    catch { setDotError(true) }
+    finally { setOpeningDot(false) }
+  }
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
-  const boardSummary = React.useMemo(
-    () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
-    [sessions, folders, slack],
-  )
-  const resolvedBoardScope = React.useMemo(() => resolveBoardScope(boardScope, folders), [boardScope, folders])
-  const goals = React.useMemo(() => goalSessions(sessions), [sessions])
+  const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
+  const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias }, folders)
 
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)
+  }
+
+  // Setting or clearing the default project is a one-click toggle in each project's menu.
+  const [folderError, setFolderError] = React.useState("")
+  async function toggleDefaultFolder(folder: SessionFolder) {
+    setFolderError("")
+    try {
+      await api.setDefaultFolder(folder.id, !folder.isDefault)
+      await onOrganized()
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : "Couldn’t change the default project. Try again.")
+    }
   }
 
   async function remove() {
@@ -230,63 +269,60 @@ export function Sidebar({
   }
 
   const selected = sessions.find(item => item.id === activeSessionId)
-  const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
+  const botChat = activeTab === "sessions" && selected && showsBotPane(selected) ? selected : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
-  const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
+  // The full-screen board has no side pane, so it offers nothing to collapse; its Dock button is the way back.
+  const canTogglePane = activeTab === "sessions" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
+  const dotLabel = dot ? dotTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
+  const dotActive = activeTab === "sessions" && !!activeSessionId?.startsWith(dotSessionPrefix)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
         <div className="sidebar-brand-row">
-          <MoyaiBrand compact={!mobileOpen} onClick={() => open(null)} />
-          {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
+          {mobileOpen ? <SidebarLogo expanded onToggle={onCloseMobile} />
+            : canTogglePane ? <SidebarLogo compact expanded={!collapsed} onToggle={onToggle} />
+            : <MoyaiBrand compact onClick={() => open(null)} />}
         </div>
         <nav aria-label="Main navigation">
-          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) && (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
+          <RailButton label="Sessions" active={activeTab === "sessions" && !botChat && !dotActive} onClick={() => open(null)}>
+            <House size={18} />
+          </RailButton>
+          <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
+            <CircleDot size={18} />
+          </RailButton>
+          {destinations.map(([id, label, Icon]) =>
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
-              onClick={() => {
-                if (id === "sessions") return open(null)
-                if (id === "bots") { setSearch(""); return onOpenBots() }
-                onSelectTab(id)
-              }}>
+              onClick={() => onSelectTab(id)}>
               <Icon size={18} />
             </RailButton>)}
-          {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "board" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
         </nav>
         <footer>
-          <AppearanceButton />
-          {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
-            <SettingsIcon size={18} />
-          </RailButton>}
-          {account && <AccountMenu account={account} />}
+          {!account && <AppearanceButton />}
+          <RailButton label="Customizations" active={activeTab === "customizations"} onClick={() => onSelectTab("customizations")}>
+            <SlidersHorizontal size={18} />
+          </RailButton>
+          {account && <AccountMenu account={account} onOpenSettings={() => onSelectTab("settings")} />}
         </footer>
       </div>
     </Tooltip.Provider>
-    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}>
-      <BoardSidebarContent
-        folders={folders}
-        summary={boardSummary}
-        scope={resolvedBoardScope}
-        onSelectScope={next => { onSelectBoardScope(next); if (mobileOpen) onCloseMobile() }}
-        onAction={setAction}
-        onMoveToFolder={onMoveSessionToFolder}
-        onOrganized={onOrganized}
-      />
-    </SidebarPane>}
+    {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
+    {/* Full screen has no side pane: the board's own project select and filters cover scoping, so the width goes to cards. */}
     {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
-      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")}
-        collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
+      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />
     </SidebarPane>}
-    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}
-      header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
+    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
+      header={<div className="recent-sessions-toolbar">
+      <button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
       </button>
-      <button className="new-folder" title="New folder" aria-label="New folder" onClick={() => setAction({ kind: "New folder" })}>
+      <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
-      </button></div>}>
-      <label className="sidebar-link sidebar-search">
+      </button>
+      <ExpandToggle onExpand={() => onSelectTab("board")} /></div>}>
+      <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
         <Search size={14} />
         <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
           onChange={event => setSearch(event.target.value)}
@@ -295,36 +331,33 @@ export function Sidebar({
             if (event.key === "Enter" && results.length) open(results[0].session.id)
           }} />
       </label>
-      {!term && goals.length > 0 && <div className="sidebar-goals" role="group" aria-label="Active goals">
-        <h3>Goals</h3>
-        {goals.map(session => {
-          const state = session.goal.state as keyof typeof goalStateLabel
-          return <button key={session.id} className="sidebar-goal" data-state={state}
-            onClick={() => open(session.id)}
-            aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
-            title={`${session.goal.objective} · ${goalStateLabel[state]} · ${session.goal.maxTicks === null ? session.goal.ticks : `${session.goal.ticks}/${session.goal.maxTicks}`} turns`}>
-            <Target size={13} aria-hidden />
-            <span className="sidebar-goal-objective">{session.goal.objective}</span>
-            <span className="sidebar-goal-meta">
-              <span className="sidebar-goal-dot" aria-hidden />
-              {state !== "active" ? goalStateLabel[state]
-                : session.goal.maxTicks === null ? `${session.goal.ticks}` : `${session.goal.ticks}/${session.goal.maxTicks}`}
-            </span>
-          </button>
-        })}
-      </div>}
-      <div className="session-list">
+      {/* Search looks through everything, so the filter steps aside while it is in use. */}
+      {!term && filter?.label && <span className="session-filter-label">{filter.label}</span>}
+      {!term && filter?.menu}</div>
+      {folderError && <p role="alert">{folderError}</p>}
+      <SessionList>
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+        {/* The notice tracks what the list displays: the project facet narrows rows first (promoting children
+            whose parent it removed), then matching family heads or a remaining pinned row count as shown. */}
+        {!term && filter?.label && (() => {
+          const visible = filter.inProject ? rows.filter(filter.inProject) : rows
+          return !filterableRows(visible, filter.folders).some(filter.matches) && !visible.some(row => row.session.pinned)
+        })() && <p role="status">Nothing matches this filter.{" "}
+          <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
+        {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
+        <SessionHistory folders={filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+          matches={filter?.label ? filter.matches : undefined}
+          inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
-          onTogglePin={session => void onTogglePinSession(session)} />
-      </div>
+          onTogglePin={session => void onTogglePinSession(session)}
+          onToggleDefault={folder => void toggleDefaultFolder(folder)} />
+      </SessionList>
     </SidebarPane>}
-    {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
+    {showList && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
-        onSetup={() => { clearAction(); onSelectTab("integrations") }} />
-      : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
+        onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />
+      : activeAction && <OrganizeDialog action={activeAction} folders={folders} onClose={clearAction}
         onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
       title="Delete session?" footer={<>
@@ -350,24 +383,19 @@ export function Sidebar({
   </aside>
 }
 
-function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }: {
-  action: OrganizationAction; folders: SessionFolder[]; entity?: "folder" | "project"; onClose(): void; onSaved(): Promise<void>
+function OrganizeDialog({ action, folders, onClose, onSaved }: {
+  action: OrganizationAction; folders: SessionFolder[]; onClose(): void; onSaved(): Promise<void>
 }) {
   const [name, setName] = React.useState("folder" in action ? action.folder.name :
     action.kind === "Rename session" ? action.session.title : "")
-  const current = action.kind === "Move to folder" ? action.session.folderId : null
+  const current = action.kind === "Move to project" ? action.session.folderId : null
   const [destination, setDestination] = React.useState(current ?? (folders.length ? "" : "new"))
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  const deleting = action.kind === "Delete folder"
-  const moving = action.kind === "Move to folder"
+  const deleting = action.kind === "Delete project"
+  const moving = action.kind === "Move to project"
   const needsName = !deleting && (!moving || destination === "new")
   const disabled = busy || (needsName ? !name.trim() : moving && destination === (current ?? ""))
-  const label = entity === "project" ? "project" : "folder"
-  const Label = entity === "project" ? "Project" : "Folder"
-  const dialogTitle = action.kind === "Rename session"
-    ? (entity === "project" ? "Rename task" : "Rename session")
-    : action.kind.replace("folder", label)
 
   async function save(event: React.FormEvent) {
     event.preventDefault()
@@ -376,17 +404,17 @@ function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }
     setError("")
     try {
       switch (action.kind) {
-        case "New folder":
-        case "Rename folder":
+        case "New project":
+        case "Rename project":
           await api.saveFolder(name.trim(), "folder" in action ? action.folder.id : undefined)
           break
-        case "Delete folder":
+        case "Delete project":
           await api.deleteFolder(action.folder.id)
           break
         case "Rename session":
           await api.editSession(action.session.id, { title: name.trim() })
           break
-        case "Move to folder": {
+        case "Move to project": {
           let folderId = destination || null
           if (destination === "new") {
             folderId = (await api.saveFolder(name.trim())).folder.id
@@ -405,23 +433,23 @@ function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }
     }
   }
 
-  return <ManagementDialog open title={dialogTitle} onOpenChange={open => { if (!open && !busy) onClose() }}
+  return <ManagementDialog open title={action.kind} onOpenChange={open => { if (!open && !busy) onClose() }}
     footer={<>
       <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
       <Button form="organize-session" type="submit" variant={deleting ? "destructive" : "default"} disabled={disabled}>
-        {busy ? "Saving…" : deleting ? `Delete ${label}` : moving ? "Move" : action.kind === "New folder" ? "Create" : "Save"}
+        {busy ? "Saving…" : deleting ? "Delete project" : moving ? "Move" : action.kind === "New project" ? "Create" : "Save"}
       </Button>
     </>}>
-    <form id="organize-session" onSubmit={save}>
-      {deleting && <p>Delete “{action.folder.name}”? Its tasks will remain in your board and session list.</p>}
-      {moving && <Field label="Destination">
+    <form id="organize-session" className="management-form" onSubmit={save}>
+      {deleting && <p>Delete “{action.folder.name}”? Its sessions won’t be deleted.</p>}
+      {moving && <Field label="Project">
         <select className="management-input" value={destination} disabled={busy} onChange={event => setDestination(event.target.value)}>
-          <option value="">No {label}</option>
+          <option value="">No project</option>
           {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
-          <option value="new">New {label}…</option>
+          <option value="new">New project…</option>
         </select>
       </Field>}
-      {needsName && <Field label={action.kind === "Rename session" ? (entity === "project" ? "Task name" : "Session name") : `${Label} name`}>
+      {needsName && <Field label={action.kind === "Rename session" ? "Session name" : "Project name"}>
         <input autoFocus onFocus={event => event.target.select()} value={name} disabled={busy}
           maxLength={action.kind === "Rename session" ? 200 : 80} onChange={event => setName(event.target.value)} />
       </Field>}

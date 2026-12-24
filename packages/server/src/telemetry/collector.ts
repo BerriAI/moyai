@@ -1,5 +1,6 @@
 import type pg from "pg"
 import { DeploymentActivity, GatewayUsage, HeartbeatPayload } from "./payload.js"
+import { readPageUsage } from "./pages.js"
 import { USAGE_KEYS } from "./usage.js"
 
 type Query = Pick<pg.PoolClient, "query">
@@ -42,6 +43,9 @@ export async function collectHeartbeat(
   const users = (await client.query(`SELECT count(*) AS n FROM users WHERE NOT disabled`)).rows[0]
   const pulls = (await client.query(`SELECT count(*) AS n FROM session_pull_requests WHERE updated_at >= $1 AND updated_at < $2`, [since, until])).rows[0]
   const automations = (await client.query(`SELECT count(*) AS n FROM automations`)).rows[0]
+  // Whole UTC days from the day `since` falls on up to the day `until` falls on, which
+  // hasn't ended yet. Back-to-back windows therefore cover each day exactly once.
+  const pages = await readPageUsage(client, since, until)
   const bots = (await client.query(`SELECT count(*) AS n FROM bots`)).rows[0]
 
   return new HeartbeatPayload(
@@ -57,6 +61,7 @@ export async function collectHeartbeat(
       count(bots, "n"),
       Array.isArray(activity?.harnesses) ? activity.harnesses.map(String) : [],
     ),
+    pages,
     Math.round((until.getTime() - since.getTime()) / 360_000) / 10,
   )
 }

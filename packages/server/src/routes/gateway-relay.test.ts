@@ -1,12 +1,17 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { once } from "node:events"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer as createHttpServer } from "node:http"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
 import { Readable } from "node:stream"
-import { after, before, describe, it } from "node:test"
+import { after, before, describe, it, type TestContext } from "node:test"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
+import { AutomationSchema, DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, RunnerTurnRequestSchema } from "@moyai/shared"
 import Fastify from "fastify"
+import { AcpBridge } from "../../../runner/src/acp-bridge.js"
 import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
 import { GatewayCredentials } from "../credentials/gateway.js"
@@ -15,10 +20,10 @@ import { AccountLogin } from "../auth/account-login.js"
 import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import { GatewayLogin } from "../gateway/login.js"
+import { GatewayLogin, RenewalUnavailable, SignInRequired } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
-import { registerGatewayRelay } from "./gateway-relay.js"
+import { clampMcpProtocolVersion, registerGatewayRelay } from "./gateway-relay.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 import { USAGE_KEYS } from "../telemetry/usage.js"
 
@@ -97,8 +102,13 @@ for (const serviceAccount of [true, false]) {
     const call = (id: number) => fetch(local.url, { method: "POST", signal, headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "example" } }) })
     const connector = await call(1)
-    assert.equal(connector.status, 401)
-    assert.deepEqual(await connector.json(), { error: "LiteLLM could not complete this MCP request." })
+    assert.equal(connector.status, 200)
+    assert.deepEqual(await connector.json(), { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{
+      type: "text", text: JSON.stringify({ error: {
+        code: "upstream_auth", status: 401,
+        message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+      } }),
+    }] } })
     for (const id of [2, 3]) {
       const response = await call(id)
       assert.equal(response.status, 200)
@@ -112,6 +122,12 @@ for (const serviceAccount of [true, false]) {
 }
 
 it("denies inline MCP for all service turns and applies the service model policy", async t => {
+  const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+  process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "30"
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+    else process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = previous
+  })
   const { store, orchestrator, close } = await createServer({ config })
   t.after(close)
   const login = new GatewayLogin(config, store)
@@ -127,7 +143,14 @@ it("denies inline MCP for all service turns and applies the service model policy
       return Response.json({ data: [{ model_name: session.modelId, model_info: { max_output_tokens: 1024 } }] })
     }
     assert.ok([`${issuer}/v1/messages`, `${issuer}/v1/messages/count_tokens`].includes(url))
-    return Response.json(JSON.parse(String(init.body)))
+    const body = JSON.parse(String(init.body))
+    if (body.stream) {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init.signal!
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+      })
+    }
+    return Response.json(body)
   })
   const { url, flow } = await login.begin()
   const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
@@ -164,22 +187,94 @@ it("denies inline MCP for all service turns and applies the service model policy
     const generated = await send({ max_tokens: 4096 })
     assert.equal(generated.statusCode, 200, generated.body)
     assert.equal(generated.json().max_tokens, 1024)
+    const stalled = await send({ stream: true, max_tokens: 4096 })
+    assert.equal(stalled.statusCode, 504, stalled.body)
   }
   assert.equal(upstream.mock.calls.filter(call => call.arguments[0] === `${issuer}/model/info`).length, 1)
 })
 
+it("ends a delegated child's gateway access when its origin automation is deleted", async t => {
+  const { store, orchestrator, close } = await createServer({ config })
+  t.after(close)
+  const login = new GatewayLogin(config, store)
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/v1/messages`)
+    return Response.json(JSON.parse(String(init.body)))
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  await new Accounts(config, store).recordSignIn(user)
+  const now = new Date().toISOString()
+  const session = await orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  await store.updateSession(session.id, { sandboxId: "child-sandbox", parentSessionId: "parent" })
+  await store.upsertAutomation(AutomationSchema.parse({
+    id: "auto-relay", name: "Nightly", ownerId: user.id, triggerType: "cron", cronExpression: "0 9 * * *",
+    prompt: "p", createdAt: now, updatedAt: now,
+  }))
+  const run = await store.createRun({
+    id: "delegated-run", sessionId: session.id, operationKey: "delegated", status: "running", prompt: "work",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "child-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: now, finishedAt: null,
+  })
+  await store.appendEvent(session.id, run.id, "user_message", {
+    text: "work", background: true,
+    taskOrigin: { parentRunId: "run-auto", delegateMcp: true, agentStarted: true, automationId: "auto-relay" },
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+  const send = (key: string | undefined) => app.inject({
+    method: "POST", url: "/api/internal/gateway/v1/messages",
+    headers: { authorization: `Bearer ${key}` }, payload: { max_tokens: 16 },
+  })
+  assert.equal((await send(access.gatewayApiKey)).statusCode, 200)
+  // Deleting the automation ends the already-issued credential on the very next request.
+  await store.deleteAutomation("auto-relay")
+  const refused = await send(access.gatewayApiKey)
+  assert.equal(refused.statusCode, 403)
+  assert.deepEqual(refused.json(), { error: "This run is no longer active." })
+})
+
 it("preserves upstream media types, parameters and bytes for script transcriptions", async t => {
+  const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+  process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "30"
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+    else process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = previous
+  })
   const server = await createServer({ config })
   t.after(() => server.close())
   const { app, store } = server
   const login = new GatewayLogin(config, store)
   const gateway = new LiteLLMGateway(config, delegated(login, store))
   let upstream: Response
-  t.mock.method(globalThis, "fetch", async (url: string) => {
+  let slow = false
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url === `${issuer}/token`) return Response.json(token)
     if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: "whisper" }] })
     if (url === `${issuer}/model/info`) return Response.json({ data: [] })
     assert.equal(url, `${issuer}/v1/audio/transcriptions`)
+    if (slow) {
+      const signal = init.signal!
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", aborted)
+          resolve(Response.json({ text: "Café" }))
+        }, 120)
+        const aborted = () => {
+          clearTimeout(timer)
+          reject(signal.reason)
+        }
+        signal.addEventListener("abort", aborted, { once: true })
+      })
+    }
     return upstream
   })
   const { url, flow } = await login.begin()
@@ -221,6 +316,162 @@ it("preserves upstream media types, parameters and bytes for script transcriptio
     assert.equal(res.headers["content-security-policy"], "default-src 'none'; sandbox")
     assert.deepEqual(res.rawPayload, bytes)
   }
+  slow = true
+  form.set("response_format", "json")
+  for (const [stream, status] of [["false", 200], ["true", 504]] as const) {
+    form.set("stream", stream)
+    const encoded = new Response(form)
+    const res = await app.inject({
+      method: "POST", url: "/api/internal/gateway/scripts/v1/audio/transcriptions",
+      headers: { authorization: `Bearer ${access.gatewayScriptToken}`, "content-type": encoded.headers.get("content-type")! },
+      payload: Buffer.from(await encoded.arrayBuffer()),
+    })
+    assert.equal(res.statusCode, status, res.body)
+  }
+})
+
+it("relays every inference route to scripts and leaves management routes unreachable", async t => {
+  const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+  process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "30"
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+    else process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = previous
+  })
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { app, store } = server
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const calls: Array<{ method?: string; url: string; body: unknown; auth: string | null }> = []
+  let grant: { allowed_routes: string[] }
+  let keyDeleted = false
+  let stall = false
+  const video = Buffer.from([0, 1, 0xff])
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: "seedance" }] })
+    if (url === `${issuer}/model/info` || url === `${issuer}/v1/model/info`) return Response.json({ data: [] })
+    const auth = new Headers(init.headers).get("authorization")
+    calls.push({ method: init.method, url: url.slice(issuer.length), body: init.body, auth })
+    if (url.startsWith(`${issuer}/user/info`)) return Response.json({ user_info: { user_id: "gateway-user" } })
+    if (auth === "Bearer sk-inference" && keyDeleted) return Response.json({ error: "Invalid key" }, { status: 401 })
+    if (url === `${issuer}/key/generate`) {
+      if (auth === "Bearer sk-inference") return Response.json({ error: "Route not allowed" }, { status: 403 })
+      return Response.json({ key: "sk-inference", ...JSON.parse(String(init.body)), ...grant })
+    }
+    if (stall && init.method === "POST") {
+      const signal = init.signal!
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(Response.json({ id: "late" })), 300)
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer)
+          reject(signal.reason)
+        }, { once: true })
+      })
+    }
+    if (url.includes("/content")) return new Response(video, { headers: { "content-type": "video/mp4" } })
+    if (init.method === "DELETE") return new Response(null, { status: 204 })
+    return Response.json({ id: "video_1" }, { status: url.includes("/fal_ai/") ? 202 : 200 })
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  await new Accounts(config, store).recordSignIn(user)
+  const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  await store.updateSession(session.id, { sandboxId: "video-sandbox" })
+  const run = await store.createRun({
+    id: "video-run", sessionId: session.id, operationKey: "video", status: "running", prompt: "video",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "video-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+  type Method = "GET" | "POST" | "DELETE"
+  const send = (method: Method, path: string, payload?: object | string, type?: string) => app.inject({
+    method, url: "/api/internal/gateway/scripts" + path, payload,
+    headers: { authorization: `Bearer ${access.gatewayScriptToken}`, ...(type && { "content-type": type }) },
+  })
+
+  assert.equal((await send("POST", "/v1/videos", { model: "seedance", prompt: "boat" })).statusCode, 200)
+  assert.equal((await send("GET", "/v1/videos/video_1")).json().id, "video_1")
+  const content = await send("GET", "/v1/videos/video_1/content?variant=video")
+  assert.equal(content.headers["content-type"], "video/mp4")
+  assert.deepEqual(content.rawPayload, video)
+  assert.equal((await send("DELETE", "/v1/responses/resp_1")).statusCode, 204)
+  assert.equal((await send("POST", "/fal_ai/fal-ai/seedance", { prompt: "boat" })).statusCode, 202)
+  assert.deepEqual(calls.map(({ method, url }) => [method, url]), [
+    ["POST", "/v1/videos"], ["GET", "/v1/videos/video_1"], ["GET", "/v1/videos/video_1/content?variant=video"],
+    ["DELETE", "/v1/responses/resp_1"], ["POST", "/fal_ai/fal-ai/seedance"],
+  ])
+  assert.deepEqual(JSON.parse(String(calls[0].body)), { model: "seedance", prompt: "boat" })
+  calls.length = 0
+
+  assert.equal((await send("POST", "/v1/videos", { model: "hidden" })).statusCode, 403)
+  for (const path of ["/mcp", "/mcp/", "/%6dcp", "/files/mcp", "/mcp-rest/tools/call", "/v1/mcp/server", "/v1/agents",
+    "/skill-hub/skills/upload", "/v1/x/%2e%2e/%2e%2e/mcp", "/v1//mcp", "/v1/%5cmcp"]) {
+    assert.equal((await send("POST", path, {})).statusCode, 403, path)
+  }
+  // Moyai's own management and skills handlers use the login itself, so scripts must never enter them.
+  assert.equal(calls.length, 0)
+  for (const [path, body] of [["/v1/management", { group: "discover" }], ["/v1/skills", { action: "search", query: "", offset: 0 }]] as const) {
+    assert.equal((await send("POST", path, body)).json().id, "video_1", path)
+  }
+  assert.deepEqual(calls.splice(0).map(({ url }) => url), ["/v1/management", "/v1/skills"], "forwarded for LiteLLM to authorize")
+  const smuggled = JSON.stringify({ model: "seedance", api_base: "https://example.test" })
+  for (const type of ["text/plain", "application/octet-stream", "application/problem+json"]) {
+    assert.equal((await send("POST", "/v1/videos", smuggled, type)).statusCode, 400, type)
+  }
+  for (const form of ["model=seedance&api_base=x", "model=seedance&tools=x"]) {
+    assert.equal((await send("POST", "/v1/videos", form, "application/x-www-form-urlencoded")).statusCode, 400, form)
+  }
+  assert.equal((await send("GET", "/v1/videos/video_1?api_base=x")).statusCode, 400)
+  assert.equal(calls.length, 0)
+
+  // Other logins carry the user's full role, so LiteLLM limits a separate key to inference.
+  t.mock.method(GatewayLogin.prototype, "routeLimited", async () => false)
+  grant = { allowed_routes: [] }
+  const refused = await send("GET", "/v1/decisions")
+  assert.equal(refused.statusCode, 403)
+  assert.match(refused.body, /inference-only key/)
+  assert.deepEqual(calls.splice(0).map(({ url }) => url), ["/user/info?admin_mcp=true", "/key/generate", "/key/delete"])
+
+  grant = { allowed_routes: ["llm_api_routes"] }
+  assert.deepEqual((await Promise.all([send("POST", "/v1/decisions", {}), send("POST", "/fal_ai/fal-ai/seedance", {})]))
+    .map(res => res.statusCode), [200, 202])
+  assert.equal((await send("POST", "/key/generate", {})).statusCode, 403, "LiteLLM refuses management routes")
+  assert.deepEqual(calls.map(({ url }) => url).sort(), ["/fal_ai/fal-ai/seedance", "/key/generate", "/key/generate",
+    "/user/info?admin_mcp=true", "/v1/decisions"])
+  const issue = calls.find(call => call.url === "/key/generate" && !call.auth?.includes("sk-inference"))!
+  const { key_alias, ...requested } = JSON.parse(String(issue.body))
+  assert.match(key_alias, /^moyai-scripts-/)
+  assert.deepEqual(requested, { key_type: "llm_api", duration: "60m", user_id: "gateway-user", ...(user.teamId && { team_id: user.teamId }) })
+  for (const { url, auth } of calls.filter(call => call !== issue && !call.url.startsWith("/user/info"))) {
+    assert.equal(auth, "Bearer sk-inference", url)
+  }
+  calls.length = 0
+
+  // The original routes keep using the login itself, with no key to create.
+  assert.equal((await send("POST", "/v1/embeddings?user=a", { model: "seedance" })).statusCode, 200)
+  assert.notEqual(calls[0].auth, "Bearer sk-inference")
+  assert.equal(calls.length, 1)
+  // A key deleted in LiteLLM is replaced on the next request.
+  keyDeleted = true
+  assert.equal((await send("GET", "/v1/videos/video_1")).statusCode, 401)
+  keyDeleted = false
+  calls.length = 0
+  assert.equal((await send("GET", "/v1/videos/video_1")).statusCode, 200)
+  assert.ok(calls.some(({ url }) => url === "/key/generate"))
+  stall = true
+  for (const [path, payload] of [["/v1/videos", { model: "seedance", stream: true }], ["/v1/decisions", { stream: true }]] as const) {
+    assert.equal((await send("POST", path, payload)).statusCode, 504, path)
+    assert.equal(calls.at(-1)?.url, path)
+  }
+  stall = false
+  // A cached key does not outlive the sign-in that created it.
+  await login.revokeGrant(cookie)
+  calls.length = 0
+  assert.notEqual((await send("GET", "/v1/videos/video_1")).statusCode, 200)
+  assert.equal(calls.length, 0)
 })
 
 it("streams artifact uploads through the loopback and direct gateways without forwarding credentials", async t => {
@@ -340,6 +591,388 @@ it("streams artifact uploads through the loopback and direct gateways without fo
   })))
 })
 
+it("serves repeated stateless tools/list discovery from a short cache with the caller's request id", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { store } = server
+  const login = new GatewayLogin(config, store)
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
+  const upstream: Array<{ method: string; session: string | null }> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string }
+    upstream.push({ method: body.method, session: new Headers(init?.headers).get("mcp-session-id") })
+    if (body.method === "tools/call") return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [] } })
+    if (body.method === "initialize") return Response.json({ jsonrpc: "2.0", id: body.id, result: {} },
+      { headers: { "mcp-session-id": "native-7" } })
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: {
+      tools: [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }],
+    } })
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await server.orchestrator.createSession({ userId: user.id })
+  await store.updateSession(session.id, { sandboxId: "mcp-cache-sandbox" })
+  const run = await store.createRun({
+    id: "mcp-cache-run", sessionId: session.id, operationKey: "mcp-cache-op", status: "running", prompt: "list tools",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-cache-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "mcp-cache-trace", true)
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const send = (payload: object, headers: Record<string, string> = {}) => app.inject({
+    method: "POST", url: "/api/internal/gateway/mcp",
+    headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
+  })
+  const listed = () => upstream.filter(request => request.method === "tools/list").length
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+
+  const first = await send({ jsonrpc: "2.0", id: 7, method: "tools/list" })
+  assert.equal(first.statusCode, 200, first.body)
+  assert.deepEqual(first.json(), { jsonrpc: "2.0", id: 7, result: { tools } })
+  assert.equal(listed(), 1)
+
+  const second = await send({ jsonrpc: "2.0", id: 8, method: "tools/list" })
+  assert.equal(second.statusCode, 200, second.body)
+  assert.deepEqual(second.json(), { jsonrpc: "2.0", id: 8, result: { tools } })
+  assert.equal(listed(), 1, "fresh stateless discovery must be served from the cache with the new request id")
+  assert.equal(second.headers["mcp-session-id"], undefined, "a cached reply must never carry an MCP session id")
+
+  const initialized = await send({ jsonrpc: "2.0", id: 13, method: "initialize" })
+  const sealedSession = initialized.headers["mcp-session-id"]
+  assert.ok(sealedSession && sealedSession !== "native-7", "the relay must seal the upstream MCP session id")
+  const scoped = await send({ jsonrpc: "2.0", id: 9, method: "tools/list" }, { "mcp-session-id": String(sealedSession) })
+  assert.equal(scoped.statusCode, 200, scoped.body)
+  assert.equal(listed(), 2, "a session-scoped tools/list must always reach the gateway")
+  assert.equal(upstream.at(-1)?.session, "native-7")
+
+  for (const id of [10, 11]) {
+    const call = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "docs_search", arguments: {} } })
+    assert.equal(call.statusCode, 200, call.body)
+  }
+  assert.equal(upstream.filter(request => request.method === "tools/call").length, 2, "tool execution is never cached")
+
+  now += 60_001
+  const expired = await send({ jsonrpc: "2.0", id: 12, method: "tools/list" })
+  assert.equal(expired.statusCode, 200, expired.body)
+  assert.deepEqual(expired.json(), { jsonrpc: "2.0", id: 12, result: { tools } })
+  assert.equal(listed(), 3, "an expired discovery entry must be refreshed upstream")
+})
+
+// Shared setup for the MCP relay tests below: an authorized user, a running
+// run, and a sender bound to its MCP credential. The global fetch mock must be
+// installed before calling this, because the sign-in exchanges a token.
+async function mcpRelay(t: TestContext) {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { store } = server
+  const login = new GatewayLogin(config, store)
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
+  const begun = await login.begin()
+  const cookie = await login.finish(begun.flow, new URL(begun.url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const authorize = async (runId: string, connectorId?: string) => {
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "mcp-shared-sandbox" })
+    const run = await store.createRun({
+      id: runId, sessionId: session.id, operationKey: "mcp-shared-op", status: "running", prompt: "list tools",
+      initiatorUserId: user.id, initiatorSource: connectorId ? "connector" : "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-shared-sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    return new GatewayCredentials(store, gateway).forTurn(run, session, "mcp-shared-trace",
+      !connectorId, undefined, undefined, connectorId ? { connectorId } : undefined)
+  }
+  const caller = async (runId: string, connectorId?: string) => {
+    const access = await authorize(runId, connectorId)
+    return (payload: object, headers: Record<string, string> = {}) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
+    })
+  }
+  const runId = "mcp-shared-run"
+  return { send: await caller(runId), runId, caller, login, relayLogin, store, user, app, authorize }
+}
+
+it("classifies relayed Notion MCP failures with the upstream status on runner tool spans", { timeout: 10_000 }, async t => {
+  const sentinel = "private upstream detail " + randomUUID()
+  const tool = "notion-search"
+  const failures = [
+    ["upstream_timeout", 504],
+    ["upstream_error", 502],
+    ["upstream_auth", 403],
+    ["upstream_connection_error", undefined],
+  ] as const
+  const fetchActual = globalThis.fetch
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(input) === issuer + "/token") return Response.json(token)
+    if (String(input) === issuer + "/model/info") return Response.json({ data: [] })
+    if (String(input) !== issuer + "/mcp") return fetchActual(input, init)
+    assert.equal(JSON.parse(String(init?.body)).method, "tools/call")
+    assert.equal(JSON.parse(String(init?.body)).params.name, tool)
+    const [, status] = failures[calls++]
+    if (status === 502) return new Response(null, { status })
+    if (status) return Response.json({ detail: sentinel }, { status })
+    throw new TypeError(sentinel, { cause: Object.assign(new Error(sentinel), { code: "ECONNREFUSED" }) })
+  })
+  const { app, authorize } = await mcpRelay(t)
+  const access = await authorize("notion-run")
+  assert.ok(access.gatewayMcpToken)
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 })
+  const root = await mkdtemp(join(tmpdir(), "moyai-notion-acp-"))
+  const path = process.env.PATH
+  const harness = DEFAULT_HARNESSES.find(item => item.id === "claude-code")!
+  const bridge = new AcpBridge()
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    await bridge.close()
+    await provider.shutdown()
+    trace.disable()
+    if (path === undefined) delete process.env.PATH
+    else process.env.PATH = path
+    await rm(root, { recursive: true, force: true })
+  })
+  await writeFile(join(root, harness.command), `#!${process.execPath}
+const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
+let gateway
+require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") return send({ id, result: {
+    protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
+  } })
+  if (method === "session/new") {
+    gateway = params.mcpServers.find(server => server.name === "litellm")
+    return send({ id, result: { sessionId: "native" } })
+  }
+  if (method === "session/prompt") {
+    const name = ${JSON.stringify(tool)}
+    const update = (i, value) => send({ method: "session/update", params: { sessionId: "native", update: {
+      toolCallId: String(i), ...value,
+    } } })
+    const headers = new Headers(gateway.headers.map(({ name, value }) => [name, value]))
+    headers.set("content-type", "application/json")
+    for (let i = 0; i < ${failures.length}; i++) {
+      update(i, { sessionUpdate: "tool_call", title: "mcp__litellm__" + name, status: "in_progress" })
+      const response = await fetch(gateway.url, { method: "POST", headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name } }),
+      })
+      const rawOutput = await response.json()
+      update(i, { sessionUpdate: "tool_call_update",
+        status: response.ok && !rawOutput.result?.isError ? "completed" : "failed", rawOutput })
+    }
+    return send({ id, result: { stopReason: "end_turn" } })
+  }
+  send({ id, result: {} })
+})
+`, { mode: 0o700 })
+  process.env.PATH = [root, path].filter(Boolean).join(delimiter)
+  const req = RunnerTurnRequestSchema.parse({
+    sessionId: "notion-session", runId: "notion-run", writerEpoch: 1, prompt: "Search Notion", harness,
+    modelId: "model", gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+    gatewayApiKey: "<API_KEY>", gatewayMcpToken: access.gatewayMcpToken,
+    attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "notion-session",
+      "x-moyai-run-id": "notion-run", "x-moyai-harness-id": harness.id },
+  })
+  await bridge.runTurn(req, root, AbortSignal.timeout(5000), () => {})
+  assert.equal(calls, failures.length)
+  const spans = exporter.getFinishedSpans()
+  for (const [i, [code, status]] of failures.entries()) {
+    const span = spans.find(span => span.name === "moyai.runner.tool_call" && span.attributes["moyai.tool.call_id"] === String(i))
+    assert.ok(span)
+    assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code)
+    assert.equal(span.attributes["http.response.status_code"], status)
+    assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: status ? `HTTP ${status}: ${code}` : code })
+  }
+  assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(sentinel))
+})
+
+it("discovers and calls the authorized connector without replaying the pre-consent catalog", async t => {
+  const scopes: Array<string | null> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const { id, method } = JSON.parse(String(init?.body))
+    const scope = new Headers(init?.headers).get("x-mcp-servers")
+    scopes.push(scope)
+    const tools = scope ? [{ name: "linear-read", inputSchema: { type: "object" } }] : []
+    return Response.json({ jsonrpc: "2.0", id, result: method === "tools/list" ? { tools } : { content: [] } })
+  })
+  const { send, caller } = await mcpRelay(t)
+  const list = { jsonrpc: "2.0", id: 1, method: "tools/list" }
+  assert.deepEqual((await send(list)).json().result.tools, [])
+  const resume = await caller("consent-run", "linear")
+  const response = await resume(list)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.json().result.tools[0].name, "linear-read")
+  assert.equal((await resume({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "linear-read" } })).statusCode, 200)
+  assert.deepEqual(scopes, [null, "linear", "linear"])
+})
+
+it("lowers only newer date-based MCP protocol versions to the supported revision", () => {
+  assert.equal(clampMcpProtocolVersion("2026-07-28"), "2025-11-25")
+  assert.equal(clampMcpProtocolVersion("2025-11-25"), "2025-11-25")
+  assert.equal(clampMcpProtocolVersion("2025-06-18"), "2025-06-18")
+  assert.equal(clampMcpProtocolVersion("draft"), "draft")
+})
+
+it("clamps the forwarded MCP protocol version and keys discovery by the effective version", async t => {
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+  const protocols: Array<string | null> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string }
+    assert.equal(body.method, "tools/list")
+    protocols.push(new Headers(init?.headers).get("mcp-protocol-version"))
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } })
+  })
+  const { send } = await mcpRelay(t)
+  const newer = await send({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { "mcp-protocol-version": "2026-07-28" })
+  assert.equal(newer.statusCode, 200, newer.body)
+  assert.deepEqual(newer.json(), { jsonrpc: "2.0", id: 1, result: { tools } })
+  assert.deepEqual(protocols, ["2025-11-25"], "a newer date version must be clamped before forwarding")
+  const alsoNewer = await send({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { "mcp-protocol-version": "2026-12-01" })
+  assert.equal(alsoNewer.statusCode, 200, alsoNewer.body)
+  assert.deepEqual(alsoNewer.json(), { jsonrpc: "2.0", id: 2, result: { tools } })
+  assert.equal(protocols.length, 1, "versions clamping to the same effective version share one cache entry")
+  const older = await send({ jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" })
+  assert.equal(older.statusCode, 200, older.body)
+  assert.deepEqual(protocols, ["2025-11-25", "2025-06-18"], "an older version is preserved and keyed separately")
+})
+
+it("keeps paginated discovery and MCP sessions independent across runs", async t => {
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+  const discovered: number[] = []
+  let markStarted!: () => void
+  let finishFirst!: () => void
+  const started = new Promise<void>(resolve => { markStarted = resolve })
+  const release = new Promise<void>(resolve => { finishFirst = resolve })
+  t.after(finishFirst)
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string; params?: { cursor: string } }
+    assert.equal(body.method, "tools/list")
+    discovered.push(body.id)
+    if (body.id === 21) {
+      markStarted()
+      await release
+    }
+    if (body.id === 25) return Response.json({ error: { message: "upstream exploded" } }, { status: 500 })
+    if (body.params?.cursor) {
+      assert.equal(new Headers(init?.headers).get("mcp-session-id"), "session-22")
+      assert.equal(body.params.cursor, "next-22")
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } })
+    }
+    const result = { tools, ...(body.id === 24 ? {} : { nextCursor: `next-${body.id}` }) }
+    return Response.json({ jsonrpc: "2.0", id: body.id, result }, {
+      headers: body.id === 23 ? {} : { "mcp-session-id": `session-${body.id}` },
+    })
+  })
+  const { send, runId, caller, relayLogin } = await mcpRelay(t)
+  const otherRun = "other-mcp-run"
+  const other = await caller(otherRun)
+  const first = send({ jsonrpc: "2.0", id: 21, method: "tools/list" })
+  await started
+  const second = other({ jsonrpc: "2.0", id: 22, method: "tools/list" })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  finishFirst()
+  const [firstReply, secondReply] = await Promise.all([first, second])
+  assert.equal(firstReply.statusCode, 200, firstReply.body)
+  assert.deepEqual(firstReply.json(), { jsonrpc: "2.0", id: 21, result: { tools, nextCursor: "next-21" } })
+  assert.equal(secondReply.statusCode, 200, secondReply.body)
+  assert.deepEqual(secondReply.json(), { jsonrpc: "2.0", id: 22, result: { tools, nextCursor: "next-22" } })
+  const firstHandle = String(firstReply.headers["mcp-session-id"])
+  const secondHandle = String(secondReply.headers["mcp-session-id"])
+  assert.deepEqual(relayLogin.open(`mcp-session:${runId}`, firstHandle), { id: "session-21" })
+  assert.deepEqual(relayLogin.open(`mcp-session:${otherRun}`, secondHandle), { id: "session-22" })
+  assert.equal((await other({ jsonrpc: "2.0", id: 26, method: "tools/list" }, { "mcp-session-id": firstHandle })).statusCode, 404)
+  const page = await other({ jsonrpc: "2.0", id: 27, method: "tools/list", params: { cursor: "next-22" } },
+    { "mcp-session-id": secondHandle })
+  assert.deepEqual(page.json(), { jsonrpc: "2.0", id: 27, result: { tools } })
+
+  const paginated = await send({ jsonrpc: "2.0", id: 23, method: "tools/list" })
+  assert.equal(paginated.json().result.nextCursor, "next-23")
+  assert.equal(paginated.headers["mcp-session-id"], undefined)
+  const sessionOnly = await send({ jsonrpc: "2.0", id: 24, method: "tools/list" })
+  assert.deepEqual(sessionOnly.json(), { jsonrpc: "2.0", id: 24, result: { tools } })
+  assert.ok(sessionOnly.headers["mcp-session-id"])
+  const failed = await send({ jsonrpc: "2.0", id: 25, method: "tools/list" })
+  assert.equal(failed.statusCode, 500, failed.body)
+  assert.deepEqual(failed.json(), { error: "LiteLLM could not complete this MCP request." })
+  assert.equal((await send({ jsonrpc: "2.0", id: 28, method: "tools/list" })).statusCode, 200)
+  assert.deepEqual(discovered, [21, 22, 27, 23, 24, 25, 28])
+})
+
+it("does not replay tools/list for a revoked or changed gateway login grant", async t => {
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    calls++
+    const { id } = JSON.parse(String(init?.body)) as { id: number }
+    return Response.json({ jsonrpc: "2.0", id, result: { tools } })
+  })
+  const { send, runId, store, login, user } = await mcpRelay(t)
+  const list = (id: number) => send({ jsonrpc: "2.0", id, method: "tools/list" })
+  assert.equal((await list(1)).statusCode, 200)
+  assert.equal((await list(2)).statusCode, 200)
+  assert.equal(calls, 1)
+
+  const purpose = `grant:${user.id}`
+  const grant = login.open<object>(purpose, await store.getGatewayGrant(user.id))
+  assert.ok(grant)
+  const parked = login.seal(purpose, { ...grant, awaitingSignIn: true })
+  const rotated = login.seal(purpose, { ...grant, revision: "rotated" })
+  for (const replacement of [parked, rotated, null]) {
+    await store.updateGatewayGrant(user.id, async () => replacement)
+    const refused = await list(3)
+    assert.equal(refused.statusCode, 401, refused.body)
+    assert.equal((await store.getRun(runId))?.status, "running")
+  }
+  assert.equal(calls, 1, "credential rechecks do not contact the upstream gateway")
+})
+
+it("closes an upstream MCP session when discovery cannot deliver a tool list", async t => {
+  const closed: Array<string | null> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    if (init?.method === "DELETE") {
+      closed.push(new Headers(init.headers).get("mcp-session-id"))
+      return new Response(null, { status: 204 })
+    }
+    return Response.json({}, { headers: { "mcp-session-id": "undeliverable-session" } })
+  })
+  const { send } = await mcpRelay(t)
+  const response = await send({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+  assert.equal(response.statusCode, 500)
+  assert.equal(response.headers["mcp-session-id"], undefined)
+  assert.deepEqual(closed, ["undeliverable-session"])
+})
+
 it("streams native Gemini only for the active Antigravity run and forces the run model", async t => {
   const server = await createServer({ config })
   t.after(() => server.close())
@@ -387,6 +1020,71 @@ it("streams native Gemini only for the active Antigravity run and forces the run
   assert.deepEqual(calls, [`${issuer}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`])
 })
 
+for (const enabled of [true, false]) {
+  it(`${enabled ? "comments" : "writes nothing"} while the model thinks silently before the first streamed byte${enabled ? "" : " when keepalives are disabled"}`, { timeout: 5000 }, async t => {
+    const previous = process.env.MOYAI_GATEWAY_KEEPALIVE_MS
+    process.env.MOYAI_GATEWAY_KEEPALIVE_MS = enabled ? "20" : "0"
+    t.after(() => {
+      if (previous === undefined) delete process.env.MOYAI_GATEWAY_KEEPALIVE_MS
+      else process.env.MOYAI_GATEWAY_KEEPALIVE_MS = previous
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const accounts = delegated(login, store)
+    const firstEvent = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+    const timers: ReturnType<typeof setTimeout>[] = []
+    t.after(() => timers.forEach(timer => clearTimeout(timer)))
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      assert.equal(url, `${issuer}/v1/chat/completions`)
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          const timer = setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode(firstEvent))
+            controller.close()
+          }, 120)
+          timers.push(timer)
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer)
+            controller.error(init.signal!.reason)
+          }, { once: true })
+        },
+      }), { headers: { "content-type": "text/event-stream" } })
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "keepalive-sandbox" })
+    const run = await store.createRun({
+      id: "keepalive-run", sessionId: session.id, operationKey: "keepalive-op", status: "running", prompt: "think",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "keepalive-sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const revision = (await login.account(user.id)).revision
+    const capability = accounts.seal("run", {
+      userId: user.id, revision, runId: run.id, expires: Date.now() + 60_000,
+    })
+    const res = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/chat/completions",
+      headers: { authorization: `Bearer ${capability}` },
+      payload: { model: session.modelId, stream: true, messages: [] },
+    })
+    assert.equal(res.statusCode, 200, res.body)
+    if (enabled) {
+      assert.ok(res.body.startsWith(": keepalive\n\n"), res.body)
+      assert.ok(res.body.endsWith(firstEvent), res.body)
+      assert.equal(res.body.replaceAll(": keepalive\n\n", ""), firstEvent)
+    } else {
+      assert.equal(res.body, firstEvent)
+    }
+  })
+}
+
 describe("gateway-relay tracing", () => {
   let exporter: InMemorySpanExporter
   let provider: NodeTracerProvider
@@ -402,7 +1100,138 @@ describe("gateway-relay tracing", () => {
     trace.disable()
   })
 
-  it("records only the forwarded effort enum and its source on model spans", async t => {
+  for (const mode of ["sign-in SSE", "sign-in JSON", "sign-in during final wait", "renewal outage", "headers stalled", "first chunk stalled", "midstream stall", "empty SSE", "slow JSON"] as const) {
+    it(mode === "empty SSE" ? "completes an empty upstream SSE response"
+      : mode === "slow JSON" ? "does not time out a slow non-streaming model response"
+      : mode === "sign-in during final wait" ? "resumes a model request when sign-in recovers during the final wait"
+      : `bounds a model request when ${mode}`, { timeout: 5000 }, async t => {
+      const timeoutNames = ["MOYAI_MODEL_RENEWAL_TIMEOUT_MS", "MOYAI_GATEWAY_IDLE_TIMEOUT_MS"]
+      for (const name of timeoutNames) {
+        const previous = process.env[name]
+        process.env[name] = "30"
+        t.after(() => {
+          if (previous === undefined) delete process.env[name]
+          else process.env[name] = previous
+        })
+      }
+      const server = await createServer({ config })
+      t.after(() => server.close())
+      const { app, store } = server
+      const login = new GatewayLogin(config, store)
+      const accounts = delegated(login, store)
+      const authError = mode === "renewal outage" ? new RenewalUnavailable() : new SignInRequired()
+      const authFailure = mode.startsWith("sign-in") || mode === "renewal outage"
+      const firstEvent = 'event: message_start\ndata: {"type":"message_start"}\n\n'
+      let resolutions = 0
+      const timers: ReturnType<typeof setTimeout>[] = []
+      t.after(() => timers.forEach(timer => clearTimeout(timer)))
+      let upstreamSignal: AbortSignal | null | undefined
+      t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url === `${issuer}/token`) return Response.json(token)
+        if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+        assert.equal(url, `${issuer}/v1/messages`)
+        if (mode === "sign-in during final wait" && resolutions === 2) {
+          return new Response(firstEvent, { headers: { "content-type": "text/event-stream" } })
+        }
+        if (authFailure) throw authError
+        const signal = upstreamSignal = init?.signal
+        if (mode === "slow JSON") {
+          await new Promise<void>(resolve => timers.push(setTimeout(resolve, 100)))
+          signal?.throwIfAborted()
+          return new Response(new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await new Promise<void>(resolve => timers.push(setTimeout(resolve, 100)))
+              controller.enqueue(new TextEncoder().encode('{"result":"ready"}'))
+              controller.close()
+            },
+          }), { headers: { "content-type": "application/json" } })
+        }
+        if (mode === "headers stalled") {
+          return new Promise<Response>((resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+            timers.push(setTimeout(() => resolve(new Response("late response")), 300))
+          })
+        }
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (mode === "empty SSE") return controller.close()
+            if (mode === "midstream stall") controller.enqueue(new TextEncoder().encode(firstEvent))
+            const timer = setTimeout(() => controller.close(), 300)
+            timers.push(timer)
+            signal?.addEventListener("abort", () => {
+              clearTimeout(timer)
+              controller.error(signal.reason)
+            }, { once: true })
+          },
+        }), { headers: { "content-type": "text/event-stream" } })
+      })
+
+      const { url, flow } = await login.begin()
+      const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+      const user = await login.identify(cookie)
+      const session = await server.orchestrator.createSession({ userId: user.id })
+      Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
+      const run = await store.createRun({
+        id: "stalled-run", sessionId: session.id, operationKey: "stalled-op", status: "running", prompt: "stream",
+        initiatorUserId: user.id, initiatorSource: "web",
+        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+      })
+      const revision = (await login.account(user.id)).revision
+      const capability = accounts.seal("run", {
+        userId: user.id, revision, runRevision: "run-revision", runId: run.id, expires: Date.now() + 60_000,
+      })
+      t.mock.method(AccountLogin.prototype, "resolveRunRevision", async () => {
+        if (++resolutions > 2) throw new Error("Renewal exceeded its deadline.")
+        if (mode === "sign-in during final wait" && resolutions === 2) return revision
+        return mode === "renewal outage" ? revision : null
+      })
+
+      exporter.reset()
+      const res = await app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/messages",
+        headers: { authorization: `Bearer ${capability}` },
+        payload: { model: session.modelId, stream: !["sign-in JSON", "renewal outage", "slow JSON"].includes(mode), messages: [] },
+      })
+      const status = mode === "sign-in JSON" ? 401 : mode === "renewal outage" ? 503
+        : mode === "headers stalled" || mode === "first chunk stalled" ? 504 : 200
+      const type = mode.startsWith("sign-in") ? "authentication_error" : "api_error"
+      const message = authFailure ? authError.message : "The upstream model request timed out waiting for data."
+      const error = { type: "error", error: { type, message } }
+      assert.equal(res.statusCode, status, res.body)
+      const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+      if (["headers stalled", "first chunk stalled", "midstream stall"].includes(mode)) {
+        const firstToken = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+        assert.equal(firstToken?.status.code, SpanStatusCode.ERROR)
+        assert.equal(firstToken?.attributes["moyai.first_token.kind"], undefined)
+      }
+      if (mode === "empty SSE") {
+        assert.equal(res.body, "")
+        assert.deepEqual(span?.events, [])
+        return
+      }
+      if (mode === "slow JSON") {
+        assert.deepEqual(res.json(), { result: "ready" })
+        assert.deepEqual(span?.events, [])
+        return
+      }
+      if (mode === "sign-in during final wait") {
+        assert.equal(res.body, ": waiting for sign-in\n\n" + firstEvent)
+        assert.equal(resolutions, 2)
+        return
+      }
+      if (status === 200) {
+        assert.ok(res.body.startsWith(mode === "sign-in SSE" ? ": waiting for sign-in\n\n" : firstEvent))
+        assert.ok(res.body.endsWith(`event: error\ndata: ${JSON.stringify(error)}\n\n`), res.body)
+      } else {
+        assert.deepEqual(res.json(), error)
+      }
+      if (!authFailure) assert.equal(upstreamSignal?.reason?.message, message)
+      assert.equal(span?.events.find(event => event.name === "exception")?.attributes?.["exception.message"], message)
+    })
+  }
+
+  for (const dot of [false, true]) it(`applies logging policy and records only effort and source for ${dot ? "Dot" : "ordinary"} sessions`, async t => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { store } = server
@@ -428,7 +1257,9 @@ describe("gateway-relay tracing", () => {
     const { url, flow } = await login.begin()
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
-    const session = await server.orchestrator.createSession({ userId: user.id })
+    const session = await server.orchestrator.createSession({
+      userId: user.id, conversation: dot ? { key: "dot:relay-test" } : undefined,
+    })
     modelId = session.modelId
     const sandboxId = "effort-sandbox"
     await store.updateSession(session.id, { sandboxId })
@@ -464,9 +1295,10 @@ describe("gateway-relay tracing", () => {
       const res = await app.inject({
         method: "POST", url: `/api/internal/gateway/v1/${path}`,
         headers: { authorization: `Bearer ${access.gatewayApiKey}` },
-        payload: input,
+        payload: dot && path === "responses" ? { ...input, "no-log": false } : input,
       })
       assert.equal(res.statusCode, 200)
+      assert.equal(forwarded["no-log"], dot ? true : undefined)
       for (const [field, value] of Object.entries(output)) assert.deepEqual(forwarded[field], value)
       const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
       assert.ok(span)
@@ -511,7 +1343,7 @@ describe("gateway-relay tracing", () => {
       method: "POST", url: "/api/internal/gateway/v1/chat/completions",
       headers: { authorization: `Bearer ${access.gatewayApiKey}` },
       payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
-    })
+    }).then(response => response)
     const live = await relay()
     assert.equal(live.statusCode, 200, live.body)
     assert.equal(modelRequests, 1)
@@ -545,17 +1377,20 @@ describe("gateway-relay tracing", () => {
     const fullSse = fragment1 + fragment2 + fragment3
 
     let upstreamHeaders: Headers | undefined
+    let stream!: ReadableStreamDefaultController<Uint8Array>
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      if (url.endsWith("/v1/messages/count_tokens")) return Response.json({ input_tokens: 3 })
       // Upstream /v1/messages — return fragmented SSE
       assert.ok(url.endsWith("/v1/messages"), `unexpected fetch url: ${url}`)
       upstreamHeaders = new Headers(init?.headers)
       const body = new ReadableStream<Uint8Array>({
         start(ctrl) {
+          stream = ctrl
           ctrl.enqueue(new TextEncoder().encode(fragment1))
           ctrl.enqueue(new TextEncoder().encode(fragment2))
           ctrl.enqueue(new TextEncoder().encode(fragment3))
-          ctrl.close()
         },
       })
       return new Response(body, { headers: { "content-type": "Text/Event-Stream; charset=utf-8" } })
@@ -575,11 +1410,44 @@ describe("gateway-relay tracing", () => {
     const access = await gateway.runnerAccess(user.id, run.id, "sse-traceparent")
 
     exporter.reset()
-    const res = await app.inject({
+    const count = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages/count_tokens",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
+    })
+    assert.equal(count.statusCode, 200, count.body)
+    assert.deepEqual(count.json(), { input_tokens: 3 })
+    assert.ok(!exporter.getFinishedSpans().some(s =>
+      s.name === "moyai.gateway.first_token" || s.name === "moyai.run.model_first_token"))
+    exporter.reset()
+
+    const pending = app.inject({
       method: "POST", url: "/api/internal/gateway/v1/messages",
       headers: { authorization: `Bearer ${access.gatewayApiKey}`, "x-litellm-tags": "client-tag", "user-agent": "claude-code" },
       payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
     })
+    try {
+      for (let i = 0; i < 100 && !exporter.getFinishedSpans().some(s => s.name === "moyai.gateway.first_token"); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      const spans = exporter.getFinishedSpans()
+      assert.ok(!spans.some(s => s.name === "moyai.gateway.model_request" || s.name === "POST /api/internal/gateway/v1/messages"))
+      const earlyParent = spans.find(s => s.name === "moyai.gateway.model_request.start")
+      assert.ok(earlyParent, "relay parent should be exported before the stream ends")
+      const httpStart = spans.find(s => s.name === "POST /api/internal/gateway/v1/messages.start")
+      assert.ok(httpStart)
+      assert.equal(earlyParent.parentSpanId, httpStart.spanContext().spanId)
+      for (const name of ["moyai.gateway.model_policy", "moyai.gateway.first_token"]) {
+        const child = spans.find(s => s.name === name)
+        assert.ok(child, name)
+        assert.equal(child.parentSpanId, earlyParent.spanContext().spanId)
+      }
+      assert.equal(upstreamHeaders?.get("traceparent")?.split("-")[2], earlyParent.spanContext().spanId)
+    } finally {
+      stream?.close()
+      await pending
+    }
+    const res = await pending
 
     assert.equal(res.statusCode, 200, res.body)
     assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId},moyai-session:${session.id}`)
@@ -601,12 +1469,17 @@ describe("gateway-relay tracing", () => {
     assert.equal(firstEvent?.attributes?.["sse.event.kind"], "message_start")
     const firstToken = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
     assert.ok(firstToken)
-    assert.equal(firstToken.parentSpanId, relaySpan.spanContext().spanId)
+    assert.equal(firstToken.parentSpanId, relaySpan.parentSpanId)
     assert.deepEqual(firstToken.attributes, {
       "moyai.session_id": session.id, "moyai.run_id": run.id, "moyai.harness_id": run.harnessId,
       "gen_ai.request.model": session.modelId, "url.path": "/v1/messages", "moyai.first_token.kind": "thinking",
     })
     assert.deepEqual(firstToken.endTime, relaySpan.events.find(event => event.name === "sse.first_content")?.time)
+    const modelFirst = exporter.getFinishedSpans().find(s => s.name === "moyai.run.model_first_token")
+    assert.equal(modelFirst?.attributes["moyai.first_token.kind"], "thinking")
+    assert.equal(modelFirst?.attributes["moyai.run_id"], run.id)
+    assert.equal(modelFirst?.events[0]?.name, "model_first_token")
+    assert.deepEqual(modelFirst?.startTime, firstToken.endTime)
 
     // No SSE body content, model names, thought text, or auth values must appear in span attributes or events.
     const spanJson = JSON.stringify({ attributes: relaySpan.attributes, events: relaySpan.events })
@@ -715,7 +1588,10 @@ describe("gateway-relay tracing", () => {
     const relay = spans.find(span => span.name === "moyai.gateway.model_request")
     const policy = spans.find(span => span.name === "moyai.gateway.model_policy")
     assert.ok(relay && policy)
-    assert.equal(policy.parentSpanId, relay.spanContext().spanId)
+    const relayStart = spans.find(span => span.name === "moyai.gateway.model_request.start")
+    assert.ok(relayStart)
+    assert.equal(policy.parentSpanId, relayStart.spanContext().spanId)
+    assert.equal(relay.parentSpanId, relayStart.spanContext().spanId)
     assert.equal(policy.attributes["moyai.run_id"], run.id)
   })
 

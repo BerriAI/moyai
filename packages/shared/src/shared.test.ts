@@ -9,6 +9,8 @@ import {
   hasVisibleText,
   joinTextSegments,
   looksLikeAutoRouterModel,
+  memoryBytes,
+  memoryRequestExceedsLimit,
   preferredHarness,
 } from "./index.js"
 
@@ -27,10 +29,25 @@ it("treats zero-width and other format characters as blank text", () => {
   assert.equal(hasVisibleText("​*bold*​"), true)
 })
 
+it("treats a reply made only of blank HTML entities as blank text", () => {
+  assert.equal(hasVisibleText("&nbsp;"), false)
+  assert.equal(hasVisibleText(" &nbsp;\n&NBSP; &#160;&#xA0;&#8203;&zwj; "), false)
+  assert.equal(hasVisibleText("&nb\u200bsp;"), false)
+  assert.equal(hasVisibleText("&\u2060#160\ufeff;"), false)
+  assert.equal(hasVisibleText("&nbsp;done"), true)
+  assert.equal(hasVisibleText("a&nbsp;b"), true)
+  assert.equal(hasVisibleText("Use `&nbsp;` for a space"), true)
+  assert.equal(hasVisibleText("&amp;"), true)
+  assert.equal(hasVisibleText("&#65;"), true)
+  assert.equal(hasVisibleText("&#0;"), true)
+  assert.equal(hasVisibleText("&#x110000;"), true)
+  assert.equal(hasVisibleText("&nbsp"), true)
+})
+
 describe("@moyai/shared schemas", () => {
-  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, and Custom", () => {
+  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, GitHub Copilot, and Custom", () => {
     const ids = DEFAULT_HARNESSES.map((h) => h.id)
-    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "custom"])
+    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"])
     for (const h of DEFAULT_HARNESSES) {
       assert.equal(h.capabilities.acpVersion, "1")
     }
@@ -96,5 +113,25 @@ describe("@moyai/shared schemas", () => {
     assert.equal(preferredHarness("google/gemini-2.5-flash"), "antigravity")
     assert.equal(preferredHarness("antigravity-default"), "antigravity")
     assert.equal(preferredHarness("auto_router/gemini"), "claude-code")
+  })
+})
+
+describe("memory quantity comparisons", () => {
+  it("compares Kubernetes memory quantities across units and notations", () => {
+    assert.equal(memoryRequestExceedsLimit("4Gi", "16Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("16Gi", "16Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("17Gi", "16Gi"), true)
+    assert.equal(memoryRequestExceedsLimit("4096Mi", "4Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("4097Mi", "4Gi"), true)
+    assert.equal(memoryRequestExceedsLimit("4G", "4Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("4.5G", "4Gi"), true)
+    assert.equal(memoryRequestExceedsLimit("0.5Gi", "512Mi"), false)
+  })
+
+  it("never reports an unparsable quantity as exceeding the limit", () => {
+    assert.equal(memoryBytes("4Gi"), 4n * 1024n ** 3n * 1_000_000_000n)
+    assert.equal(memoryBytes("bogus"), undefined)
+    assert.equal(memoryRequestExceedsLimit("bogus", "4Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("32Gi", "bogus"), false)
   })
 })

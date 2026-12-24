@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
-import { RuntimeProfileSchema } from "./catalog.js"
+import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
 
@@ -80,6 +80,15 @@ export const SessionSchema = z.object({
   botPersonalTools: z.boolean().optional(),
   // Computed on authenticated session detail and list responses. Never accepted as input.
   goal: SessionGoalSchema.nullable().optional(),
+  // When the session's next timer wakes it. Computed on authenticated session list responses, for the owner only.
+  // Never accepted as input.
+  checkInAt: z.string().optional(),
+  // Whether the parent session is waiting on an unfinished turn of this child: its result will wake the parent.
+  // Computed on authenticated session list responses. Never accepted as input.
+  wakesParent: z.boolean().optional(),
+  // The owner's name, for a viewer who reached this session through its Slack channel.
+  // Computed on authenticated responses. Never accepted as input.
+  sharedBy: z.string().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
@@ -88,8 +97,12 @@ export const SessionSchema = z.object({
   // Null or absent means the model's default; set only for models that support it.
   reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
+  // Absent means the harness default from harnesses.json.
+  permissionMode: PermissionModeSchema.optional(),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
+  // One line the agent wrote about what it is waiting on the user for. The user's next message clears it.
+  needsYou: z.string().nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),
@@ -99,6 +112,15 @@ export const SessionSchema = z.object({
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   checkpointStartedAt: z.string().nullable().optional(),
+  // Backoff after a failed idle checkpoint, shared by every server replica. It applies only while the
+  // session keeps this sandbox and has not been active since.
+  idleCheckpointRetry: z.object({
+    sandboxId: z.string(),
+    lastActiveAt: z.string(),
+    failures: z.number().int().min(1),
+    retryAt: z.string(),
+    reason: z.enum(["workspace_too_large"]).optional(),
+  }).nullable().optional(),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
   // published before this was recorded, or one inherited from another harness.
@@ -117,7 +139,7 @@ export const RunSchema = z.object({
   sessionId: z.string(),
   operationKey: z.string(),
   initiatorUserId: z.string().nullable().optional(),
-  initiatorSource: z.enum(["web", "slack", "automation", "system"]).optional(),
+  initiatorSource: z.enum(["web", "slack", "teams", "automation", "connector", "delegation", "system"]).optional(),
   status: RunStatusSchema,
   prompt: z.string(),
   harnessId: z.string(),
@@ -129,6 +151,10 @@ export const RunSchema = z.object({
   traceId: z.string().nullable().default(null),
   error: z.string().nullable().default(null),
   startedAt: z.string(),
+  // When the first attempt left the queue and began executing. startedAt is
+  // submission time, so startedAt→executingAt is queue wait behind the
+  // session's previous turn.
+  executingAt: z.string().nullable().optional(),
   finishedAt: z.string().nullable().default(null),
 })
 export type Run = z.infer<typeof RunSchema>
@@ -185,6 +211,7 @@ export const ApprovalSchema = z.object({
   status: ApprovalStatusSchema.default("pending"),
   decidedBy: z.string().nullable().default(null),
   decidedAt: z.string().nullable().default(null),
+  always: z.boolean().optional(),
   createdAt: z.string(),
 })
 export type Approval = z.infer<typeof ApprovalSchema>

@@ -1,22 +1,29 @@
+import { alwaysLoadTools, isDotSession } from "@moyai/shared"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
+import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, toolErrorContent,
+import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePointSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
-import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
-import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 import type { OutcomeService } from "../runtime/outcomes.js"
+import { isChatSurfaceId } from "../agentchat/types.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
+import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
+import { findDirectoryUser } from "../auth/accounts.js"
+import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -26,24 +33,32 @@ const MAX_MESSAGE_CHARS = 4000
 const MAX_TOTAL_CHARS = 24000
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_result"])
 
+// Bounded so one read_attached_file result can't crowd out the caller's context.
+// A multiple of 3, so base64 chunks concatenate without padding in between.
+export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
+
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
   "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
-  "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
-  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
+  "You can manage child sessions. A turn you start in a child reports its result back to this session automatically when it finishes, so you can end your turn and resume then. Bot children inherit their bot’s instructions and report their first result.",
+  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, read_attached_file to read files it attached with attach_file (even after its sandbox paused; apply an attached git format-patch with git am instead of redoing the work), interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
   "Unlike turn-local shell monitors, schedule_task and watch (when available) survive sandbox restarts. Use schedule_task to check external review bots: pr_comment watches only match registered Moyai collaborators.",
-  "When the user asks you to pursue an objective persistently until completion (for example a !goal message), or to keep working for a stated amount of time (\"work on this for 3 hours\"), call goal_create once with the objective and externally checkable acceptance criteria — pass maxHours when they gave a time box — then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, cancelled, or past an explicitly requested budget. The owner controls it with !goal status, pause, resume and cancel.",
+  "When the user asks you to pursue an objective persistently until completion (for example a !goal or /goal message), or to keep working for a stated amount of time (\"work on this for 3 hours\"), call goal_create once with the objective and externally checkable acceptance criteria — pass maxHours when they gave a time box — then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, cancelled, or past an explicitly requested budget. The owner controls it with !goal status, pause, resume and cancel.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
+const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after reading any linked issue or PR, call set_session_title with a 2 to 6 word title that says what the work is, such as \"Fix Slack session titles\". Keep it current: call it again when the goal of the work changes, for example when a question turns into a fix or the user redirects the session. Do not rename for progress updates, and never more than once per turn."
+
+const NEEDS_YOU_INSTRUCTIONS = "Before you end a turn that leaves the user something to do before you can continue, such as answering a question, making a choice or granting access, call set_needs_you with one short line saying what, such as \"Pick whether removed members stay removed\". It shows on their board, and their next message clears it. Skip it when the work is done, when an open pull request only awaits review or merge, or when your result goes to a parent session. If a later turn settles it without them, call it with an empty reason."
+
 const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
-function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass) {
+function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass | `orchestration.moyai_api.${string}`, message = "") {
   return {
     content: [
-      ...(typeof failure === "string" ? [toolErrorContent(failure, "")] : []),
+      ...(typeof failure === "string" ? [toolErrorContent(failure, message)] : []),
       { type: "text" as const, text: JSON.stringify(data, null, 2) },
     ],
     ...(failure ? { isError: true } : {}),
@@ -102,20 +117,99 @@ function messageText(event: SessionEvent): string {
   return text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS)}... [truncated]` : text
 }
 
+const MAX_API_RESPONSE_CHARS = 24000
+
+/**
+ * Routes the agent may not call through moyai_api: platform internals,
+ * sign-in, browser OAuth redirects, live streams, entering secrets,
+ * sign-in-method-specific gateway settings, and deciding the approvals that
+ * gate the agent itself.
+ */
+const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
+  { pattern: /^\/api\/internal(\/|$)/ },
+  { pattern: /^\/api\/auth(\/|$)/ },
+  { pattern: /^\/api\/github\/(oauth|install)\// },
+  { pattern: /^\/api\/integrations\/connectors\/[^/]+\/oauth\// },
+  { method: "PUT", pattern: /^\/api\/integrations\/mcps\/[^/]+\/(credential|oauth-client)$/ },
+  // These branch on how the owner signed in (SSO subject vs password), which
+  // the acting identity doesn't carry, so they stay in the web app.
+  { pattern: /^\/api\/settings\/gateway-key$/ },
+  { pattern: /^\/api\/management$/ },
+  // Counts pages people open, so agents must not add to it.
+  { pattern: /^\/api\/usage\/page$/ },
+  { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/decide$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/stream$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/events$/ },
+]
+
+function blockedApiRoute(method: string, pathname: string) {
+  return BLOCKED_API_ROUTES.some(rule => (!rule.method || rule.method === method) && rule.pattern.test(pathname))
+}
+
+export function apiTarget(method: string, path: string): { url: string } | { error: string } {
+  let url: URL
+  try { url = new URL(path, "http://moyai.invalid") } catch { return { error: "Invalid path." } }
+  const pathname = url.pathname.toLowerCase()
+  if (url.origin !== "http://moyai.invalid" || !pathname.startsWith("/api/")) return { error: "Path must start with /api/." }
+  if (/%2e|%2f|%5c|\/\//.test(pathname)) return { error: "Path must not contain encoded separators." }
+  if (blockedApiRoute(method, pathname)) return { error: "This route isn't available to agents. Ask the owner to use the Moyai web app." }
+  return { url: `${url.pathname}${url.search}` }
+}
+
+/**
+ * Builds the classified failure for a moyai_api call: the route template with
+ * raw IDs normalized to :id, and an error class carrying method + route slug
+ * plus the HTTP status, or "failed" when no HTTP response exists.
+ */
+export function moyaiApiFailure(method: string, routePattern: string | undefined, outcome: number | "failed") {
+  const route = routePattern?.startsWith("/api/") ? routePattern.replace(/:[^/]+|\*/g, ":id") : "/api/unknown"
+  const slug = route.slice("/api/".length).toLowerCase().replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "").slice(0, MOYAI_API_ROUTE_SLUG_LIMIT) || "unknown"
+  return { route, errorClass: `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${outcome}` as const }
+}
+
+function apiRoutes(app: FastifyInstance) {
+  const routes: string[] = []
+  for (const line of app.printRoutes({ commonPrefix: false }).split("\n")) {
+    const match = /(\/api\/\S*) \(([^)]+)\)/.exec(line)
+    if (!match) continue
+    const methods = match[2].split(",").map(method => method.trim())
+      .filter(method => ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method) && !blockedApiRoute(method, match[1].toLowerCase()))
+    if (methods.length) routes.push(`${methods.join(",")} ${match[1]}`)
+  }
+  return routes.sort()
+}
+
+async function actingAs(store: Store, config: AppConfig, caller: Session): Promise<AuthUser | null> {
+  const account = await findDirectoryUser(store, caller.userId)
+  if (account) {
+    if (account.disabled) return null
+    return { id: caller.userId, email: account.email, name: account.name, role: account.role, teamId: caller.teamId ?? account.teamId }
+  }
+  if (usesDirectory(config)) return null
+  return { id: caller.userId, email: "", name: "", role: config.authMode === "dev" ? "admin" : "member", teamId: caller.teamId ?? null }
+}
+
 export function registerOrchestration(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
   orchestrator: SessionOrchestrator,
-  connections: GitHubConnections,
   automations?: AutomationService,
   outcomes?: OutcomeService,
 ) {
+  const apiRoute = new AsyncLocalStorage<{ pattern?: string }>()
+  app.addHook("onSend", async (request, _reply, payload) => {
+    const target = apiRoute.getStore()
+    if (target) target.pattern ??= request.routeOptions.url
+    return payload
+  })
+
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
     const grant = internalMcpGrant(config, "orchestration", runId, request.headers.authorization)
     if (!grant) return reply.code(401).send()
-    const live = await activeCredentialGrant(store, grant)
+    const live = await activeCredentialGrant(store, grant, { creatorOptional: true })
     if (!live) return reply.code(403).send()
     const { run, session: caller } = live
     const principal = run.initiatorUserId
@@ -128,7 +222,7 @@ export function registerOrchestration(
     // A live Slack steer leaves the opening event unchanged. Recheck the
     // participant grants on each MCP request, including calls after tools/list.
     const source = turn?.source as Record<string, string> | undefined
-    const shared = Boolean(source && (source.kind !== "slack" || !source.senderId || !source.linkId || source.ownerId))
+    const shared = Boolean(source && (!isChatSurfaceId(source.kind) || !source.senderId || !source.linkId || source.ownerId))
       || (await store.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
     // Keep delegated turns inside their own subtree so they cannot steer a
     // root session into exercising the owner's account permissions.
@@ -142,8 +236,11 @@ export function registerOrchestration(
     // children. Shared or participant-steered turns and turns that never held
     // the grant delegate nothing, and bot turns delegate only for the bot's
     // owner.
-    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
-    const inheritMcp = !shared
+    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean; automationId?: string } | undefined
+    // A live turn from another chat surface doesn't record whether the owner
+    // allowed personal tools there, so it passes no grant to its children.
+    const unrecordedTools = !background && !!source && isChatSurfaceId(source.kind) && source.kind !== "slack"
+    const inheritMcp = !shared && !unrecordedTools
       && (!background
         || turn?.interactive === true
         || (run.initiatorSource === "automation" && caller.taskKey === run.operationKey)
@@ -153,9 +250,28 @@ export function registerOrchestration(
     // owner-authorized wake) passes that same level down; an automation task
     // turn or an already task-scoped child passes down the task-scoped grant.
     const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
+    // The result of a child that the owner's own full-access turn started wakes
+    // this session with that turn's access. Restricted, shared and delegated
+    // turns leave their children's results unauthorized.
+    const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
+    // A turn that cannot mint that mark must not inject into a running child
+    // turn that carries it, or its input would return here with the owner's access.
+    const mayInject = async (target: Session, activeRunId?: string) => {
+      if (reportToParent.ownerTurn || !activeRunId) return true
+      const start = await store.turnStart(target.id, activeRunId)
+      return (start?.reportToParent as { ownerTurn?: boolean } | undefined)?.ownerTurn !== true
+    }
+    // A grant delegated from the admitted automation task turn records the
+    // automation id, so the child's turns keep acting for the creator — GitHub
+    // relays, repositories and Slack included — the way the automation turn
+    // itself does. Every use rechecks the automation and creator
+    // (delegatedAutomationCreator), and the id chains to grandchildren.
+    const automationGrantId = run.initiatorSource === "automation" && caller.taskKey === run.operationKey
+      ? caller.automationId
+      : callerOrigin?.delegateMcp === true ? callerOrigin.automationId : undefined
     const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
       ? {
-          taskOrigin: { parentRunId: run.id, delegateMcp: true },
+          taskOrigin: { parentRunId: run.id, delegateMcp: true, agentStarted: true, ...(automationGrantId && { automationId: automationGrantId }) },
           initiator: { source: "web" as const, userId: principal },
           ...(inheritInteractive ? { interactive: true, background: false } : {}),
         }
@@ -174,15 +290,21 @@ export function registerOrchestration(
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
-    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
-    const server = new McpServer(
+    const catalog = await platformToolCatalog(orchestrator.git)
+    const registry = new PlatformToolRegistry(callerRole, undefined, catalog)
+    const server = alwaysLoadTools(new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: [
         ORCHESTRATION_INSTRUCTIONS,
         registry.allows("watch") ? "Use watch for GitHub events." : "",
+        turn && !restricted && registry.allows("moyai_api")
+          ? "For anything else the owner can do in the Moyai web app, such as creating or editing bots, profiles or admin settings, call moyai_api_routes and then moyai_api."
+          : "",
+        registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
+        registry.allows("set_needs_you") ? NEEDS_YOU_INSTRUCTIONS : "",
         outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
-    )
+    ))
     const registerTool = registry.registrar(server)
 
     const wakes = orchestrator.wakes
@@ -195,6 +317,14 @@ export function registerOrchestration(
       }
     }
 
+    // The owner's scheduled wake of their own personal session is told it keeps
+    // the access of the conversation that scheduled it (enqueueWake), and that
+    // conversation could manage automations. Bot, child, task, automation and
+    // shared sessions, GitHub watch wakes and other background turns stay
+    // read-only. The owner is still read from the wake's own run and turn, not
+    // from the saved prompt.
+    const ownerAutomationWake = ownerWake && !caller.botId && !delegated && !caller.isBotChat
+      && !caller.taskKey && !caller.automationId
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
@@ -204,7 +334,8 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId)
         return {
           automations: result.automations.map((auto) => ({
-            ...(restricted ? {
+            // A turn that can edit automations may read what it edits.
+            ...(restricted && !ownerAutomationWake ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
               timezone: auto.timezone, cronExpression: auto.cronExpression, lastRunAt: auto.lastRunAt,
             } : auto),
@@ -217,22 +348,26 @@ export function registerOrchestration(
       }))
     }
 
-    if (automations && turn && !restricted) {
+    if (automations && turn && (!restricted || ownerAutomationWake)) {
+      const registerTool = ownerAutomationWake
+        ? new PlatformToolRegistry("interactive_user", new Set(["automations"]), catalog).registrar(server)
+        : registry.registrar(server)
       registerTool("create_automation", {
         title: "Create automation",
-        description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",
+        description: "Create a standalone scheduled (five-field cronExpression + IANA timezone), webhook, Slack or GitHub event automation that spawns a fresh session on each run.",
         inputSchema: {
           name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
           prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
           triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
           timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
-          webhookProvider: z.enum(["slack", "webhook"]).optional().describe("Required when triggerType is 'webhook'."),
+          webhookProvider: z.enum(["slack", "webhook", "github"]).optional().describe("Required when triggerType is 'webhook'. 'github' runs on Moyai GitHub App events for triggerFilter.repository."),
           triggerFilter: z.object({
             channelId: z.string().trim().min(1).optional().describe("Optional Slack channel ID to scope this trigger."),
-            eventType: z.string().trim().min(1).optional().describe("Optional webhook event type filter."),
+            eventType: z.string().trim().min(1).optional().describe("Optional event type filter. For GitHub, a comma-separated list of event or event.action names, e.g. 'pull_request.opened, pull_request_review.submitted, check_suite.completed'."),
             textContains: z.string().trim().min(1).optional().describe("Optional case-insensitive text substring filter."),
-          }).nullable().optional().describe("Optional filter to scope Slack or webhook events instead of matching all events."),
+            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional().describe("GitHub owner/name repository. Required for GitHub triggers."),
+          }).nullable().optional().describe("Optional filter to scope Slack, webhook or GitHub events instead of matching all events."),
           botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
           maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
@@ -259,11 +394,12 @@ export function registerOrchestration(
           triggerType: z.enum(["cron", "webhook"]).optional(),
           cronExpression: z.string().trim().min(1).nullable().optional(),
           timezone: z.string().trim().min(1).optional(),
-          webhookProvider: z.enum(["slack", "webhook"]).nullable().optional(),
+          webhookProvider: z.enum(["slack", "webhook", "github"]).nullable().optional(),
           triggerFilter: z.object({
             channelId: z.string().trim().min(1).optional(),
             eventType: z.string().trim().min(1).optional(),
             textContains: z.string().trim().min(1).optional(),
+            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
           }).nullable().optional(),
           botId: z.string().trim().min(1).nullable().optional(),
           maxConcurrency: z.number().int().min(1).optional(),
@@ -291,6 +427,56 @@ export function registerOrchestration(
       }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
     }
 
+    // The owner's own live turn may do anything the owner can do in the web
+    // app. Requests replay through the same routes and permission checks the
+    // UI uses, so admin settings stay admin-only.
+    if (turn && !restricted) {
+      registerTool("moyai_api_routes", {
+        title: "List Moyai API routes",
+        description: "List the Moyai web API routes moyai_api can call: bots, profiles, sessions, automations, outcomes, skills, models, approvals and admin settings.",
+        inputSchema: {},
+      }, async () => textResult({ routes: apiRoutes(app) }))
+
+      registerTool("moyai_api", {
+        title: "Call Moyai API",
+        description: "Call a Moyai web API route as the session owner, exactly as the web app would. Use moyai_api_routes to discover routes. For example, POST /api/bots with {name, description, systemPrompt, modelId} creates a bot.",
+        inputSchema: {
+          method: z.enum(MOYAI_API_METHODS),
+          path: z.string().trim().min(1).describe("Route path starting with /api/, with any query string, e.g. /api/bots?scope=mine."),
+          body: z.record(z.unknown()).optional().describe("JSON request body for POST, PUT and PATCH."),
+        },
+      }, async ({ method, path, body }) => {
+        const target = apiTarget(method, path)
+        if ("error" in target) return textResult({ error: target.error }, "orchestration.scope_denied")
+        const matched: { pattern?: string } = {}
+        let response
+        try {
+          const user = await actingAs(store, config, caller)
+          if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
+          response = await apiRoute.run(matched, () => injectAsUser(user, headers => app.inject({
+            method, url: target.url, headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
+            ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
+          })))
+        } catch (error) {
+          const { route, errorClass } = moyaiApiFailure(method, matched.pattern, "failed")
+          const detail = error instanceof Error ? error.message : String(error)
+          const message = `${method} ${route} failed without an HTTP response: ${detail}`
+          return textResult({ error: message, route }, errorClass, message)
+        }
+        if (response.statusCode >= 400) {
+          const status = response.statusCode
+          const { route, errorClass } = moyaiApiFailure(method, matched.pattern, status)
+          const message = `${method} ${route} returned HTTP ${status}.`
+          return textResult({ error: message, route, status }, errorClass, message)
+        }
+        let data: unknown = response.body
+        try { data = JSON.parse(response.body) } catch { /* not JSON */ }
+        const text = typeof data === "string" ? data : JSON.stringify(data)
+        const result = { status: response.statusCode, body: text.length > MAX_API_RESPONSE_CHARS ? `${text.slice(0, MAX_API_RESPONSE_CHARS)}... [truncated]` : data }
+        return textResult(result)
+      })
+    }
+
     registerTool("schedule_task", {
       description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. Finish your turn after scheduling.",
       inputSchema: {
@@ -303,9 +489,9 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on comments from registered Moyai collaborators or completed CI suites on an accessible GitHub PR. Like schedule_task, this watch survives sandbox restarts, unlike turn-local shell monitors. Use schedule_task to check external review bots. Requires GitHub webhook delivery.",
+      description: "Wake this session on comments from registered Moyai collaborators or completed CI suites on an accessible GitHub PR or GitLab MR. Like schedule_task, this watch survives sandbox restarts, unlike turn-local shell monitors. Use schedule_task to check external review bots. Requires that provider's webhook delivery.",
       inputSchema: {
-        repository: GitHubRepoName,
+        repository: GitRepoName,
         prNumber: z.number().int().positive(),
         event: z.enum(["pr_comment", "ci_completed"]),
         checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
@@ -313,8 +499,9 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      if (!await connections.webhookSecret()) {
-        throw new SessionWakeError("orchestration.webhook_unconfigured", "Configure the GitHub webhook before adding watches.")
+      const { provider } = await orchestrator.git.registry.route(watch.repository)
+      if (!await provider.webhookSecret()) {
+        throw new SessionWakeError("orchestration.webhook_unconfigured", `Configure the ${provider.label} webhook before adding watches.`)
       }
       return wakes.watch(caller, run, prompt, watch)
     }))
@@ -370,7 +557,7 @@ export function registerOrchestration(
 
     registerTool("create_session", {
       title: "Create child session",
-      description: "Create an isolated child session. Include a self-contained prompt to start it immediately.",
+      description: "Create an isolated child session. Include a self-contained prompt to start it immediately. Pass files to give the child copies of files from your workspace (mocks, screenshots, specs); its sandbox cannot read yours.",
       inputSchema: {
         title: z.string().trim().min(1).max(200).optional().describe("Short title for the child session."),
         prompt: z.string().trim().min(1).optional().describe("Initial prompt to start immediately in the child session."),
@@ -378,10 +565,31 @@ export function registerOrchestration(
         blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
         modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
         operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key so retries reuse the same child session and initial turn instead of creating duplicates."),
+        files: z.array(z.string().trim().min(1).max(1024)).min(1).max(PARENT_FILE_LIMITS.files).optional()
+          .describe(`Paths relative to your workspace root to copy into the child as attachments of its first message. Requires prompt. Up to ${PARENT_FILE_LIMITS.files} image, PDF, ZIP, text or source files, ${PARENT_FILE_LIMITS.fileBytes / 1024 / 1024} MiB each and ${PARENT_FILE_LIMITS.totalBytes / 1024 / 1024} MiB in total.`),
       },
-    }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
+    }, async ({ title, prompt: brief, harnessId, blueprintId, modelId, operationKey, files }) => {
+      let paths: string[] | undefined
+      try {
+        paths = files && parentFilePaths(files)
+      } catch (error) {
+        return textResult({ error: (error as Error).message }, "orchestration.operation_failed")
+      }
+      if (paths && !brief) return textResult({ error: "files requires a prompt." }, "orchestration.operation_failed")
+      const prompt = brief && paths ? withParentFilesNote(brief, paths) : brief
+      const owner = { id: caller.userId, teamId: caller.teamId }
+      const parentFiles: ParentFileStore = {
+        read: async path => orchestrator.sharedWorkspaceFile((await store.getSession(caller.id)) ?? caller, path),
+        draft: (file, bytes) => store.attachments.draft(owner, file, bytes, { staged: true }),
+        discard: id => store.attachments.discard(owner, id),
+      }
+      // Only a run whose opening message was recorded counts as started; a partial admission does not.
+      const startedTurn = async (sessionId: string, key: string) => {
+        const existing = await store.findRunByOperationKey(sessionId, key)
+        return !!existing && !!(await store.turnStart(sessionId, existing.id))
+      }
       const settings = {
-        title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
+        title: title ?? ((brief && readableTitle(brief, 80)) || "Child session"),
         harnessId: harnessId ?? caller.harnessId,
         blueprintId: blueprintId ?? caller.blueprintId,
         modelId: modelId ?? caller.modelId,
@@ -397,10 +605,16 @@ export function registerOrchestration(
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
             return textResult({ session: summarizeSession(prepared), run: null })
           }
-          const started = await orchestrator.startTask({
+          const delegation = await ownerTask()
+          const started = await startWithParentFiles(paths, parentFiles, async () => {
+            if (!operationKey) return false
+            const key = botChildKey(caller.id, operationKey)
+            const previous = await store.findTask(key)
+            return !!previous && await startedTurn(previous.id, key)
+          }, uploads => orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt, operationKey, ...await ownerTask(),
-          })
+            bot, child: settings, prompt, operationKey, ...delegation, ...(uploads && { uploads }),
+          }))
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, "orchestration.task_limit")
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
@@ -433,16 +647,22 @@ export function registerOrchestration(
         let initialRun: { id: string; status: string } | null = null
         let deduplicated = false
         if (prompt) {
-          const started = await orchestrator.startWebTurn({
-            sessionId: child.id,
-            prompt,
-            modelId: child.modelId,
-            operationKey: operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`,
-            userId: caller.userId,
-            teamId: caller.teamId,
-            interactive: !restricted, background,
-            ...childGrant(!!child.botId),
-          })
+          const turnKey = operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`
+          const created = child
+          const started = await startWithParentFiles(paths, parentFiles,
+            async () => !!operationKey && await startedTurn(created.id, turnKey),
+            uploads => orchestrator.startWebTurn({
+              sessionId: created.id,
+              prompt,
+              ...(uploads && { uploads }),
+              modelId: created.modelId,
+              operationKey: turnKey,
+              userId: caller.userId,
+              teamId: caller.teamId,
+              interactive: !restricted, background,
+              reportToParent,
+              ...childGrant(!!created.botId),
+            }))
           if (started) {
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
               return textResult({
@@ -479,7 +699,7 @@ export function registerOrchestration(
         limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional().describe("Max sessions to return (default 20)."),
       },
     }, async ({ scope = "children", query, limit = DEFAULT_LIST_LIMIT }) => {
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const descendants = collectDescendantIds(caller.id, owned)
       const effectiveScope = restricted && scope === "all" ? "descendants" : scope
       const needle = query?.toLowerCase()
@@ -498,24 +718,61 @@ export function registerOrchestration(
       })
     })
 
+    registerTool("set_session_title", {
+      title: "Set session title",
+      description: "Set this session's sidebar title to a short summary of the work (2 to 6 words). Call it again when the goal of the work changes so the title stays current. Never replaces a title the user chose.",
+      inputSchema: {
+        title: z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]+$/).describe("Short title, for example \"Fix Slack session titles\"."),
+      },
+    }, async ({ title }) => {
+      const current = await store.getSession(caller.id)
+      if (!current) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      if (current.titleEdited) return textResult({ updated: false, title: current.title, reason: "This session already has a chosen title." })
+      // A task or child keeps the title it was created with: create_session retries match on it,
+      // and a bot chat takes the bot's name back each time it reopens.
+      if (current.parentSessionId || current.taskKey || current.isBotChat) return textResult({ updated: false, title: current.title, reason: "This session's title is set by whoever started it." })
+      const clean = readableTitle(title, 80)
+      if (!clean) return textResult({ error: "Title has no readable text." }, true)
+      // Agent titles leave titleEdited unset so a later call can keep the title current;
+      // a rename by the user sets it and wins from then on.
+      await store.updateSession(caller.id, { title: clean })
+      return textResult({ updated: true, title: clean })
+    })
+
+    registerTool("set_needs_you", {
+      title: "Set what this session needs from the user",
+      description: "Say in one line what the user has to do before this session can continue. It puts the session under Needs you on their board until they reply. An empty reason clears it.",
+      inputSchema: {
+        reason: z.string().trim().max(140).regex(/^[^\x00-\x1f]*$/).describe("What the user has to do, for example \"Pick whether removed members stay removed\". Empty clears it."),
+      },
+    }, async ({ reason }) => {
+      const needsYou = reason || null
+      if (!await store.updateSession(caller.id, { needsYou })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      return textResult({ needsYou })
+    })
+
     registerTool("get_session", {
       title: "Get session details",
-      description: "Get a session's status, active run, direct children, and sandbox-to-sandbox ACP adapter endpoint when running.",
+      description: "Get a session's status, active run, direct children, and sandbox-to-sandbox ACP adapter endpoint when running. A not_found_or_inaccessible result is final; do not retry or poll that session ID.",
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
       },
     }, async ({ sessionId }) => {
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        return textResult({
+          code: "not_found_or_inaccessible",
+          retryable: false,
+          message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+        })
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
       const peer = open?.run
       const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
-        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId
+        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId && await mayInject(target, peer.id)
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
@@ -543,7 +800,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -551,8 +808,12 @@ export function registerOrchestration(
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
         const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
-        if (steerIfRunning && interactive) {
+        // Steering is bound to the run that was checked, so a marked turn that
+        // starts in between cannot receive this message.
+        const activeRunId = steerIfRunning && interactive ? (await store.openTurn(target.id))?.run.id : undefined
+        if (activeRunId && await mayInject(target, activeRunId)) {
           const steered = await orchestrator.steerWebTurn({
+            expectedRunId: activeRunId,
             sessionId: target.id,
             userId: caller.userId,
             teamId: caller.teamId,
@@ -577,6 +838,8 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           interactive, background,
+          // A turn started in a plain direct child reports its result back here.
+          ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent }),
           // Only sessions in the caller's own subtree inherit its grant.
           ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.
@@ -597,17 +860,17 @@ export function registerOrchestration(
 
     registerTool("read_session", {
       title: "Read session transcript",
-      description: "Read conversation messages from a session in your scope, newest page by default.",
+      description: "Read conversation messages from a session in your scope, newest page by default. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         limit: z.number().int().min(1).max(MAX_MESSAGE_LIMIT).optional().describe("Messages to return (default 20)."),
         beforeSeq: z.number().int().positive().optional().describe("Return messages strictly before this sequence number."),
       },
     }, async ({ sessionId, limit = DEFAULT_MESSAGE_LIMIT, beforeSeq }) => {
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        return terminalSessionLookup()
       }
       const events = (await store.listEvents(target.id)).filter(
         (event) => CONVERSATION_KINDS.has(event.kind) && (beforeSeq === undefined || event.seq < beforeSeq),
@@ -638,6 +901,60 @@ export function registerOrchestration(
       })
     })
 
+    registerTool("read_attached_file", {
+      title: "Read attached file",
+      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work. Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
+      inputSchema: {
+        sessionId: z.string().trim().min(1).describe("Target session id."),
+        fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
+        offset: z.number().int().nonnegative().optional().describe("Byte offset to read from; pass the previous nextOffset."),
+      },
+    }, async ({ sessionId, fileId, offset = 0 }) => {
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const target = owned.find((s) => s.id === sessionId)
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
+        return textResult({
+          code: "not_found_or_inaccessible",
+          retryable: false,
+          message: "Session not found or inaccessible. Do not retry with this session ID.",
+        })
+      }
+      if (!fileId) {
+        const files = new Map<string, ArtifactPublication & { createdAt: string }>()
+        for (const event of await store.listEvents(target.id)) {
+          const parsed = event.kind === "artifact_published" ? ArtifactPublication.safeParse(event.payload) : undefined
+          if (parsed?.success) files.set(parsed.data.id, { ...parsed.data, createdAt: event.createdAt })
+        }
+        return textResult({ session: summarizeSession(target), files: [...files.values()] })
+      }
+      const rawMeta = await store.lastPublication(target.id, "artifact_published", fileId)
+      if (!rawMeta) {
+        return textResult({
+          sessionId: target.id,
+          fileId,
+          code: "file_not_found",
+          retryable: false,
+          message: "Attached file not found. Call read_attached_file without fileId to list this session's attached files.",
+        })
+      }
+      const meta = ArtifactPublication.safeParse(rawMeta)
+      if (!meta.success) return textResult({ error: "Attached file metadata is invalid." }, "orchestration.operation_failed")
+      const file = await store.attachments.readImport(target.id, `artifact:${fileId}`)
+      if (!file) return textResult({ error: "Attached file content is missing from storage." }, "orchestration.operation_failed")
+      const bytes = await buffer(file.body)
+      const binary = bytes.includes(0) || !Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)
+      let end = Math.min(bytes.length, offset + ATTACHED_FILE_CHUNK_BYTES)
+      // Keep UTF-8 chunks on character boundaries so each one decodes cleanly.
+      if (!binary) while (end < bytes.length && end > offset && (bytes[end]! & 0xc0) === 0x80) end--
+      const chunk = bytes.subarray(Math.min(offset, bytes.length), end)
+      return textResult({
+        file: meta.data,
+        offset,
+        ...(binary ? { encoding: "base64", content: chunk.toString("base64") } : { encoding: "utf8", content: chunk.toString("utf8") }),
+        ...(end < bytes.length ? { nextOffset: end } : {}),
+      })
+    })
+
     registerTool("interrupt_session", {
       title: "Interrupt active turn",
       description: "Interrupt the active turn in another session.",
@@ -648,7 +965,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot interrupt the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -667,7 +984,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot delete the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = await store.listSessions(caller.userId)
+      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -676,7 +993,19 @@ export function registerOrchestration(
         const deleted = await orchestrator.deleteSession(target.id)
         return textResult({ sessionId: target.id, deleted })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
+        const message = error instanceof Error ? error.message : String(error)
+        // A busy session is refused, not broken: say how to proceed. The 409 also covers
+        // checkpointing, which interrupt_session cannot stop.
+        if ((error as { statusCode?: number }).statusCode === 409) {
+          return textResult({
+            sessionId: target.id,
+            deleted: false,
+            code: "operation_conflict",
+            retryable: true,
+            message: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
+          })
+        }
+        return textResult({ error: message }, "orchestration.operation_failed")
       }
     })
 
@@ -719,6 +1048,12 @@ export function registerOrchestration(
           parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,
+          // Only a live turn the owner started may hand the bot an
+          // owner-checked principal. Background, task, issue, automation,
+          // connector and participant-steered (shared) turns may not.
+          ownerDelegated: !background && !shared && !turn?.taskOrigin
+            && run.initiatorUserId === caller.userId && (run.initiatorSource === "web"
+            || run.initiatorSource === "slack" || run.initiatorSource === "teams"),
           ...await ownerTask(),
         })
         if (!started) {
@@ -806,10 +1141,13 @@ export function registerOrchestration(
 
       registerTool("record_metric", {
         title: "Record metric values",
-        description: "Record dated values for a metric. A value for an existing date replaces it.",
+        description: "Record dated values for a metric you defined with define_metric. One call per metric: pass its id and a points array, even for a single value. A value for an existing date replaces it.",
         inputSchema: {
-          id: z.string(),
-          points: z.array(z.object({ date: z.string().describe("YYYY-MM-DD or ISO timestamp of the period."), value: z.number() })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
+          id: z.string().describe("Metric id from define_metric or outcome_state, not its name."),
+          points: z.array(OutcomePointSchema.extend({
+            date: OutcomePointSchema.shape.date.describe("Period as YYYY-MM-DD, or a UTC timestamp such as 2026-12-23T20:00:00Z. Numeric offsets like +00:00 are rejected."),
+            value: OutcomePointSchema.shape.value.describe("A JSON number, not a string."),
+          })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
         },
       }, async (input) => {
         const outcome = await writable()

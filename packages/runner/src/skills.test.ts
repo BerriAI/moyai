@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { readFile, stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { zipSync, strToU8 } from "fflate"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -10,9 +12,16 @@ import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { registerSkills } from "./skills.js"
+import { registerRunnerHttpTelemetry } from "./telemetry.js"
 
 const ref = { name: "handoff", id: "one", version: "1", updatedAt: null }
 const archive = Buffer.from(zipSync({ "SKILL.md": strToU8("Use notes.txt"), "notes.txt": strToU8("Test notes") }))
+
+// What Finder's Compress produces for a skill folder.
+const wrapped = Buffer.from(zipSync({
+  "handoff/": new Uint8Array(), "handoff/SKILL.md": strToU8("Use notes.txt"), "handoff/docs/": new Uint8Array(),
+  "handoff/docs/notes.txt": strToU8("Test notes"), "handoff/.DS_Store": strToU8("x"), "__MACOSX/handoff/._SKILL.md": strToU8("x"),
+}))
 
 it("offers lazy discovery, isolates credentials and cleans up selected files at turn end", async t => {
   const app = Fastify()
@@ -21,7 +30,21 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   app.post("/api/internal/gateway/v1/skills", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-skills")
     calls.push(request.body)
-    if (offline) return reply.code(503).send("upstream detail")
+    const body = request.body as { action: string; skill?: { name: string } }
+    if (offline || (body.action === "load" && body.skill?.name === "broken")) return reply.code(503).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "missing") return reply.code(404).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "stale") return reply.code(409).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "unportable") return reply.code(422).send("upstream detail")
+    if (body.action === "load" && (body.skill as unknown) === "wrapped") return reply.type("application/zip").send(wrapped)
+    if (body.action === "load" && (body.skill as unknown) === "garbage") return reply.type("application/zip").send(Buffer.from("not a zip archive"))
+    if ((body.skill as unknown) === "dropped" || (body as { query?: string }).query === "dropped") {
+      reply.hijack()
+      reply.raw.writeHead(200, { "content-type": "application/zip" })
+      reply.raw.write("PK")
+      reply.raw.destroy()
+      return reply
+    }
+    if (body.action === "search" && (body as { query?: string }).query === "malformed") return { skills: null }
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
@@ -75,10 +98,51 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const error = await load()
   assert.equal(error.isError, true)
   assert.doesNotMatch(JSON.stringify(error), /upstream detail|example-skills/)
+  assert.match((error.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
+  const searchError = await client.callTool({ name: "search_skills", arguments: { query: "handoff", offset: 2 } })
+  assert.equal(searchError.isError, true)
+  assert.doesNotMatch(JSON.stringify(searchError), /upstream detail|example-skills/)
+  assert.match((searchError.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
   offline = false
+  const missing = await client.callTool({ name: "load_skill", arguments: { name: "missing" } })
+  assert.equal(missing.isError, true)
+  assert.doesNotMatch(JSON.stringify(missing), /upstream detail|example-skills/)
+  assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
+  const classified = async (name: string, pattern: RegExp) => {
+    const failure = await client.callTool({ name: "load_skill", arguments: { name } })
+    assert.equal(failure.isError, true)
+    assert.doesNotMatch(JSON.stringify(failure), /upstream detail|example-skills/)
+    assert.match((failure.content as { text: string }[])[0].text, pattern)
+  }
+  await classified("stale", /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
+  await classified("unportable", /^Moyai tool error: skills\.archive_invalid\n[^]*SKILL\.md/)
+  await classified("garbage", /^Moyai tool error: skills\.archive_invalid\n[^]*archive is invalid/)
+  await classified("dropped", /^Moyai tool error: skills\.hub_unavailable\n/)
+  // A name the schema used to reject as a bare "invalid arguments" either
+  // resolves to the skill it plainly means or says what a name looks like.
+  for (const name of ["/Missing", "litellm:missing", " skills/MISSING "]) {
+    await classified(name, /^Moyai tool error: skills\.not_found\n/)
+    assert.deepEqual(calls.at(-1), { action: "load", skill: "missing" })
+  }
+  const before = calls.length
+  // A path with more than one prefix is not a name, even when it ends in one.
+  for (const name of ["my skill", "release_notes", "", "../missing/..", "a/b/missing", "/a/b:missing", "//missing", "../missing", "a:b:missing", ":missing"]) {
+    await classified(name, /^Moyai tool error: skills\.invalid_name\n[^]*lowercase letters, digits and hyphens[^]*search_skills/)
+  }
+  assert.equal(calls.length, before)
+  const folder = await client.callTool({ name: "load_skill", arguments: { name: "wrapped" } })
+  const folderText = (folder.content as { text: string }[])[0].text
+  assert.match(folderText, /^Skill \/wrapped\nDirectory: .*\nFiles: SKILL\.md, docs\/notes\.txt\n\nUse notes\.txt$/)
+  assert.equal(await readFile(join(/Directory: (.*)/.exec(folderText)![1], "docs/notes.txt"), "utf8"), "Test notes")
+  const droppedSearch = await client.callTool({ name: "search_skills", arguments: { query: "dropped", offset: 2 } })
+  assert.equal(droppedSearch.isError, true)
+  assert.match((droppedSearch.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
+  const malformedSearch = await client.callTool({ name: "search_skills", arguments: { query: "malformed", offset: 2 } })
+  assert.equal(malformedSearch.isError, true)
+  assert.match((malformedSearch.content as { text: string }[])[0].text, /^Moyai tool error: skills\.hub_unavailable\n/)
   const loaded = await load()
   assert.deepEqual(await load(), loaded)
-  assert.equal(calls.length, 3)
+  assert.equal(calls.length, 15)
   const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
   assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
   const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })
@@ -95,7 +159,23 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal((await probe()).statusCode, 403)
   await skills.end()
   offline = true
-  await assert.rejects(skills.begin(selected, new AbortController().signal), /Select it again/)
+  const warnings: string[] = []
+  const failed = await skills.begin(selected, new AbortController().signal, message => warnings.push(message))
+  assert.deepEqual(warnings, ["Couldn’t load /handoff. Select it again or send without it."])
+  assert.match(failed!.prompt, /skill \/handoff failed to load.*\n\nUser request:\nPrepare a handoff/s)
+  assert.doesNotMatch(failed!.prompt + warnings.join(" "), /upstream detail|example-skills/)
+  assert.ok(failed?.skillServer)
+  await skills.end()
+  // Cancellation is not downgraded to a recoverable failed load.
+  await assert.rejects(skills.begin(selected, AbortSignal.abort()), { name: "AbortError" })
+  await skills.end()
+  offline = false
+  const mixed = { ...request, skills: { ...authorized.skills, selected: [ref, { ...ref, name: "broken", id: "two" }] } }
+  const partialWarnings: string[] = []
+  const partial = await skills.begin(mixed, new AbortController().signal, message => partialWarnings.push(message))
+  assert.deepEqual(partialWarnings, ["Couldn’t load /broken. Select it again or send without it."])
+  assert.match(partial!.prompt, /Use notes\.txt[\s\S]*skill \/broken failed to load[\s\S]*User request:\nPrepare a handoff/)
+  await skills.end()
 })
 
 it("filters management schemas on discovery and refuses hidden calls after revocation", async t => {
@@ -104,13 +184,30 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   const calls: object[] = []
   let allowed = ["upload", "get"]
   let mcp = ["request", "list"]
+  let statuses: number[] = []
+  let disconnect = false
+  let discoveryUnavailable = false
   app.post("/api/internal/gateway/v1/management", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer test-management")
     const body = request.body as { group: string }
-    if (body.group === "discover") return { skills: allowed, mcp }
+    if (body.group === "discover") {
+      if (discoveryUnavailable) {
+        discoveryUnavailable = false
+        return reply.code(503).send({ error: "Unavailable" })
+      }
+      return { skills: allowed, mcp }
+    }
     calls.push(body)
+    if (disconnect) {
+      disconnect = false
+      reply.hijack()
+      reply.raw.destroy()
+      return
+    }
+    const status = statuses.shift()
+    if (status) return reply.code(status).send({ error: "Unavailable" })
     if (allowed.includes("scan_submission")) return reply.code(503).send({ detail: "Security scanning is not configured" })
-    if (allowed.includes("download")) return reply.type("application/zip").send(archive)
+    if (allowed.some(action => /^download(?:$|_)/.test(action))) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
   })
   const root = await app.listen({ port: 0, host: "localhost" })
@@ -162,6 +259,34 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "scan_submission", submission_id: "pending" } } })
   assert.equal(scan.isError, true)
   assert.deepEqual(scan.content, [{ type: "text", text: "HTTP 503: Security scanning is not configured" }])
+  await t.test("retries transient Skills reads once and preserves status without retrying writes", async () => {
+    allowed = ["list", "get", "upload"]
+    const call = (operation: object) => client.callTool({ name: "manage_skills", arguments: { operation } })
+    const before = calls.length
+    statuses = [503]
+    assert.equal((await call({ action: "list" })).isError, false)
+    assert.equal(calls.length, before + 2)
+    statuses = [502, 504, 503]
+    const unavailable = await call({ action: "get", name: ref.name })
+    assert.equal(unavailable.isError, true)
+    assert.match(JSON.stringify(unavailable.content), /HTTP 504/)
+    assert.equal(calls.length, before + 4)
+    const mutation = await call(operation)
+    assert.equal(mutation.isError, true)
+    assert.match(JSON.stringify(mutation.content), /HTTP 503/)
+    assert.equal(calls.length, before + 5)
+    statuses = [403]
+    assert.equal((await call({ action: "list" })).isError, true)
+    assert.equal(calls.length, before + 6)
+    discoveryUnavailable = true
+    assert.ok(await skillTool())
+    disconnect = true
+    assert.equal((await call({ action: "get", name: ref.name })).isError, false)
+    assert.equal(calls.length, before + 8)
+    disconnect = true
+    assert.match(JSON.stringify((await call(operation)).content), /network error/)
+    assert.equal(calls.length, before + 9)
+  })
   allowed = ["download"]
   const result = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "download", name: ref.name } } })
   const text = (result.content as { text: string }[])[0].text
@@ -170,8 +295,90 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.deepEqual(await readFile(path), archive)
   assert.equal((await stat(dirname(path))).mode & 0o777, agentDirectoryMode)
   assert.equal((await stat(path)).mode & 0o777, agentFileMode)
+  await t.test("retries transient Skills archive downloads before saving", async () => {
+    for (const operation of [
+      { action: "download", name: ref.name },
+      { action: "download_version", name: ref.name, version_id: ref.version },
+      { action: "download_submission", submission_id: "pending" },
+    ]) {
+      allowed = [operation.action]
+      statuses = [503]
+      const before: number = calls.length
+      const result = await client.callTool({ name: "manage_skills", arguments: { operation } })
+      assert.equal(result.isError, false, operation.action)
+      assert.deepEqual(calls.slice(before), Array(2).fill({ group: "skills", operation }))
+      const text = (result.content as { text: string }[])[0].text
+      const path = /^Downloaded to (.+) for this turn\.$/.exec(text)?.[1]
+      assert.ok(path)
+      assert.deepEqual(await readFile(path), archive)
+    }
+  })
   allowed = []
   assert.equal(await schema(), undefined)
   await skills.end()
   await assert.rejects(stat(path), { code: "ENOENT" })
+})
+
+it("records sanitized relay status and transport error attributes on the active span", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+
+  const app = Fastify()
+  let mode: "502" | "reset" = "502"
+  app.post("/api/internal/gateway/v1/skills", async (_request, reply) => {
+    if (mode === "502") return reply.code(502).send("sensitive upstream detail")
+    reply.hijack()
+    reply.raw.destroy()
+    return reply
+  })
+  const root = await app.listen({ port: 0, host: "localhost" })
+  t.after(() => app.close())
+
+  const runner = Fastify()
+  registerRunnerHttpTelemetry(runner)
+  const previous = process.env.MOYAI_INTERNAL_URL
+  process.env.MOYAI_INTERNAL_URL = root + "/"
+  const skills = registerSkills(runner)
+  if (previous === undefined) delete process.env.MOYAI_INTERNAL_URL
+  else process.env.MOYAI_INTERNAL_URL = previous
+  t.after(async () => { await skills.end(); await runner.close() })
+  await runner.listen({ port: 0, host: "localhost" })
+
+  const request = RunnerTurnRequestSchema.parse({
+    sessionId: "diag", runId: "r1", writerEpoch: 1, prompt: "Check skills",
+    harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
+    gatewayBaseUrl: root + "/api/internal/gateway/v1",
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "diag", "x-moyai-run-id": "r1", "x-moyai-harness-id": "claude-code" },
+    skills: { token: "example-skills", selected: [] },
+  })
+  const started = await skills.begin(request, new AbortController().signal)
+  const local = started!.skillServer!
+  const client = new Client({ name: "test", version: "1" })
+  t.after(() => client.close())
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {
+    requestInit: { headers: { authorization: "Bearer " + local.token } },
+  }))
+
+  exporter.reset()
+  await client.callTool({ name: "search_skills", arguments: { query: "ydrive" } })
+  const statusSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(statusSpan?.attributes["moyai.skills.relay_status"], 502)
+
+  exporter.reset()
+  const browseResult = await client.callTool({ name: "search_skills", arguments: { query: "" } })
+  assert.notEqual(browseResult.isError, true)
+  const browseSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(browseSpan?.attributes["moyai.skills.relay_status"], 502)
+
+  mode = "reset"
+  exporter.reset()
+  await client.callTool({ name: "search_skills", arguments: { query: "ydrive" } })
+  const resetSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(resetSpan?.attributes["moyai.skills.transport_error"], "TypeError")
+  assert.ok(typeof resetSpan?.attributes["moyai.skills.transport_code"] === "string")
 })

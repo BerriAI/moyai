@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
-import { SessionSchema } from "@moyai/shared"
-import { MemoryStore, PostgresStore } from "./store.js"
+import { RunSchema, SessionSchema } from "@moyai/shared"
+import { MemoryStore, PostgresStore, groupPullRequestSummaries } from "./store.js"
 import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
@@ -69,10 +69,40 @@ for (const backend of ["memory", "postgres"]) {
     const cleared = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, rescheduled)
     assert.equal(cleared?.closeCheckAt, null)
     assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, rescheduled), null)
+    // Unfinished rows come due again once they have gone unchecked for a while, after any pending close.
+    const quiet = await due(new Date(Date.now() + 7 * 60 * 60_000).toISOString())
+    assert.equal(quiet[0].prNumber, 2)
+    assert.deepEqual(quiet.map(row => row.prNumber).sort(), [1, 2, 4])
     // A publish finishing after the close webhook must leave verification queued for the new head.
     const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
     assert.equal(next.closeCheckAt, first)
     assert.deepEqual((await due(later)).map(row => [row.prNumber, row.headSha]), [[2, next.headSha]])
+  })
+
+  it(`keeps every publisher linked to a shared pull request (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/shared-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const pr = { repository, prNumber: 7, branch: "feature", headSha: "a".repeat(40), status: "open" as const }
+    await store.upsertSessionPullRequest({ ...pr, sessionId: "sess-first" })
+    const taken = await store.upsertSessionPullRequest({ ...pr, sessionId: "sess-follow-up", headSha: "b".repeat(40) })
+    // The follow-up owns the watch, but the first session keeps its link so the sidebar can cluster them.
+    assert.equal(taken.sessionId, "sess-follow-up")
+    assert.deepEqual(taken.sessionIds, ["sess-first", "sess-follow-up"])
+    for (const id of ["sess-first", "sess-follow-up"]) {
+      assert.deepEqual((await store.listSessionPullRequests([id])).map(row => row.prNumber), [7])
+    }
+    const summaries = groupPullRequestSummaries(await store.listSessionPullRequests(["sess-first", "sess-follow-up"]))
+    assert.deepEqual(summaries.get("sess-first"), summaries.get("sess-follow-up"))
+    assert.equal(summaries.get("sess-first")?.[0]?.prNumber, 7)
   })
 
   it(`verifies individual watches after a close races a delayed reopen (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
@@ -357,3 +387,48 @@ it("merges a duplicate SSO row created before linking into the password account 
     [(await store.findUserByGrant(subject))?.id, (await store.findUserByGrant(`oidc-old-${suffix}`))?.id, (await store.findUserByGrant(alphaId))?.id],
     [userId, userId, userId])
 })
+
+for (const backend of ["memory", "postgres"]) {
+  it(`lists sessions a person joined but does not own, following harness switches (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const store = backend === "postgres" ? new PostgresStore(new pg.Pool({ connectionString: databaseUrl, max: 2 })) : new MemoryStore()
+    const [me, owner, tag] = [randomUUID(), randomUUID(), randomUUID()]
+    const now = new Date().toISOString()
+    const ids: string[] = []
+    t.after(async () => {
+      try { for (const id of ids) await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.init()
+    const add = async (name: string, userId: string, senders: (string | null)[], linkedFrom: string | null = null) => {
+      const id = `${name}-${tag}`
+      ids.push(id)
+      await store.createSession(SessionSchema.parse({ id, title: name, userId, harnessId: "codex", blueprintId: "b", modelId: "m",
+        linkedFromSessionId: linkedFrom && `${linkedFrom}-${tag}`, createdAt: now, updatedAt: now, lastActiveAt: now }))
+      for (const initiatorUserId of senders) await store.createRun(RunSchema.parse({
+        id: randomUUID(), sessionId: id, operationKey: randomUUID(), status: "completed", prompt: "p", harnessId: "codex", modelId: "m",
+        writerEpoch: 0, initiatorUserId, initiatorSource: "slack", startedAt: now, finishedAt: now }))
+    }
+    await add("mine", me, [me])
+    await add("joined", owner, [owner, me, me])
+    await add("switched", owner, [], "joined")
+    await add("unrelated", owner, [owner, null])
+    const titles = async (limit = 10) => (await store.participatedSessions(me, limit)).map(session => session.title).sort()
+    assert.deepEqual(await titles(), ["joined", "switched"])
+    assert.equal((await titles(1)).length, 1)
+    assert.deepEqual((await store.listSessions(me, { sidebar: true })).map(session => session.title), ["mine"])
+    // A pin belongs to the person who set it. It joins the session and survives the limit.
+    const pins = async (limit = 10) => (await store.participatedSessions(me, limit)).filter(session => session.pinned).map(session => session.title)
+    assert.deepEqual(await pins(), [])
+    assert.equal(await store.pinSession(`unrelated-${tag}`, me, true), true)
+    assert.deepEqual(await titles(), ["joined", "switched", "unrelated"])
+    assert.deepEqual(await titles(1), ["unrelated"])
+    assert.deepEqual(await pins(), ["unrelated"])
+    assert.ok(!(await store.getSession(`unrelated-${tag}`))!.pinned)
+    assert.equal(await store.pinSession(`unrelated-${tag}`, me, false), true)
+    assert.deepEqual(await pins(), [])
+    assert.deepEqual(await titles(), ["joined", "switched", "unrelated"])
+    assert.equal(await store.pinSession(`joined-${tag}`, owner, true), true)
+    assert.equal((await store.getSession(`joined-${tag}`))!.pinned, true)
+    assert.deepEqual(await pins(), [])
+    assert.equal(await store.pinSession("missing", me, true), false)
+  })
+}

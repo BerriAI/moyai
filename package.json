@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "!packages/desktop",
+    "!packages/cli"
   ],
   "engines": {
     "node": ">=22.0.0"
@@ -15,7 +17,9 @@
     "test": "tsc -b packages/shared packages/runner && npm run test -w @moyai/shared && npm run test -w @moyai/runner && npm run test -w @moyai/server && npm run test -w @moyai/web",
     "test:computer": "sh packages/runner/test/computer.sh",
     "dev": "npm run dev -w @moyai/server",
-    "dev:web": "npm run dev -w @moyai/web"
+    "dev:web": "npm run dev -w @moyai/web",
+    "desktop": "npm --prefix packages/desktop ci --no-audit --no-fund && npm --prefix packages/desktop start",
+    "cli": "npm --prefix packages/cli ci --no-audit --no-fund && npm --prefix packages/cli start --"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

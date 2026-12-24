@@ -34,8 +34,10 @@ for (const backend of ["memory", "postgres"]) {
     t.after(close)
     const patch = (id: string, payload: object) => app.inject({ method: "PATCH", url: `/api/sessions/${id}`, payload })
     assert.equal((await app.inject(create)).statusCode, 409)
+    assert.match((await app.inject(create)).json().error, /^Project name already in use/)
     assert.equal((await patch(other.id, { title: "Changed" })).statusCode, 404)
     assert.equal((await patch(mine.id, { folderId: foreign.id })).statusCode, 404)
+    assert.equal((await patch(mine.id, { folderId: foreign.id })).json().error, "Session or project not found")
     assert.equal((await app.inject({ method: "DELETE", url: folders + "/" + foreign.id })).statusCode, 404)
     assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { folderId: foreign.id } })).statusCode, 404)
     const created = await app.inject({ method: "POST", url: "/api/sessions", payload: { title: "In folder", folderId: folder.id } })
@@ -135,7 +137,10 @@ for (const backend of ["memory", "postgres"]) {
     for (const boardStage of ["in_progress", "needs_input"]) {
       assert.equal((await patchStage(draft.session.id, boardStage)).statusCode, 400)
     }
-    assert.equal((await patchStage(draft.session.id, "done")).json().session.boardStage, "done")
+    await store.updateSession(draft.session.id, { needsYou: "Pick a region" })
+    const placed = (await patchStage(draft.session.id, "done")).json().session
+    assert.equal(placed.boardStage, "done")
+    assert.equal(placed.needsYou, null)
     assert.equal((await patchStage(draft.session.id, null)).json().session.boardStage, null)
     assert.equal((await patchStage(draft.session.id, "backlog")).statusCode, 200)
     const start = () => app.inject({

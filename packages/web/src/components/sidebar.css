@@ -9,8 +9,8 @@
 .sidebar-rail nav { min-height: 0; overflow-y: auto; scrollbar-width: none; }
 .sidebar-rail nav > * { flex-shrink: 0; }
 .sidebar-rail footer { margin-top: auto; }
-.sidebar-brand-row { display: flex; align-items: center; justify-content: space-between; color: var(--ui-foreground); }
-.rail-button, .account-menu, .sidebar-rail nav .sidebar-toggle, .sidebar-rail .moyai-brand {
+.sidebar-brand-row { display: flex; align-items: center; color: var(--ui-foreground); }
+.rail-button, .account-menu, .sidebar-rail .moyai-brand {
   display: inline-flex; justify-content: center; align-items: center; gap: 10px;
   width: 36px; height: 36px; border-radius: 10px;
 }
@@ -38,11 +38,17 @@
 html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(--ui-canvas); box-shadow: 0 0 0 1px var(--ui-border); }
 .sidebar-link[aria-current] svg { color: var(--ui-accent); }
 .sidebar :is(button, input):focus-visible { outline-offset: -2px; }
-.recent-sessions { width: clamp(252px, 21vw, 296px); padding: 10px; gap: 2px; }
+.recent-sessions { width: clamp(252px, 21vw, 296px); padding: 10px; gap: 2px; animation: appear 140ms ease-out; }
 .recent-sessions header { padding-left: 0; margin-bottom: 0; min-height: 34px; }
 .recent-sessions .sidebar-link { font-size: 13px; min-height: 34px; gap: 9px; }
-.recent-sessions .sidebar-toggle svg { width: 14px; height: 14px; }
-.recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; }
+/* At the 200px resize minimum the toggle, New session and New project can't all fit one row, so the toolbar wraps. */
+.recent-sessions-toolbar { display: flex; flex-wrap: wrap; flex: 1; min-width: 0; align-items: center; gap: 6px; }
+/* The list/board switch: same segmented style as the board's layout toggle, pinned top-left in both panes. */
+.view-toggle { display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--ui-subtle); font-size: 12px; flex: none; }
+/* WCAG 2.5.8 asks for 24x24 minimum on pointer targets. */
+.view-toggle button { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 3px 8px; border-radius: 5px; color: var(--ui-muted); white-space: nowrap; transition: color 120ms, background 120ms; }
+.recent-sessions-toolbar .sidebar-link { white-space: nowrap; }
+.view-toggle button[aria-pressed="true"] { background: var(--ui-background); color: var(--ui-foreground); box-shadow: 0 1px 2px color-mix(in srgb, var(--ui-border) 60%, transparent); }
 .recent-sessions-toolbar .sidebar-link { flex: 1; }
 .recent-sessions .session-list { margin-top: 2px; }
 /* Overlays the pane's right edge without widening the sidebar. */
@@ -56,28 +62,6 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-search input { width: 100%; min-width: 0; height: 34px; padding: 0; background: none; outline: 0; }
 .sidebar-search input::placeholder { color: inherit; }
 .sidebar-search:focus-within { background: var(--ui-canvas); color: var(--ui-foreground); outline: 2px solid var(--ui-accent); outline-offset: -2px; }
-/* Sessions still working toward a goal, listed like tasks above the history. */
-.sidebar-goals { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin-top: 10px; flex-shrink: 0; }
-.sidebar-goals h3 { padding: 0 10px 4px; color: var(--ui-muted); font-size: 12px; font-weight: 520; }
-.sidebar-goal {
-  display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 34px; padding: 0 10px;
-  border-radius: var(--ui-radius); text-align: left; font-size: 13px; color: var(--ui-muted);
-}
-.sidebar-goal:hover { background: var(--ui-hover); color: var(--ui-foreground); }
-.sidebar-goal[aria-current] { background: var(--ui-selection); color: var(--ui-foreground); }
-.sidebar-goal svg { flex: none; }
-.sidebar-goal-objective {
-  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-  color: var(--ui-foreground); font-weight: 500; letter-spacing: -.012em;
-}
-.sidebar-goal-meta {
-  display: inline-flex; align-items: center; gap: 5px; flex: none;
-  font-size: 11px; font-variant-numeric: tabular-nums;
-}
-.sidebar-goal-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ui-muted); }
-.sidebar-goal[data-state=active] .sidebar-goal-dot { background: var(--ui-success); }
-.sidebar-goal[data-state=blocked] .sidebar-goal-dot { background: var(--ui-danger); }
-
 /* Keep absolutely positioned status labels inside the list's scroll area. */
 .session-list { position: relative; min-height: 0; overflow-y: auto; scrollbar-width: thin; margin-top: 10px; }
 .session-list p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }
@@ -86,11 +70,33 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   display: flex; align-items: center; gap: 4px; padding: 8px 10px; list-style: none;
   color: var(--ui-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em; outline-offset: -2px;
 }
+.session-day summary small { color: var(--ui-muted); font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; opacity: .8; }
 .session-day summary::-webkit-details-marker { display: none; }
 .session-day:not([open]) summary svg { transform: rotate(-90deg); }
 .session-day summary:hover { color: var(--ui-foreground); }
+/* The filter sits beside search because both narrow the list. */
+.sidebar-search-row { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.sidebar-search-row .sidebar-search { flex: 1; width: auto; }
+.session-filter-label { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-accent); font-size: 11px; font-weight: 500; }
+.session-filter { display: grid; place-items: center; flex: none; width: 26px; height: 26px; margin-inline: 2px; border-radius: 6px; color: var(--ui-muted); }
+.session-filter:hover, .session-filter[data-state="open"] { background: var(--ui-hover); color: var(--ui-foreground); }
+.session-filter[data-active] { color: var(--ui-accent); }
+.session-filter-clear { color: var(--ui-accent); }
+.session-filter-clear:hover { text-decoration: underline; }
+/* A long team scrolls inside the menu instead of running off a short screen. */
+.filter-menu { min-width: 200px; max-width: min(280px, calc(100vw - 16px)); max-height: var(--radix-dropdown-menu-content-available-height); overflow-y: auto; }
+.filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 34px; padding-block: 6px; }
+.filter-menu [role=menuitemradio] > span:not([class]) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter-menu-label { padding: 7px 10px 3px; color: var(--ui-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em; }
+.filter-menu-check { display: inline-flex; margin-left: auto; padding-left: 8px; color: var(--ui-accent); }
+.filter-menu-sub small { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-muted); font-size: 12px; }
+.filter-menu-sub svg { flex: none; margin-left: -4px; color: var(--ui-muted); }
+.filter-menu-separator { height: 1px; margin: 5px -5px; background: var(--ui-border); }
+.filter-menu .initials { width: 18px; height: 18px; font-size: 9px; }
 .sidebar-session + .sidebar-session { margin-top: 2px; }
 .session-children { position: relative; display: grid; gap: 2px; margin: 2px 0 4px 15px; padding-left: 7px; }
+/* Expanding a family eases its rows in; the global reduced-motion rule disables it. */
+.session-children .sidebar-session { animation: appear 120ms ease-out; }
 .session-children::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; border-left: 1.5px solid var(--ui-border); border-radius: 1px; }
 .session-children-toggle {
   display: flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 6px;
@@ -105,29 +111,51 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-session-link[aria-current] { font-weight: 500; }
 .sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
 .session-byline {
-  color: var(--ui-muted); flex-wrap: wrap; position: relative;
+  color: var(--ui-muted); gap: 6px; position: relative; white-space: nowrap;
   font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
 }
-.sidebar-session-heading time {
-  margin-left: auto; color: var(--ui-muted); font-size: 11px; line-height: 16px;
-  font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; white-space: nowrap;
+.session-unseen {
+  display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--ui-accent); opacity: .75;
+}
+/* Forced-colors mode strips backgrounds, which would erase the background-only unread dot. */
+@media (forced-colors: active) {
+  .session-unseen { forced-color-adjust: none; background: Highlight; opacity: 1; }
 }
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
-.session-state { gap: 5px; }
-.session-byline > svg ~ .session-state { margin-left: 4px; }
-/* Optically center the source icon on the text: glyph ink sits above the line box's geometric middle. */
-.session-byline > svg { flex: none; translate: 0 -1px; }
-.session-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.session-state[data-status="running"]::before { background: var(--ui-accent); }
-.session-state[data-status="waiting_approval"]::before { background: var(--ui-warning); }
-.session-state[data-status="failed"]::before { background: var(--ui-danger); }
+.session-byline > * + *::before { content: "·"; margin-right: 6px; color: var(--ui-muted); }
+.session-source { display: inline-flex; align-items: center; }
+/* Color carries the state: blue while working, amber when it needs you, red on failure, green when just finished. */
+/* At narrow widths the state label truncates instead of running under the row's action buttons. */
+.session-byline { overflow: hidden; }
+.session-byline > * { flex: none; }
+/* The owner's name gives way before the state does. */
+.session-byline > .session-owner { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.session-byline > .session-state { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.session-state:is([data-tone="working"], [data-tone="waiting"]) { color: var(--ui-accent); }
+.session-state[data-tone="attention"] { color: var(--ui-warning); }
+.session-state[data-tone="failed"] { color: var(--ui-danger); }
+.session-state[data-tone="finished"] { color: var(--ui-success); }
+.sidebar-session[data-tone="working"] .session-title, .sidebar-session[data-tone="attention"] .session-title { font-weight: 560; }
+.sidebar-session[data-tone="quiet"] .session-title { color: color-mix(in srgb, var(--ui-foreground) 82%, transparent); font-weight: 450; }
+/* GitHub's PR state colours: open green, merged purple, closed red. */
+.session-prs { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.session-prs[data-state="open"] { color: #1a7f37; }
+.session-prs[data-state="merged"] { color: #8250df; }
+.session-prs[data-state="closed"] { color: #cf222e; }
+html[data-theme="dark"] .session-prs[data-state="open"] { color: #3fb950; }
+html[data-theme="dark"] .session-prs[data-state="merged"] { color: #a371f7; }
+html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
+.session-spinner { color: var(--ui-accent) !important; animation: session-spin 1s linear infinite; }
+@keyframes session-spin { to { rotate: 360deg; } }
+@media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-actions, .sidebar-session-pin { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
 .sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin) { width: 30px; }
 .session-actions:hover, .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
 .sidebar-session-pin:hover { color: var(--ui-accent); }
 .sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
-.new-folder { display: grid; place-items: center; flex: none; width: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
+.new-folder { display: grid; place-items: center; flex: none; width: 32px; min-height: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
 .folder-link { flex: 1; min-width: 0; }
 .folder-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-link small { margin-left: auto; color: var(--ui-muted); }
@@ -137,12 +165,11 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   .sidebar-scrim { position: fixed; z-index: 50; inset: 0; background: var(--ui-overlay); }
   .mobile-sidebar {
     display: block; overflow: auto; position: fixed; z-index: 51; inset: 0 auto 0 0; width: min(328px, calc(100vw - 32px));
-    padding: 12px; background: var(--ui-background); height: 100dvh;
+    padding: 8px 12px 12px; background: var(--ui-background); height: 100dvh;
   }
   .mobile-sidebar :is(.sidebar-rail, .recent-sessions, .board-sidebar) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
   .mobile-sidebar .sidebar-rail { gap: 8px; }
-  .mobile-sidebar .sidebar-brand-row { padding-left: 10px; }
-  .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; }
+  .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; gap: 9px; }
   .mobile-sidebar .sidebar-rail nav { gap: 0; overflow: visible; }
   .mobile-sidebar .sidebar-rail footer { display: grid; grid-template-columns: 1fr auto; gap: 0; margin-bottom: 8px; }
   .mobile-sidebar .sidebar-rail footer .rail-button { grid-column: 1; }
@@ -151,12 +178,15 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   .mobile-sidebar .rail-button span { display: block; }
   .mobile-sidebar .account-menu { flex-shrink: 0; width: 44px; height: 44px; }
   .mobile-sidebar .session-list { overflow: visible; }
-  .mobile-menu { display: flex; flex: none; align-items: center; gap: 8px; padding: 8px 12px; }
-  .mobile-menu .moyai-brand { font-size: 18px; }
-  .mobile-menu .moyai-brand img { width: 20px; height: 20px; }
+  .mobile-menu { display: flex; flex: none; align-items: center; padding: 8px 12px; }
+  .mobile-menu .moyai-brand { height: 36px; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
+  .new-folder { width: 44px; min-height: 44px; }
+  .view-toggle button { min-height: 38px; padding-inline: 12px; }
   .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
+  .session-filter { width: 44px; height: 44px; margin-inline: 0; }
+  .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }

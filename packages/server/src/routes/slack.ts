@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
@@ -59,10 +60,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         return reply.header("cache-control", "no-store").type("image/png").send(png)
       },
     )
-    hooks.post(events, { bodyLimit: 131_072 }, receive)
-    hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, receive)
+    hooks.post(events, { bodyLimit: 131_072, config: { earlyTraceParent: true } }, receive)
+    hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072, config: { earlyTraceParent: true } }, receive)
     // Actions echo the entire picker, including all dropdown options.
-    hooks.post(interactive, { bodyLimit: slackInteractionBodyLimit }, receive)
+    hooks.post(interactive, { bodyLimit: slackInteractionBodyLimit, config: { earlyTraceParent: true } }, receive)
 
     async function receive(request: FastifyRequest<{ Params: { id?: string }; Querystring: { bot?: unknown } }>, reply: FastifyReply) {
       const isInteraction = request.routeOptions.url === interactive
@@ -164,8 +165,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.addHook("onRequest", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
-      if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
-        return reply.code(403).send({ error: "Only admins can manage the Slack workspace." })
+      if (request.routeOptions.url?.startsWith("/api/admin/") && !can(user, "slack.manage")) {
+        return reply.code(403).send({ error: "Your role does not include managing the Slack workspace." })
       }
     })
     routes.get("/api/integrations/slack/threads", async request => ({
@@ -314,6 +315,14 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!parsed.success) throw new WorkspaceError("Check your Slack preferences.")
       await slack.messages.setPreferences(settings.installation, getRequestUser(request, config)!, parsed.data)
       return { ok: true }
+    })
+    routes.get<{ Params: { id: string } }>("/api/integrations/slack/channels/:id", async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      return { name: await slack.mentionedChannelName(getRequestUser(request, config)!, request.params.id) }
+    })
+    routes.get<{ Params: { id: string } }>("/api/integrations/slack/users/:id", async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      return { name: await slack.mentionedUserName(getRequestUser(request, config)!, request.params.id) }
     })
     routes.get("/api/integrations/slack/threads/:id/files/:messageId/:fileId", (request, reply) => {
       const { id, messageId, fileId } = request.params as Record<string, string>
