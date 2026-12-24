@@ -136,6 +136,8 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    // The gh CLI relay authenticates the turn's sealed run grant; its handler rejects a missing or unknown one.
+    if (path === "/api/internal/github/api/*") return
     if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
