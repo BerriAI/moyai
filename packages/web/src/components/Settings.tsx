@@ -288,6 +288,7 @@ function AppearanceSettings() {
       <Select aria-label="Auto-archive sessions after" value={String(archiveAfter)}
         onChange={event => setArchiveAfterDays(Number(event.currentTarget.value) as ArchiveAfterDays)}>
         <option value="1">1 day</option>
+        <option value="2">2 days</option>
         <option value="3">3 days</option>
         <option value="7">1 week</option>
         <option value="14">2 weeks</option>

@@ -386,7 +386,7 @@ test("a quiet family opens on its own when nested work turns live, and the user'
   }
 })
 
-test("a family inactive for over a week archives itself, children and all, behind a closed Archive section", () => {
+test("a family quiet past the archive window (default 2 days) archives itself, children and all, behind a closed Archive section", () => {
   const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
   const parent = { ...first, id: "parent", title: "Old fan out", lastActiveAt: stale }
   const kid = { ...first, id: "kid", title: "Old kid", parentSessionId: "parent", lastActiveAt: stale }
