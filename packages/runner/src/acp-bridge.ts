@@ -17,6 +17,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable"
 import {
   applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -396,6 +397,17 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
   }
 }
 
+// A failure that opens with the line from Moyai's own turn servers (serveMcp),
+// from an MCP SDK server that never registered the tool, or from a harness
+// that no longer lists it (which may explain why on the same line). A
+// registered tool's error that only mentions these phrases later keeps its
+// own class.
+const TOOL_UNAVAILABLE = new RegExp("^\\s*(?:`{3,}\\w*\\r?\\n)?(?:"
+  + `${TOOL_ERROR_CLASS_PREFIX}${TOOL_UNAVAILABLE_ERROR_CLASS.replace(".", "\\.")}`
+  + "|(?:Error: )?(?:MCP error -32602: ){1,2}Tool [\\w.-]{1,128} not found"
+  + "|(?:<tool_use_error>)?(?:Error: )?No such tool available\\b[^\\n]*"
+  + ")\\s*(?:\\n|$)")
+
 const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
 
@@ -506,6 +518,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   }
   const failure = (reason: string, code: string) => ({ reason, ...(mcpCall && { type: "mcp." + code }) })
   for (const [index, text] of boundedSignals.entries()) {
+    // The tool is not registered for this turn. Checked first: the MCP SDK
+    // reports it with the same -32602 code as a schema rejection.
+    if (mcpCall && TOOL_UNAVAILABLE.test(text)) return { reason: "tool unavailable in this turn", type: TOOL_UNAVAILABLE_ERROR_CLASS }
     const prefixStatus = mcpCall
       ? MCP_FAILURE_STATUS_PREFIX.exec(nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1))?.[1] : undefined
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1]

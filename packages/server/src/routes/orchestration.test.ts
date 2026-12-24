@@ -83,6 +83,28 @@ function toolCaller(
   }
 }
 
+function toolLister(
+  app: { inject: (opts: object) => Promise<{ statusCode: number; body: string }> },
+  config: ReturnType<typeof loadConfig>, store: Store,
+) {
+  return async (runId: string) => {
+    const run = (await store.getRun(runId))!
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/internal/orchestration/${runId}`,
+      headers: {
+        authorization: `Bearer ${internalMcpAccess(config, "orchestration", {
+          runId, sessionId: run.sessionId, userId: run.initiatorUserId!, writerEpoch: run.writerEpoch!, sandboxId: run.sandboxId!,
+        }).token}`,
+        accept: "application/json, text/event-stream",
+      },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    })
+    assert.equal(response.statusCode, 200)
+    return (JSON.parse(response.body).result.tools as Array<{ name: string }>).map(tool => tool.name)
+  }
+}
+
 function parseJson(result: ToolResult | undefined) {
   assert.ok(result, "Expected MCP tool result")
   const block = result.content.at(-1)
@@ -1786,5 +1808,149 @@ describe("platform tools catalog and conversational automations", () => {
       const result = await call(runId, undefined, "moyai_api", { method: "GET", path: "/api/bots" })
       assert.ok(!result.result || result.result.isError, runId)
     }
+  })
+
+  it("keeps the automation write tools on the owner's scheduled wake of a personal session", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    const pending = new Map<string, () => void>()
+    t.after(async () => {
+      for (const finish of pending.values()) finish()
+      await close()
+    })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+    })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 400; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.fail("Expected turn did not arrive")
+    }
+    const call = toolCaller(app, config, store)
+    const tools = toolLister(app, config, store)
+    const userId = "alice"
+    const session = await orchestrator.createSession({ userId, title: "Alice chat" })
+    const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, interactive: true, prompt: "Set up a digest",
+      initiator: { source: "web", userId } })
+    await wait(() => pending.has(run.id))
+    const created = parseJson((await call(run.id, undefined, "create_automation", {
+      name: "Digest", prompt: "Summarize open PRs", cronExpression: "0 9 * * 1-5", timezone: "UTC",
+    })).result)
+    const wake = await orchestrator.wakes.schedule(
+      (await store.getSession(session.id))!, (await store.getRun(run.id))!, "Fix the automation prompt with update_automation", { delaySeconds: 60 })
+    pending.get(run.id)!()
+    await wait(async () => !!(await store.getRun(run.id))?.finishedAt)
+    await orchestrator.wakes.tick(new Date(wake.dueAt!))
+    await wait(() => pending.size === 2)
+    const wakeRunId = [...pending.keys()][1]
+
+    // The wake is a background turn that carries the owner's interactive grant,
+    // and its prompt tells the model it keeps the scheduling conversation's access.
+    const start = await store.turnStart(session.id, wakeRunId)
+    assert.equal(start?.background, true)
+    assert.equal(start?.interactive, true)
+    const prompt = (await store.getRun(wakeRunId))!.prompt
+    assert.ok(prompt.includes("keeps the access of the conversation that scheduled it"))
+
+    const listed = await tools(wakeRunId)
+    for (const name of ["list_automations", "create_automation", "update_automation", "delete_automation", "run_automation"]) {
+      assert.ok(listed.includes(name), name)
+    }
+    const updated = parseJson((await call(wakeRunId, undefined, "update_automation", {
+      id: created.automation.id, prompt: "Summarize open PRs and failing checks",
+    })).result)
+    assert.equal(updated.automation.prompt, "Summarize open PRs and failing checks")
+
+    // The rest of the owner's live-turn surface stays off the wake, and a call
+    // to it is answered as unavailable instead of as a schema rejection.
+    assert.ok(!listed.includes("moyai_api") && !listed.includes("moyai_api_routes"))
+    assert.ok(prompt.includes("moyai_api and moyai_api_routes are not available on a wake"))
+    const unavailable = (await call(wakeRunId, undefined, "moyai_api_routes")).result
+    assert.equal(unavailable?.isError, true)
+    assert.match(unavailable.content[0].text, /^Moyai tool error: mcp\.tool_unavailable\nmoyai_api_routes is unavailable in this turn\./)
+    // It can read the automations it may edit, but not the owner's other sessions' saved wakes.
+    const wakeList = parseJson((await call(wakeRunId, undefined, "list_automations")).result)
+    assert.equal(wakeList.automations[0].prompt, "Summarize open PRs and failing checks")
+    assert.equal(wakeList.sessionWakes, undefined)
+
+    const deleted = parseJson((await call(wakeRunId, undefined, "delete_automation", { id: created.automation.id })).result)
+    assert.equal(deleted.deleted, true)
+  })
+
+  it("answers automation write calls as unavailable on every other background turn", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const tools = toolLister(app, config, store)
+    const owner = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await activeRun(store, owner.id, "run-alice")
+    await store.appendEvent(owner.id, "run-alice", "user_message", { text: "create" })
+    const created = parseJson((await call("run-alice", undefined, "create_automation", {
+      name: "Digest", prompt: "Summarize open PRs", cronExpression: "0 9 * * 1-5", timezone: "UTC",
+    })).result)
+
+    // Each turn below is staged as background with the interactive mark an
+    // owner-authorized wake records, except the first two, which never had it.
+    const wakeEvent = { text: "scheduled check", background: true, interactive: true }
+    const slack = { kind: "slack", senderId: "U2", linkId: "link-1" }
+    const stage = async (runId: string, patch: Record<string, unknown>, event: Record<string, unknown>) => {
+      const session = await orchestrator.createSession({ userId: "alice", title: runId,
+        ...(patch.parentSessionId ? { parentSessionId: owner.id } : {}), ...(patch.botId ? { botId: "bot-enabled" } : {}) })
+      const { parentSessionId: _parent, botId: _bot, ...rest } = patch
+      if (Object.keys(rest).length) await store.updateSession(session.id, rest)
+      await activeRun(store, session.id, runId)
+      await store.appendEvent(session.id, runId, "user_message", event)
+    }
+    await stage("run-background", {}, { text: "delegated result", background: true })
+    await stage("run-watch", {}, { text: "GitHub event", background: true, interactive: false })
+    await stage("run-bot-wake", { botId: true }, wakeEvent)
+    await stage("run-bot-chat-wake", { isBotChat: true }, wakeEvent)
+    await stage("run-child-wake", { parentSessionId: true }, wakeEvent)
+    await stage("run-task-wake", { taskKey: "task-wake" }, wakeEvent)
+    await stage("run-automation-wake", { automationId: created.automation.id }, wakeEvent)
+    await stage("run-origin-wake", {}, { ...wakeEvent, taskOrigin: { parentRunId: "run-alice" } })
+    await stage("run-participant-wake", {}, { ...wakeEvent, source: { ...slack, ownerId: "U1" } })
+    await stage("run-steered-wake", {}, { ...wakeEvent, source: slack })
+    await store.updateGatewayGrant("slack:turn:run-steered-wake:participant:1", async () => "test-marker")
+
+    for (const runId of [
+      "run-background", "run-watch", "run-bot-wake", "run-bot-chat-wake", "run-child-wake", "run-task-wake",
+      "run-automation-wake", "run-origin-wake", "run-participant-wake", "run-steered-wake",
+    ]) {
+      const listed = await tools(runId)
+      assert.ok(listed.includes("list_automations"), runId)
+      for (const name of ["create_automation", "update_automation", "delete_automation", "run_automation"]) {
+        assert.ok(!listed.includes(name), `${runId} ${name}`)
+      }
+      for (const [name, args] of [
+        ["update_automation", { id: created.automation.id, enabled: false }],
+        ["delete_automation", { id: created.automation.id }],
+      ] as const) {
+        const result = (await call(runId, undefined, name, args)).result
+        assert.equal(result?.isError, true, `${runId} ${name}`)
+        assert.equal(result.content[0].text.split("\n")[0], "Moyai tool error: mcp.tool_unavailable", `${runId} ${name}`)
+        assert.ok(result.content[0].text.includes(`${name} is unavailable in this turn.`), `${runId} ${name}`)
+      }
+    }
+    assert.equal((await store.getAutomation(created.automation.id))?.enabled, true)
+
+    // A schema rejection of a registered tool keeps the SDK's own error.
+    const invalid = await app.inject({
+      method: "POST", url: "/api/internal/orchestration/run-alice",
+      headers: {
+        authorization: `Bearer ${internalMcpAccess(config, "orchestration", {
+          runId: "run-alice", sessionId: owner.id, userId: "alice", sandboxId: `sbx-${owner.id}`, writerEpoch: 1,
+        }).token}`,
+        accept: "application/json, text/event-stream",
+      },
+      payload: { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "update_automation", arguments: {} } },
+    })
+    const body = JSON.parse(invalid.body)
+    assert.match(JSON.stringify(body), /Invalid arguments for tool update_automation/)
+    assert.doesNotMatch(JSON.stringify(body), /tool_unavailable/)
   })
 })
