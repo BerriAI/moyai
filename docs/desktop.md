@@ -40,7 +40,7 @@ With local sessions, Claude Code and Codex run on your computer instead of in a 
 - The app keeps one outbound connection open. Nothing on your computer listens to the network.
 - Sessions start in your home folder unless you pick another one. Moyai keeps its own files in `~/.moyai` and never deletes, restores or uploads the folder you work in.
 - Quitting the app stops sessions that are running. Closing the window does not. The computer stays awake while a session works, but closing the lid still puts it to sleep. The session continues when it wakes up.
-- Only you can work in a session on your computer, by writing to it in Moyai. Your other sessions can read the conversation. They cannot send it messages, approve requests or open your files. Bots, Slack, automations and timers cannot start work there.
+- Only you can work in a session on your computer, by writing to it in Moyai. Your other sessions can read the conversation and the files attached to it. They cannot send it messages, approve requests or open other files. Bots, Slack, automations and timers cannot start work there.
 - With approval required, read-only commands can still run without asking, and so can anything your own Claude Code settings allow.
 - Models still go through your Moyai gateway, even if your own Claude Code settings point somewhere else. Your other Claude Code settings, hooks and permissions apply.
 

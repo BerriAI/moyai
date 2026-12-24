@@ -52,7 +52,7 @@ export function LocalSessionSettings() {
         Ask for approval before running tools and commands
       </label>
       <p className="management-muted">{settings.enabled
-        ? settings.requireApproval ? "People approve each request on their computer, and Always allow is hidden." : "The same approval mode applies as in cloud sessions. By default, commands run without asking."
+        ? settings.requireApproval ? "People are asked before anything changes. Read-only commands, and anything their own Claude Code settings allow, can still run without asking. Always allow is hidden." : "The same approval mode applies as in cloud sessions. By default, commands run without asking."
         : "Turning this off disconnects every computer and stops its sessions from continuing. No files are removed."}</p>
       <footer className="settings-card-footer">
         {saved && <span className="management-muted" role="status">Local session settings saved.</span>}
