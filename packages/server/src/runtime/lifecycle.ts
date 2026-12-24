@@ -2620,7 +2620,9 @@ export class SessionOrchestrator {
       ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
       : undefined
     // A session marked done before this turn ended was cleared for an earlier outcome, so this one is news again.
+    // A failure landing after a newer turn already finished leaves the mark alone: it belongs to that newer outcome.
     const reopen = (failed || !preserveSessionStatus) && (await store.getSession(sessionId))?.boardStage === "done"
+      && !(await store.listRuns(sessionId)).some(other => other.id !== run.id && other.finishedAt && other.startedAt > run.startedAt)
     if (!preserveSessionStatus || workspaceRestartNotice || reopen) {
       await store.updateSession(sessionId, {
         ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),

@@ -179,7 +179,7 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
   .new-folder { width: 44px; min-height: 44px; }
-  .sidebar-session :is(.session-actions, .sidebar-session-pin, .sidebar-session-done) { width: 44px; height: 44px; }
+  .sidebar-session:is(:hover, :focus-within, *) :is(.session-actions, .sidebar-session-pin, .sidebar-session-done) { width: 44px; height: 44px; }
   .session-filter { width: 44px; height: 44px; margin-inline: 0; }
   .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 44px; }
   .sidebar-search input { font-size: 16px; }
