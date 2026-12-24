@@ -135,6 +135,8 @@ const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
   // the acting identity doesn't carry, so they stay in the web app.
   { pattern: /^\/api\/settings\/gateway-key$/ },
   { pattern: /^\/api\/management$/ },
+  // Counts pages people open, so agents must not add to it.
+  { pattern: /^\/api\/usage\/page$/ },
   { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/decide$/ },
   { method: "GET", pattern: /^\/api\/sessions\/stream$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/events$/ },

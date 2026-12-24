@@ -38,6 +38,7 @@ import {
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
 import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
+import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
@@ -79,6 +80,7 @@ function App({ account, onAccountChange }: {
     clearSlackError,
     navigate: navigateRoute,
   } = useAppRoute(workspaceApps)
+  usePageUsage(route)
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab

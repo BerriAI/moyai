@@ -1934,7 +1934,7 @@ describe("platform tools catalog and conversational automations", () => {
     for (const [method, path] of [
       ["POST", "/api/internal/orchestration/run-alice"], ["POST", "/api/../api/internal/uploads"],
       ["POST", "/api/approvals/a1/decide"], ["GET", "/api/sessions/stream"], ["POST", "/api/auth/logout"],
-      ["PUT", "/api/integrations/mcps/m1/credential"], ["PUT", "/api/integrations/mcps/m1/oauth-client"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["GET", "/api/x%2f..%2finternal"],
+      ["PUT", "/api/integrations/mcps/m1/credential"], ["PUT", "/api/integrations/mcps/m1/oauth-client"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["POST", "/api/usage/page"], ["GET", "/api/x%2f..%2finternal"],
     ] as const) {
       const denied = await call("run-alice", undefined, "moyai_api", { method, path })
       assert.equal(denied.result?.isError, true, path)

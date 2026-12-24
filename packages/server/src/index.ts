@@ -34,6 +34,7 @@ import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
 import { registerAuthRoutes } from "./routes/auth.js"
+import { registerPageUsageRoutes } from "./routes/page-usage.js"
 import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes, registerPostHogSettingsRoutes } from "./routes/app-settings.js"
@@ -164,7 +165,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
     } catch { /* telemetry must never block startup */ }
     readTelemetryEnabled(store).then(enabled => {
-      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Security & privacy > Telemetry.")
+      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP, skills and page usage to LiteLLM. Turn it off in Settings > Security & privacy > Telemetry.")
     }, () => {})
     stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
   }
@@ -347,6 +348,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store, profiles })
   registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
+  registerPageUsageRoutes(app, config, store, telemetryAvailable ? mainPool : undefined)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions)
   registerPostHogSettingsRoutes(app, config, postHogFeedback)

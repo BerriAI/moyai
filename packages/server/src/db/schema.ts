@@ -733,4 +733,11 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 )`,
 `CREATE INDEX IF NOT EXISTS outcome_posts_outcome ON outcome_posts (outcome_id, created_at DESC, id DESC)`,
 `DELETE FROM app_settings WHERE key = 'hindsight_memory'`,
+`CREATE TABLE IF NOT EXISTS page_usage (
+  day DATE NOT NULL,
+  page TEXT NOT NULL,
+  views INTEGER NOT NULL,
+  visitors INTEGER NOT NULL,
+  PRIMARY KEY (day, page)
+)`,
 ]
