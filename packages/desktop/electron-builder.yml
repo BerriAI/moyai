@@ -5,6 +5,16 @@ directories:
 files:
   - dist
   - pages
+# Local sessions: the runner, its harnesses and Node.js for the target Mac. See runtime/prepare.mjs.
+beforePack: ./runtime/before-pack.cjs
+extraResources:
+  - from: runtime
+    to: runtime
+    filter: ["bin/**", "dist/**", "codex-models.json", "package.json"]
+  # electron-builder skips a node_modules folder unless it is copied by name.
+  - from: runtime/node_modules
+    to: runtime/node_modules
+    filter: ["**/*", ".moyai-runtime"]
 protocols:
   - name: Moyai
     schemes: [moyai]

@@ -73,6 +73,22 @@ export function projectInstructions(project: string, workspace: string): string 
   ].join("\n")
 }
 
+/**
+ * On a person's computer, Claude Code also reads their own settings, whose `env` outranks the environment it was
+ * started with. Someone who points Claude Code at another provider would send Moyai's turns there. Session settings
+ * outrank theirs, so repeat the route here. Everything else they configured still applies.
+ */
+export function claudeRoute(env: NodeJS.ProcessEnv) {
+  const settings = Object.fromEntries([
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+    // Unset for Moyai, so blank out whatever they have.
+    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+  ].map(name => [name, env[name] ?? ""]))
+  return { claudeCode: { options: { settings: { env: settings } } } }
+}
+
 export function validAccessKey(expected: string, supplied: unknown): boolean {
   if (typeof supplied !== "string") return false
   const a = Buffer.from(expected), b = Buffer.from(supplied)

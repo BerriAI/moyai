@@ -7,6 +7,10 @@ export interface AppState {
   maximized?: boolean
   /** The UI's last background color, so the next launch paints it before the page loads. */
   background?: string
+  /** Identifies this computer to Moyai, so its sessions find it again. */
+  computerId?: string
+  /** Servers the person has allowed to run sessions here. */
+  localServers?: string[]
 }
 
 /** A small JSON file of settings. The CLI keeps its sign-in in one, so only its owner can read it. */

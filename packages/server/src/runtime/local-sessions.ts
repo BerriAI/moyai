@@ -322,6 +322,11 @@ export class LocalSessions {
           upstream.destroy()
           return giveUp({ type: "error", message: lost ? appClosed : "The runner on your computer could not continue this task." })
         }
+        if (upstream.statusCode === 503) {
+          // The app could not start the runner and says why.
+          const { error } = JSON.parse((await read(upstream, MAX_ACTIVITY_BYTES)).toString("utf8")) as { error?: string }
+          return giveUp({ type: "error", message: error ?? "Could not start this session on your computer." })
+        }
         const { [RUNNER_BOOT_ID_HEADER]: _boot, connection: _connection, ...reply } = upstream.headers
         response.writeHead(upstream.statusCode ?? 502, reply)
         return void upstream.pipe(response)

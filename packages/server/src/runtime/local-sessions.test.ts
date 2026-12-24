@@ -97,7 +97,7 @@ class TestComputer {
     await once(probe, "listening")
     const { port } = probe.address() as AddressInfo
     probe.close()
-    const child = spawn(process.execPath, [runnerEntry], { stdio: ["ignore", "pipe", "inherit"], env: {
+    const child = spawn(process.execPath, [runnerEntry], { stdio: ["pipe", "pipe", "inherit"], env: {
       PATH: this.path, HOME: this.root, PORT: String(port), MOYAI_PROJECT_DIR: folder ?? join(this.root, "home"),
       MOYAI_WORKSPACE_DIR: join(this.root, "state", sandboxId), MOYAI_RUNNER_ACCESS_KEY: accessKey, OPENSANDBOX_ID: sandboxId,
       MOYAI_INTERNAL_URL: `http://127.0.0.1:${this.callbackPort}`,

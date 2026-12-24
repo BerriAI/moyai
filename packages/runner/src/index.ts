@@ -1,7 +1,8 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { execFile } from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { lstatSync } from "node:fs"
+import { lstatSync, realpathSync } from "node:fs"
+import { pathToFileURL } from "node:url"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
@@ -1350,7 +1351,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 }
 
 // Start server when run directly
-const isMain = import.meta.url === `file://${process.argv[1]}`
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
 if (isMain) {
   const local = Boolean(process.env.MOYAI_PROJECT_DIR)
   // The sudo policy edits system files, so it only ever applies to a sandbox image.
@@ -1362,12 +1363,11 @@ if (isMain) {
   // Harnesses inherit this environment. The key is only for the program that started the runner.
   delete process.env.MOYAI_RUNNER_ACCESS_KEY
   const app = createRunnerApp({ accessKey })
-  for (const sig of ["SIGTERM", "SIGINT"] as const) {
-    process.once(sig, () => {
-      void app.close().finally(() => shutdownRunnerTelemetry()).finally(() => process.exit(0))
-    })
-  }
-  app.listen({ port, host }).then(() => {
-    console.log(`[moyai-runner] listening on http://${host}:${port}`)
+  const stop = () => void app.close().finally(() => shutdownRunnerTelemetry()).finally(() => process.exit(0))
+  for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, stop)
+  // The app that started this runner holds its stdin open. If the app dies, do not leave an agent running unattended.
+  if (local) process.stdin.once("close", stop).resume()
+  app.listen({ port, host }).then(address => {
+    console.log(`[moyai-runner] listening on ${address}`)
   })
 }

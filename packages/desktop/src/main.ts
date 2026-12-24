@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url"
 import { autoUpdater } from "electron-updater"
 import type { DesktopCommand } from "../../shared/src/desktop"
 import { cookieExpiry, SIGN_IN_COOKIES, startSignIn, type SignInAttempt } from "./browser-sign-in"
+import { LocalComputer } from "./local"
 import { StateFile } from "./state"
 import { appPath, deepLinkPath, hasOrigin, isAccessLogin, opensInBrowser, serverOrigin } from "./urls"
 
@@ -20,6 +21,7 @@ if (process.env.MOYAI_DESKTOP_USER_DATA) app.setPath("userData", process.env.MOY
 const state = new StateFile(join(app.getPath("userData"), "state.json"))
 let origin = serverOrigin(process.env.MOYAI_DESKTOP_URL || state.current.origin || "") ?? undefined
 let win: BrowserWindow | undefined
+let local: LocalComputer | undefined
 /** Where to go once the server is reachable and signed in. */
 let resumePath = "/"
 let commandsReady = false
@@ -134,6 +136,7 @@ async function changeServer() {
   attempt?.close()
   await clearSignIn()
   origin = undefined
+  await local?.stop()
   resumePath = "/"
   state.update({ origin: undefined })
   focusWindow()
@@ -194,7 +197,10 @@ function createWindow() {
   const created = win = new BrowserWindow({
     ...savedBounds(), minWidth: 800, minHeight: 520, backgroundColor: background(), title: "Moyai",
     ...(mac && { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 19 } }),
-    webPreferences: { preload: join(__dirname, "preload.cjs"), sandbox: true, contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      preload: join(__dirname, "preload.cjs"), sandbox: true, contextIsolation: true, nodeIntegration: false,
+      additionalArguments: local?.supported ? ["--moyai-local-sessions"] : [],
+    },
   })
   if (state.current.maximized) created.maximize()
   const { webContents: contents } = created
@@ -215,6 +221,7 @@ function createWindow() {
   contents.on("did-navigate", (_event, url, status) => {
     remember(url)
     if (hasOrigin(url, origin) && status >= 500) showShell("offline")
+    else if (hasOrigin(url, origin)) void local?.refresh(origin)
   })
   contents.on("did-navigate-in-page", (_event, url, isMainFrame) => { if (isMainFrame) remember(url) })
   contents.on("did-change-theme-color", (_event, color) => {
@@ -247,6 +254,9 @@ function registerMessages() {
   ipcMain.handle("shell:connect", (event, address: unknown) => from(event, "shell") ? connect(address) : null)
   ipcMain.handle("shell:retry", event => { if (from(event, "shell")) load() })
   ipcMain.handle("shell:change-server", event => { if (from(event, "shell")) return changeServer() })
+  ipcMain.handle("local-sessions:enable", event =>
+    from(event, "app") && origin && local ? local.enable(origin) : { ok: false, error: "Open Moyai first." })
+  ipcMain.handle("local-sessions:choose-folder", event => from(event, "app") && local ? local.chooseFolder() : null)
   ipcMain.on("commands-ready", (event, ready: unknown) => { if (from(event, "app")) commandsReady = ready === true })
   ipcMain.on("badge", (event, count: unknown) => {
     if (from(event, "app") && Number.isInteger(count)) app.setBadgeCount(Math.max(0, count as number))
@@ -336,6 +346,14 @@ else {
     else resumePath = path
   })
   app.on("before-quit", () => { quitting = true })
+  let stopped = false
+  app.on("will-quit", event => {
+    if (stopped || !local?.running) return
+    // Stop the runners first, so no agent keeps working after the app is gone.
+    event.preventDefault()
+    // Electron ignores a quit made while it is still handling this one.
+    void local.stop().catch(() => {}).finally(() => { stopped = true; setImmediate(() => app.quit()) })
+  })
   app.on("will-quit", () => { globalShortcut.unregisterAll(); attempt?.close() })
   app.on("window-all-closed", () => { if (!mac) app.quit() })
   app.on("activate", focusWindow)
@@ -344,6 +362,7 @@ else {
     if (app.isPackaged) app.setAsDefaultProtocolClient("moyai")
     // A packaged app gets its icon from the bundle. From source, the Dock would show Electron's.
     else app.dock?.setIcon(join(__dirname, "../build/icon.png"))
+    local = new LocalComputer(state, () => win)
     registerMessages()
     restrictSession()
     buildMenu()

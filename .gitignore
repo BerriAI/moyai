@@ -6,3 +6,5 @@ node_modules/
 .env.local
 coverage/
 packages/desktop/release/
+packages/desktop/runtime/bin/
+packages/desktop/runtime/codex-models.json
