@@ -1,11 +1,14 @@
 import { emitKeypressEvents, type Key } from "node:readline"
-import { truncate, width, wrap, type Theme } from "./theme"
+import { stripAnsi, truncate, width, wrap, type Theme } from "./theme"
 
 export interface Dialog {
   title: string
   body: string[]
   options: string[]
+  /** The highlighted row, counted among the options that match `query`. */
   selected: number
+  /** What has been typed to narrow a long list. Undefined when the options are picked by number instead. */
+  query?: string
   /** The picked option's index, or null when dismissed. */
   done(index: number | null): void
 }
@@ -19,6 +22,8 @@ export interface ScreenHandlers {
 }
 
 const FRAMES = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"]
+/** The most options a searchable dialog shows at once. A short terminal shows fewer. */
+const PAGE = 9
 const SYNC_ON = "\x1b[?2026h", SYNC_OFF = "\x1b[?2026l"
 
 /**
@@ -104,10 +109,11 @@ export class Screen {
     if (!activity && this.ticker) { clearInterval(this.ticker); this.ticker = undefined }
   }
 
-  ask(title: string, body: string[], options: string[]): Promise<number | null> {
+  /** Resolves to the picked option's index. `search` lets a list of any length be narrowed by typing. */
+  ask(title: string, body: string[], options: string[], search = false): Promise<number | null> {
     return new Promise(resolve => {
       this.dialog?.done(null)
-      this.dialog = { title, body, options, selected: 0, done: index => { this.dialog = undefined; resolve(index); this.render() } }
+      this.dialog = { title, body, options, selected: 0, query: search ? "" : undefined, done: index => { this.dialog = undefined; resolve(index); this.render() } }
       this.render()
     })
   }
@@ -117,6 +123,15 @@ export class Screen {
     if (text === this.titled) return
     this.titled = text
     if (!this.closed) this.stdout.write(`\x1b]0;${text.replace(/[\x00-\x1f\x7f]/g, " ")}\x07`)
+  }
+
+  /** The indexes of the options the dialog's query keeps. */
+  private kept({ options, query }: Dialog): number[] {
+    const words = (query ?? "").toLowerCase().split(/\s+/).filter(Boolean)
+    return options.flatMap((option, index) => {
+      const text = stripAnsi(option).toLowerCase()
+      return words.every(word => text.includes(word)) ? [index] : []
+    })
   }
 
   private matches() {
@@ -153,12 +168,33 @@ export class Screen {
       rows.push(...(this.pending ? [""] : []), `${theme.accent(`${FRAMES[this.frame % FRAMES.length]} ${this.activity}…`)} ${theme.muted(`(${seconds}s · esc to interrupt)`)}`, "")
     }
     if (this.dialog) {
-      const { title, body, options, selected } = this.dialog
-      rows.push(...this.box([
-        theme.bold(theme.accent(title)), ...(body.length ? ["", ...body.map(line => `  ${line}`), ""] : [""]),
-        ...options.map((option, index) => index === selected ? theme.accent(`❯ ${index + 1}. ${option}`) : `  ${index + 1}. ${option}`),
-      ], theme.accent))
-      rows.push(theme.muted("  ↑↓ to choose · enter to confirm · esc to cancel"))
+      const { title, body, options, selected, query } = this.dialog
+      const head = [theme.bold(theme.accent(title)), ...(body.length ? ["", ...body.map(line => `  ${line}`), ""] : [""])]
+      if (query === undefined) {
+        rows.push(...this.box([
+          ...head, ...options.map((option, index) => index === selected ? theme.accent(`❯ ${index + 1}. ${option}`) : `  ${index + 1}. ${option}`),
+        ], theme.accent))
+        rows.push(theme.muted("  ↑↓ to choose · enter to confirm · esc to cancel"))
+      } else {
+        const kept = this.kept(this.dialog)
+        const top = [...head, `  ${theme.muted("Search:")} ${query || theme.muted("type to filter")}`, ""]
+        // The box must fit the terminal: a row scrolled off the top cannot be erased on the next draw.
+        // Its fixed rows are the wrapped heading and search line, two borders and the hint below.
+        const fixed = top.flatMap(row => wrap(row, columns - 4)).length + 3
+        const height = this.stdout.rows || 24
+        // A reply still streaming above gives way when the two do not fit together.
+        if (rows.length + fixed >= height) rows.length = 0
+        const page = Math.max(1, Math.min(PAGE, height - rows.length - fixed))
+        const first = Math.max(0, Math.min(selected - (page >> 1), kept.length - page))
+        const inner = columns - 6
+        rows.push(...this.box([
+          ...top, ...(kept.length ? [] : [theme.muted("  Nothing matches")]),
+          ...kept.slice(first, first + page).map((index, row) => first + row === selected
+            ? theme.accent(`❯ ${truncate(options[index], inner)}`) : `  ${truncate(options[index], inner)}`),
+        ], theme.accent))
+        const position = kept.length > page ? `${selected + 1} of ${kept.length} · ` : ""
+        rows.push(theme.muted(truncate(`  ${position}↑↓ to choose · enter to confirm · esc to cancel`, columns)))
+      }
       at = { row: rows.length - 1, column: 0 }
     } else {
       const inner = columns - 2
@@ -259,16 +295,27 @@ export class Screen {
     if (sequence && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(sequence)) this.insert(sequence)
   }
 
-  private dialogKey(sequence: string | undefined, { name }: Key) {
+  private dialogKey(sequence: string | undefined, key: Key) {
+    const { name } = key
     const dialog = this.dialog!
-    const count = dialog.options.length
+    const kept = this.kept(dialog)
+    const count = kept.length
     if (name === "escape") return dialog.done(null)
-    if (name === "return" || name === "enter") return dialog.done(dialog.selected)
+    if (name === "return" || name === "enter") return count ? dialog.done(kept[dialog.selected]) : undefined
     if (name === "up" || name === "down") {
-      dialog.selected = (dialog.selected + (name === "up" ? count - 1 : 1)) % count
+      if (count) dialog.selected = (dialog.selected + (name === "up" ? count - 1 : 1)) % count
       return this.render()
     }
-    const digit = Number(sequence)
-    if (Number.isInteger(digit) && digit >= 1 && digit <= count) dialog.done(digit - 1)
+    if (dialog.query === undefined) {
+      const digit = Number(sequence)
+      if (Number.isInteger(digit) && digit >= 1 && digit <= count) dialog.done(digit - 1)
+      return
+    }
+    const query = name === "backspace" ? dialog.query.slice(0, -1)
+      : sequence && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(sequence) ? dialog.query + sequence : dialog.query
+    if (query === dialog.query) return
+    dialog.query = query
+    dialog.selected = 0
+    this.render()
   }
 }

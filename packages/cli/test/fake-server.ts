@@ -73,6 +73,7 @@ export async function fakeServer(options: { script?: Script; speed?: number; por
     calls.push({ method: request.method ?? "GET", path, body })
     if (path === "/api/me") return json(200, { user: { id: "user-1", email: "ada@example.com", name: "Ada" } })
     if (path === "/api/models") return json(200, { models: [{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-6.3-astra" }] })
+    if (path === "/api/harnesses") return json(200, { harnesses: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }] })
     if (path === "/api/sessions" && request.method === "GET") return json(200, { sessions: [...sessions.values()].map(summary) })
     if (path === "/api/sessions" && request.method === "POST") {
       const id = `sess-${sessions.size + 1}`
@@ -83,7 +84,7 @@ export async function fakeServer(options: { script?: Script; speed?: number; por
     }
     const approval = /^\/api\/approvals\/([\w-]+)\/decide$/.exec(path)
     if (approval) return json(200, { approval: { id: approval[1] } })
-    const match = /^\/api\/sessions\/([\w-]+)(\/\w+)?$/.exec(path)
+    const match = /^\/api\/sessions\/([\w-]+)(\/[\w-]+)?$/.exec(path)
     const session = match && sessions.get(match[1])
     if (!match || !session) return json(404, { error: "Session not found" })
     if (!match[2] && request.method === "PATCH") {
@@ -92,6 +93,14 @@ export async function fakeServer(options: { script?: Script; speed?: number; por
     }
     if (!match[2]) return json(200, { session: summary(session), events: session.events, runs: [], approvals: [] })
     if (match[2] === "/messages") return json(202, { run: turn(session, String(body.content)) })
+    if (match[2] === "/switch-harness") {
+      if (session.status === "running") return json(409, { error: "This session is busy. Check its progress or pending approvals in Moyai." })
+      // As the server does, the conversation carries on in a new session linked to this one.
+      const linked: FakeSession = { ...session, id: `sess-${sessions.size + 1}`, harnessId: String(body.harnessId), modelId: String(body.modelId ?? session.modelId),
+        events: session.events.map(event => ({ ...event })), listeners: new Set(), timers: [] }
+      sessions.set(linked.id, linked)
+      return json(201, { session: summary(linked) })
+    }
     if (match[2] === "/interrupt") {
       session.timers.splice(0).forEach(clearTimeout)
       emit(session, `run-${session.runs}`, "status", { status: "interrupted", message: "" })
