@@ -328,7 +328,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
       continue
     }
     const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
-    const [headId, ...otherHeads] = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
+    // The most recent head leads: rows arrive newest first, whatever order the pull requests are listed in.
+    const heads = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
+    const [headId, ...otherHeads] = heads.size ? recent.flatMap(head => heads.has(head.session.id) ? [head.session.id] : []) : []
     if (headId) {
       if (!children.has(headId)) children.set(headId, [])
       // A row linked to several clusters joins them: the other heads, with their rows, move under the first.
