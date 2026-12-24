@@ -23,6 +23,7 @@ import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
+import type { LocalTarget } from "./components/RunOn"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
@@ -195,6 +196,7 @@ function App({ account, onAccountChange }: {
   }, [])
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
+  const [runOn, setRunOn] = React.useState<LocalTarget | null>(null)
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
   const accountId = account?.id
   const onHarnessCatalogLoaded = React.useCallback((result: Awaited<ReturnType<typeof api.harnesses>>) => {
@@ -793,6 +795,7 @@ function App({ account, onAccountChange }: {
         ...options,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
+        ...(runOn && { computer: { id: runOn.computerId, folder: runOn.folder } }),
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
@@ -986,6 +989,8 @@ function App({ account, onAccountChange }: {
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
+            runOn={runOn}
+            onChangeRunOn={setRunOn}
             onChangeModel={setSelectedModel}
             selectedEffort={selectedEffort}
             onChangeEffort={setSelectedEffort}

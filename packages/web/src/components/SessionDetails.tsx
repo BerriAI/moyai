@@ -4,6 +4,7 @@ import { canUseSessionGit, type PullRequestRef, type Session } from "@moyai/shar
 import { HarnessLogo } from "./HarnessLogo"
 import { SessionGit } from "./SessionGit"
 import { sessionStatus } from "./SessionStatus"
+import { SessionComputer } from "./RunOn"
 import type { useComputer } from "./useComputer"
 import "./details.css"
 
@@ -17,10 +18,12 @@ export function sessionDetailRows(session: Session, sessions: Session[], compute
   const showWorkspace = !session.isBotChat || session.botPersonalTools === true
   const workspace = showWorkspace && Boolean(session.sandboxId)
   const workspaceReady = workspace && canUseSessionGit(session.status)
-  const pause = Boolean(session.sandboxId) && session.status === "idle"
+  // Nothing is held in the cloud for a session on a person's computer.
+  const local = Boolean(session.computerId) && !session.sharedBy
+  const pause = !session.computerId && Boolean(session.sandboxId) && session.status === "idle"
   const changes = showWorkspace && files.length > 0
-  if (!desktop && !workspace && !pause && !changes && !children.length) return null
-  return { children, desktop, workspace, workspaceReady, pause, changes }
+  if (!local && !desktop && !workspace && !pause && !changes && !children.length) return null
+  return { children, local, desktop, workspace, workspaceReady, pause, changes }
 }
 
 type DetailRows = NonNullable<ReturnType<typeof sessionDetailRows>>
@@ -75,10 +78,11 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
   onSelectSession: (id: string) => void
   onOpenPullRequest?: (pr: PullRequestRef) => void
 }) {
-  const { children, desktop, workspace, workspaceReady, pause, changes } = rows
+  const { children, local, desktop, workspace, workspaceReady, pause, changes } = rows
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
   return <aside className="session-details" aria-label="Session details">
-    {(desktop || workspace || pause) && <section>
+    {(local || desktop || workspace || pause) && <section>
+      {local && <SessionComputer session={session} />}
       {desktop && <button type="button" className="details-row" aria-pressed={computer.open} onClick={onComputer}>
         <Monitor size={16} aria-hidden /><span>{computer.state?.request ? "Action needed" : "Computer"}</span>
         {computer.state?.recording && <Circle size={10} className="capture-dot" aria-label="Recording" />}

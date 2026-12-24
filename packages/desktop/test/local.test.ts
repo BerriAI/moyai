@@ -20,6 +20,7 @@ const electronPath = createRequire(import.meta.url)("electron") as unknown as st
 // The runtime is a large download, and the server needs the repository's own packages.
 const skip = !existsSync(join(packageRoot, "runtime/node_modules/.moyai-runtime")) ? "Run node runtime/prepare.mjs first"
   : !existsSync(resolve(packageRoot, "../../node_modules/tsx")) ? "Run npm ci in the repository first" : false
+const skipPage = !existsSync(resolve(packageRoot, "../web/dist/index.html")) && "Run npm run build -w @moyai/web first"
 
 async function freePort() {
   const probe = createServer().listen(0, "127.0.0.1")
@@ -142,6 +143,43 @@ test("runs Claude Code and Codex on this computer, and stops them when the app q
   await api("DELETE", `/api/sessions/${codex}`)
   for (let i = 0; (await readdir(join(home, ".moyai", "sessions"))).length !== 1; i++) { assert.ok(i < 200); await delay(100) }
   assert.deepEqual((await readdir(project)).sort(), before)
+})
+
+test("picks this computer in the composer", { skip: skip || skipPage, timeout: 180_000 }, async t => {
+  const { home, api, settled, answer, launch, log } = await setup(t)
+  const { app, page } = await launch()
+  const send = page.getByRole("button", { name: "Send message" }), runOn = page.getByRole("button", { name: /^Run on:/ })
+  await page.getByRole("textbox", { name: "Message" }).waitFor()
+  await delay(500)
+  assert.equal(await runOn.count(), 0, "hidden until an admin turns local sessions on")
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  await page.reload()
+  await runOn.click()
+  await page.getByRole("option", { name: /^This computer/ }).click()
+  assert.equal(await page.getByRole("option", { name: "Home folder" }).getAttribute("aria-selected"), "true")
+  const project = join(home, "My Project")
+  await app.evaluate(({ dialog }, folder) => { (dialog as any).showOpenDialog = async () => ({ canceled: false, filePaths: [folder] }) }, project)
+  await page.getByRole("option", { name: "Choose folder…" }).click()
+  await page.getByRole("button", { name: "Run on: This computer · My Project" }).waitFor()
+  await page.getByRole("textbox", { name: "Message" }).fill("RUN `pwd > picked.txt; cat picked.txt`")
+  await send.click()
+  await page.waitForURL(/\/sessions\//)
+  const id = page.url().split("/sessions/")[1].split(/[?#]/)[0]
+  assert.equal(await settled(id), "idle", `${await answer(id)}\n${log()}`)
+  assert.equal((await readFile(join(project, "picked.txt"), "utf8")).trim(), project)
+  await page.getByText("Online", { exact: true }).waitFor()
+  assert.equal(await page.getByRole("button", { name: /^Runs on:/ }).isDisabled(), true)
+  assert.equal(await page.getByText("Pause sandbox").count(), 0)
+
+  // The same pages without the app's bridge, as a browser shows them.
+  const opened = app.waitForEvent("window")
+  await app.evaluate(({ BrowserWindow }, url) => { void new BrowserWindow({ width: 1280, height: 800 }).loadURL(url) }, page.url())
+  const browser = await opened
+  await browser.getByText("Online", { exact: true }).waitFor()
+  assert.equal(await browser.getByRole("button", { name: /^Runs? on:/ }).count(), 0)
+  await browser.getByRole("button", { name: "New session" }).click()
+  await browser.getByRole("heading", { name: "What are we building?" }).waitFor()
+  assert.equal(await browser.getByRole("button", { name: /^Runs? on:/ }).count(), 0)
 })
 
 test("says why a session cannot start", { skip, timeout: 120_000 }, async t => {
