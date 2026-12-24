@@ -25,7 +25,7 @@ async function readZip(file?: File) {
   })
 }
 
-export const importModes = ["Upload ZIP", "Paste Markdown", "Repository"]
+export const importModes = ["Paste Markdown", "Upload ZIP", "Repository"]
 
 // With `write`, a new skill also offers the from-scratch composer as its first choice.
 export function SkillEditor({ detail, actions, close, done, initialMode, write }: Props & {
