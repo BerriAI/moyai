@@ -225,9 +225,17 @@ async function pollChecks(
   wait: "none" | "all" | "failure",
   deadline: number,
   pollIntervalSeconds: number,
+  draining?: AbortSignal,
 ) {
   const intervalMs = Math.min(Math.max(pollIntervalSeconds, 2), 60) * 1_000
   let lastSnap: Awaited<ReturnType<typeof fetchChecksSnapshot>> | undefined
+  // A draining replica cuts held requests when its drain window ends, which fails the whole call.
+  // Answer with the last snapshot first, so the caller's next wait lands on a live replica.
+  const interrupted = (snapshot: NonNullable<typeof lastSnap>) => {
+    trace.getActiveSpan()?.setAttribute("moyai.github.checks_wait_ended", "server_draining")
+    return { ...snapshot, timedOut: true }
+  }
+  const pause = (ms: number) => timers.setTimeout(ms, undefined, { signal: draining }).catch(() => {})
   for (;;) {
     const remainingAtPollStart = deadline - Date.now()
     const signal = lastSnap
@@ -235,11 +243,18 @@ async function pollChecks(
       : undefined
     try {
       const snapshot = fetchChecksSnapshot(github, userId, repository, ref, signal)
-      lastSnap = await (signal ? Promise.race([
+      const next = await (signal ? Promise.race([
         snapshot,
         aborted(signal, snapshot).then(() => { throw signal.reason }),
+        ...(draining ? [aborted(draining, snapshot).then(() => undefined)] : []),
       ]) : snapshot)
+      if (!next) {
+        snapshot.catch(() => {})
+        return interrupted(lastSnap!)
+      }
+      lastSnap = next
     } catch (error) {
+      if (lastSnap && draining?.aborted) return interrupted(lastSnap)
       const pollAborted = signal?.aborted
       const deadlineReached = (pollAborted && remainingAtPollStart <= MAX_POLL_REQUEST_TIMEOUT_MS) || Date.now() >= deadline
       if (lastSnap && deadlineReached && (pollAborted ||
@@ -249,15 +264,18 @@ async function pollChecks(
       throw error
     }
     if (wait === "none" || (wait === "failure" && lastSnap.failed) || !lastSnap.pending) return lastSnap
+    if (draining?.aborted) return interrupted(lastSnap)
     const remaining = deadline - Date.now()
     if (remaining <= 0) return { ...lastSnap, timedOut: true }
     if (remaining <= intervalMs) {
       for (let left = remaining; left > 0; left = deadline - Date.now()) {
-        await timers.setTimeout(left)
+        await pause(left)
+        if (draining?.aborted) return interrupted(lastSnap)
       }
       return { ...lastSnap, timedOut: true }
     }
-    await timers.setTimeout(intervalMs)
+    await pause(intervalMs)
+    if (draining?.aborted) return interrupted(lastSnap)
     if (Date.now() >= deadline) return { ...lastSnap, timedOut: true }
   }
 }
@@ -361,7 +379,9 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   })
 }
 
-export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
+export function registerGitHubTools(
+  server: McpServer, github: GitHubAccess, userId: string, repositories: string[], draining?: AbortSignal,
+): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
   const register = <T extends z.ZodRawShape>(action: Exclude<GitHubToolAction, "open_pull_request">,
     config: { description: string; inputSchema: T }, fn: (input: z.output<z.ZodObject<T>>) => Promise<unknown>) =>
@@ -961,7 +981,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const deadline = checksDeadline(timeoutSeconds)
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ head: { sha: string } }>(prRes, "Pull requests: read")
-    return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds)
+    return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds, draining)
   })
 
   register("commit_checks", {
@@ -974,7 +994,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       pollIntervalSeconds: z.number().int().min(2).max(60).optional().default(15),
     },
   }, async ({ repository, ref, wait, timeoutSeconds, pollIntervalSeconds }) =>
-    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds))
+    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds, draining))
 
   register("ci_job_logs", {
     description: "Fetch plain-text logs for a GitHub Actions job by jobId.",

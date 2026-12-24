@@ -666,6 +666,61 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(polls, 1)
   })
 
+  for (const laterPoll of ["sleeping between polls", "stalled in a later poll"] as const) {
+    it(`returns the pending snapshot when the replica drains while ${laterPoll}`, async t => {
+      let polls = 0
+      let markPolled!: () => void
+      const polled = new Promise<void>(resolve => { markPolled = resolve })
+      const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
+        if (!path.endsWith("/check-runs")) return
+        if (++polls === 1) {
+          if (laterPoll === "sleeping between polls") markPolled()
+          return json({ check_runs: [{ id: 901, status: "in_progress" }] })
+        }
+        markPolled()
+        return sleep(60_000, undefined, { signal: init?.signal ?? undefined, ref: false }).then(() => json({ check_runs: [] }))
+      })
+      const exporter = new InMemorySpanExporter()
+      const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+      t.after(() => tracer.shutdown())
+      const span = tracer.getTracer("test").startSpan("tool")
+      t.mock.method(trace, "getActiveSpan", () => span)
+      await app.listen({ port: 0, host: "127.0.0.1" })
+      const address = app.server.address() as { port: number }
+      const call = fetch(`http://127.0.0.1:${address.port}/api/internal/delegation/${run.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "github_pr_checks", arguments: {
+            repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 240,
+            pollIntervalSeconds: laterPoll === "sleeping between polls" ? 60 : 2,
+          } },
+        }),
+      })
+      await polled
+      // The production shutdown: stop accepting, wait out the drain window, then cut what is still open.
+      const cut = setTimeout(() => app.server.closeAllConnections(), 1_000)
+      const closed = app.close()
+      t.after(async () => {
+        clearTimeout(cut)
+        app.server.closeAllConnections()
+        await closed
+      })
+      const response = await call
+      clearTimeout(cut)
+      const body = await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      assert.notEqual(body.result.isError, true)
+      const snapshot = JSON.parse(body.result.content[0]!.text)
+      assert.equal(snapshot.pending, true)
+      assert.equal(snapshot.timedOut, true)
+      assert.equal(snapshot.checkRuns[0].id, 901)
+      assert.equal(polls, laterPoll === "sleeping between polls" ? 1 : 2)
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans()[0]?.attributes, { "moyai.github.checks_wait_ended": "server_draining" })
+    })
+  }
+
   it("returns the last pending PR snapshot when a subsequent poll stalls", async t => {
     let polls = 0
     const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
