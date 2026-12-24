@@ -2309,11 +2309,15 @@ export class SessionOrchestrator {
       knowledgeFiles(this.store, this.gateway, session, agentStarted ? null : userId, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
     ])
     const access = policy ? policy.withholdUnusable(granted) : granted
-    if ((workspace?.slackToken || access.gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
-        !session.botId && run.harnessId === "claude-code") {
+    const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
+    const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
+    // Bot sessions attach early too. The grants must be the ones the turn will carry:
+    // the runner discards the prepared session when the attached servers differ.
+    if ((workspace?.slackToken || gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
+        run.harnessId === "claude-code") {
       attachMcp?.({
         ...(workspace?.slackToken ? { slackToken: workspace.slackToken } : {}),
-        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken: access.gatewayMcpToken,
+        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken,
       })
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
@@ -2326,8 +2330,6 @@ export class SessionOrchestrator {
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
-    const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
-    const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
     // OAuth changes the tool catalog even when the adapter still sees the same "litellm" server.
     const scope = connectorId ? { connectorId, runId: run.id } : manual
     const gatewayMcpScope = gatewayMcpToken && scope

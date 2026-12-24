@@ -10,7 +10,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { metrics, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -1016,3 +1016,85 @@ it(failure === "fresh-prompt-disconnect"
   if (failure !== "delete-rejection") assert.equal(released, false)
 })
 }
+
+// A bot session runs the same gateway MCP handshake as any other first turn, so it
+// must start that handshake before the turn is submitted. With an empty tool
+// selection the turn carries no gateway MCP token, and the early attach must match.
+for (const noMcpTools of [false, true]) it(noMcpTools
+  ? "leaves the gateway out of a bot session's early MCP attach when the bot selects no MCP tools"
+  : "attaches prepared MCP early for a bot session", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const endpoint = "http://runner.bot-early-attach-test"
+  const admissionScope = "bot-attach-scope"
+  const sandboxes: SandboxProvider = {
+    allocate: async () => ({ sandboxId: "bot-early-attach-sandbox", endpoint, fromWarmPool: false, profile: "portable" }),
+    release: async () => {},
+    checkActivity: async () => ({
+      activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: admissionScope,
+      supportsPreparedMcpAttach: true,
+    }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }
+  const github = new GitHubAccess(config)
+  const githubGate = deferred<void>()
+  t.mock.method(github, "workspaceContext", async () => {
+    await githubGate.promise
+    throw new Error("GitHub unavailable")
+  })
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const slackToken = randomUUID()
+  const gatewayMcpToken = randomUUID()
+  const workspaceTools: WorkspaceTools = async () => (noMcpTools ? { slackToken, instructions: "" } : undefined)
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway, github, workspaceTools)
+  const forTurn = sessions.credentials.gateway.forTurn.bind(sessions.credentials.gateway)
+  t.mock.method(sessions.credentials.gateway, "forTurn", async (...args: Parameters<typeof forTurn>) =>
+    ({ ...await forTurn(...args), gatewayMcpToken }))
+  const ownerId = `bot-early-attach-${randomUUID()}`
+  const botId = `bot-${randomUUID()}`
+  const now = new Date().toISOString()
+  await store.upsertBot(BotSchema.parse({
+    id: botId, name: botId, ownerId, visibility: "organization", createdAt: now, updatedAt: now,
+    ...(noMcpTools && { mcpAccess: [] }),
+  }))
+  const session = await sessions.createSession({ userId: ownerId, botId })
+  t.after(async () => {
+    const cleanup = new PostgresStore(databaseUrl!)
+    try {
+      await cleanup.deleteSession(session.id)
+      await cleanup.deleteBot(botId)
+    } finally { await cleanup.close() }
+  })
+  assert.equal((await store.getSession(session.id))?.botId, botId)
+  const attached = deferred<Record<string, unknown>>()
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    const u = new URL(url)
+    if (u.host === new URL(endpoint).host && u.pathname === "/acp/prepared-mcp-attach") {
+      if ((options?.method ?? "POST").toUpperCase() === "DELETE") return Response.json({ disposed: true })
+      attached.resolve(JSON.parse(String(options?.body)))
+      return Response.json({ attached: true, servers: ["litellm"] })
+    }
+    return Response.json({})
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test",
+    initiator: { source: "web", userId: session.userId } })
+  const executing = sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  void executing.catch(() => {})
+  t.after(() => githubGate.resolve())
+  const body = await Promise.race([
+    attached.promise,
+    delay(3_000, undefined, { ref: false }).then(() => { throw new Error("early attach POST did not arrive") }),
+  ])
+  assert.equal(body.runId, run.id)
+  assert.equal(body.admissionScope, admissionScope)
+  assert.equal(body.gatewayMcpToken, noMcpTools ? undefined : gatewayMcpToken)
+  assert.equal(body.slackToken, noMcpTools ? slackToken : undefined)
+  githubGate.resolve()
+  await executing
+  assert.equal((await store.getRun(run.id))?.status, "failed")
+})
