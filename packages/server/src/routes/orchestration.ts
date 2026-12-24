@@ -946,10 +946,12 @@ export function registerOrchestration(
         return textResult({ sessionId: target.id, deleted })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        // A session with an active turn is refused, not broken: say how to proceed.
+        // A busy session is refused, not broken: say how to proceed. The 409 also covers
+        // checkpointing, which interrupt_session cannot stop.
         if ((error as { statusCode?: number }).statusCode === 409) {
-          return textResult({ error: `${message} Call interrupt_session first, or wait for the turn to finish.` },
-            "orchestration.operation_conflict")
+          return textResult({
+            error: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
+          }, "orchestration.operation_conflict")
         }
         return textResult({ error: message }, "orchestration.operation_failed")
       }

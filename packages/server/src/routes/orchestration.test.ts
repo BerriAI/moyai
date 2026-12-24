@@ -442,6 +442,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(busy?.isError, true)
     assert.match(busy!.content[0]!.text, /orchestration\.operation_conflict/)
     assert.match(busy!.content[1]!.text, /interrupt_session/)
+    assert.match(busy!.content[1]!.text, /checkpoint/)
     assert.notEqual(await store.getSession(childId), null)
     await store.updateSession(childId, { status: idleStatus })
 
