@@ -45,15 +45,12 @@ import {
   filterBoardTasks,
   formatRelativeTime,
   groupBoardColumns,
-  groupBoardByProject,
   isStaleNeedsInput,
   isWorkingStatus,
   liveBoardTask,
-  PRIMARY_COLUMNS,
   resolveBoardScope,
   scopeHeading,
   summarizeBoard,
-  type BoardLayout,
   type BoardScope,
   type BoardSummary,
   type KanbanTask,
@@ -100,7 +97,6 @@ function KanbanCard({
   task,
   harnesses,
   showProjectTag,
-  layout,
   pending,
   dragging,
   onDragTask,
@@ -114,7 +110,6 @@ function KanbanCard({
   task: KanbanTask
   harnesses: HarnessEntry[]
   showProjectTag: boolean
-  layout: BoardLayout
   pending: boolean
   dragging: boolean
   onDragTask: (id: string | null) => void
@@ -134,14 +129,12 @@ function KanbanCard({
   // Working between turns, while hand stages, approval, failure and the archive keep their own labels.
   const working = liveBoardTask(task)
   const updated = new Date(session.updatedAt)
-  const list = layout === "list"
   const note = cardNote(task)
   const time = <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
     {formatRelativeTime(updated)}
   </time>
   const agent = <span className="kanban-card-agent" title={agentName}>
     <HarnessLogo harnessId={session.harnessId} size={13} />
-    {list && <span>{agentName}</span>}
   </span>
   const project = showProjectTag && folderName && session.folderId && (
     <button className="kanban-project-link" onClick={() => onSelectProject(session.folderId!)} title={`Project: ${folderName}`}>
@@ -186,7 +179,7 @@ function KanbanCard({
 
   return (
     <article
-      className={list ? "kanban-card kanban-list-row" : "kanban-card"}
+      className="kanban-card"
       draggable={dragArmed && !pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
       onPointerDown={event => setDragArmed(
@@ -207,18 +200,16 @@ function KanbanCard({
       onDragEnd={() => onDragTask(null)}
     >
       <div className="kanban-card-meta">
-        {list ? <span aria-label={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}
-          title={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}><ColumnIcon id={task.column} /></span>
-        : <span className="kanban-card-footer-left"><SourceIcon size={12} aria-hidden />{agent}{project}</span>}
+        <span className="kanban-card-footer-left"><SourceIcon size={12} aria-hidden />{agent}{project}</span>
         <div className="kanban-card-meta-right">
           {isStaleNeedsInput(task) && <span className="kanban-status-tag" data-tone="warning" title="Waiting on you for at least 24 hours">
             <Clock3 size={11} aria-hidden />24h+
           </span>}
-          {!list && (working ? <span className="kanban-status-tag" data-tone="active">
+          {working ? <span className="kanban-status-tag" data-tone="active">
             <LoaderCircle size={11} className="spinning" aria-hidden />
             {!isWorkingStatus(session.status) && session.goal?.state === "verifying" ? "Verifying" : "Working"}
-          </span> : time)}
-          {!list && menu}
+          </span> : time}
+          {menu}
         </div>
       </div>
 
@@ -239,12 +230,7 @@ function KanbanCard({
         })}</div>}
       </div>
 
-      {list ? <div className="kanban-card-footer">
-        <div className="kanban-card-footer-left">{agent}{project}</div>
-        {time}
-        {start}
-        <div className="kanban-task-actions">{menu}</div>
-      </div> : (task.column === "needs_input" || start) && <div className="kanban-card-footer">
+      {(task.column === "needs_input" || start) && <div className="kanban-card-footer">
         {start || <Button size="sm" variant="secondary" aria-label={`Open ${title}`} onClick={() => onOpen(session.id)}>Open</Button>}
         {canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
           disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}
@@ -486,13 +472,11 @@ export function KanbanBoard({
   scope,
   search,
   harnessFilter,
-  layout,
   onDock,
   onNewSession,
   onSelectScope,
   onSearchChange,
   onHarnessFilterChange,
-  onLayoutChange,
   onClearFilters,
   onOpenSession,
   onOrganized,
@@ -512,7 +496,6 @@ export function KanbanBoard({
   scope: BoardScope
   search: string
   harnessFilter: string | null
-  layout: BoardLayout
   /** Returns to the docked sessions list, restoring the session that was open. */
   onDock?: () => void
   /** Opens the home composer, the same place the list's New session goes. */
@@ -520,7 +503,6 @@ export function KanbanBoard({
   onSelectScope: (scope: BoardScope) => void
   onSearchChange: (search: string) => void
   onHarnessFilterChange: (agent: string | null) => void
-  onLayoutChange: (layout: BoardLayout) => void
   onClearFilters: () => void
   onOpenSession: (id: string) => void
   onOrganized: () => Promise<void>
@@ -584,7 +566,6 @@ export function KanbanBoard({
     [allTasks, resolvedScope, search, harnessFilter, showArchived],
   )
   const columns = React.useMemo(() => groupBoardColumns(visibleTasks), [visibleTasks])
-  const projectGroups = React.useMemo(() => groupBoardByProject(visibleTasks, folders), [visibleTasks, folders])
   const draggedTask = draggedTaskId ? visibleTasks.find(task => task.session.id === draggedTaskId) : undefined
 
   const title = scopeHeading(resolvedScope, folders)
@@ -615,8 +596,8 @@ export function KanbanBoard({
   }
 
   function renderTask(task: KanbanTask) {
-    return <KanbanCard key={task.session.id} task={task} harnesses={harnesses} layout={layout}
-      pending={pending.has(task.session.id)} showProjectTag={layout === "board" && resolvedScope.kind === "all"}
+    return <KanbanCard key={task.session.id} task={task} harnesses={harnesses}
+      pending={pending.has(task.session.id)} showProjectTag={resolvedScope.kind === "all"}
       dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
       onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
       onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onStart={startTask} />
@@ -627,13 +608,11 @@ export function KanbanBoard({
       <header className="kanban-header">
         <div className="kanban-heading">
           {/* Same corner as the list's Expand control, so full screen and docked toggle in one spot. */}
-          {onDock && <div className="view-toggle">
-            <button type="button" onClick={onDock} title="Back to the docked list">
-              <Minimize2 size={13} aria-hidden />Dock
-            </button>
-          </div>}
-          {resolvedScope.kind === "project" ? <Folder size={15} aria-hidden /> : <Layers size={15} aria-hidden />}
-          <h1>{title}</h1>
+          {onDock && <Button size="sm" variant="secondary" onClick={onDock} title="Back to the docked list">
+            <Minimize2 size={13} aria-hidden />Dock
+          </Button>}
+          {/* The project picker already shows the name, so the heading is for screen readers. */}
+          <h1 className="sr-only">{title}</h1>
           <select
             aria-label="Filter by project"
             className="kanban-scope-select visible"
@@ -666,11 +645,6 @@ export function KanbanBoard({
         </div>
 
         <div className="kanban-header-actions">
-          {/* "Columns/Rows" picks the layout of the full-screen view; the sidebar's Expand/Dock control gets here. */}
-          <div className="kanban-layout" role="group" aria-label="Board layout">
-            <button type="button" aria-pressed={layout === "board"} onClick={() => onLayoutChange("board")}>Columns</button>
-            <button type="button" aria-pressed={layout === "list"} onClick={() => onLayoutChange("list")}>Rows</button>
-          </div>
           {summary.workingCount > 0 && (
             <span className="kanban-working-pill">
               <span className="kanban-working-logos" aria-hidden>
@@ -764,24 +738,8 @@ export function KanbanBoard({
             </EmptyState>
           )}
         </div>
-      ) : layout === "list" ? (
-        /* Keyed by layout so switching Columns/Rows remounts the pane and the appear fade actually plays. */
-        <div className="kanban-board-scroll kanban-list" key="rows">
-          {projectGroups.filter(group => group.tasks.length > 0).map(group => (
-            <section className="kanban-list-group" key={group.folderId ?? "unassigned"} aria-label={group.name}>
-              <header><h2>{group.name}</h2>
-                <div className="kanban-stage-pills">{PRIMARY_COLUMNS.map(column => (
-                  <span key={column.id} className="kanban-status-tag" data-tone={column.tone}>
-                    <ColumnIcon id={column.id} />{column.label} {group.counts[column.id]}
-                  </span>
-                ))}</div>
-              </header>
-              {group.tasks.map(renderTask)}
-            </section>
-          ))}
-        </div>
       ) : (
-        <div className="kanban-board-scroll" key="columns">
+        <div className="kanban-board-scroll">
           <div className="kanban-columns">
             {columns.map(column => {
               const stage = stageActions.find(action => action.stage === column.id)?.stage
