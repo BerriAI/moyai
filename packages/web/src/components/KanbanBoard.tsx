@@ -264,6 +264,11 @@ function KanbanCard({
       className={list ? "kanban-card kanban-list-row" : "kanban-card"}
       draggable={!pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
+      // The whole card opens the session (and the view returns to the list); inner controls keep their own actions.
+      onClick={event => {
+        if ((event.target as HTMLElement).closest("button, a, [role='menu'], input")) return
+        onOpen(session.id)
+      }}
       onDragStart={event => {
         onDragTask(session.id)
         event.dataTransfer.setData(DRAG_MIME, session.id)
