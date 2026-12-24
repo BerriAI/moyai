@@ -246,6 +246,17 @@ export function registerOrchestration(
     // owner-authorized wake) passes that same level down; an automation task
     // turn or an already task-scoped child passes down the task-scoped grant.
     const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
+    // The result of a child that the owner's own full-access turn started wakes
+    // this session with that turn's access. Restricted, shared and delegated
+    // turns leave their children's results unauthorized.
+    const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
+    // A turn that cannot mint that mark must not inject into a running child
+    // turn that carries it, or its input would return here with the owner's access.
+    const mayInject = async (target: Session, activeRunId?: string) => {
+      if (reportToParent.ownerTurn || !activeRunId) return true
+      const start = await store.turnStart(target.id, activeRunId)
+      return (start?.reportToParent as { ownerTurn?: boolean } | undefined)?.ownerTurn !== true
+    }
     // A grant delegated from the admitted automation task turn records the
     // automation id, so the child's turns keep acting for the creator — GitHub
     // relays, repositories and Slack included — the way the automation turn
@@ -644,7 +655,7 @@ export function registerOrchestration(
               userId: caller.userId,
               teamId: caller.teamId,
               interactive: !restricted, background,
-              reportToParent: { parentRunId: run.id },
+              reportToParent,
               ...childGrant(!!created.botId),
             }))
           if (started) {
@@ -743,7 +754,7 @@ export function registerOrchestration(
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
       const peer = open?.run
       const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
-        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId
+        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId && await mayInject(target, peer.id)
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
@@ -779,8 +790,12 @@ export function registerOrchestration(
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
         const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
-        if (steerIfRunning && interactive) {
+        // Steering is bound to the run that was checked, so a marked turn that
+        // starts in between cannot receive this message.
+        const activeRunId = steerIfRunning && interactive ? (await store.openTurn(target.id))?.run.id : undefined
+        if (activeRunId && await mayInject(target, activeRunId)) {
           const steered = await orchestrator.steerWebTurn({
+            expectedRunId: activeRunId,
             sessionId: target.id,
             userId: caller.userId,
             teamId: caller.teamId,
@@ -806,7 +821,7 @@ export function registerOrchestration(
           teamId: caller.teamId,
           interactive, background,
           // A turn started in a plain direct child reports its result back here.
-          ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent: { parentRunId: run.id } }),
+          ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent }),
           // Only sessions in the caller's own subtree inherit its grant.
           ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.

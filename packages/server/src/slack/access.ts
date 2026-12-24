@@ -3,7 +3,7 @@ import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
 import { WebAPIPlatformError, type ConversationsInfoResponse, type WebClient } from "@slack/web-api"
 import type { Run, Session } from "@moyai/shared"
 import { z } from "zod"
-import { wakePrefix } from "../runtime/tasks.js"
+import { ownerFollowupKey, wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
@@ -167,7 +167,7 @@ export class SlackTools {
       || (!participant && run.initiatorUserId !== session.userId)) return
     if (participant && !profile.allowChannelTools) return
     if (sender.success && actor.interactive && !origin?.channel.startsWith("D") && !profile.allowChannelTools) return
-    if (sender.success && actor.interactive && run.operationKey.startsWith(wakePrefix)
+    if (sender.success && actor.interactive && ownerFollowupKey(run.operationKey)
       && origin?.channel.startsWith("D") && !owner.allowTools) return
     const binding = { ...profile, installation, workspaceId, botUserId, userId: run.initiatorUserId,
       teamId: linkedParticipant ? linkedParticipant.account.teamId : session.teamId }
