@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
-import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
+import { canSyncToSlack, readableTitle, type Session, type SessionCheckIn, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
 import { sessionStatus } from "./SessionStatus"
@@ -9,6 +9,7 @@ import { sessionStatus } from "./SessionStatus"
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" })
+const shortDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
 
 /** "3 minutes ago", "yesterday", "5 days ago": enough to judge recency without a clock. */
 export function timeAgo(at: Date, now = Date.now()) {
@@ -60,7 +61,16 @@ export function useMinuteClock() {
 /** A session that went quiet within this window still reads as freshly finished. */
 const FINISHED_WINDOW_MS = 6 * 3600_000
 
-export type RowTone = "working" | "attention" | "failed" | "finished" | "quiet"
+export type RowTone = "working" | "waiting" | "attention" | "failed" | "finished" | "quiet"
+
+export function checkInLabel({ at, waitingOn }: SessionCheckIn, now = Date.now()) {
+  if (!at) return waitingOn === "ci" ? "Waiting on CI" : "Waiting on review"
+  const due = new Date(at)
+  const minutes = Math.round((due.getTime() - now) / 60_000)
+  if (minutes < 1) return "Checking back"
+  if (minutes < 60) return `Checks back ${relative.format(minutes, "minute")}`
+  return `Checks back ${due.toDateString() === new Date(now).toDateString() ? time.format(due) : shortDay.format(due)}`
+}
 
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
@@ -74,6 +84,7 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   if (goal === "blocked") return { tone: "attention", label: goalStateLabel.blocked }
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
   if (goal === "paused") return { tone: "quiet", label: "Goal paused" }
+  if (session.checkIn) return { tone: "waiting", label: checkInLabel(session.checkIn, now) }
   const lastActive = Date.parse(session.lastActiveAt)
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.

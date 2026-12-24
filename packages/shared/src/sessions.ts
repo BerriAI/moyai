@@ -63,6 +63,16 @@ export const SessionGoalSchema = z.object({
 })
 export type SessionGoal = z.infer<typeof SessionGoalSchema>
 
+/** When a quiet session will pick its work back up by itself. */
+export const SessionCheckInSchema = z.object({
+  /** The next timer, or null while it only waits for a pull request event. */
+  at: z.string().nullable(),
+  waitingOn: z.enum(["review", "ci"]).optional(),
+  /** Every timer repeats, so the session is on a schedule rather than in the middle of a task. */
+  recurring: z.boolean().optional(),
+})
+export type SessionCheckIn = z.infer<typeof SessionCheckInSchema>
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -80,6 +90,8 @@ export const SessionSchema = z.object({
   botPersonalTools: z.boolean().optional(),
   // Computed on authenticated session detail and list responses. Never accepted as input.
   goal: SessionGoalSchema.nullable().optional(),
+  // Computed on authenticated session list responses, for the owner only. Never accepted as input.
+  checkIn: SessionCheckInSchema.optional(),
   // The owner's name, for a viewer who reached this session through its Slack channel.
   // Computed on authenticated responses. Never accepted as input.
   sharedBy: z.string().optional(),
