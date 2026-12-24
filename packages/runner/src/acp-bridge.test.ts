@@ -19,7 +19,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { Agent, setGlobalDispatcher } from "undici"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
-import { AcpBridge, EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, registerBackgroundWait } from "./background-wait.js"
 import { Computer } from "./computer/computer.js"
@@ -1884,8 +1884,12 @@ describe("ACP process reuse", () => {
       "fresh process must receive the prompt after cancel")
   })
 
-  it("waits out a slow adapter during early attach up to the three-second deadline", { timeout: 30_000 }, async t => {
-    assert.equal(EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, 3_000)
+  // In production the attach is a serial gateway MCP handshake (initialize, initialized,
+  // tools/list and follow-up lists) that takes about 6s at the median when nothing cuts it short.
+  for (const [name, heldMs, attached] of [
+    ["keeps the prepared process when the early attach takes as long as a slow gateway handshake", 6_000, true],
+    ["disposes the prepared process when the adapter hangs through the early attach deadline", 10_000, false],
+  ] as const) it(name, { timeout: 30_000 }, async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const previous = process.env.ACP_TEST_LOG
@@ -1921,12 +1925,11 @@ describe("ACP process reuse", () => {
       gatewayBaseUrl: origin + "/api/internal/gateway/v1",
       slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
     })
-    // Hold the adapter's reply most of the way to the deadline.
-    t.mock.timers.tick(2_000)
+    t.mock.timers.tick(heldMs)
     await writeFile(release, "")
     const result = await pending
-    assert.equal(result.attached, true, "a reply inside the three-second deadline must still attach")
-    assert.deepEqual(result.servers, ["slack"])
+    assert.equal(result.attached, attached)
+    assert.deepEqual(result.servers, attached ? ["slack"] : [])
   })
 
   it("cancelEarlyAttach before earlyAttachPreparedMcp blocks the attach but leaves the prepared entry alive", async t => {
