@@ -608,11 +608,9 @@ export function KanbanBoard({
       <header className="kanban-header">
         <div className="kanban-heading">
           {/* Same corner as the list's Expand control, so full screen and docked toggle in one spot. */}
-          {onDock && <div className="view-toggle">
-            <button type="button" onClick={onDock} title="Back to the docked list">
-              <Minimize2 size={13} aria-hidden />Dock
-            </button>
-          </div>}
+          {onDock && <Button size="sm" variant="secondary" onClick={onDock} title="Back to the docked list">
+            <Minimize2 size={13} aria-hidden />Dock
+          </Button>}
           {/* The project picker already shows the name, so the heading is for screen readers. */}
           <h1 className="sr-only">{title}</h1>
           <select

@@ -43,10 +43,6 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .recent-sessions .sidebar-link { font-size: 13px; min-height: 34px; gap: 9px; }
 /* At the 200px resize minimum the toggle, New session and New project can't all fit one row, so the toolbar wraps. */
 .recent-sessions-toolbar { display: flex; flex-wrap: wrap; flex: 1; min-width: 0; align-items: center; gap: 6px; }
-/* The list/board switch: same segmented style as the board's layout toggle, pinned top-left in both panes. */
-.view-toggle { display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--ui-subtle); font-size: 12px; flex: none; }
-/* WCAG 2.5.8 asks for 24x24 minimum on pointer targets. */
-.view-toggle button { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 3px 8px; border-radius: 5px; color: var(--ui-muted); white-space: nowrap; transition: color 120ms, background 120ms; }
 .recent-sessions-toolbar .sidebar-link { white-space: nowrap; }
 .recent-sessions-toolbar .sidebar-link { flex: 1; }
 .recent-sessions .session-list { margin-top: 2px; }
@@ -183,7 +179,6 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
   .new-folder { width: 44px; min-height: 44px; }
-  .view-toggle button { min-height: 38px; padding-inline: 12px; }
   .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
   .session-filter { width: 44px; height: 44px; margin-inline: 0; }
   .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 44px; }
