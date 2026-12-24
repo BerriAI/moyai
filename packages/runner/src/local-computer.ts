@@ -34,8 +34,9 @@ export function appLock(channel: NodeJS.Process = process): ComputerLock {
 export function registerLocalComputer(app: FastifyInstance, command: string, lock: ComputerLock = appLock()) {
   const mcp = registerTurnMcp(app, "/computer/mcp")
   let connection: Promise<Client> | undefined
-  /** Set while this turn has the screen, or is asking for it. */
+  /** Set while this session has the screen, or is asking for it. */
   let held: Promise<boolean> | undefined
+  let turn = false, actions = 0
 
   const connect = () => connection ??= (async () => {
     const client = new Client({ name: "moyai", version: "1.0.0" })
@@ -44,7 +45,9 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
     return client
   })().catch(error => { connection = undefined; throw error })
 
+  /** The screen is free once the turn is over and its last action has landed, even one the turn no longer waits for. */
   const release = async () => {
+    if (turn || actions) return
     const acquired = held
     held = undefined
     if (await acquired) lock.release()
@@ -63,21 +66,28 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
     }))
     server.server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       signal.throwIfAborted()
-      if (!await (held ??= lock.acquire())) {
-        held = undefined
-        return { isError: true, content: [{ type: "text", text: IN_USE }] }
+      actions++
+      try {
+        if (!await (held ??= lock.acquire())) {
+          held = undefined
+          return { isError: true, content: [{ type: "text", text: IN_USE }] }
+        }
+        // The turn may have ended while it waited.
+        signal.throwIfAborted()
+        return await client.callTool(params, undefined, { timeout: CALL_TIMEOUT_MS }) as CallToolResult
+      } finally {
+        actions--
+        await release()
       }
-      // The turn may have ended while it waited.
-      if (signal.aborted) await release()
-      signal.throwIfAborted()
-      return await client.callTool(params, undefined, { signal, timeout: CALL_TIMEOUT_MS }) as CallToolResult
     })
     return server
   }
 
   const close = async () => {
-    await release()
+    turn = false
+    // This ends an action that is still running.
     await (await connection?.catch(() => undefined))?.close()
+    await release()
   }
   app.addHook("onClose", close)
 
@@ -88,10 +98,13 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
     readCapture: () => undefined,
     reset: close,
     begin(req: RunnerTurnRequest, signal: AbortSignal) {
-      return req.computerKey ? mcp.begin(signal, serve) : undefined
+      if (!req.computerKey) return
+      turn = true
+      return mcp.begin(signal, serve)
     },
     async end() {
       mcp.end()
+      turn = false
       await release()
     },
   }

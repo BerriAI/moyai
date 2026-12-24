@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createWriteStream, existsSync } from "node:fs"
 import { lstat, mkdir, rm, stat } from "node:fs/promises"
 import { connect } from "node:net"
@@ -206,5 +206,10 @@ export class LocalRunners {
     this.closed = true
     clearInterval(this.sweep)
     await Promise.all([...this.runners.keys()].map(id => this.stop(id)))
+    // macOS starts the part that has the permissions by itself, so it would outlive the app.
+    if (process.platform === "darwin") {
+      const program = join(this.options.runtime, "node_modules/open-computer-use/dist").replace(/[^\w/ -]/g, "\\$&")
+      await new Promise<void>(done => { execFile("pkill", ["-f", program], () => done()) })
+    }
   }
 }

@@ -19,7 +19,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     { name: "get_app_state", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
     { name: "click", inputSchema: { type: "object" }, annotations: { destructiveHint: false } },
   ] } })
-  if (method === "tools/call") send({ id, result: { content: [{ type: "text", text: params.name + " " + JSON.stringify(params.arguments) }] } })
+  if (method === "tools/call") setTimeout(() => send({ id, result: { content: [{ type: "text", text: params.name + " " + JSON.stringify(params.arguments) }] } }), params.arguments.wait || 0)
 })
 `
 
@@ -46,7 +46,8 @@ async function setup(t: TestContext) {
       const client = new Client({ name: "harness", version: "1" })
       await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers: { authorization: `Bearer ${endpoint.token}` } } }))
       const click = async () => ((await client.callTool({ name: "click", arguments: { app: "Notes" } })).content as { text: string }[])[0].text
-      return { client, click }
+      const drag = (wait: number) => client.callTool({ name: "drag", arguments: { wait } })
+      return { client, click, drag, stop: () => abort.abort() }
     }
     return { app, computer, begin }
   }
@@ -67,6 +68,20 @@ test("one session at a time uses the apps, until its turn ends", async t => {
   // A runner that shuts down gives it back too.
   await second.app.close()
   assert.equal(owner(), undefined)
+})
+
+test("keeps the screen until the last action has landed, even after Stop", async t => {
+  const { session, owner } = await setup(t)
+  const first = await session(), second = await session()
+  const a = (await first.begin())!, b = (await second.begin())!
+  void a.drag(600).catch(() => {})
+  while (!owner()) await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setTimeout(resolve, 100))
+  a.stop()
+  await first.computer.end()
+  assert.match(await b.click(), /Another Moyai session/)
+  while (owner()) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(await b.click(), 'click {"app":"Notes"}')
 })
 
 test("asks for approval where the program says none is needed", async t => {

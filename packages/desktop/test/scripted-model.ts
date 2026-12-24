@@ -8,12 +8,12 @@ const texts = (content: unknown): string => typeof content === "string" ? conten
 /**
  * A gateway whose model follows the prompt literally: `RUN <command>` runs that command once, then it answers with
  * what the command printed. `USE list_apps {}` calls one of the
- * tools for the apps on the computer. With `(ask)`, Codex asks to run it outside its sandbox. Claude Code and Codex are real, so this tests everything but the model.
+ * tools for the apps on the computer, and `USE orchestration.read_session {}` one of Moyai's. With `(ask)`, Codex asks to run it outside its sandbox. Claude Code and Codex are real, so this tests everything but the model.
  */
 export async function scriptedModel() {
   const event = (response: ServerResponse, type: string, data: object) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
   const seen = { claude: 0, codex: 0 }
-  const usedTool = (prompt: string) => /USE (\w+) (\{.*?\})/.exec(prompt.slice(prompt.lastIndexOf("USE ")))
+  const usedTool = (prompt: string) => /USE ([\w.]+) (\{.*?\})/.exec(prompt.slice(prompt.lastIndexOf("USE ")))
   const command = (prompt: string) => /RUN `([^`]+)`/g.exec(prompt.slice(prompt.lastIndexOf("RUN `")))?.[1]
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = []
@@ -61,7 +61,7 @@ export async function scriptedModel() {
     // Claude Code loads app tools on demand, as it does for a real model.
     const use = usedTool(texts(messages.findLast(message => texts(message.content).includes("USE "))?.content))
     const blocks = messages.flatMap(message => Array.isArray(message.content) ? message.content as Array<Block & { name?: string; id?: string; tool_use_id?: string }> : [])
-    const app = use && `mcp__computer__${use[1]}`
+    const app = use && `mcp__${use[1].includes(".") ? use[1].replace(".", "__") : `computer__${use[1]}`}`
     const called = app && blocks.findLast(block => block.type === "tool_use" && block.name === app)
     const used = called && blocks.find(block => block.type === "tool_result" && block.tool_use_id === called.id)
     const block = used ? { type: "text", text: `Used: ${texts(used.content)}` }
