@@ -909,7 +909,7 @@ function TelemetrySettings() {
 
   return <section className="settings-section">
     <PanelHeader as="h2" title="Telemetry"
-      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
+      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills, and how often each page is opened. It never says who opened a page. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading telemetry settings…</p>}
     {data && <div className="settings-card">

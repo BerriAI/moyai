@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import type pg from "pg"
 import { collectHeartbeat } from "./collector.js"
 import type { HeartbeatPayload } from "./payload.js"
+import { prunePageUsage } from "./pages.js"
 import { TELEMETRY_SETTINGS_KEY } from "./settings.js"
 
 // LiteLLM's PostHog project key. Capture keys are write-only and public by design;
@@ -94,7 +95,9 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
       await client.query("ROLLBACK")
       return undefined
     }
-    const payload = await collectHeartbeat(client, state.deploymentId, options.version, new Date(now.getTime() - DAY_MS))
+    const since = new Date(now.getTime() - DAY_MS)
+    const payload = await collectHeartbeat(client, state.deploymentId, options.version, since)
+    await prunePageUsage(client, since)
     await saveState(client, { ...state, lastSentDay: day })
     await client.query("COMMIT")
     claimed = { payload, previous: state }
