@@ -348,9 +348,9 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .goal-toggle > svg { flex: none; color: var(--ui-muted); }
 .goal-toggle:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -3px; border-radius: 10px; }
 .goal-bar > button:not(.goal-toggle):focus-visible { outline-offset: -2px; }
-.goal-state { flex: none; font-weight: 520; }
+.goal-state { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 520; }
 .goal-objective { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-muted); }
-.goal-progress { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.goal-progress { flex: none; white-space: nowrap; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .session-goal[data-open] .goal-objective { visibility: hidden; }
 .goal-chevron { transition: transform 120ms; }
 .session-goal[data-open] .goal-chevron { transform: rotate(180deg); }
