@@ -66,16 +66,15 @@ test("read and edited files open from the drilldown when they are in the workspa
   const at = (path: string, name = "Read"): ToolStep => ({ id: path, name, state: "done", details: { path } })
   const open = () => {}
   assert.match(render(at("/workspace/b-rows.png"), open), /<button[^>]*title="Open \/workspace\/b-rows.png"/)
-  assert.match(render({ id: "e", name: "Edit", state: "done", details: { edits: [{ path: "src/app.ts", oldText: "a", newText: "b" }] } }, open),
-    /<button[^>]*title="Open src\/app.ts"/)
-  for (const step of [at("/tmp/shot.png"), at("/workspace/src", "Search")]) assert.doesNotMatch(render(step, open), /<button/)
+  assert.match(render({ id: "e", name: "Edit", state: "done", details: { edits: [{ path: "/workspace/src/app.ts", oldText: "a", newText: "b" }] } }, open),
+    /<button[^>]*title="Open \/workspace\/src\/app.ts"/)
+  for (const step of [at("/tmp/shot.png"), at("src/app.ts"), at("/workspace/src", "Search")]) assert.doesNotMatch(render(step, open), /<button/)
   assert.doesNotMatch(render(at("/workspace/b-rows.png")), /<button/)
 })
 
 test("tool paths resolve to workspace files only", () => {
   assert.equal(workspaceRelativePath("/workspace/repo/a b.png"), "repo/a b.png")
-  assert.equal(workspaceRelativePath("./src/app.ts"), "src/app.ts")
-  for (const path of ["/workspace", "/workspace/", "/workspace/../etc/passwd", "/tmp/a.png", "../a.png", ""]) {
+  for (const path of ["/workspace", "/workspace/", "/workspace/../etc/passwd", "/tmp/a.png", "../a.png", "src/app.ts", "./src/app.ts", ""]) {
     assert.equal(workspaceRelativePath(path), undefined, path)
   }
 })

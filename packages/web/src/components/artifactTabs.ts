@@ -11,9 +11,13 @@ export function workspaceTab(file: string): ArtifactTab {
   return { kind: "workspace", id: file, name: file.split("/").at(-1) ?? file }
 }
 
-/** The path the workspace file route accepts, or undefined for a file outside the workspace. */
+/**
+ * The path the workspace file route accepts, or undefined for a file outside the workspace.
+ * A relative path stays unresolved: the harness may have run inside a checkout, not the workspace root.
+ */
 export function workspaceRelativePath(path: string) {
-  const file = path.replace(/^\/workspace\//, "").replace(/^(?:\.\/)+/, "")
+  if (!path.startsWith("/workspace/")) return
+  const file = path.slice("/workspace/".length)
   if (file.length > 1024 || file.includes("\\") || file.split("/").some(part => !part || part === "." || part === "..")) return
   return file
 }
