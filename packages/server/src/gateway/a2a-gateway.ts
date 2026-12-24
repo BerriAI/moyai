@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto"
 import { z } from "zod"
 import type { A2AGatewayOptionsInput, A2AGatewayOptionsView } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
 
@@ -17,6 +17,17 @@ export class A2AGatewayError extends Error {
     this.statusCode = statusCode
   }
 }
+
+/**
+ * Delegation assertions stand in for the owner's identity, so they are only
+ * signed and accepted when the deployment set its own session secret. The
+ * public development default would let anyone holding the A2A bearer mint one.
+ */
+export function delegationSecretUsable(sessionSecret: string): boolean {
+  return sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32
+}
+
+const WEAK_SECRET_MESSAGE = "Set MOYAI_SESSION_SECRET to a random string of at least 32 characters before routing bot-to-bot delegation through an A2A gateway."
 
 function validBaseUrl(value: string): boolean {
   let url: URL
@@ -67,11 +78,19 @@ export class A2AGatewayOptions {
     return parsed.success ? parsed.data : {}
   }
 
-  /** The configured gateway, or null when bot-to-bot delegation stays in-process. */
+  /**
+   * The configured gateway, or null when bot-to-bot delegation stays in-process.
+   * Throws when a gateway is configured but cannot be used as saved, so callers
+   * refuse the delegation instead of sending it unauthenticated or in-process.
+   */
   async current(): Promise<EffectiveA2AGateway | null> {
     const stored = this.parseStored((await this.store.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value)
     if (!stored.url) return null
+    if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE, 503)
     const apiKey = this.box.open<{ key?: string }>(A2A_GATEWAY_OPTIONS_KEY, stored.apiKeySealed)?.key
+    if (stored.apiKeySealed && !apiKey) {
+      throw new A2AGatewayError("The saved A2A gateway key cannot be read. Save the key again in Settings.", 503)
+    }
     return {
       url: stored.url,
       agentTemplate: stored.agentTemplate ?? DEFAULT_AGENT_TEMPLATE,
@@ -104,6 +123,7 @@ export class A2AGatewayOptions {
           if (!validBaseUrl(input.url)) {
             throw new A2AGatewayError("The A2A gateway URL must be an HTTP or HTTPS base URL without credentials, query or fragment.")
           }
+          if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE)
           next.url = input.url.replace(/\/+$/, "")
         }
       }
@@ -168,11 +188,13 @@ function assertionHmac(sessionSecret: string, assertion: DelegationAssertion): s
 }
 
 export function signDelegation(sessionSecret: string, assertion: Omit<DelegationAssertion, "exp"> & { exp?: number }): DelegationAssertion & { sig: string } {
+  if (!delegationSecretUsable(sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE, 503)
   const full: DelegationAssertion = { ...assertion, exp: assertion.exp ?? Math.floor(Date.now() / 1000) + ASSERTION_TTL_SECONDS }
   return { ...full, sig: assertionHmac(sessionSecret, full) }
 }
 
 export function verifyDelegation(sessionSecret: string, value: unknown): DelegationAssertion | null {
+  if (!delegationSecretUsable(sessionSecret)) return null
   const parsed = DelegationAssertionSchema.safeParse(value)
   if (!parsed.success) return null
   const { sig, ...assertion } = parsed.data
@@ -183,11 +205,16 @@ export function verifyDelegation(sessionSecret: string, value: unknown): Delegat
   return assertion
 }
 
+const A2ATaskSchema = z.object({
+  id: z.string().min(1),
+  status: z.object({ state: z.string() }).optional(),
+})
+
+// A gateway serving A2A 0.3 returns the task as the result; one serving 1.0
+// (LiteLLM does when the agent card pins protocolVersion 1.0) wraps it in
+// result.task and names states TASK_STATE_*.
 const A2ATaskResponseSchema = z.object({
-  result: z.object({
-    id: z.string().min(1),
-    status: z.object({ state: z.string() }).optional(),
-  }).optional(),
+  result: z.union([A2ATaskSchema, z.object({ task: A2ATaskSchema })]).optional(),
   error: z.object({ message: z.string() }).partial().optional(),
 })
 
@@ -218,6 +245,8 @@ export async function sendGatewayDelegation(
         method: "message/send",
         params: {
           message: {
+            kind: "message",
+            role: "user",
             messageId: signed.messageId,
             parts: [{ kind: "text", text: prompt }],
             metadata: { moyaiDelegation: signed },
@@ -237,5 +266,10 @@ export async function sendGatewayDelegation(
       || (!response.ok ? `HTTP ${response.status}` : "unexpected response")
     throw new A2AGatewayError(`The A2A gateway refused the delegation: ${reason}`, 502)
   }
-  return { taskId: parsed.data.result.id, state: parsed.data.result.status?.state }
+  const task = "task" in parsed.data.result ? parsed.data.result.task : parsed.data.result
+  const state = task.status?.state
+  return {
+    taskId: task.id,
+    state: state?.startsWith("TASK_STATE_") ? state.slice("TASK_STATE_".length).toLowerCase().replaceAll("_", "-") : state,
+  }
 }

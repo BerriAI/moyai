@@ -1,5 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { createHmac } from "node:crypto"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import {
@@ -11,7 +12,7 @@ import {
   verifyDelegation,
 } from "./a2a-gateway.js"
 
-const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "a2a-gateway-test-secret" })
+const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "a2a-gateway-test-secret-0123456789abcdef" })
 
 function options() {
   return new A2AGatewayOptions(config, new MemoryStore())
@@ -71,6 +72,27 @@ describe("a2a gateway options", () => {
     await assert.rejects(gateway.save({ agentTemplate: "a/b-{botId}" }), /may only use/)
     assert.equal(await options().current(), null)
   })
+
+  it("refuses a gateway whose saved key cannot be read instead of calling it without one", async () => {
+    const store = new MemoryStore()
+    await new A2AGatewayOptions(config, store).save({ url: "https://litellm.example.test", apiKey: "sk-secret" })
+    const rotated = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "a-different-session-secret-0123456789" })
+    const gateway = new A2AGatewayOptions(rotated, store)
+    assert.equal((await gateway.view()).hasApiKey, true)
+    await assert.rejects(gateway.current(), /saved A2A gateway key cannot be read/)
+  })
+
+  it("requires a deployment session secret before a gateway is configured or used", async () => {
+    for (const env of [{ MOYAI_AUTH_MODE: "dev" }, { MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "too-short" }]) {
+      const weak = loadConfig(env)
+      const store = new MemoryStore()
+      await assert.rejects(new A2AGatewayOptions(weak, store).save({ url: "https://litellm.example.test" }), /MOYAI_SESSION_SECRET/)
+      assert.equal(await new A2AGatewayOptions(weak, store).current(), null)
+      // Saved under a real secret, then the deployment fell back to a weak one.
+      await new A2AGatewayOptions(config, store).save({ url: "https://litellm.example.test" })
+      await assert.rejects(new A2AGatewayOptions(weak, store).current(), /MOYAI_SESSION_SECRET/)
+    }
+  })
 })
 
 describe("delegation assertions", () => {
@@ -84,6 +106,18 @@ describe("delegation assertions", () => {
     assert.equal(verifyDelegation(config.sessionSecret, "garbage"), null)
     const expired = signDelegation(config.sessionSecret, { ...assertion, exp: Math.floor(Date.now() / 1000) - 1 })
     assert.equal(verifyDelegation(config.sessionSecret, expired), null)
+  })
+
+  it("neither signs nor accepts assertions under the default or a short session secret", () => {
+    const signed = signDelegation(config.sessionSecret, assertion)
+    for (const weak of [loadConfig({ MOYAI_AUTH_MODE: "dev" }).sessionSecret, "too-short"]) {
+      assert.throws(() => signDelegation(weak, assertion), /MOYAI_SESSION_SECRET/)
+      // A signature that is valid for the weak key is still refused.
+      const forged = { ...signed, sig: createHmac("sha256", `moyai-a2a-delegation-v1:${weak}`).update(JSON.stringify([
+        signed.ownerId, signed.teamId, signed.botId, signed.parentSessionId, signed.parentRunId, signed.messageId, signed.exp,
+      ])).digest("base64url") }
+      assert.equal(verifyDelegation(weak, forged), null)
+    }
   })
 })
 
@@ -102,9 +136,23 @@ describe("sendGatewayDelegation", () => {
     assert.equal((seen?.init.headers as Record<string, string>).authorization, "Bearer sk-key")
     const body = JSON.parse(String(seen?.init.body))
     assert.equal(body.method, "message/send")
+    assert.equal(body.params.message.kind, "message")
+    assert.equal(body.params.message.role, "user")
     assert.equal(body.params.message.messageId, signed.messageId)
     assert.deepEqual(body.params.message.metadata.moyaiDelegation, signed)
     assert.deepEqual(body.params.message.parts, [{ kind: "text", text: "Review the schema" }])
+  })
+
+  it("accepts the A2A 1.0 task envelope a gateway returns for agents pinned to 1.0", async () => {
+    const result = await sendGatewayDelegation(gateway, signed, "x", (async () => Response.json({
+      jsonrpc: "2.0", id: signed.messageId, result: { task: { id: "sess-child", status: { state: "TASK_STATE_INPUT_REQUIRED" } } },
+    })) as typeof fetch)
+    assert.deepEqual(result, { taskId: "sess-child", state: "input-required" })
+    await assert.rejects(
+      sendGatewayDelegation(gateway, signed, "x", (async () =>
+        Response.json({ jsonrpc: "2.0", id: 1, result: { message: { messageId: "m" } } })) as typeof fetch),
+      /unexpected response/,
+    )
   })
 
   it("surfaces gateway refusals and transport failures", async () => {

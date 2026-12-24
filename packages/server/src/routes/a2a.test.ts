@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto"
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
@@ -222,7 +223,7 @@ describe("gateway-routed delegation assertions", () => {
   const env = {
     MOYAI_AUTH_MODE: "accounts",
     MOYAI_A2A_SECRET: secretEnv.MOYAI_A2A_SECRET,
-    MOYAI_SESSION_SECRET: "a2a-route-test-secret",
+    MOYAI_SESSION_SECRET: "a2a-route-test-secret-0123456789abcdef",
   }
   const config = loadConfig(env)
   const assertion = {
@@ -284,6 +285,23 @@ describe("gateway-routed delegation assertions", () => {
       params: { message: { messageId: "msg-other", parts: [{ kind: "text", text: "x" }], metadata: { moyaiDelegation: signed } } },
     })
     assert.match(mismatched.json().error.message, /does not match this message/)
+    assert.equal(started, 0)
+  })
+
+  it("refuses delegation assertions on a deployment that kept the default session secret", async () => {
+    const weakEnv = { MOYAI_AUTH_MODE: "proxy", MOYAI_A2A_SECRET: secretEnv.MOYAI_A2A_SECRET }
+    const weakSecret = loadConfig(weakEnv).sessionSecret
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    let started = 0
+    const server = app(store, { env: weakEnv, startTask: (async () => { started++; throw new Error("unreachable") }) as unknown as SessionOrchestrator["startTask"] })
+    const exp = Math.floor(Date.now() / 1000) + 60
+    // Anyone can compute this signature: the default secret is public.
+    const sig = createHmac("sha256", `moyai-a2a-delegation-v1:${weakSecret}`).update(JSON.stringify([
+      assertion.ownerId, assertion.teamId, assertion.botId, assertion.parentSessionId, assertion.parentRunId, assertion.messageId, exp,
+    ])).digest("base64url")
+    const forged = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: delegated({ ...assertion, exp, sig }) })
+    assert.match(forged.json().error.message, /Invalid or expired delegation assertion/)
     assert.equal(started, 0)
   })
 })

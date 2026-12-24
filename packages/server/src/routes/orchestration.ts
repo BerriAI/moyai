@@ -1047,7 +1047,14 @@ export function registerOrchestration(
       // signed assertion carries the owner and parent turn, and the inbound
       // A2A route runs the same admission checks startTask would here.
       if (caller.botId && a2aGateway) {
-        const gateway = await a2aGateway.current().catch(() => null)
+        // Fail closed: if the setting cannot be read, an in-process start
+        // would skip the gateway policy the admin asked for.
+        let gateway: Awaited<ReturnType<A2AGatewayOptions["current"]>>
+        try {
+          gateway = await a2aGateway.current()
+        } catch {
+          return textResult({ error: "The A2A gateway settings could not be read, so the delegation was not started. Try again." }, "orchestration.operation_failed")
+        }
         if (gateway) {
           const signed = signDelegation(config.sessionSecret, {
             ownerId: caller.userId,
