@@ -433,6 +433,7 @@
   letter-spacing: -0.01em;
   color: var(--ui-foreground);
   overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .kanban-card-title > span:first-child {
@@ -444,6 +445,13 @@
 
 .kanban-card-title:hover {
   color: var(--ui-accent);
+}
+
+/* A press on these disarms card dragging, so selection has to be allowed here too. */
+.kanban-pr,
+.kanban-card-agent,
+.kanban-card-key {
+  user-select: text;
 }
 
 .kanban-card-content {

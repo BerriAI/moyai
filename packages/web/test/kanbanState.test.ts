@@ -56,10 +56,12 @@ test("columnForSession prioritizes every runtime status over manual stages", () 
   assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "waiting_approval", boardStage: "done" }), "needs_input")
   assert.equal(columnForSession({ ...base, status: "idle" }), "needs_input")
-  assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "in_progress")
+  assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "needs_input")
   assert.equal(columnForSession({ ...base, status: "failed", boardStage: "backlog" }), "needs_input")
   assert.equal(columnForSession({ ...base, status: "archived", boardStage: "done" }), "archived")
-  assert.equal(columnForSession({ ...base, lastUserMessage: { at: base.updatedAt, text: "Investigate" } }), "in_progress")
+  // An idle session waits on the user; only a scheduled check-back keeps it in progress.
+  assert.equal(columnForSession({ ...base, lastUserMessage: { at: base.updatedAt, text: "Investigate" } }), "needs_input")
+  assert.equal(columnForSession({ ...base, lastUserMessage: { at: base.updatedAt, text: "Investigate" }, checkInAt: new Date(Date.now() + 3600_000).toISOString() }), "in_progress")
 })
 
 test("columnForSession applies deliberate stages and otherwise derives progress from linked PRs", () => {
@@ -72,17 +74,21 @@ test("columnForSession applies deliberate stages and otherwise derives progress 
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [] }), "in_review")
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [pr(1, "merged"), pr(2, "merged")] }), "done")
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [pr(1, "closed"), pr(2, "closed")] }), "needs_input")
-  assert.equal(columnForSession({ ...base, latestEventSeq: 1, pullRequests: [pr(1, "closed"), pr(2, "merged")] }), "in_progress")
+  assert.equal(columnForSession({ ...base, latestEventSeq: 1, pullRequests: [pr(1, "closed"), pr(2, "merged")] }), "needs_input")
 })
 
 test("a hand-set review placement and an unread update survive the auto-archive window; time alone ages a quiet task", () => {
   const stale = { ...base, latestEventSeq: 1, lastUserMessage: { at: base.updatedAt, text: "Go" }, lastActiveAt: "2026-12-01T10:00:00Z" }
   const justQuiet = Date.parse(stale.lastActiveAt) + 3600_000
   const longQuiet = Date.parse(stale.lastActiveAt) + 3 * 24 * 3600_000
-  assert.equal(columnForSession(stale, justQuiet), "in_progress")
+  // A quiet idle session waits on the user in Needs input; time alone then ages it into the archive.
+  assert.equal(columnForSession(stale, justQuiet), "needs_input")
   assert.equal(columnForSession(stale, longQuiet), "archived")
   assert.equal(columnForSession({ ...stale, boardStage: "in_review" }, longQuiet), "in_review")
-  assert.equal(columnForSession(stale, longQuiet, new Set([stale.id])), "in_progress")
+  // An unread update keeps it visible (out of the archive), still waiting on the user.
+  assert.equal(columnForSession(stale, longQuiet, new Set([stale.id])), "needs_input")
+  // A scheduled check-back is judged against the same clock as everything else.
+  assert.equal(columnForSession({ ...stale, checkInAt: new Date(justQuiet + 3600_000).toISOString() }, justQuiet), "in_progress")
 })
 
 test("boardTasks excludes bot DM chats, preserves delegated bot tasks, and attaches project names", () => {

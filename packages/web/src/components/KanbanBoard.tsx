@@ -132,12 +132,17 @@ function KanbanCard({
     session.status === "failed" ? "danger" : "muted"
   const updated = new Date(session.updatedAt)
   const list = layout === "list"
+  // A press starting on card text disarms dragging for that gesture, so the text stays selectable and copyable.
+  const [dragArmed, setDragArmed] = React.useState(true)
 
   return (
     <article
       className={list ? "kanban-card kanban-list-row" : "kanban-card"}
-      draggable={!pending && task.column !== "archived"}
+      draggable={dragArmed && !pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
+      onPointerDown={event => setDragArmed(
+        !(event.target as HTMLElement).closest(".kanban-card-title, .kanban-pr, .kanban-card-agent, .kanban-card-key"),
+      )}
       // The whole card opens the session (and the view returns to the list); inner controls keep their own actions.
       onClick={event => {
         if ((event.target as HTMLElement).closest("button, a, [role='menu'], input")) return

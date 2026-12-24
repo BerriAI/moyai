@@ -87,7 +87,10 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
   if (boardStage === "in_review") return "in_review"
   if (session.latestEventSeq === 0 && !session.lastUserMessage) return "needs_input"
-  return "in_progress"
+  // A scheduled check-back means the agent still owns the next move; otherwise an idle
+  // session is waiting on the user, so "In progress" holds only live work.
+  if (session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
+  return "needs_input"
 }
 
 export function boardTasks(

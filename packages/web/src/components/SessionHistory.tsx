@@ -1,7 +1,7 @@
 import { isDotSession } from "@moyai/shared"
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Star, Trash2 } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
@@ -249,7 +249,8 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
     </button>
     <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
-      {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+      {/* A filled pin marks the pinned state; the slashed icon read as "not pinned". The label still says Unpin. */}
+      {session.pinned ? <Pin size={14} fill="currentColor" /> : <Pin size={14} />}
     </button>
     <ActionsMenu name={title}>
       <CopyLinkAction session={session} />
@@ -446,6 +447,7 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   const activeIndex = ordered.findIndex(row => row.session.id === rowProps.selected)
   const shown = ordered.slice(0, Math.max(limit, activeIndex + 1))
   const label = `${rows.length} ${kind} session${rows.length === 1 ? "" : "s"}`
+    + (kind === "related" ? " · same PR" : "")
     + (working ? ` · ${working} working` : "") + (blocked ? ` · ${blocked} need${blocked === 1 ? "s" : ""} you` : "")
   return <div className="session-children" role="group" aria-label={`${kind === "related" ? "Related" : "Child"} sessions of ${parent.session.title}`}>
     <button className="session-children-toggle" aria-expanded={open}
