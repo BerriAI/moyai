@@ -277,10 +277,15 @@ function backsOffIdleCheckpoint(error: unknown): boolean {
   return !refused && !isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)
 }
 
-/** The backoff to store after an idle checkpoint of this session failed with `error`, counted from now. */
+/**
+ * The backoff to store after a checkpoint of this session failed with `error`, counted from now.
+ * Undefined when there is nothing to store: a delay that is still waiting is never replaced.
+ */
 function nextIdleCheckpointRetry(session: Session, error: unknown): Session["idleCheckpointRetry"] {
   if (!session.sandboxId || !backsOffIdleCheckpoint(error)) return undefined
-  const failures = (idleCheckpointBackoff(session)?.failures ?? 0) + 1
+  const previous = idleCheckpointBackoff(session)
+  if (previous && Date.now() < Date.parse(previous.retryAt)) return undefined
+  const failures = (previous?.failures ?? 0) + 1
   const tooLarge = error instanceof CheckpointTooLarge
   const delayMs = tooLarge
     ? IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS
@@ -4193,7 +4198,8 @@ export class SessionOrchestrator {
         if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
         const startedAt = current.checkpointStartedAt
         // The attempt died without saving its delay, so it counts as a failure here. Otherwise the next
-        // sweep would retry at once, whatever stopped the checkpoint.
+        // sweep would retry at once, whatever stopped the checkpoint. A delay that was already waiting,
+        // under a checkpoint the reaper did not start, is kept.
         const idleCheckpointRetry = nextIdleCheckpointRetry(current, new Error("Checkpoint abandoned"))
         const updated = await tx.updateSession(s.id, {
           status: "idle", checkpointStartedAt: null, ...(idleCheckpointRetry && { idleCheckpointRetry }),
@@ -4261,9 +4267,8 @@ export class SessionOrchestrator {
         await this.store.withSession(s.id, async (tx, current) => {
           if (current.sandboxId !== attempted.sandboxId || current.lastActiveAt !== attempted.lastActiveAt ||
               !["idle", "failed"].includes(current.status)) return
-          const waiting = idleCheckpointBackoff(current)
-          if (waiting && Date.now() < Date.parse(waiting.retryAt)) return
-          await tx.updateSession(s.id, { idleCheckpointRetry: nextIdleCheckpointRetry(current, error) })
+          const idleCheckpointRetry = nextIdleCheckpointRetry(current, error)
+          if (idleCheckpointRetry) await tx.updateSession(s.id, { idleCheckpointRetry })
         }).catch(() => console.warn(`Could not record the idle checkpoint retry for session ${s.id}.`))
         this.idleCheckpointRenewals.set(s.id, Date.now())
       }

@@ -1465,6 +1465,18 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(abandoned.mock.calls.map(call => call.arguments), [[1, { harness: stuck.harnessId, profile: stuck.runtimeProfile }]])
     assert.equal(warn.mock.callCount(), 1)
     assert.match(String(warn.mock.calls[0].arguments[0]), new RegExp(`^Recovered abandoned checkpoint: sessionId=${stuckId} `))
+
+    // A checkpoint the reaper did not start, such as a pause, is abandoned while a long delay is waiting.
+    // Recovery keeps that delay.
+    const tooLarge = {
+      ...current!.idleCheckpointRetry!, retryAt: new Date(Date.now() + 6 * 60 * 60_000).toISOString(), reason: "workspace_too_large" as const,
+    }
+    await server.store.updateSession(stuckId, { status: "checkpointing", checkpointStartedAt: startedAt, idleCheckpointRetry: tooLarge })
+    void server.orchestrator.reapIdleSessions()
+    for (let i = 0; i < 100 && (await server.store.getSession(stuckId))?.status === "checkpointing"; i++) await delay(10)
+    const again = await server.store.getSession(stuckId)
+    assert.equal(again?.status, "idle")
+    assert.deepEqual(again?.idleCheckpointRetry, tooLarge)
   })
 
   it("leaves a checkpoint inside its window alone", async t => {
