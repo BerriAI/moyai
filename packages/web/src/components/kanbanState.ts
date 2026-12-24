@@ -73,7 +73,7 @@ export function columnForSession(session: Session): KanbanColumnId | "archived" 
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
   if (status === "waiting_approval" || status === "failed") return "needs_input"
-  // A stage someone set by hand is a placement to respect; anything else tucks away once it has sat quiet for a week.
+  // A stage someone set by hand is a placement to respect; anything else tucks away once it has sat quiet past the archive window.
   if (boardStage === "done" || boardStage === "backlog") return boardStage
   if (autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt))) return "archived"
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"

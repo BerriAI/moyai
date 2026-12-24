@@ -222,7 +222,7 @@ test("formatRelativeTime formats seconds, minutes, hours, and days", () => {
   assert.equal(formatRelativeTime(new Date("2026-12-15T12:00:00Z"), now), "2d ago")
 })
 
-test("a week-inactive idle session leaves the live columns for archived; placements and timers hold it back", () => {
+test("an idle session past the archive window (default 2 days) leaves the live columns for archived; placements and timers hold it back", () => {
   const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
   const pr = (prNumber: number, status: string) => ({ repository: "example/web", prNumber, branch: "work", status })
   assert.equal(columnForSession({ ...base, latestEventSeq: 1, lastActiveAt: stale }), "archived")

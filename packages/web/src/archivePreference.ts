@@ -1,11 +1,11 @@
 /** How long a quiet session sits before the UI tucks it into the Archive. 0 means never. */
 
-export const archiveAfterChoices = [1, 3, 7, 14, 30, 0] as const
+export const archiveAfterChoices = [1, 2, 3, 7, 14, 30, 0] as const
 export type ArchiveAfterDays = (typeof archiveAfterChoices)[number]
 
 const storageKey = "moyai-archive-after-days"
 const changeEvent = "moyai:archive-after-change"
-const DEFAULT_DAYS: ArchiveAfterDays = 7
+const DEFAULT_DAYS: ArchiveAfterDays = 2
 
 function saved(): ArchiveAfterDays {
   try {
