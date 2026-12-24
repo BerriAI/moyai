@@ -945,7 +945,15 @@ export function registerOrchestration(
         const deleted = await orchestrator.deleteSession(target.id)
         return textResult({ sessionId: target.id, deleted })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
+        const message = error instanceof Error ? error.message : String(error)
+        // A busy session is refused, not broken: say how to proceed. The 409 also covers
+        // checkpointing, which interrupt_session cannot stop.
+        if ((error as { statusCode?: number }).statusCode === 409) {
+          return textResult({
+            error: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
+          }, "orchestration.operation_conflict")
+        }
+        return textResult({ error: message }, "orchestration.operation_failed")
       }
     })
 
