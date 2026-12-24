@@ -4,13 +4,17 @@ import { Check, ChevronRight, Folder, ListFilter, Monitor, Slack, Users } from "
 import { Initials } from "../brand"
 import type { SessionFolder } from "@moyai/shared"
 import {
-  availableSessionFilter, matchesSessionFilter, noSessionFilter, sessionFilterLabel, sessionFilterOptions,
+  availableSessionFilter, matchesSessionFilter, matchesSessionProject, noSessionFilter, sessionFilterLabel, sessionFilterOptions,
   type FilterRow, type SessionFilter, type SessionFilterOptions,
 } from "./sessionFilterState"
 
 /** What the sidebar needs to narrow Recent and draw the control beside search. */
 export interface SessionFilterControl {
   matches(row: FilterRow): boolean
+  /** The project facet alone, present while it narrows: unlike matches, it applies per session, not per family. */
+  inProject?(row: FilterRow): boolean
+  /** The chosen project when one is, so its section can reveal itself. */
+  projectId?: string
   /** The project sections the list should render under this filter. */
   folders: SessionFolder[]
   /** Names the active filter, such as "Mine · Slack". Empty when nothing is filtered. */
@@ -96,6 +100,8 @@ export function useSessionFilter(rows: FilterRow[], team: { id: string | null; n
   const filter = availableSessionFilter(chosen, options)
   return {
     matches: row => matchesSessionFilter(row, filter, team.id),
+    inProject: filter.project === "any" ? undefined : row => matchesSessionProject(row.session, filter),
+    projectId: filter.project.startsWith("folder:") ? filter.project.slice("folder:".length) : undefined,
     label: sessionFilterLabel(filter, options),
     // With one project chosen, only its section renders; non-matching rows outside sections fall to matches.
     folders: filter.project === "any" ? folders : folders.filter(folder => filter.project === `folder:${folder.id}`),

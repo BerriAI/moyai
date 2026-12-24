@@ -358,7 +358,9 @@ test("the filter narrows Recent by the session that started each family, and lea
   const withFolders = historyRows([filed, loose, mine, nested, theirsPinned], new Set())
   assert.deepEqual(ids(filterableRows(withFolders, folders)), ["loose", "mine"])
   const foldered = history({ rows: withFolders, folders, matches: onlyMine, selected: "filed" })
-  assert.match(foldered, /Their pinned thread.*folder-history.*Filed parent.*<summary>Recent<small>2</s)
+  // A Started by filter narrows project contents too, so the teammate's filed parent steps out of its section.
+  assert.match(foldered, /Their pinned thread.*folder-history.*<summary>Recent<small>2</s)
+  assert.doesNotMatch(foldered, /Filed parent/)
 })
 
 test("a sleeping session with a timer says when it checks back instead of Finished", () => {
@@ -482,4 +484,26 @@ test("a family quiet past the archive window (default 2 days) archives itself, c
     })))
   assert.doesNotMatch(unread, /<summary>Archive/)
   assert.match(unread, /<summary>Recent<small>2</)
+})
+
+test("the project facet applies per session: pinned rows and children filed elsewhere step aside, the chosen project opens", () => {
+  const filed = { ...first, id: "filed", title: "Filed work", folderId: "work" }
+  const pinnedElsewhere = { ...first, id: "pin-other", title: "Pinned elsewhere", folderId: "other", pinned: true }
+  const parent = { ...first, id: "parent", title: "Unfiled parent" }
+  const filedChild = { ...first, id: "filed-child", title: "Filed child", parentSessionId: "parent", folderId: "work" }
+  const rows = historyRows([filed, pinnedElsewhere, parent, filedChild], new Set())
+  const render = (props: Partial<Parameters<typeof SessionHistory>[0]>) =>
+    renderToStaticMarkup(createElement(SessionHistory, {
+      rows, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {}, ...props,
+    }))
+  const inWork = (row: { session: Session }) => row.session.folderId === "work"
+  // Choosing Work renders only its section, revealed, without the pinned session from another project.
+  const work = render({ folders: [{ id: "work", name: "Work" }], matches: inWork, inProject: inWork, openFolder: "work" })
+  assert.match(work, /folder-link" aria-expanded="true".*Filed work/s)
+  assert.doesNotMatch(work, /Pinned elsewhere/)
+  // Choosing No project hides a child filed in a project even under its unfiled parent.
+  const unfiled = (row: { session: Session }) => !row.session.folderId
+  const none = render({ folders: [], matches: unfiled, inProject: unfiled })
+  assert.match(none, /Unfiled parent/)
+  assert.doesNotMatch(none, /Filed work|Filed child|Pinned elsewhere|child session/)
 })

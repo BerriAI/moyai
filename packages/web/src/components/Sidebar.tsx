@@ -338,11 +338,13 @@ export function Sidebar({
       {folderError && <p role="alert">{folderError}</p>}
       <SessionList>
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Recent matches this filter.{" "}
+        {/* Filed sessions show under their project section, so the no-match message must look past Recent's rows. */}
+        {!term && filter?.label && !rows.some(filter.matches) && <p role="status">Nothing matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
         {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
         <SessionHistory folders={filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
           matches={filter?.label ? filter.matches : undefined}
+          inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
           onTogglePin={session => void onTogglePinSession(session)}
           onToggleDefault={folder => void toggleDefaultFolder(folder)} />

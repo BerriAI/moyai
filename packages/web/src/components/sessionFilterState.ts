@@ -37,9 +37,14 @@ export function sessionFilterOptions(rows: FilterRow[], teamId: string | null, f
   }
 }
 
+/** The project facet alone: where a session is filed, applied per session rather than per family. */
+export function matchesSessionProject(session: Session, filter: SessionFilter) {
+  return filter.project === "none" ? !session.folderId : filter.project === "any" || filter.project === `folder:${session.folderId}`
+}
+
 export function matchesSessionFilter({ session, isSlack }: FilterRow, filter: SessionFilter, teamId: string | null) {
   if (filter.source !== "anywhere" && isSlack !== (filter.source === "slack")) return false
-  if (filter.project === "none" ? session.folderId : filter.project !== "any" && filter.project !== `folder:${session.folderId}`) return false
+  if (!matchesSessionProject(session, filter)) return false
   switch (filter.by) {
     case "anyone": return true
     case "me": return !session.sharedBy

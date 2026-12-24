@@ -17,12 +17,14 @@ function saved(): ArchiveAfterDays {
 }
 
 let preference = saved()
+// A choice that never reached storage must not be clobbered by rereading storage.
+let unsaved = false
 
 let subscribers = 0
 
 export function archiveAfterDays(): ArchiveAfterDays {
   // With no subscribers nothing listens for another tab's change, so an idle page rereads the saved choice.
-  if (!subscribers) preference = saved()
+  if (!subscribers && !unsaved) preference = saved()
   return preference
 }
 
@@ -34,7 +36,11 @@ export function archiveAfterMs(): number | null {
 
 export function setArchiveAfterDays(days: ArchiveAfterDays) {
   preference = days
-  try { localStorage.setItem(storageKey, String(days)) } catch { /* Keep the choice for this page when storage is unavailable. */ }
+  unsaved = true
+  try {
+    localStorage.setItem(storageKey, String(days))
+    unsaved = false
+  } catch { /* Keep the choice for this page when storage is unavailable. */ }
   window.dispatchEvent(new Event(changeEvent))
 }
 
