@@ -15,7 +15,6 @@ const STATE_KEY = "telemetry.heartbeat"
 // Any constant works; it only keeps replicas from claiming the same day twice.
 const LOCK_ID = 0x6d6f7961
 const DAY_MS = 86_400_000
-const MAX_WINDOW_MS = 2 * DAY_MS
 // A window ends this long before the send, so turns whose transaction commits a moment
 // after their started_at timestamp are already visible when their window is counted.
 export const SETTLE_MS = 10 * 60_000
@@ -167,11 +166,11 @@ function windowStart(state: HeartbeatState, until: Date, savedAt?: Date): Date {
   const fallback = end - DAY_MS
   const windowEnd = Date.parse(state.windowEnd ?? "")
   if (Number.isFinite(windowEnd) && windowEnd <= end) return new Date(windowEnd)
-  const within = (t: number) => Number.isFinite(t) && t < end && end - t <= MAX_WINDOW_MS
   // State from before windowEnd existed: the old code claimed the day and counted the
-  // 24 hours before that moment, which is when this row was last written.
+  // 24 hours before that moment, which is when this row was last written. Continue from
+  // there however long ago it was, like any other window.
   const legacyEnd = savedAt?.getTime() ?? NaN
-  if (!state.windowEnd && state.lastSentDay && within(legacyEnd)) return new Date(legacyEnd)
+  if (!state.windowEnd && state.lastSentDay && Number.isFinite(legacyEnd) && legacyEnd < end) return new Date(legacyEnd)
   return new Date(fallback)
 }
 

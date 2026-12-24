@@ -227,6 +227,8 @@ describe("usage heartbeat", () => {
       assert.equal(sent[1].body.properties.window_hours, 12.5)
       assert.equal(sent[0].body.properties.uses_mcp_gateway, true, "a use just before the send counts")
       assert.equal(sent[1].body.properties.uses_mcp_gateway, false, "and is not reported again")
+      // A throttled skills use from 00:15 is written only after that window was claimed.
+      await store.putSetting(USAGE_KEYS.skills, { at: "2025-06-03T00:15:00.000Z" })
 
       // A send interrupted by shutdown is resent as-is, even on the next UTC day, and
       // that day's window is only collected once it is delivered.
@@ -239,6 +241,7 @@ describe("usage heartbeat", () => {
       assert.equal(sent.length, 3)
       assert.equal(sent[2].body.properties.turns, 1, "01:00 on 06-03 is still reported")
       assert.equal(sent[2].body.properties.window_hours, 24)
+      assert.equal(sent[2].body.properties.uses_skills_gateway, true, "a use written late is reported in the next event")
       now = at("2025-06-05T01:30:00Z")
       assert.ok(await sendHeartbeat(pool, options))
       assert.equal(sent.length, 4)
@@ -266,6 +269,13 @@ describe("usage heartbeat", () => {
       const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => new Date("2025-07-03T12:00:00Z") }
       assert.ok(await sendHeartbeat(pool, options))
       assert.equal(sent[0].body.properties.window_hours, 23.8, "from the legacy send at 07-02 12:00 to 07-03 11:50")
+
+      // A legacy send long before the upgrade is continued from too, so the gap isn't skipped.
+      await pool.query("DELETE FROM app_settings WHERE key = 'telemetry.heartbeat'")
+      await store.putSetting("telemetry.heartbeat", { deploymentId: "legacy", firstSeenAt: "2025-07-01T00:00:00Z", lastSentDay: "2025-06-28" })
+      await pool.query("UPDATE app_settings SET updated_at = '2025-06-28T12:00:00Z' WHERE key = 'telemetry.heartbeat'")
+      assert.ok(await sendHeartbeat(pool, options))
+      assert.equal(sent[1].body.properties.window_hours, 119.8, "from 06-28 12:00 to 07-03 11:50")
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()

@@ -1,7 +1,7 @@
 import type pg from "pg"
 import { DeploymentActivity, GatewayUsage, HeartbeatPayload } from "./payload.js"
 import { readPageUsage } from "./pages.js"
-import { USAGE_KEYS } from "./usage.js"
+import { USAGE_KEYS, USAGE_WRITE_INTERVAL_MS } from "./usage.js"
 
 type Query = Pick<pg.PoolClient, "query">
 
@@ -34,7 +34,11 @@ export async function collectHeartbeat(
     "SELECT key, value->>'at' AS at FROM app_settings WHERE key = ANY($1)",
     [[USAGE_KEYS.mcp, USAGE_KEYS.skills]],
   )
-  const usedSince = (key: string) => usage.rows.some(row => row.key === key && Date.parse(row.at) >= since.getTime())
+  // A throttled use is written up to one write interval after it happened, so it can land
+  // after the window it belongs to was claimed. Stamps a heartbeat reports are deleted, so
+  // looking back that far only picks up such late uses, never one already reported.
+  const earliest = since.getTime() - (consumeUsage ? USAGE_WRITE_INTERVAL_MS : 0)
+  const usedSince = (key: string) => usage.rows.some(row => row.key === key && Date.parse(row.at) >= earliest)
   if (consumeUsage) {
     for (const row of usage.rows) {
       await client.query("DELETE FROM app_settings WHERE key = $1 AND value->>'at' = $2", [row.key, row.at])
