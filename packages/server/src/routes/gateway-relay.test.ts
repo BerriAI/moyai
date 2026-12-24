@@ -1509,9 +1509,7 @@ describe("gateway-relay tracing", () => {
     let modelCalls = 0
     const timeout = AbortSignal.timeout
     const longDeadline = new AbortController()
-    const shortDeadline = new AbortController()
-    t.mock.method(AbortSignal, "timeout", (ms: number) =>
-      ms === 5_000 ? longDeadline.signal : ms === 1000 ? shortDeadline.signal : timeout(ms))
+    t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 5_000 ? longDeadline.signal : timeout(ms))
     let onJoin!: () => void
     const joined = new Promise<void>(done => { onJoin = done })
     if (pinned && prefetch !== "cold") {
@@ -1525,7 +1523,8 @@ describe("gateway-relay tracing", () => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/model/info`) {
         metadataCalls++
-        assert.equal(init?.signal, pinned && prefetch === "cold" ? shortDeadline.signal : longDeadline.signal)
+        // A relay that starts the lookup itself still gives it the full deadline.
+        assert.equal(init?.signal, longDeadline.signal)
         startMetadata()
         await pending
         return Response.json({ data: [{ model_name: run.modelId, model_info: {
