@@ -25,7 +25,8 @@ const base = SessionSchema.parse({
   blueprintId: "portable-default",
   createdAt: "2026-12-17T10:00:00Z",
   updatedAt: "2026-12-17T10:00:00Z",
-  lastActiveAt: "2026-12-17T10:00:00Z",
+  // Active recently: quiet fixtures should exercise the live columns, not the week-inactive auto-archive.
+  lastActiveAt: new Date(Date.now() - 3600_000).toISOString(),
 })
 
 test("manual stage moves are available only for idle or paused sessions", () => {
@@ -187,8 +188,8 @@ test("new tasks use the default only from All projects, not from No project", ()
 
 test("staleness begins 24 hours after activity, even if a task's metadata was edited since", () => {
   const [blocked, working] = boardTasks([
-    { ...base, id: "blocked", status: "failed", updatedAt: "2026-12-18T09:00:00Z" },
-    { ...base, id: "working", status: "running" },
+    { ...base, id: "blocked", status: "failed", updatedAt: "2026-12-18T09:00:00Z", lastActiveAt: "2026-12-17T10:00:00Z" },
+    { ...base, id: "working", status: "running", lastActiveAt: "2026-12-17T10:00:00Z" },
   ], [], new Set())
   assert.equal(isStaleNeedsInput(blocked, new Date("2026-12-18T09:59:59Z")), false)
   assert.equal(isStaleNeedsInput(blocked, new Date("2026-12-18T10:00:00Z")), true)
@@ -219,4 +220,15 @@ test("formatRelativeTime formats seconds, minutes, hours, and days", () => {
   assert.equal(formatRelativeTime(new Date("2026-12-17T11:55:00Z"), now), "5m ago")
   assert.equal(formatRelativeTime(new Date("2026-12-17T09:00:00Z"), now), "3h ago")
   assert.equal(formatRelativeTime(new Date("2026-12-15T12:00:00Z"), now), "2d ago")
+})
+
+test("a week-inactive idle session leaves the live columns for archived; placements and timers hold it back", () => {
+  const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
+  const pr = (prNumber: number, status: string) => ({ repository: "example/web", prNumber, branch: "work", status })
+  assert.equal(columnForSession({ ...base, latestEventSeq: 1, lastActiveAt: stale }), "archived")
+  assert.equal(columnForSession({ ...base, lastActiveAt: stale, pullRequests: [pr(1, "merged")] }), "archived")
+  // A hand-set stage is a deliberate placement; a running status or a check-back timer means it is not done.
+  assert.equal(columnForSession({ ...base, lastActiveAt: stale, boardStage: "done" }), "done")
+  assert.equal(columnForSession({ ...base, status: "running", lastActiveAt: stale }), "in_progress")
+  assert.equal(columnForSession({ ...base, latestEventSeq: 1, lastActiveAt: stale, checkInAt: new Date(Date.now() + 3600_000).toISOString() }), "in_progress")
 })

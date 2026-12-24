@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react"
 import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
+import { archiveAfterDays, subscribeArchiveAfter } from "../archivePreference"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
 import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
@@ -256,7 +257,7 @@ function KanbanCard({
   const working = isWorkingStatus(session.status)
   const statusLabel = working ? "Working" : session.status === "waiting_approval" ? "Approval" :
     session.status === "failed" ? "Failed" : session.status === "paused" ? "Paused" :
-    session.status === "archived" ? "Archived" : "Idle"
+    task.column === "archived" ? "Archived" : "Idle"
   const statusTone = working ? "active" : session.status === "waiting_approval" ? "warning" :
     session.status === "failed" ? "danger" : "muted"
   const updated = new Date(session.updatedAt)
@@ -681,7 +682,9 @@ export function KanbanBoard({
   }
 
   const resolvedScope = React.useMemo(() => resolveBoardScope(scope, folders), [scope, folders])
-  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack), [sessions, folders, slack])
+  // The configured auto-archive window moves tasks in and out of the archived column.
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
+  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack), [sessions, folders, slack, archiveAfter])
   const summary = React.useMemo(() => summarizeBoard(allTasks, folders), [allTasks, folders])
   const visibleTasks = React.useMemo(
     () => filterBoardTasks(allTasks, resolvedScope, search, harnessFilter, showArchived),

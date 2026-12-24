@@ -3,6 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
+import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -52,7 +53,7 @@ function subscribeClock(listener: () => void) {
     if (!clockListeners.size && clockTimer) { clearInterval(clockTimer); clockTimer = undefined }
   }
 }
-function useMinuteClock() {
+export function useMinuteClock() {
   return React.useSyncExternalStore(subscribeClock, () => clockNow, () => clockNow)
 }
 
@@ -378,13 +379,19 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   </div>
 }
 
-/** A quiet family this old leaves Recent for the collapsed Archive section at the bottom. */
-const ARCHIVE_AFTER_MS = 7 * 24 * 3600_000
+/** Long-quiet work the UI tucks away everywhere: archived by status, or idle with no timer past the
+    configured window (Settings → Auto-archive after; a quiet family leaves Recent for the closed Archive section). */
+export function autoArchived(session: Session, sent: Date, now = Date.now(), afterMs = archiveAfterMs()) {
+  if (session.status === "archived") return true
+  if (session.pinned || afterMs === null) return false
+  return rowState(session, sent, now).tone === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
+}
 
 function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
 }) {
   useMinuteClock() // A family moves between groups as its state changes; rowState reads the current time itself.
+  React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays) // Regroup when the window changes.
   // User expand/collapse choices outlive a family moving between the groups below.
   const openChoices = React.useRef(new Map<string, boolean>())
   // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
@@ -403,11 +410,9 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     if (tones.includes("attention") || tones.includes("failed")) needsYou.push(row)
     else if (tones.includes("working")) working.push(row)
     // A family whose work ended long ago archives itself, children and all, so Recent stays short.
-    // Quiet alone isn't enough: a timer ("waiting") or the open session keeps a family out of the Archive.
-    else if (family.length && !tones.includes("waiting") && !tones.includes("finished")
-      && !family.some(member => member.session.id === rowProps.selected)
-      && family.every(member => member.session.status === "archived"
-        || Date.now() - Date.parse(member.session.lastActiveAt) > ARCHIVE_AFTER_MS)) archived.push(row)
+    // The open session keeps its family out of the Archive, and a timer or recent activity keeps a member live.
+    else if (family.length && !family.some(member => member.session.id === rowProps.selected)
+      && family.every(member => autoArchived(member.session, member.sent))) archived.push(row)
     else rest.push(row)
   }
   const groups: [string, Row[]][] = [

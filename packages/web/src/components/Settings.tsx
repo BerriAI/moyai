@@ -5,7 +5,7 @@ import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, Harn
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
@@ -23,6 +23,7 @@ import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
+import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
 import "./settings.css"
 
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
@@ -101,6 +102,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && <AppearanceSettings />}
         {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
@@ -275,6 +277,24 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
       </footer>}
     </form>
     {passwordOpen && <PasswordDialog onClose={() => setPasswordOpen(false)} />}
+  </section>
+}
+
+function AppearanceSettings() {
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
+  return <section className="settings-section">
+    <PanelHeader as="h2" title="Appearance" />
+    <Field label="Auto-archive sessions after" hint="Quiet sessions and their children leave the list and board for the Archive.">
+      <Select aria-label="Auto-archive sessions after" value={String(archiveAfter)}
+        onChange={event => setArchiveAfterDays(Number(event.currentTarget.value) as ArchiveAfterDays)}>
+        <option value="1">1 day</option>
+        <option value="3">3 days</option>
+        <option value="7">1 week</option>
+        <option value="14">2 weeks</option>
+        <option value="30">30 days</option>
+        <option value="0">Never</option>
+      </Select>
+    </Field>
   </section>
 }
 
