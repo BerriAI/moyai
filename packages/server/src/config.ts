@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -16,29 +16,11 @@ function cpuMillicores(quantity: string): bigint | undefined {
   return millicores ? BigInt(whole) : BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"))
 }
 
-const memoryQuantityPattern = /^(\d+)(?:\.(\d+))?([KMGTPE]i|[kMGTPE])$/
-
 export const MemoryLimit = z.string()
   .regex(memoryQuantityPattern, "Include a memory unit, e.g. 512Mi or 32Gi")
   .refine(value => parseFloat(value) > 0, "Memory must be positive")
 
-function memoryBytes(quantity: string): bigint | undefined {
-  const match = memoryQuantityPattern.exec(quantity)
-  if (!match) return undefined
-  const [, whole, fraction = "", unit] = match
-  const binary = unit.endsWith("i")
-  const exponent = BigInt("KMGTPE".indexOf(unit[0].toUpperCase()) + 1)
-  const denominator = 10n ** BigInt(fraction.length)
-  // Compare at Kubernetes quantity precision, without dropping fractional bytes.
-  const numerator = BigInt(whole + fraction) * (binary ? 1024n : 1000n) ** exponent * 1_000_000_000n
-  return (numerator + denominator - 1n) / denominator
-}
-
-export function memoryRequestExceedsLimit(request: string, limit: string): boolean {
-  const requestBytes = memoryBytes(request)
-  const limitBytes = memoryBytes(limit)
-  return requestBytes !== undefined && limitBytes !== undefined && requestBytes > limitBytes
-}
+export { memoryRequestExceedsLimit }
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),

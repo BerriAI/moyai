@@ -19,6 +19,7 @@ import {
   type SandboxPoolsConfig,
   type SandboxPoolsView,
   type WarmPoolOverflow,
+  memoryRequestExceedsLimit,
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ApiError, api } from "../v2-api"
@@ -1029,6 +1030,14 @@ function BlueprintConfigDialog({
     }
     if (trimmedMemoryRequest !== initialMemoryRequest.trim()) {
       patch.memoryRequest = trimmedMemoryRequest || null
+    } else if (patch.memory !== undefined) {
+      // A memory limit edit must not leave a stored request override above the
+      // new limit, or the save is rejected server-side.
+      const storedRequest = runtimeBlueprint.overrides.memoryRequest
+      const newLimit = patch.memory ?? runtimeBlueprint.defaults.memory
+      if (storedRequest !== null && memoryRequestExceedsLimit(storedRequest, newLimit)) {
+        patch.memoryRequest = newLimit
+      }
     }
     if (trimmedIdle !== initialIdleTimeout.trim()) {
       if (!trimmedIdle) {
@@ -1155,6 +1164,14 @@ function BlueprintConfigDialog({
     }
   }
 
+  const pendingMemoryLimit = memory.trim() || runtimeBlueprint?.defaults.memory || ""
+  const memoryEditClampsStoredRequest = Boolean(
+    runtimeBlueprint
+    && runtimeBlueprint.overrides.memoryRequest !== null
+    && memoryRequest.trim() === initialMemoryRequest.trim()
+    && memoryRequestExceedsLimit(runtimeBlueprint.overrides.memoryRequest, pendingMemoryLimit),
+  )
+
   return <ManagementDialog
     open
     wide={Boolean(runtimeBlueprint)}
@@ -1237,9 +1254,11 @@ function BlueprintConfigDialog({
           </Field>
           <Field
             label="Memory request (optional, e.g. 4Gi)"
-            hint={runtimeBlueprint.overrides.memoryRequest != null
-              ? fieldHint(true, runtimeBlueprint.defaults.memoryRequest ?? "memory limit")
-              : `Currently inherited: ${runtimeBlueprint.effective.memoryRequest ?? runtimeBlueprint.effective.memory}`}
+            hint={memoryEditClampsStoredRequest
+              ? `Overridden · Saving lowers this request to the ${pendingMemoryLimit} memory limit`
+              : runtimeBlueprint.overrides.memoryRequest != null
+                ? fieldHint(true, runtimeBlueprint.defaults.memoryRequest ?? "memory limit")
+                : `Currently inherited: ${runtimeBlueprint.effective.memoryRequest ?? runtimeBlueprint.effective.memory}`}
           >
             <input className="management-input" value={memoryRequest} placeholder="Leave blank to inherit"
               onChange={e => setMemoryRequest(e.target.value)} />

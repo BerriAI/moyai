@@ -853,26 +853,36 @@ test("Session execution settings support per-section save/reset and unified blue
   }
   assert.equal(field("Memory request").value, "8Gi")
   await setInput(field("Memory limit"), "4Gi")
+  // Lowering the limit under an untouched stored request clamps the request in the same save.
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Saving lowers this request to the 4Gi memory limit/)
+  await click("Save")
+  assert.deepEqual(runtimePuts[3], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  // An explicitly entered request above the limit still surfaces the server rejection.
+  await setInput(field("Memory request"), "8Gi")
   await click("Save")
   assert.match(document.body.textContent!, /Memory request must not exceed its memory limit/)
-  assert.equal(field("Memory request").value, "8Gi")
+  assert.deepEqual(runtimePuts[4], { blueprints: { "portable-default": { memoryRequest: "8Gi" } } })
 
   await setInput(field("Memory request"), "2Gi")
   await click("Save")
-  assert.deepEqual(runtimePuts[4], { blueprints: { "portable-default": { memory: null, memoryRequest: "2Gi" } } })
+  assert.deepEqual(runtimePuts[5], { blueprints: { "portable-default": { memoryRequest: "2Gi" } } })
   assert.equal(document.querySelector("[role=dialog]"), null)
 
   await click("Configure")
   assert.equal(field("Memory request").value, "2Gi")
   await setInput(field("Memory request"), "")
   await click("Save")
-  assert.deepEqual(runtimePuts[5], { blueprints: { "portable-default": { memoryRequest: null } } })
+  assert.deepEqual(runtimePuts[6], { blueprints: { "portable-default": { memoryRequest: null } } })
   assert.equal(document.querySelector("[role=dialog]"), null)
 
   await click("Configure")
   await setInput(field("Memory limit"), "2Gi")
   await click("Save")
-  assert.deepEqual(runtimePuts[6], { blueprints: { "portable-default": { memory: "2Gi" } } })
+  assert.deepEqual(runtimePuts[7], { blueprints: { "portable-default": { memory: "2Gi" } } })
 
   await click("Configure")
   assert.equal(field("Memory request").value, "")

@@ -9,6 +9,8 @@ import {
   hasVisibleText,
   joinTextSegments,
   looksLikeAutoRouterModel,
+  memoryBytes,
+  memoryRequestExceedsLimit,
   preferredHarness,
 } from "./index.js"
 
@@ -111,5 +113,25 @@ describe("@moyai/shared schemas", () => {
     assert.equal(preferredHarness("google/gemini-2.5-flash"), "antigravity")
     assert.equal(preferredHarness("antigravity-default"), "antigravity")
     assert.equal(preferredHarness("auto_router/gemini"), "claude-code")
+  })
+})
+
+describe("memory quantity comparisons", () => {
+  it("compares Kubernetes memory quantities across units and notations", () => {
+    assert.equal(memoryRequestExceedsLimit("4Gi", "16Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("16Gi", "16Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("17Gi", "16Gi"), true)
+    assert.equal(memoryRequestExceedsLimit("4096Mi", "4Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("4097Mi", "4Gi"), true)
+    assert.equal(memoryRequestExceedsLimit("4G", "4Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("4.5G", "4Gi"), true)
+    assert.equal(memoryRequestExceedsLimit("0.5Gi", "512Mi"), false)
+  })
+
+  it("never reports an unparsable quantity as exceeding the limit", () => {
+    assert.equal(memoryBytes("4Gi"), 4n * 1024n ** 3n * 1_000_000_000n)
+    assert.equal(memoryBytes("bogus"), undefined)
+    assert.equal(memoryRequestExceedsLimit("bogus", "4Gi"), false)
+    assert.equal(memoryRequestExceedsLimit("32Gi", "bogus"), false)
   })
 })

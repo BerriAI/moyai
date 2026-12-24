@@ -9,6 +9,26 @@ export const MAX_CHECKPOINT_MAX_BYTES = 1024 ** 3
 
 export type WarmPoolOverflow = "queue" | "create"
 
+export const memoryQuantityPattern = /^(\d+)(?:\.(\d+))?([KMGTPE]i|[kMGTPE])$/
+
+export function memoryBytes(quantity: string): bigint | undefined {
+  const match = memoryQuantityPattern.exec(quantity)
+  if (!match) return undefined
+  const [, whole, fraction = "", unit] = match
+  const binary = unit.endsWith("i")
+  const exponent = BigInt("KMGTPE".indexOf(unit[0].toUpperCase()) + 1)
+  const denominator = 10n ** BigInt(fraction.length)
+  // Compare at Kubernetes quantity precision, without dropping fractional bytes.
+  const numerator = BigInt(whole + fraction) * (binary ? 1024n : 1000n) ** exponent * 1_000_000_000n
+  return (numerator + denominator - 1n) / denominator
+}
+
+export function memoryRequestExceedsLimit(request: string, limit: string): boolean {
+  const requestBytes = memoryBytes(request)
+  const limitBytes = memoryBytes(limit)
+  return requestBytes !== undefined && limitBytes !== undefined && requestBytes > limitBytes
+}
+
 export interface BlueprintOverrideInput {
   cpu?: string | null
   cpuRequest?: string | null
