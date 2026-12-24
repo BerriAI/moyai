@@ -50,7 +50,11 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
   const turns = new Map(Object.entries(page?.turns ?? {}).map(([ts, id]) => [id, ts]))
   const deleted = new Set(events.filter(e => e.kind === "conversation_changed" && e.payload.deleted).map(e => e.payload.ts))
   for (const event of events) {
-    if (event.kind === "conversation_changed" && event.payload.mirrored) messages.delete(String(event.payload.ts))
+    if (event.kind !== "conversation_changed" || !event.payload.mirrored) continue
+    const { ts, fileId } = event.payload
+    messages.delete(String(ts))
+    // Files posted for a web message are known by their first file.
+    if (fileId) for (const message of messages.values()) if (message.files?.some(file => file.id === fileId)) messages.delete(message.ts)
   }
   const local: SessionEvent[] = []
   const turnTimes: number[] = []

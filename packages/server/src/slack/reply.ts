@@ -3,7 +3,7 @@ import { WebAPIPlatformError, WebAPIRateLimitedError, type WebClient } from "@sl
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
-import { DeliveryError, deliverOnce, UnpublishedDeliveryError } from "./delivery.js"
+import { DeliveryError, deliverOnce, UnpublishedDeliveryError, type Receipt } from "./delivery.js"
 import { SlackAccessDenied } from "./denial.js"
 import { postWebFiles } from "./files.js"
 import { canSyncTo, postWebMessage, slackConversationId, webFilesComment } from "./sync.js"
@@ -245,8 +245,9 @@ export async function shareWebMessages(
   const { target, installation } = watch
   const { channel, threadTs, senderId } = target
   const withheld = async (bot: WebClient) => {
-    const workspaceId = (await workspace.current())?.workspaceId
-    if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)
+    const current = await workspace.current()
+    const workspaceId = current?.workspaceId
+    if (!workspaceId || current?.installation !== installation || !await workspace.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)
       || (!channel.startsWith("D") && !await canSyncTo(bot, workspaceId, senderId, channel))) {
       return "Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."
     }
@@ -254,8 +255,9 @@ export async function shareWebMessages(
       return "Your web message stayed in Moyai. Replies are paused in the Slack thread. Mention Moyai there to resume."
     }
   }
-  const mirrored = async ({ ts }: { ts?: string }) => {
-    if (ts) await store.appendEvent(session.id, run.id, "conversation_changed", { ts, mirrored: true })
+  // Keeps the web chat from showing the Slack copy beside the original. Slack returns no timestamp for a file post.
+  const mirrored = async ({ ts, fileId }: Receipt) => {
+    if (ts || fileId) await store.appendEvent(session.id, run.id, "conversation_changed", { ...(ts ? { ts } : { fileId }), mirrored: true })
   }
   // Returns what to tell the owner, or nothing once the message and its files are posted.
   const share = async (seq: number, text: string, uploads: Upload[]) => {

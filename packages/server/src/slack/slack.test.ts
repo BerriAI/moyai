@@ -386,11 +386,6 @@ async function webChat(t: import("node:test").TestContext) {
       posts.push(body)
       return { ok: true }
     }
-    if (method === "files.info") {
-      const post = posts.findIndex(post => (post.files as { id: string }[] | undefined)?.some(file => file.id === body.file))
-      const share = { ts: `1700.10${post + 1}`, thread_ts: posts[post].thread_ts }
-      return { ok: true, file: { id: body.file, shares: { public: { [String(posts[post].channel_id)]: [share] } } } }
-    }
     assert.equal(method, "chat.postMessage")
     if (controls.limited) throw new WebAPIRateLimitedError(5)
     if (controls.missingCustomize && (body.username || body.icon_url)) {
@@ -668,8 +663,8 @@ for (const dm of [false, true]) {
       { id: "F-shot.png", title: "shot.png" }, { id: "F-notes.md", title: "notes.md" },
     ] }])
     assert.deepEqual(received, { "/upload/shot.png": "image bytes", "/upload/notes.md": "note bytes" })
-    const hidden = (await store.listEvents(id)).filter(e => e.payload.mirrored).map(e => e.payload.ts)
-    assert.deepEqual(hidden, [`1700.10${before + 1}`, `1700.10${before + 2}`])
+    const hidden = (await store.listEvents(id)).filter(e => e.payload.mirrored).map(e => e.payload.ts ?? e.payload.fileId)
+    assert.deepEqual(hidden, [`1700.10${before + 1}`, "F-shot.png"])
 
     // The composer's stand-in text is not posted. The files say whose they are instead.
     await deliver(ATTACHMENT_PROMPT, [await attach("only.png", "alone")])
@@ -711,6 +706,26 @@ test("files stay in Moyai when the owner leaves the channel during the transfer"
   await queue("private soon", session.id, undefined, [{ id: "upload", name: "a.png", size: 1 }])
   await workspace.recover()
   assert.deepEqual(posts.slice(1).map(post => post.text), ["private soon"])
+  assert.match((await kept())[0], /files on your web message/)
+})
+
+test("files stay in Moyai when Slack is reconnected during the transfer", async t => {
+  const { workspace, store, session, sync, queue, posts, kept } = await webChat(t)
+  await sync("C1")
+  const current = workspace.current.bind(workspace)
+  let reconnected = false
+  t.mock.method(workspace, "current", async () => {
+    const settings = await current()
+    return settings && reconnected ? { ...settings, installation: "another" } : settings
+  })
+  t.mock.method(globalThis, "fetch", async () => {
+    reconnected = true
+    return new Response()
+  })
+  t.mock.method(store.attachments, "read", async () => ({ head: Buffer.from("x"), body: Readable.from([Buffer.from("x")]) }))
+  await queue("old connection", session.id, undefined, [{ id: "upload", name: "a.png", size: 1 }])
+  await workspace.recover()
+  assert.deepEqual(posts.slice(1).map(post => post.text), ["old connection"])
   assert.match((await kept())[0], /files on your web message/)
 })
 

@@ -257,9 +257,9 @@ async function confirmFileShare(bot: WebClient, fileId: string, channel: string,
     const file = result?.file
     const shares = file?.shares
     const matches = [...(shares?.public?.[channel] ?? []), ...(shares?.private?.[channel] ?? [])]
-    const share = result?.ok && file?.id === fileId && matches.find(share =>
-      share.ts && (threadTs ? share.thread_ts === threadTs : !share.thread_ts || share.thread_ts === share.ts))
-    if (share) return share.ts
+    if (result?.ok && file?.id === fileId && matches.some(share =>
+      share.ts && (threadTs ? share.thread_ts === threadTs : !share.thread_ts || share.thread_ts === share.ts)
+    )) return
   }
   throw unconfirmed()
 }
@@ -306,9 +306,7 @@ export async function postWebFiles(
     files: files as [typeof files[number], ...typeof files], channel_id: channel,
     ...(threadTs && { thread_ts: threadTs }), ...(comment && { initial_comment: comment }),
   })
-  // Slack accepted the files. Their message ID only keeps the web chat from showing them twice.
-  const ts = await confirmFileShare(bot, files[0].id, channel, threadTs, signal).catch(() => undefined)
-  return { channel, ts }
+  return { channel, fileId: files[0].id }
 }
 
 async function upload(
