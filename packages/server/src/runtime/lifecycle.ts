@@ -3112,13 +3112,16 @@ export class SessionOrchestrator {
                 currentSegment += event.text
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true
+                  const elapsedMs = Date.now() - startedAt
                   if (!resumedStream) {
+                    span.setAttribute("moyai.run.first_token_ms", elapsedMs)
                     span.addEvent("first_token")
+                    turnSpan.setAttribute("moyai.run.first_token_ms", elapsedMs)
                     turnSpan.addEvent("first_token")
                   }
                   const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
                   const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
-                  ttfr.record(Date.now() - startedAt, {
+                  ttfr.record(elapsedMs, {
                     harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
                   })
                 }

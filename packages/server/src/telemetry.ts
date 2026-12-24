@@ -168,11 +168,11 @@ function createMoyaiMetrics(meter: Meter) {
     }),
     timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
       description: "Latency from run start to first streamed token",
-      unit: "ms",
+      ...ttfr,
     }),
     resumedTimeToFirstOutputMs: meter.createHistogram("moyai.run.resumed_time_to_first_output_ms", {
       description: "Latency from run recovery to first streamed delta on a reattached runner stream",
-      unit: "ms",
+      ...ttfr,
     }),
     timeToModelFirstTokenMs: meter.createHistogram("moyai.run.time_to_model_first_token_ms", {
       description: "Latency from turn start to first model content observed at the gateway (first bytes for unclassified protocols)",

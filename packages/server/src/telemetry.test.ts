@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import Fastify from "fastify"
 import { context, metrics, SpanStatusCode, trace } from "@opentelemetry/api"
-import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
+import { DataPointType, MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
@@ -36,12 +36,22 @@ it("reuses instruments for each meter provider without retaining no-op instrumen
   assert.equal(getMoyaiMetrics().runOutcomes, instruments.runOutcomes)
   assert.equal(getMoyaiMetrics().runFailures, instruments.runFailures)
   instruments.runOutcomes.add(1, { outcome: "success" })
+  instruments.timeToFirstOutputMs.record(29_800)
+  instruments.resumedTimeToFirstOutputMs.record(29_800)
   const { resourceMetrics } = await reader.collect()
   const outcome = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
     .find(metric => metric.descriptor.name === "moyai.run.outcomes")
   assert.deepEqual(outcome?.dataPoints.map(point => ({ ...point.attributes, value: point.value })), [
     { outcome: "success", value: 1 },
   ])
+  for (const name of ["moyai.run.time_to_first_output_ms", "moyai.run.resumed_time_to_first_output_ms"]) {
+    const histogram = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
+      .find(metric => metric.descriptor.name === name)
+    assert.equal(histogram?.dataPointType, DataPointType.HISTOGRAM)
+    const { boundaries, counts } = histogram.dataPoints[0].value.buckets
+    assert.ok(boundaries.includes(30_000))
+    assert.equal(counts[boundaries.indexOf(30_000)], 1)
+  }
 })
 
 it("exports distinct run outcome counter series for each server process", async t => {

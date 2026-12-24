@@ -283,7 +283,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
         ["user_message", undefined], ["status", "running"],
       ], "a warm follow-up must publish its start before runner output")
     }
-    const compaction = warmFollowUp ? [
+    const compaction = warmFollowUp || fallbackRun ? [
       { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
       { type: "tool_result", callId: "compact", output: "", isError: false },
     ] : []
@@ -357,16 +357,29 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     assert.equal(traced?.attributes["moyai.run.stream_mode"], mode)
     assert.equal(traced?.events.filter(event => event.name === "runner_first_output").length, mode === "fresh" ? 1 : 0)
     if (mode === "fresh") {
-      assert.equal(traced?.attributes["moyai.runner.output.kind"], id === followUp.id ? "tool_call" : "delta")
+      assert.equal(traced?.attributes["moyai.runner.output.kind"], id === run.id ? "delta" : "tool_call")
       assert.ok(Number(traced?.attributes["moyai.run.runner_first_output_ms"]) >= 0)
     }
   }
-  for (const [id, count] of [[run.id, 1], [reattach.id, 0], [fallback.id, 1]] as const) {
+  for (const [id, count] of [[run.id, 1], [followUp.id, 0], [reattach.id, 0], [fallback.id, 1]] as const) {
+    const firstTokenTimes: number[] = []
     for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
       const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === id)
       assert.ok(span, name)
       assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
+      const firstTokenMs = span.attributes["moyai.run.first_token_ms"]
+      if (count) {
+        assert.ok(typeof firstTokenMs === "number" && firstTokenMs >= 0)
+        firstTokenTimes.push(firstTokenMs)
+      } else {
+        assert.equal(firstTokenMs, undefined)
+      }
+      if (id === fallback.id) {
+        assert.deepEqual(span.events.filter(event => event.name === "runner_first_output" || event.name === "first_token")
+          .map(event => event.name), ["runner_first_output", "first_token"])
+      }
     }
+    assert.equal(firstTokenTimes[0], firstTokenTimes[1])
   }
   const { resourceMetrics } = await reader.collect()
   const instruments = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
