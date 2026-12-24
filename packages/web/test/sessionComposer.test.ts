@@ -168,7 +168,7 @@ test("Customizations explains why Knowledge is unavailable without an account an
   assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)
 })
 
-test("Customizations opens from directly below the sidebar theme toggle, not the main navigation", async t => {
+test("Customizations opens from the sidebar footer, not the main navigation", async t => {
   const { container, renderSidebar } = await sessionView(t)
   const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
   const onSelectTab = t.mock.fn()
@@ -177,11 +177,10 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
     ["Sessions", "alex-dot", "Board", "All Bots"])
-  const theme = container.querySelector('footer button[aria-label="Light mode"]')
-  assert.ok(theme)
+  assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
+    ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
   assert.ok(entry)
-  assert.equal(theme.nextElementSibling, entry)
   await act(async () => entry.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
   await renderSidebar({ account, activeTab: "customizations", onSelectTab })
@@ -2569,6 +2568,47 @@ test("Session presets label the runtime as a harness", async t => {
   assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
   await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
+})
+
+test("Settings Profile changes the theme, saves the choice, and follows appearance changes", async t => {
+  const { renderSettings, container, window } = await sessionView(t)
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage })
+  t.after(() => storage ? Object.defineProperty(globalThis, "localStorage", storage) : Reflect.deleteProperty(globalThis, "localStorage"))
+  const { setAppearance } = await import("../src/appearance")
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  const root = window.document.documentElement
+  root.dataset.theme = "light"
+  await renderSettings({ account, section: "profile", onSelectSection: () => {} })
+  const theme = () => container.querySelector<HTMLSelectElement>('select[aria-label="Theme"]')!
+  assert.equal(theme().value, "light")
+
+  await act(() => {
+    theme().value = "dark"
+    theme().dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  assert.equal(root.dataset.theme, "dark")
+  assert.ok(root.classList.contains("dark"))
+  assert.equal(window.localStorage.getItem("moyai-appearance"), "dark")
+  assert.equal(theme().value, "dark")
+
+  await act(() => setAppearance("light"))
+  assert.equal(theme().value, "light")
+
+  await renderSettings({ account, section: "connections", onSelectSection: () => {} })
+  assert.equal(container.querySelector('select[aria-label="Theme"]'), null)
+})
+
+test("The sidebar keeps the theme toggle only when there is no account to open Settings", async t => {
+  const { container, renderSidebar, window } = await sessionView(t)
+  const root = window.document.documentElement
+  root.dataset.theme = "light"
+  const footer = () => [...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label"))
+  await renderSidebar({ account: undefined, activeTab: "sessions", onSelectTab: () => {} })
+  assert.deepEqual(footer(), ["Dark mode", "Customizations"])
+  await act(async () => container.querySelector<HTMLButtonElement>('footer button[aria-label="Dark mode"]')!.click())
+  assert.equal(root.dataset.theme, "dark")
+  assert.deepEqual(footer(), ["Light mode", "Customizations"])
 })
 
 test("Settings groups the same authorized sections in the sidebar and mobile picker", async t => {

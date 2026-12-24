@@ -53,6 +53,7 @@ interface SidebarProps {
   onExternalDeletingHandled?: () => void
 }
 
+// Settings needs an account, so without one the rail keeps the only way to change the theme.
 function AppearanceButton() {
   const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
   const dark = theme === "dark"
@@ -276,13 +277,10 @@ export function Sidebar({
             </RailButton>)}
         </nav>
         <footer>
-          <AppearanceButton />
+          {!account && <AppearanceButton />}
           <RailButton label="Customizations" active={activeTab === "customizations"} onClick={() => onSelectTab("customizations")}>
             <SlidersHorizontal size={18} />
           </RailButton>
-          {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
-            <SettingsIcon size={18} />
-          </RailButton>}
           {account && <AccountMenu account={account} onOpenSettings={() => onSelectTab("settings")} />}
         </footer>
       </div>
