@@ -264,6 +264,26 @@ it("still stops a turn that reconnects before it sees the stop", async t => {
   assert.ok((await readFile(join(root, "home", "ticks.txt"), "utf8")).length < 16)
 })
 
+it("delivers a stop even when the runners of earlier ones hang or fail", async t => {
+  const { store, computer, enable, start, settled, until } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("hello")
+  const id = body.session.id as string
+  await settled(id)
+  await computer.drop()
+  for (const runId of ["hangs", "fails", "works"]) await store.requestLocalStop({ runId, sandboxId: `local-${id}`, computerId: computer.id })
+  computer.serveRaw = stream => {
+    stream.once("data", request => {
+      if (String(request).includes("/turns/works/")) stream.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+      else if (String(request).includes("/turns/fails/")) stream.destroy()
+    })
+  }
+  await computer.connect()
+  await until(async () => (await store.listLocalStops(computer.id)).length === 2)
+  assert.deepEqual((await store.listLocalStops(computer.id)).map(stop => stop.runId), ["hangs", "fails"])
+})
+
 it("ends a turn whose computer sends an endless event", async t => {
   const { store, computer, enable, start, settled } = await setup(t)
   await enable()

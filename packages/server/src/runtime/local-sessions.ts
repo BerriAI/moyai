@@ -27,6 +27,8 @@ const HEARTBEAT_MS = 15_000
 const OFFLINE_POLL_MS = 1_000
 const KEEPALIVE_MS = 15_000
 const DIAL_TIMEOUT_MS = 10_000
+/** Shorter than a heartbeat, so attempts to deliver the same Stop never pile up. */
+const STOP_TIMEOUT_MS = 10_000
 /** Starting a runner on a busy computer takes longer than probing one that is already up. */
 const ACTIVITY_TIMEOUT_MS = 30_000
 /** The runner keeps at most this much of a turn, so no single event is larger. */
@@ -231,13 +233,13 @@ export class LocalSessions {
     remote.pipe(runner).pipe(remote)
   }
 
-  private async send(sandboxId: string, method: string, path: string, headers: OutgoingHttpHeaders, body: Buffer): Promise<IncomingMessage> {
+  private async send(sandboxId: string, method: string, path: string, headers: OutgoingHttpHeaders, body: Buffer, signal?: AbortSignal): Promise<IncomingMessage> {
     const { stream, computer } = await this.dial(sandboxId)
     const route = path.split("?")[0]
     const payload = localizeRunnerRequest(route, body, this.config, computer.callbackUrl)
     return new Promise((resolve, reject) => {
       const request = httpRequest({
-        method, path, createConnection: () => stream,
+        method, path, signal, createConnection: () => stream,
         headers: {
           ...headers, host: "127.0.0.1", connection: "close", [ACCESS_KEY_HEADER]: this.runnerKey(sandboxId), [RUNNER_SANDBOX_ID_HEADER]: sandboxId,
           ...(payload.length ? { "content-length": String(payload.length) } : {}),
@@ -366,16 +368,17 @@ export class LocalSessions {
   /**
    * Delivers the Stops that arrived while this computer was away. They stay in the database until its runner has
    * them, so they survive a restart of any replica, and whether or not the turn has already reconnected.
+   * Each is delivered on its own, so a runner that hangs or fails holds up only its own Stop until the next beat.
    */
   private async deliverStops(computerId: string) {
-    for (const { runId, sandboxId } of await this.store.listLocalStops(computerId)) {
+    await Promise.allSettled((await this.store.listLocalStops(computerId)).map(async ({ runId, sandboxId }) => {
       if (await this.store.getSession(sandboxId.slice(LOCAL_PREFIX.length))) {
-        const reply = await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, {}, Buffer.alloc(0))
-        reply.resume()
-        if (reply.statusCode !== 200) continue
+        const reply = await this.send(sandboxId, "POST", `/turns/${encodeURIComponent(runId)}/interrupt`, {}, Buffer.alloc(0), AbortSignal.timeout(STOP_TIMEOUT_MS))
+        reply.on("error", () => {}).resume()
+        if (reply.statusCode !== 200) return
       }
       await this.store.completeLocalStop(runId)
-    }
+    }))
   }
 
   /** Copies whole events only, so a drop mid-line is replayed rather than corrupted. */
