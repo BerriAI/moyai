@@ -21,19 +21,24 @@ function useComputers(enabled: boolean, refetchInterval?: number) {
 }
 
 /** Where a new session runs. Only the desktop app shows it, once an admin has turned local sessions on. */
-export function RunOn({ session, available, value, disabled, onChange }: {
+export function RunOn({ session, available, value, disabled, onChange, onBusy }: {
   session: Session | null
   /** Whether a harness that can run here is turned on. */
   available: boolean
   value: LocalTarget | null
   disabled: boolean
   onChange: (target: LocalTarget | null) => void
+  /** Nothing may be sent while the choice is still being made, or it would start in the cloud. */
+  onBusy: (busy: boolean) => void
 }) {
   const local = desktop?.localSessions
   const { data } = useComputers(Boolean(local))
   const [open, setOpen] = React.useState(false)
   const [connecting, setConnecting] = React.useState(false)
   const [error, setError] = React.useState("")
+  // An admin turned local sessions off. Without this the hidden choice would still apply.
+  const lost = Boolean(value && data && !data.settings.enabled)
+  React.useEffect(() => { if (lost) onChange(null) }, [lost])
   if (!local || !data?.settings.enabled) return null
 
   const target = session ? session.computerId ? { computerId: session.computerId, folder: session.computerFolder ?? null } : null : value
@@ -47,7 +52,8 @@ export function RunOn({ session, available, value, disabled, onChange }: {
   const perform = async (action: () => Promise<void>) => {
     setError("")
     setConnecting(true)
-    try { await action() } catch (failure) { setError(errorMessage(failure)) } finally { setConnecting(false) }
+    onBusy(true)
+    try { await action() } catch (failure) { setError(errorMessage(failure)) } finally { setConnecting(false); onBusy(false) }
   }
   const useComputer = () => perform(async () => {
     const result = await local.enable()

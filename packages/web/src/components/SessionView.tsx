@@ -426,7 +426,7 @@ export function SessionView({
               onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
           </>}
           {!shared && !session?.isBotChat && onChangeRunOn && <RunOn session={session ?? null} available={localHarnesses(harnesses).length > 0}
-            value={runOn} disabled={blocked} onChange={onChangeRunOn} />}
+            value={runOn} disabled={blocked} onChange={onChangeRunOn} onBusy={setBusy} />}
         </div>
         {!shared && <div className="composer-selects">
           {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}

@@ -23,7 +23,7 @@ import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
-import type { LocalTarget } from "./components/RunOn"
+import { localHarnesses, type LocalTarget } from "./components/RunOn"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
@@ -729,6 +729,7 @@ function App({ account, onAccountChange }: {
     if (!target) throw new Error(`Unknown harness “${command.harnessId}”. Available harnesses: ${available}.`)
     const modelId = command.modelId ? resolveCommandModel(command.modelId) : undefined
     if (!activeSessionId) {
+      if (runOn && !localHarnesses([target]).length) throw new Error("Only Claude Code and Codex can run on your computer.")
       setSelectedHarness(target.id)
       if (modelId) await setSelectedModel(modelId)
       setFeedbackNotice(`This draft uses ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
