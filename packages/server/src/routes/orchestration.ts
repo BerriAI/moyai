@@ -13,6 +13,7 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -197,6 +198,7 @@ export function registerOrchestration(
   orchestrator: SessionOrchestrator,
   automations?: AutomationService,
   outcomes?: OutcomeService,
+  a2aGateway?: A2AGatewayOptions,
 ) {
   const apiRoute = new AsyncLocalStorage<{ pattern?: string }>()
   app.addHook("onSend", async (request, _reply, payload) => {
@@ -1039,6 +1041,29 @@ export function registerOrchestration(
       const bot = await store.getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId) {
         return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
+      }
+      // When an admin configured an A2A gateway, bot-to-bot delegation goes
+      // through it as an A2A message/send so gateway policy applies. The
+      // signed assertion carries the owner and parent turn, and the inbound
+      // A2A route runs the same admission checks startTask would here.
+      if (caller.botId && a2aGateway) {
+        const gateway = await a2aGateway.current().catch(() => null)
+        if (gateway) {
+          const signed = signDelegation(config.sessionSecret, {
+            ownerId: caller.userId,
+            teamId: caller.teamId ?? null,
+            botId: bot.id,
+            parentSessionId: caller.id,
+            parentRunId: run.id,
+            messageId: `${run.id}:${operationKey ?? randomUUID()}`,
+          })
+          try {
+            const result = await sendGatewayDelegation(gateway, signed, prompt)
+            return textResult({ botId: bot.id, sessionId: result.taskId, status: result.state, via: "a2a-gateway" })
+          } catch (error) {
+            return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
+          }
+        }
       }
       try {
         const started = await orchestrator.startTask({

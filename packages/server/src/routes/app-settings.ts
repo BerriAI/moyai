@@ -4,7 +4,8 @@ import { getRequestUser } from "../auth/auth.js"
 import { can } from "../auth/roles.js"
 import type { GatewayAppOptions } from "../gateway/app-options.js"
 import type { PostHogFeedback } from "../posthog-feedback.js"
-import type { GatewayOptionsInput } from "@moyai/shared"
+import type { A2AGatewayOptionsInput, GatewayOptionsInput } from "@moyai/shared"
+import type { A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 
 export function registerPostHogSettingsRoutes(app: FastifyInstance, config: AppConfig, postHog: PostHogFeedback): void {
   const path = "/api/admin/settings/posthog"
@@ -23,6 +24,7 @@ export function registerAppSettingsRoutes(
   app: FastifyInstance,
   config: AppConfig,
   gatewayOptions: GatewayAppOptions,
+  a2aGateway?: A2AGatewayOptions,
 ): void {
   const gatewayPath = "/api/admin/settings/gateway-options"
 
@@ -45,5 +47,29 @@ export function registerAppSettingsRoutes(
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     if (!can(user, "gateway.manage")) return reply.code(403).send({ error: "Your role does not include managing gateway options." })
     return gatewayOptions.reset()
+  })
+
+  if (!a2aGateway) return
+  const a2aPath = "/api/admin/settings/a2a-gateway"
+
+  app.get(a2aPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (!can(user, "gateway.manage")) return reply.code(403).send({ error: "Your role does not include managing gateway options." })
+    return a2aGateway.view()
+  })
+
+  app.put(a2aPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (!can(user, "gateway.manage")) return reply.code(403).send({ error: "Your role does not include managing gateway options." })
+    return a2aGateway.save((request.body ?? {}) as A2AGatewayOptionsInput)
+  })
+
+  app.delete(a2aPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (!can(user, "gateway.manage")) return reply.code(403).send({ error: "Your role does not include managing gateway options." })
+    return a2aGateway.reset()
   })
 }

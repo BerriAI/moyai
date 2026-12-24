@@ -40,6 +40,7 @@ import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes, registerPostHogSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
 import { GatewayAppOptions } from "./gateway/app-options.js"
+import { A2AGatewayOptions } from "./gateway/a2a-gateway.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
@@ -124,6 +125,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
+  const a2aGateway = new A2AGatewayOptions(config, store)
   const postHogFeedback = new PostHogFeedback(config, store)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
@@ -350,7 +352,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerPageUsageRoutes(app, config, store, telemetryAvailable ? mainPool : undefined)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
-  registerAppSettingsRoutes(app, config, gatewayOptions)
+  registerAppSettingsRoutes(app, config, gatewayOptions, a2aGateway)
   registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
@@ -381,7 +383,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
-  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService, a2aGateway)
   registerOutcomeRoutes(app, config, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
