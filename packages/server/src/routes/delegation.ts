@@ -3,7 +3,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
+import { alwaysLoadTools, BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
@@ -143,7 +143,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       }
     }
 
-    const server = new McpServer({ name: "moyai", version: "1.0.0" })
+    const server = alwaysLoadTools(new McpServer({ name: "moyai", version: "1.0.0" }))
 
     if (grant.repositories !== undefined && !grant.handoffOnly) {
       server.registerTool("export_local_handoff", {

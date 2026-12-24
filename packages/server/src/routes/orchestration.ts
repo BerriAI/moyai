@@ -1,4 +1,4 @@
-import { isDotSession } from "@moyai/shared"
+import { alwaysLoadTools, isDotSession } from "@moyai/shared"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
 import { buffer } from "node:stream/consumers"
@@ -277,7 +277,7 @@ export function registerOrchestration(
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const catalog = await platformToolCatalog(orchestrator.git)
     const registry = new PlatformToolRegistry(callerRole, undefined, catalog)
-    const server = new McpServer(
+    const server = alwaysLoadTools(new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: [
         ORCHESTRATION_INSTRUCTIONS,
@@ -288,7 +288,7 @@ export function registerOrchestration(
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
         outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
-    )
+    ))
     const registerTool = registry.registrar(server)
 
     const wakes = orchestrator.wakes
