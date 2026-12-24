@@ -280,7 +280,9 @@ function App({ account, onAccountChange }: {
   const switchingModel = activeSessionId && activeSession?.modelId !== selectedModel
   const pendingEffort = switchingModel ? draftEffort ?? undefined : undefined
   const selectedEffort = activeSessionId && !switchingModel ? activeSession?.reasoningEffort ?? null : draftEffort
-  React.useEffect(() => setDraftEffort(null), [activeSessionId, selectedModel, gatewayRevision])
+  // A new session on the Settings default's model starts at the effort saved with that default.
+  const defaultEffort = !activeSessionId && selectedModel === composerDefaults?.modelId ? composerDefaults.reasoningEffort ?? null : null
+  React.useEffect(() => setDraftEffort(defaultEffort), [activeSessionId, selectedModel, gatewayRevision, defaultEffort])
   const setSelectedEffort = async (reasoningEffort: ReasoningEffort | null) => {
     if (!activeSessionId || switchingModel) {
       setDraftEffort(reasoningEffort)

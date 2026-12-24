@@ -122,6 +122,8 @@ export interface PostHogSettingsView {
 export interface SessionDefaults {
   harnessId: string
   modelId: string
+  /** Set by a personal default: new sessions on `modelId` start at this effort. */
+  reasoningEffort?: ReasoningEffort | null
 }
 
 export interface SessionDefaultsView {

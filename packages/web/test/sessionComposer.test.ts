@@ -445,8 +445,9 @@ test("Session preferences show what new sessions use and where it comes from", a
 
 test("Session preferences stay usable when the default's model or the model catalog is missing", async t => {
   const { container, renderPersonalDefault } = await sessionView(t)
-  const save = t.mock.method(globalThis, "fetch", async (_path: string, init: RequestInit) =>
-    Response.json({ sessionPreference: JSON.parse(String(init.body)).choice }))
+  const save = t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => Response.json(
+    path.includes("/models/efforts") ? { efforts: ["low", "high"] } : { sessionPreference: JSON.parse(String(init.body)).choice }))
+  const saved = () => save.mock.calls.flatMap(({ arguments: [, init] }) => init?.body ? [JSON.parse(String(init.body)).choice] : [])
   const props = {
     account: signedIn, defaultLoading: false, onAccountChange: () => {},
     harnesses: [computerHarness("claude-code"), computerHarness("codex")],
@@ -459,7 +460,19 @@ test("Session preferences stay usable when the default's model or the model cata
   assert.match(container.querySelector('[role="status"]')!.textContent!, /No model is available for this harness/)
   await clickButton(container, "claude-code")
   await clickButton(document.body, "codex")
-  assert.deepEqual(JSON.parse(String(save.mock.calls[0].arguments[1]!.body)).choice, { kind: "pair", harnessId: "codex", modelId: "openai/gpt-5.4" })
+  const pair = { kind: "pair", harnessId: "codex", modelId: "openai/gpt-5.4" } as const
+  assert.deepEqual(saved(), [pair])
+
+  // The effort picked for the default's model is saved with it, and a harness change that keeps the model keeps it.
+  await renderPersonalDefault({ ...props, account: { ...signedIn, sessionPreference: pair } })
+  await clickButton(container, "Effort")
+  await act(async () => document.body.querySelector<HTMLButtonElement>('.effort-stop[aria-label="High"]')!.click())
+  assert.deepEqual(saved().at(-1), { ...pair, reasoningEffort: "high" })
+  await renderPersonalDefault({ ...props, account: { ...signedIn, sessionPreference: { ...pair, reasoningEffort: "high" } } })
+  assert.equal(container.querySelector(".effort-trigger")?.textContent, "High")
+  await clickButton(container, "codex")
+  await clickButton(document.body, "claude-code")
+  assert.deepEqual(saved().at(-1), { ...pair, harnessId: "claude-code", reasoningEffort: "high" })
 
   const preset = () => container.querySelector<HTMLButtonElement>(".preset-use")!
   await renderPersonalDefault({ ...props, models: [], defaultLoading: true })
