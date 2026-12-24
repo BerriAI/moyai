@@ -945,7 +945,13 @@ export function registerOrchestration(
         const deleted = await orchestrator.deleteSession(target.id)
         return textResult({ sessionId: target.id, deleted })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
+        const message = error instanceof Error ? error.message : String(error)
+        // A session with an active turn is refused, not broken: say how to proceed.
+        if ((error as { statusCode?: number }).statusCode === 409) {
+          return textResult({ error: `${message} Call interrupt_session first, or wait for the turn to finish.` },
+            "orchestration.operation_conflict")
+        }
+        return textResult({ error: message }, "orchestration.operation_failed")
       }
     })
 

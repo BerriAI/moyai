@@ -435,6 +435,16 @@ describe("control plane orchestration MCP", () => {
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })
     assert.equal(selfMsg.result?.isError, true)
 
+    // delete_session refuses a child with an active turn as a conflict, not a failure
+    const idleStatus = (await store.getSession(childId))!.status
+    await store.updateSession(childId, { status: "running" })
+    const busy = (await call("run-parent", undefined, "delete_session", { sessionId: childId })).result
+    assert.equal(busy?.isError, true)
+    assert.match(busy!.content[0]!.text, /orchestration\.operation_conflict/)
+    assert.match(busy!.content[1]!.text, /interrupt_session/)
+    assert.notEqual(await store.getSession(childId), null)
+    await store.updateSession(childId, { status: idleStatus })
+
     // delete_session removes idle child
     await store.updateSession(childId, { sandboxId: null, sandboxEndpoint: null })
     const deleted = parseJson((await call("run-parent", undefined, "delete_session", { sessionId: childId })).result)
