@@ -261,7 +261,7 @@ it("pauses a blocked goal whose daily rechecks keep ending without goal_update",
   for (let rearm = 1; rearm <= MAX_MISSED_UPDATES; rearm++) {
     await missedRecheck()
     const [recheck] = await store.sessionWakes({ sessionId: session.id })
-    assert.equal(Date.parse(recheck.dueAt) - clock.now().getTime(), 24 * 60 * 60_000, `recheck ${rearm} keeps the daily schedule`)
+    assert.equal(Date.parse(recheck.dueAt!) - clock.now().getTime(), 24 * 60 * 60_000, `recheck ${rearm} keeps the daily schedule`)
     assert.equal((await store.sessionGoal(session.id))?.state, "blocked")
   }
   await missedRecheck()
