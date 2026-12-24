@@ -680,6 +680,92 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal((await provider.status()).warmRefillError, "readiness_timeout")
   })
 
+  for (const cleanup of ["deleted", "already gone", "delete unavailable", "lost response", "not yet visible"] as const) {
+    it(`reconciles a warm create that times out: ${cleanup}`, { timeout: 8000 }, async t => {
+      t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+      t.mock.method(console, "warn", () => {})
+      let creates = 0
+      let deletes = 0
+      let lookups = 0
+      let firstSandbox: { id: string; metadata: Record<string, string> } | undefined
+      const server = createServer(async (req, res) => {
+        const url = new URL(req.url!, `http://${host}`)
+        function json(status: number, body: unknown) {
+          res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body))
+        }
+        if (req.method === "POST" && url.pathname === "/v1/sandboxes") {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          const { metadata, entrypoint } = JSON.parse(Buffer.concat(chunks).toString())
+          const sandbox = { id: `warm-${++creates}`, metadata, entrypoint, createdAt: new Date().toISOString(), status: { state: "Running" } }
+          if (creates === 1) {
+            if (cleanup !== "not yet visible") firstSandbox = sandbox
+            if (cleanup === "lost response" || cleanup === "not yet visible") return
+          }
+          return json(202, sandbox)
+        }
+        if (req.method === "GET" && url.pathname === "/v1/sandboxes") {
+          lookups++
+          const createId = new URLSearchParams(url.searchParams.get("metadata")!).get("moyai.create-id")
+          return json(200, { items: firstSandbox && createId === firstSandbox.metadata["moyai.create-id"] ? [firstSandbox] : [] })
+        }
+        if (req.method === "DELETE" && url.pathname === "/v1/sandboxes/warm-1") {
+          deletes++
+          if (cleanup === "already gone") {
+            firstSandbox = undefined
+            return json(404, { code: "NOT_FOUND" })
+          }
+          if (cleanup === "delete unavailable" || (deletes === 1 && cleanup === "deleted")) {
+            return json(503, { code: "UNAVAILABLE" })
+          }
+          firstSandbox = undefined
+          return res.writeHead(204).end()
+        }
+        if (url.pathname.startsWith("/v1/sandboxes/warm-1/endpoints/")) return
+        if (url.pathname.startsWith("/v1/sandboxes/warm-2/endpoints/")) return json(200, { endpoint: host })
+        if (url.pathname === "/health") return res.writeHead(200).end()
+        if (req.method === "DELETE") return res.writeHead(204).end()
+        res.writeHead(404).end()
+      })
+      server.listen(0, "127.0.0.1")
+      await once(server, "listening")
+      const address = server.address()
+      assert.ok(address && typeof address !== "string")
+      const host = `127.0.0.1:${address.port}`
+      const slots = new LocalWarmSlots()
+      const provider = new OpenSandboxProvider({
+        ...testConfig({
+          OPENSANDBOX_DOMAIN: host,
+          OPENSANDBOX_PROTOCOL: "http",
+          MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+        }),
+        openSandboxReadyReserve: 1,
+      }, undefined, slots)
+      t.after(async () => {
+        await provider.close()
+        server.closeAllConnections()
+        server.close()
+      })
+
+      provider.warmup(DEFAULT_BLUEPRINTS[0])
+      const stop = performance.now() + 3000
+      while (!(await provider.status()).warmRefillError && performance.now() < stop) await delay(5)
+      assert.equal((await provider.status()).warmRefillError, "readiness_timeout")
+      t.mock.timers.tick(2000)
+      if (cleanup === "delete unavailable" || cleanup === "not yet visible") {
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(creates, 1)
+        assert.equal(await slots.reserve(1, 1000), undefined)
+      } else {
+        while (!(await provider.status()).warmAvailable && performance.now() < stop) await delay(5)
+        assert.equal((await provider.status()).warmAvailable, 1, "refills before the failed reservation expires")
+        assert.equal(creates, 2)
+        assert.equal(firstSandbox, undefined)
+      }
+      if (cleanup === "lost response" || cleanup === "not yet visible") assert.equal(lookups, 1)
+    })
+  }
+
   it("clears the refill error when another replica has filled the generation reserve", async t => {
     const slots = new LocalWarmSlots()
     const unscopedSlots = new class extends LocalWarmSlots {
@@ -1172,6 +1258,7 @@ describe("OpenSandbox warm capacity", () => {
       return { id: "warm", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }) } as unknown as Sandbox
     })
     t.mock.method(console, "warn", () => {})
+    t.mock.method(SandboxManager.prototype, "listSandboxInfos", async () => { throw new Error("control plane unavailable") })
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
     const flush = () => new Promise(resolve => setImmediate(resolve))

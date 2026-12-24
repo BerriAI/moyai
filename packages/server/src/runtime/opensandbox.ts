@@ -113,9 +113,12 @@ async function retryTransient<T>(
   }
 }
 
+type WarmCreateAttempt = { id: string; sandboxId?: string }
+
 class TracedSandboxFactory extends DefaultAdapterFactory {
   readonly rejectedCreates = new WeakSet<SandboxApiException>()
   readonly budget = new AsyncLocalStorage<AbortSignal>()
+  readonly warmCreate = new AsyncLocalStorage<WarmCreateAttempt>()
 
   constructor(private readonly inspectQuota: boolean) { super() }
 
@@ -173,10 +176,15 @@ class TracedSandboxFactory extends DefaultAdapterFactory {
     const create = stack.sandboxes.createSandbox.bind(stack.sandboxes)
     stack.sandboxes.createSandbox = (request, signal) =>
       withSpan("moyai.sandbox.control_plane_create", {}, async () => {
-        const createId = randomUUID()
+        const attempt = this.warmCreate.getStore()
+        const createId = attempt?.id ?? randomUUID()
         const metadata = { [CREATE_ID_LABEL]: createId }
+        const accepted = <T extends { id: string }>(sandbox: T) => {
+          if (attempt) attempt.sandboxId = sandbox.id
+          return sandbox
+        }
         try {
-          return await create({ ...request, metadata: { ...request.metadata, ...metadata } }, signal)
+          return accepted(await create({ ...request, metadata: { ...request.metadata, ...metadata } }, signal))
         } catch (error) {
           if (error instanceof SandboxApiException && [400, 401, 403, 422, 429].includes(error.statusCode ?? 0)) {
             this.rejectedCreates.add(error)
@@ -192,7 +200,7 @@ class TracedSandboxFactory extends DefaultAdapterFactory {
                 const sandbox = items.find(item => item.metadata?.[CREATE_ID_LABEL] === createId)
                 if (sandbox) {
                   clearSandboxTransportError()
-                  return sandbox
+                  return accepted(sandbox)
                 }
                 await backoff(attempt, budget)
               }
@@ -552,8 +560,11 @@ export class OpenSandboxProvider implements SandboxProvider {
   private async prepareIdle(blueprint: Blueprint, spec: CreationSpec, warmLifetimeSeconds: number, generation: WarmGeneration, reserved: Omit<WarmSlot, "sandboxId">) {
     const started = performance.now()
     const { slots } = generation
-    const sandbox = await this.create(spec, warmLifetimeSeconds, this.shutdown.signal).catch(async error => {
+    const attempt: WarmCreateAttempt = { id: randomUUID() }
+    const sandbox = await this.adapterFactory.warmCreate.run(attempt,
+      () => this.create(spec, warmLifetimeSeconds, this.shutdown.signal)).catch(async error => {
       if (this.adapterFactory.rejectedCreates.has(error)) await slots.free(reserved)
+      else await this.reconcileWarmCreate(attempt, reserved, slots).catch(() => {})
       throw error
     })
     const entry = { ...reserved, sandboxId: sandbox.id }
@@ -580,6 +591,19 @@ export class OpenSandboxProvider implements SandboxProvider {
     } finally {
       await sandbox.close()
     }
+  }
+
+  private async reconcileWarmCreate(attempt: WarmCreateAttempt, reserved: Omit<WarmSlot, "sandboxId">, slots: WarmSlots) {
+    let sandboxId = attempt.sandboxId
+    if (!sandboxId) {
+      const signal = AbortSignal.timeout(5000)
+      const metadata = { [CREATE_ID_LABEL]: attempt.id }
+      const { items } = await abortable(this.adapterFactory.budget.run(signal, () => this.manager.listSandboxInfos({ metadata })), signal)
+      sandboxId = items.find(item => item.metadata?.[CREATE_ID_LABEL] === attempt.id)?.id
+      // An unacknowledged POST can still commit after an empty lookup.
+      if (!sandboxId) return
+    }
+    await this.retire({ ...reserved, sandboxId }, slots)
   }
 
   private async retire(entry: WarmSlot, slots: WarmSlots) {
