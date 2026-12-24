@@ -1,12 +1,58 @@
 import { createHash } from "node:crypto"
+import { SpanKind, SpanStatusCode, type Span } from "@opentelemetry/api"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
 import { SkillName, mentionText, skillNameFromTitle, type Mention, type Skill, type SkillDetail, type SkillDraft, type SkillPage, type SkillPublication, type SkillRef } from "@moyai/shared"
 import { buildSkillArchive, readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
-import { injectTraceHeaders } from "../telemetry.js"
-import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
+import { injectTraceHeaders, withSpan } from "../telemetry.js"
+import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
 const root = "/skill-hub/skills"
+const SAFE_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
+type SkillAction = "search" | "lookup" | "archive" | "publish"
+
+function errorCode(error: unknown): string | undefined {
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current && typeof current === "object" && !seen.has(current); depth++) {
+    seen.add(current)
+    const code = "code" in current ? (current as { code?: unknown }).code : undefined
+    if (typeof code === "string" && SAFE_IDENTIFIER.test(code)) return code
+    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined
+  }
+  return undefined
+}
+
+function recordGatewayFailure(
+  span: Span,
+  action: SkillAction,
+  source: "local" | "upstream",
+  error: unknown,
+  responseStatus?: number,
+) {
+  const name = error instanceof DOMException ? error.name : error instanceof Error ? error.constructor.name : ""
+  const type = responseStatus !== undefined && responseStatus >= 400
+    ? "HTTPError"
+    : SAFE_IDENTIFIER.test(name) ? name : "UnknownError"
+  const candidate = (responseStatus !== undefined && responseStatus >= 400 ? responseStatus : undefined)
+    ?? (error instanceof Error && "statusCode" in error ? error.statusCode : undefined)
+  const status = typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 400 && candidate <= 599
+    ? candidate : undefined
+  const code = errorCode(error)
+  span.setAttributes({
+    "error.type": type,
+    "moyai.gateway.error_source": source,
+    ...(status === undefined ? {} : { "moyai.gateway.error_status": status }),
+    ...(code === undefined ? {} : { "moyai.gateway.error_code": code }),
+  })
+  console.warn("LiteLLM Skills Hub request failed", {
+    action,
+    source,
+    type,
+    ...(status === undefined ? {} : { status }),
+    ...(code === undefined ? {} : { code }),
+  })
+}
 const metadata = z.object({
   id: z.string().min(1),
   name: SkillName,
@@ -50,22 +96,54 @@ export function selectedSkills(mentions: Mention[]) {
 export class SkillsHub {
   constructor(private readonly login?: DelegatedGatewayLogin) {}
 
-  private async get<T>(auth: LoginRef, path: string, read: (response: Response) => Promise<T>): Promise<T> {
-    try {
-      if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
-      const response = await this.login.request(auth.userId, root + path, {
-        headers: injectTraceHeaders(), signal: AbortSignal.timeout(15_000),
-      }, auth.revision)
-      if (response.ok) return await read(response)
-      await response.body?.cancel()
-      // A Hub-specific denial must not sign the user out of the entire app.
-      if (response.status === 401 || response.status === 403) throw new HubError(403, "Your LiteLLM account doesn’t have access to these skills.")
-      if (response.status === 404) throw new HubError(404, path.startsWith("/") ? "This skill is no longer available." : "Skills Hub is unavailable on this gateway.")
-      if (response.status === 429) throw new HubError(429, "Skills Hub is busy. Try again in a moment.")
-    } catch (error) {
-      if (error instanceof SignInRequired || error instanceof HubError || error instanceof AccountError) throw error
-    }
-    throw new HubError(502, "Couldn’t load skills from LiteLLM. Try again.")
+  private async get<T>(
+    auth: LoginRef,
+    path: string,
+    read: (response: Response, span: Span) => Promise<T>,
+    action: SkillAction,
+  ): Promise<T> {
+    if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
+    const login = this.login
+    return withSpan(
+      "moyai.gateway.skills",
+      { "moyai.skills.action": action, "moyai.user_id": auth.userId },
+      async (span) => {
+        let upstream = false
+        let responseStatus: number | undefined
+        const signal = AbortSignal.timeout(15_000)
+        try {
+          const response = await login.request(auth.userId, root + path, {
+            headers: injectTraceHeaders(), signal,
+          }, auth.revision, () => {
+            signal.throwIfAborted()
+            upstream = true
+          })
+          upstream = true
+          span.setAttribute("http.response.status_code", response.status)
+          if (response.ok) return await read(response, span)
+          responseStatus = response.status
+          await response.body?.cancel()
+          // A Hub-specific denial must not sign the user out of the entire app.
+          if (response.status === 401 || response.status === 403) throw new HubError(403, "Your LiteLLM account doesn’t have access to these skills.")
+          if (response.status === 404) throw new HubError(404, path.startsWith("/") ? "This skill is no longer available." : "Skills Hub is unavailable on this gateway.")
+          if (response.status === 429) throw new HubError(429, "Skills Hub is busy. Try again in a moment.")
+          recordGatewayFailure(span, action, "upstream", undefined, response.status)
+        } catch (error) {
+          if (error instanceof RenewalUnavailable) {
+            span.setAttributes({
+              "error.type": "RenewalUnavailable",
+              "moyai.gateway.error_source": "local",
+              "moyai.gateway.error_status": error.statusCode,
+            })
+            throw error
+          }
+          if (error instanceof SignInRequired || error instanceof HubError || error instanceof AccountError) throw error
+          recordGatewayFailure(span, action, upstream ? "upstream" : "local", error, responseStatus)
+        }
+        throw new HubError(502, "Couldn’t load skills from LiteLLM. Try again.")
+      },
+      { kind: SpanKind.CLIENT },
+    )
   }
 
   private async auth(userId: string): Promise<LoginRef> {
@@ -84,14 +162,19 @@ export class SkillsHub {
         return parsed.success ? [parsed.data] : []
       })
       return { skills: entries, nextOffset: next_offset }
-    })
+    }, "search")
   }
 
   private async lookup(auth: LoginRef, name: string) {
-    const skill = await this.get(auth, `/${SkillName.parse(name)}`, async response => metadata.parse(await response.json()))
-    if (skill.name !== name) throw changed()
-    if (!skill.portable) throw new HubError(422, "This skill has no downloadable SKILL.md in LiteLLM.")
-    return skill
+    return this.get(auth, `/${SkillName.parse(name)}`, async (response, span) => {
+      const skill = metadata.parse(await response.json())
+      if (skill.name !== name) throw changed()
+      if (!skill.portable) {
+        span.setAttributes({ "error.type": "SkillNotPortable", "moyai.gateway.error_status": 422 })
+        throw new HubError(422, "This skill has no downloadable SKILL.md in LiteLLM.")
+      }
+      return skill
+    }, "lookup")
   }
 
   private async verify(auth: LoginRef, ref: SkillRef) {
@@ -116,7 +199,7 @@ export class SkillsHub {
 
   async archive(auth: LoginRef, selection: string | SkillRef) {
     const ref = typeof selection === "string" ? await this.lookup(auth, selection) : selection
-    const zip = await this.get(auth, `/${SkillName.parse(ref.name)}/archive`, readSkillZip)
+    const zip = await this.get(auth, `/${SkillName.parse(ref.name)}/archive`, readSkillZip, "archive")
     // A grant may have been revoked or a new version published while queued.
     await this.verify(auth, ref)
     if (ref.digest && digest(zip) !== ref.digest) throw changed()
@@ -125,6 +208,7 @@ export class SkillsHub {
 
   async publish(userId: string, draft: SkillDraft): Promise<SkillPublication> {
     if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
+    const login = this.login
     const auth = await this.auth(userId)
     const name = SkillName.parse(skillNameFromTitle(draft.title))
     const description = (draft.description || draft.title).replace(/\s+/g, " ").trim()
@@ -132,26 +216,68 @@ export class SkillsHub {
     const body = new FormData()
     body.set("metadata", JSON.stringify({ name, description }))
     body.set("file", new Blob([new Uint8Array(buildSkillArchive({ "SKILL.md": instructions }))], { type: "application/zip" }), `${name}.zip`)
-    let response: Response
-    try {
-      response = await this.login.request(auth.userId, `${root}/upload`, {
-        method: "POST", body, headers: injectTraceHeaders(), signal: AbortSignal.timeout(30_000),
-      }, auth.revision)
-    } catch (error) {
-      if (error instanceof SignInRequired || error instanceof AccountError) throw error
-      throw new HubError(502, "Couldn’t reach LiteLLM to save this skill. Try again.")
-    }
-    if (response.status === 401 || response.status === 403) { await response.body?.cancel(); throw new HubError(403, "Your LiteLLM account can’t publish skills.") }
-    if (response.status === 404) { await response.body?.cancel(); throw new HubError(404, "Skills Hub is unavailable on this gateway.") }
-    if (response.status === 429) { await response.body?.cancel(); throw new HubError(429, "Skills Hub is busy. Try again in a moment.") }
-    const payload: unknown = await response.json().catch(() => null)
-    if (!response.ok) {
-      const detail = payload && typeof payload === "object" && "detail" in payload ? (payload as { detail: unknown }).detail : null
-      throw new HubError(response.status >= 500 ? 502 : 422, typeof detail === "string" ? detail : "LiteLLM rejected this skill. Try again.")
-    }
-    const skill = metadata.safeParse(payload)
-    // Admins publish straight to the registry; other accounts get a pending submission.
-    return skill.success ? { skill: skill.data, pending: false } : { skill: null, pending: true }
+    const outcome = await withSpan(
+      "moyai.gateway.skills",
+      { "moyai.skills.action": "publish", "moyai.user_id": auth.userId },
+      async (span): Promise<{ ok: true; publication: SkillPublication } | { ok: false; status: number; message: string }> => {
+        let upstream = false
+        let response: Response
+        const signal = AbortSignal.timeout(30_000)
+        try {
+          response = await login.request(auth.userId, `${root}/upload`, {
+            method: "POST", body, headers: injectTraceHeaders(), signal,
+          }, auth.revision, () => {
+            signal.throwIfAborted()
+            upstream = true
+          })
+          upstream = true
+        } catch (error) {
+          if (error instanceof RenewalUnavailable) {
+            span.setAttributes({
+              "error.type": "RenewalUnavailable",
+              "moyai.gateway.error_source": "local",
+              "moyai.gateway.error_status": error.statusCode,
+            })
+            throw error
+          }
+          if (error instanceof SignInRequired || error instanceof AccountError) throw error
+          recordGatewayFailure(span, "publish", upstream ? "upstream" : "local", error)
+          throw new HubError(502, "Couldn’t reach LiteLLM to save this skill. Try again.")
+        }
+        span.setAttribute("http.response.status_code", response.status)
+        if (response.status === 401 || response.status === 403) { await response.body?.cancel(); throw new HubError(403, "Your LiteLLM account can’t publish skills.") }
+        if (response.status === 404) { await response.body?.cancel(); throw new HubError(404, "Skills Hub is unavailable on this gateway.") }
+        if (response.status === 429) { await response.body?.cancel(); throw new HubError(429, "Skills Hub is busy. Try again in a moment.") }
+        const payload: unknown = await response.json().catch(() => null)
+        if (!response.ok) {
+          if (response.status >= 500) {
+            recordGatewayFailure(span, "publish", "upstream", undefined, response.status)
+          } else {
+            span.setAttributes({
+              "error.type": "HTTPError",
+              "moyai.gateway.error_source": "upstream",
+              "moyai.gateway.error_status": response.status,
+            })
+          }
+          span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${response.status}` })
+          const detail = payload && typeof payload === "object" && "detail" in payload ? (payload as { detail: unknown }).detail : null
+          return {
+            ok: false,
+            status: response.status >= 500 ? 502 : 422,
+            message: typeof detail === "string" ? detail : "LiteLLM rejected this skill. Try again.",
+          }
+        }
+        const skill = metadata.safeParse(payload)
+        // Admins publish straight to the registry; other accounts get a pending submission.
+        return {
+          ok: true,
+          publication: skill.success ? { skill: skill.data, pending: false } : { skill: null, pending: true },
+        }
+      },
+      { kind: SpanKind.CLIENT },
+    )
+    if (!outcome.ok) throw new HubError(outcome.status, outcome.message)
+    return outcome.publication
   }
 
   async inspect(userId: string, name: string): Promise<SkillDetail> {
