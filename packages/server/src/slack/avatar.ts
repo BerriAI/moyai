@@ -60,9 +60,10 @@ const tints = {
   amber: "#f4b366", rose: "#f3a2b9", slate: "#a5b0c2",
 }
 
+// Slack caches icon_url by URL, so bump the version whenever avatarPng renders differently.
 export function avatarSignature(secret: string, installation: string, bot: Bot) {
   return createHmac("sha256", secret)
-    .update(JSON.stringify(["slack-bot-avatar:v1", installation, bot.id, bot.avatarIcon, bot.avatarColor]))
+    .update(JSON.stringify(["slack-bot-avatar:v2", installation, bot.id, bot.avatarIcon, bot.avatarColor]))
     .digest("hex")
 }
 
