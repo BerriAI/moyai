@@ -104,6 +104,8 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   if (status === "waiting_approval") return "in_progress"
   // A stage someone set by hand is a placement to respect: it never auto-archives out from under them.
   if (boardStage === "done") return "done"
+  // A failed run is over, whatever its goal, children or timers still say.
+  if (status === "failed") return boardStage === "in_review" || pullRequests?.some(pr => pr.status === "open") ? "in_review" : "done"
   // A goal still being worked or verified, or a running child whose result will wake this session, is the
   // agent's move between turns: such work stays live instead of archiving or following its pull requests.
   // A hand-set review stage wins over both — the user placed the card there knowing the work continues.

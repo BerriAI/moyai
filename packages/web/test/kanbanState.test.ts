@@ -262,6 +262,11 @@ test("a session working toward a goal stays in Working between turns", () => {
   assert.equal(columnForSession({ ...between, goal: goal("active") }), "in_progress")
   assert.equal(columnForSession({ ...between, goal: goal("verifying") }), "in_progress")
   assert.equal(columnForSession({ ...between, goal: goal("blocked") }), "done")
+  // A failed run is over even if its goal is still marked active.
+  assert.equal(columnForSession({ ...between, status: "failed", goal: goal("active") }), "done")
+  assert.equal(columnForSession({ ...between, status: "failed", goal: goal("verifying"),
+    pullRequests: [{ repository: "example/web", prNumber: 1, branch: "work", status: "open" }] }), "in_review")
+  assert.equal(columnForSession({ ...between, status: "failed" }, Date.now(), new Set(), true), "done")
   // A hand-set review placement wins over live goal or awaited-child work.
   assert.equal(columnForSession({ ...between, goal: goal("active"), boardStage: "in_review" }), "in_review")
   assert.equal(columnForSession({ ...between, boardStage: "in_review" }, Date.now(), new Set(), true), "in_review")
