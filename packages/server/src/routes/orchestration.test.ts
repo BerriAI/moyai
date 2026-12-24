@@ -808,6 +808,29 @@ describe("control plane orchestration MCP", () => {
     release[turnIndex(sharedWake.runId)]()
     await idle(parent.id)
 
+    // A teammate-steered turn cannot inject into a child turn whose result returns with the owner's access.
+    await idle(childId)
+    const ownerRun = await parentTurn("parent-4")
+    const marked = parseJson((await call(ownerRun, undefined, "send_message", {
+      sessionId: childId, prompt: "Owner follow-up", steerIfRunning: false,
+    })).result)
+    await wait(() => turnIndex(marked.run.id) >= 0)
+    assert.ok(parseJson((await call(ownerRun, undefined, "get_session", { sessionId: childId })).result).acp)
+    release[turnIndex(ownerRun)]()
+    await wait(async () => !!(await store.getRun(ownerRun))?.finishedAt)
+    const steeredRun = await parentTurn("parent-5")
+    await store.updateGatewayGrant(`slack:turn:${steeredRun}:participant:1`, async () => "test-marker")
+    assert.equal(parseJson((await call(steeredRun, undefined, "get_session", { sessionId: childId })).result).acp, null)
+    const blocked = parseJson((await call(steeredRun, undefined, "send_message", { sessionId: childId, prompt: "Slip this in" })).result)
+    assert.notEqual(blocked.delivery, "steered")
+    // Let the marked turn, the steered turn and whatever they queued run out.
+    await wait(async () => {
+      turns.forEach((_, index) => release[index]?.())
+      return !(await store.hasUnfinishedRun(parent.id)) && !(await store.hasUnfinishedRun(childId))
+    })
+    await idle(parent.id)
+    await idle(childId)
+
     // A child is not the owner's own session, so its own children wake it without the owner's access.
     await idle(childId)
     const nested = await orchestrator.startWebTurn({

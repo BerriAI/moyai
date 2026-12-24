@@ -250,6 +250,13 @@ export function registerOrchestration(
     // this session with that turn's access. Restricted, shared and delegated
     // turns leave their children's results unauthorized.
     const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
+    // A turn that cannot mint that mark must not inject into a running child
+    // turn that carries it, or its input would return here with the owner's access.
+    const mayInject = async (target: Session, activeRunId?: string) => {
+      if (reportToParent.ownerTurn || !activeRunId) return true
+      const start = await store.turnStart(target.id, activeRunId)
+      return (start?.reportToParent as { ownerTurn?: boolean } | undefined)?.ownerTurn !== true
+    }
     // A grant delegated from the admitted automation task turn records the
     // automation id, so the child's turns keep acting for the creator — GitHub
     // relays, repositories and Slack included — the way the automation turn
@@ -747,7 +754,7 @@ export function registerOrchestration(
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
       const peer = open?.run
       const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
-        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId
+        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId && await mayInject(target, peer.id)
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
@@ -783,7 +790,7 @@ export function registerOrchestration(
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
         const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
-        if (steerIfRunning && interactive) {
+        if (steerIfRunning && interactive && await mayInject(target, (await store.openTurn(target.id))?.run.id)) {
           const steered = await orchestrator.steerWebTurn({
             sessionId: target.id,
             userId: caller.userId,

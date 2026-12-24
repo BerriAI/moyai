@@ -27,6 +27,7 @@ async function slackTurn(
   const session = await sessions.createSession({ userId: "owner", teamId: "team" })
   const linkId = randomUUID()
   const run = await store.createRun({
+    initiatorUserId: "owner", initiatorSource: "slack",
     id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "completed",
     prompt: "Check tomorrow", harnessId: session.harnessId, modelId: session.modelId,
     sandboxId: null, writerEpoch: 1, traceId: null, error: null,
@@ -48,7 +49,7 @@ async function slackTurn(
     const key = `slack:sender:${installation}:U2`
     await store.updateGatewayGrant(key, async () => box.seal(key, { linkId, ...link }))
   }
-  return { store, parent: (await store.getSession(session.id))!, parentRunId: run.id, linkId }
+  return { store, sessions, parent: (await store.getSession(session.id))!, parentRunId: run.id, linkId }
 }
 
 async function fixture(...args: Parameters<typeof slackTurn>) {
@@ -126,4 +127,25 @@ test("a correction can select recipients only for the same Slack owner and threa
     const wake = await fixture("C1", owner, change)
     assert.equal(wake?.ownerText, "Scheduled Slack task.")
   }
+})
+
+test("an authorized child result replays the owner's Slack request so chosen recipients still apply", async () => {
+  const owner = { account: { userId: "owner", teamId: "team" }, allowChannelTools: true }
+  const resume = async (link: Record<string, unknown>, authorized: boolean) => {
+    const { store, sessions, parent, parentRunId } = await slackTurn("C1", link, { ts: "1700.2" })
+    await store.appendEvent(parent.id, null, "task_result", {
+      taskId: "child", status: "completed", text: "Done",
+      followup: { sessionId: parent.id, parentRunId, operationKey: "delegation-result:child-run", ...(authorized && { authorized }) },
+    })
+    const queued = await (sessions as unknown as {
+      enqueueTaskFollowup(store: MemoryStore, parent: unknown): Promise<{ run: { id: string; initiatorUserId: string | null } }>
+    }).enqueueTaskFollowup(store, parent)
+    const message = await store.latestUserMessage(parent.id, queued.run.id)
+    return { initiator: queued.run.initiatorUserId, text: message?.text, ts: (message?.source as Record<string, string>).ts }
+  }
+  assert.deepEqual(await resume(owner, true), { initiator: "owner", text: "Post to <#C5>", ts: "1700.2" })
+  // Without the mark or the owner's tool consent the result stays a restricted placeholder turn.
+  const placeholder = { initiator: null, text: "Continue after the delegated task result.", ts: "1700.1" }
+  assert.deepEqual(await resume(owner, false), placeholder)
+  assert.deepEqual(await resume({ ...owner, allowChannelTools: false }, true), placeholder)
 })

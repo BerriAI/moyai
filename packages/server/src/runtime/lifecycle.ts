@@ -3918,7 +3918,6 @@ export class SessionOrchestrator {
     if (!result) return
     if (parent.isBotChat && parent.botId && !(await store.getBot(parent.botId))?.enabled) return
     const { operationKey, parentRunId, authorized } = result.followup as { operationKey: string; parentRunId?: string; authorized?: boolean }
-    const continuation = await slackContinuation(store, this.box, parent, parentRunId)
     // The owner asked for this work in their own turn, so the result resumes it
     // with that turn's access, like a timer they set there. The result text is
     // still untrusted, as any tool output in that turn would be. A child that a
@@ -3926,7 +3925,12 @@ export class SessionOrchestrator {
     // Slack must still hold the owner's tool consent for this destination.
     const origin = authorized === true && parentRunId && await this.keepsOwnerAccess(store, parent)
       ? await store.getRun(parentRunId) : undefined
-    const source = origin?.sessionId === parent.id && origin.initiatorUserId === parent.userId
+    const owned = origin?.sessionId === parent.id && origin.initiatorUserId === parent.userId
+    // An authorized Slack result also replays the owner's own request from that
+    // turn, as a timer wake does, so the recipients they chose there still apply.
+    const continuation = await slackContinuation(store, this.box, parent, parentRunId,
+      owned && origin.initiatorSource === "slack" ? "Continue after the delegated task result." : undefined)
+    const source = owned
       ? origin.initiatorSource === "web" && !continuation ? "web" as const
         : origin.initiatorSource === "slack" && continuation?.ownerTools === true ? "slack" as const : undefined
       : undefined
@@ -3935,6 +3939,7 @@ export class SessionOrchestrator {
         + (source ? " This turn keeps the access of the turn that started the task." : ""),
       JSON.stringify({ taskId: result.taskId, status: result.status, text: sliceTailSafe(String(result.text ?? ""), 16_000) }),
     ].join("\n\n")
+    if (source === "slack" && continuation?.ownerRequest) continuation.message.text = continuation.ownerText
     try {
       return await this.enqueueTurn(store, parent, {
         sessionId: parent.id, userId: parent.userId, operationKey, prompt, followup: true, interactive: !!source,
