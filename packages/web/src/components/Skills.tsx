@@ -10,6 +10,10 @@ import { SkillComposer } from "./SkillComposer"
 import { useSkillCatalog } from "./useSkillCatalog"
 import "./skills.css"
 
+// The hub's own visibility values, so each tab matches the Manage dialog's wording.
+const labels = { all: "All", private: "Private", public: "Public" }
+type Tab = keyof typeof labels
+
 interface SkillsProps {
   onUse: (skill: SkillRef) => void
   hubUrl?: string
@@ -38,12 +42,14 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
   const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
+  const [tab, setTab] = React.useState<Tab>("all")
+  const skills = page?.skills.filter(skill => tab === "all" || skill.visibility === tab) ?? []
 
   return <div key={skillName} className="management-panel skills-panel">
     <div className="panel-content">
       {message && <p role="status" className="management-muted">{message}</p>}
       {skillName ? <SkillPreview name={skillName} onBack={() => onPreviewChange(null)} onUse={attach} actions={actions ?? []} done={done} /> : <>
-        <PanelHeader title="Skills">
+        <PanelHeader title="Skills" description="Reusable instructions for your harnesses. Type / in chat to use one.">
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
             onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
           {actions?.includes("submissions") && <Button variant="outline" onClick={() => setSubmissions(true)}>Submissions</Button>}
@@ -56,13 +62,14 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
         {actions && importing && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setImporting(false)} />}
         {adding && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(false)}
           onSaved={(name, pending) => done(pending ? `Submitted "${name}" for admin approval.` : `Saved "${name}".`)} />}
-        <div className="management-toolbar">
+        <div className="management-tabs">
+          <nav aria-label="Skill categories">{(Object.keys(labels) as Tab[]).map(t =>
+            <button key={t} aria-pressed={t === tab} onClick={() => setTab(t)}>{labels[t]}</button>)}</nav>
           <SearchField placeholder="Search skills" value={query} onChange={onQueryChange} />
-          <span className="management-muted">Type / in chat</span>
         </div>
         {actions && managing && <SkillOptions skill={managing} actions={actions} done={done} close={() => setManaging(undefined)} />}
         <div className="skill-library">
-          {page?.skills.map(skill => <div className="management-row skill-row" key={skill.name}>
+          {skills.map(skill => <div className="management-row skill-row" key={skill.name}>
             <BookOpen size={19} aria-hidden />
             <div className="management-row-copy">
               <button type="button" disabled={!skill.portable} onClick={() => onPreviewChange(skill.name)}>
@@ -79,7 +86,8 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
           {loading ? <p role="status">Loading skills…</p>
             : page.error ? <ErrorNotice>{page.error} <Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>
             : page.more ? <Button variant="outline" onClick={page.more}>Load more</Button>
-            : !page.skills.length && <p role="status">{query ? "No matching skills." : "No skills available for this account."}</p>}
+            : !skills.length && <p role="status">{query ? "No matching skills."
+              : tab === "all" ? "No skills available for this account." : `No ${tab} skills.`}</p>}
         </div>
       </>}
     </div>
