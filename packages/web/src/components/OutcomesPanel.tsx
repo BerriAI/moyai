@@ -77,9 +77,9 @@ function Stat({ metric }: { metric?: OutcomeMetric }) {
 /** Something that happened on a date, drawn on the first line of the chart. */
 export interface ChartMark { id: string; date: string; label: string }
 
-export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks = [], selectedMark, onSelectMark }: {
+export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks = [], selectedMarks = [], onSelectMarks }: {
   metrics: OutcomeMetric[]; kind: "line" | "bar"; lastN?: number; width?: number; height?: number
-  marks?: ChartMark[]; selectedMark?: string; onSelectMark?: (id: string) => void
+  marks?: ChartMark[]; selectedMarks?: string[]; onSelectMarks?: (ids: string[]) => void
 }) {
   const [hover, setHover] = React.useState<{ date: string; x: number; y: number } | null>(null)
   const ref = React.useRef<HTMLDivElement>(null)
@@ -159,16 +159,17 @@ export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks =
           const top = y(Math.max(0, p.value)), bottom = y(Math.min(0, p.value))
           return <rect key={s.metric.id + d} x={x0} y={top} width={barWidth} height={Math.max(1, bottom - top)} rx={4} fill={s.color} />
         }))}
-        {kind === "line" && marks.map(mark => {
-          const at = nearestPoint(series[0].points, mark.date)
-          return at && <circle key={mark.id} className="mark" cx={x(at.date)} cy={y(at.value)} r={5}
-            role="button" tabIndex={0} aria-label={mark.label} aria-pressed={mark.id === selectedMark}
-            onClick={() => onSelectMark?.(mark.id)}
+        {kind === "line" && [...marksByPoint(marks, series[0].points)].map(([point, group]) => {
+          const label = group.length === 1 ? group[0].label : `${group.length} posts: ${group.map(mark => mark.label).join("; ")}`
+          const select = () => onSelectMarks?.(group.map(mark => mark.id))
+          return <circle key={point.date} className="mark" cx={x(point.date)} cy={y(point.value)} r={5}
+            role="button" tabIndex={0} aria-label={label} aria-pressed={group.some(mark => selectedMarks.includes(mark.id))}
+            onClick={select}
             onKeyDown={event => {
               if (event.key !== "Enter" && event.key !== " ") return
               event.preventDefault()
-              onSelectMark?.(mark.id)
-            }}><title>{mark.label}</title></circle>
+              select()
+            }}><title>{label}</title></circle>
         })}
         {hover && <line className="cross" x1={x(hover.date)} x2={x(hover.date)} y1={T} y2={height - B} />}
       </svg>
@@ -183,10 +184,16 @@ export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks =
   </>
 }
 
-function nearestPoint(points: OutcomeMetric["points"], date: string) {
-  const at = Date.parse(date)
-  return points.reduce<OutcomeMetric["points"][number] | undefined>((best, point) =>
-    !best || Math.abs(Date.parse(point.date) - at) < Math.abs(Date.parse(best.date) - at) ? point : best, undefined)
+// Marks share a point when they fall on one day or between two measurements, so each point gets one target.
+function marksByPoint(marks: ChartMark[], points: OutcomeMetric["points"]) {
+  const groups = new Map<OutcomeMetric["points"][number], ChartMark[]>()
+  if (!points.length) return groups
+  for (const mark of marks) {
+    const distance = (point: OutcomeMetric["points"][number]) => Math.abs(Date.parse(point.date) - Date.parse(mark.date))
+    const nearest = points.reduce((best, point) => distance(point) < distance(best) ? point : best)
+    groups.set(nearest, [...groups.get(nearest) ?? [], mark])
+  }
+  return groups
 }
 
 function niceStep(raw: number) {

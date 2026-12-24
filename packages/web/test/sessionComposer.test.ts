@@ -1844,6 +1844,7 @@ test("finished bot work shows its result and opens its pull request and files be
       feed: [
         { id: "latest", outcomeId: "goal", kind: "update", text: "Watching the rollout", metricId: null, sessionId: null, createdAt: "2026-12-21T00:00:00Z" },
         { id: "win", outcomeId: "goal", kind: "win", text: "Retry backoff halved drops", metricId: "drops", sessionId: task.id, createdAt: "2026-12-20T00:00:00Z" },
+        { id: "same-day", outcomeId: "goal", kind: "finding", text: "Two regions still drop", metricId: "drops", sessionId: null, createdAt: "2026-12-20T00:00:00Z" },
       ] })
     if (path.includes("/activity")) return Response.json({ workCount: 1, pendingApprovals: [], work: [{
       id: task.id, title: task.title, status: "completed", automationId: null, updatedAt: bot.updatedAt, result: "Retries now back off.",
@@ -1859,7 +1860,8 @@ test("finished bot work shows its result and opens its pull request and files be
   assert.match(panel()!.textContent!, /Watching the rollout/)
   assert.doesNotMatch(panel()!.textContent!, /Someone else/)
   await act(async () => { container.querySelector('circle[role="button"]')!.dispatchEvent(new window.MouseEvent("click", { bubbles: true })) })
-  assert.match(panel()!.querySelector(".bot-goal-post")!.textContent!, /Retry backoff halved drops/)
+  assert.equal(container.querySelectorAll('circle[role="button"]').length, 1)
+  assert.match(panel()!.querySelector(".bot-goal-posts")!.textContent!, /Retry backoff halved drops.*Two regions still drop/)
   assert.match(panel()!.querySelector('[aria-label="Ready for review"]')!.textContent!, /Retries now back off\./)
   await clickButton(container, "All updates and dashboards")
   assert.deepEqual(open.mock.calls.map(call => call.arguments), [["goal"]])

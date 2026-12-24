@@ -67,6 +67,7 @@
 .bot-goal-progress b { color: var(--ui-foreground); font-weight: 500; }
 .bot-goal-progress [data-tone="good"] { color: var(--ui-success); }
 .bot-goal-progress [data-tone="bad"] { color: var(--ui-danger); }
+.bot-goal-posts { display: grid; gap: 10px; }
 .bot-goal-post { display: grid; gap: 2px; }
 .bot-goal-post small { color: var(--ui-muted); font-size: 12px; }
 .bot-sidebar-copy { display: grid; min-width: 0; text-align: left; }

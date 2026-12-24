@@ -92,7 +92,7 @@ function Goal({ goal, onOpenSession, onOpenOutcome }: {
 }) {
   const [detail, setDetail] = React.useState<OutcomeDetail>()
   const [error, setError] = React.useState("")
-  const [selected, setSelected] = React.useState<string>()
+  const [selected, setSelected] = React.useState<string[]>([])
   React.useEffect(() => {
     let active = true
     const load = () => api.outcome(goal.id).then(next => { if (active) { setDetail(next); setError("") } })
@@ -111,7 +111,8 @@ function Goal({ goal, onOpenSession, onOpenOutcome }: {
   const marks = feed.filter(post => first && post.createdAt.slice(0, 10) >= first.date.slice(0, 10)
     && (post.kind === "win" || (post.metricId !== null && post.metricId === metric?.id)))
     .map(post => ({ id: post.id, date: post.createdAt.slice(0, 10), label: `${KIND_LABEL[post.kind]}, ${shortDate(post.createdAt)}: ${post.text}` }))
-  const post = feed.find(item => item.id === selected) ?? feed[0]
+  const chosen = feed.filter(item => selected.includes(item.id))
+  const posts = chosen.length ? chosen : feed.slice(0, 1)
   return <section className="bot-result-section bot-goal" aria-label={goal.statement}>
     <h3>Goal</h3>
     <p className="bot-goal-statement">{detail?.outcome.statement ?? goal.statement}</p>
@@ -122,11 +123,11 @@ function Goal({ goal, onOpenSession, onOpenOutcome }: {
           {first !== last && first && ` since ${shortDate(first.date)}`}{metric.target != null && `, target ${formatMetric(metric.target, metric.unit)}`}</span>}
       </p>
       {metric && metric.points.length > 1 && <Chart metrics={[metric]} kind="line" width={440} height={170}
-        marks={marks} selectedMark={selected} onSelectMark={setSelected} />}
-      {post && <div className="bot-goal-post" aria-live="polite">
+        marks={marks} selectedMarks={selected} onSelectMarks={setSelected} />}
+      <div className="bot-goal-posts" aria-live="polite">{posts.map(post => <div key={post.id} className="bot-goal-post">
         <small>{KIND_LABEL[post.kind]} · {shortDate(post.createdAt)}</small><p>{post.text}</p>
         {post.sessionId && <div className="bot-outputs"><button onClick={() => onOpenSession(post.sessionId!)}>See the work</button></div>}
-      </div>}
+      </div>)}</div>
     </>}
     {onOpenOutcome && <div className="bot-outputs"><button onClick={() => onOpenOutcome(goal.id)}>All updates and dashboards</button></div>}
   </section>

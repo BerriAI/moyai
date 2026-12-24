@@ -23,7 +23,7 @@ export function groupBotWork(work: BotWork[]) {
 /** One line about a bot for the sidebar. */
 export function botState(sessions: Pick<Session, "status">[]) {
   if (sessions.some(session => session.status === "waiting_approval")) return "Needs you"
-  if (sessions.some(session => session.status === "running" || session.status === "allocating")) return "Working"
+  if (sessions.some(session => ["running", "allocating", "checkpointing"].includes(session.status))) return "Working"
 }
 
 export interface OutcomeProgress { label: string; tone: "good" | "bad" | "quiet" }
