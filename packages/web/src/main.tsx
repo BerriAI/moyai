@@ -86,12 +86,10 @@ function App({ account, onAccountChange }: {
   const activeTab = route.tab
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
-  const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
   const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
   const lastSkillQuery = React.useRef(route.tab === "customizations" && route.section === "skills" ? route.q : "")
   if (route.tab === "board") {
     lastBoardScope.current = route.scope
-    lastBoardLayout.current = route.layout
   }
   if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
   if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
@@ -332,7 +330,7 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", harnessId: null })
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", harnessId: null })
     else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
@@ -1070,8 +1068,6 @@ function App({ account, onAccountChange }: {
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}
-            layout={route.layout}
-            onLayoutChange={layout => navigate({ ...route, layout })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onHarnessFilterChange={harnessId => navigate({ ...route, harnessId })}
             onClearFilters={() => navigate({ ...route, q: "", harnessId: null }, { replace: !route.harnessId })}
