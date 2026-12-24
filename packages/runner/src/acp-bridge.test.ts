@@ -3679,6 +3679,7 @@ describe("ACP process reuse", () => {
       ["grafana-query_tempo_metrics", "400 Bad Request", "http_error", "HTTP 400", 400],
       ["grafana-search_tempo_traces", "query parse error. Consult TraceQL docs tools: parse error at line 1, col 10: syntax error: unexpected }", "invalid_arguments", "invalid arguments"],
       ["grafana-search_tempo_traces", "could not parse response: syntax error", "tool_failed", "tool call failed"],
+      ["grafana-get_tempo_trace", "querying Tempo: reading response body: response body exceeds maximum size of 10485760 bytes; try narrowing your query", "response_too_large", "response too large"],
       ["grafana-query_tempo_metrics", "Query failed\n400 Bad Request", "tool_failed", "tool call failed"],
       ["grafana-query_tempo_metrics", "Query failed: 400 Internal Server Error", "tool_failed", "tool call failed"],
       ["Search", "Search failed\n500: result identifier", "tool_failed", "tool call failed"],
