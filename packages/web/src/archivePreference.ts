@@ -1,0 +1,48 @@
+/** How long a quiet session sits before the UI tucks it into the Archive. 0 means never. */
+
+export const archiveAfterChoices = [1, 3, 7, 14, 30, 0] as const
+export type ArchiveAfterDays = (typeof archiveAfterChoices)[number]
+
+const storageKey = "moyai-archive-after-days"
+const changeEvent = "moyai:archive-after-change"
+const DEFAULT_DAYS: ArchiveAfterDays = 7
+
+function saved(): ArchiveAfterDays {
+  try {
+    const raw = localStorage.getItem(storageKey)
+    // getItem returns null when unset, and Number(null) is 0: an absent choice must not read as "Never".
+    if (raw !== null && (archiveAfterChoices as readonly number[]).includes(Number(raw))) return Number(raw) as ArchiveAfterDays
+  } catch { /* Use the default when storage is unavailable (including outside a browser). */ }
+  return DEFAULT_DAYS
+}
+
+let preference = saved()
+
+export function archiveAfterDays(): ArchiveAfterDays {
+  return preference
+}
+
+/** Milliseconds of quiet before auto-archiving, or null when it is turned off. */
+export function archiveAfterMs(): number | null {
+  return preference === 0 ? null : preference * 24 * 3600_000
+}
+
+export function setArchiveAfterDays(days: ArchiveAfterDays) {
+  preference = days
+  try { localStorage.setItem(storageKey, String(days)) } catch { /* Keep the choice for this page when storage is unavailable. */ }
+  window.dispatchEvent(new Event(changeEvent))
+}
+
+export function subscribeArchiveAfter(onChange: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== storageKey && event.key !== null) return
+    preference = saved()
+    onChange()
+  }
+  window.addEventListener(changeEvent, onChange)
+  window.addEventListener("storage", onStorage)
+  return () => {
+    window.removeEventListener(changeEvent, onChange)
+    window.removeEventListener("storage", onStorage)
+  }
+}

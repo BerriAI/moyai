@@ -1,6 +1,6 @@
 import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
-import { historyRows } from "./SessionHistory"
+import { autoArchived, historyRows } from "./SessionHistory"
 
 export type KanbanColumnId = BoardStage
 export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
@@ -73,7 +73,9 @@ export function columnForSession(session: Session): KanbanColumnId | "archived" 
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
   if (status === "waiting_approval" || status === "failed") return "needs_input"
+  // A stage someone set by hand is a placement to respect; anything else tucks away once it has sat quiet for a week.
   if (boardStage === "done" || boardStage === "backlog") return boardStage
+  if (autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt))) return "archived"
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
