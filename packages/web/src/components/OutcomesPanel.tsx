@@ -77,9 +77,9 @@ function Stat({ metric }: { metric?: OutcomeMetric }) {
 /** Something that happened on a date, drawn on the first line of the chart. */
 export interface ChartMark { id: string; date: string; label: string }
 
-export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks = [], selectedMarks = [], onSelectMarks }: {
+export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks = [], selectedPoint, onSelectPoint }: {
   metrics: OutcomeMetric[]; kind: "line" | "bar"; lastN?: number; width?: number; height?: number
-  marks?: ChartMark[]; selectedMarks?: string[]; onSelectMarks?: (ids: string[]) => void
+  marks?: ChartMark[]; selectedPoint?: string; onSelectPoint?: (date: string) => void
 }) {
   const [hover, setHover] = React.useState<{ date: string; x: number; y: number } | null>(null)
   const ref = React.useRef<HTMLDivElement>(null)
@@ -161,9 +161,9 @@ export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks =
         }))}
         {kind === "line" && [...marksByPoint(marks, series[0].points)].map(([point, group]) => {
           const label = group.length === 1 ? group[0].label : `${group.length} posts: ${group.map(mark => mark.label).join("; ")}`
-          const select = () => onSelectMarks?.(group.map(mark => mark.id))
+          const select = () => onSelectPoint?.(point.date)
           return <circle key={point.date} className="mark" cx={x(point.date)} cy={y(point.value)} r={5}
-            role="button" tabIndex={0} aria-label={label} aria-pressed={group.some(mark => selectedMarks.includes(mark.id))}
+            role="button" tabIndex={0} aria-label={label} aria-pressed={point.date === selectedPoint}
             onClick={select}
             onKeyDown={event => {
               if (event.key !== "Enter" && event.key !== " ") return
@@ -185,7 +185,7 @@ export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks =
 }
 
 // Marks share a point when they fall on one day or between two measurements, so each point gets one target.
-function marksByPoint(marks: ChartMark[], points: OutcomeMetric["points"]) {
+export function marksByPoint(marks: ChartMark[], points: OutcomeMetric["points"]) {
   const groups = new Map<OutcomeMetric["points"][number], ChartMark[]>()
   if (!points.length) return groups
   for (const mark of marks) {
