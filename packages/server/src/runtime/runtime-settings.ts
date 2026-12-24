@@ -15,7 +15,7 @@ import {
   type RuntimeSettingsView,
   type WarmPoolOverflow,
 } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import { MemoryLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 
 export const RUNTIME_SETTINGS_KEY = "runtime_settings"
@@ -34,10 +34,7 @@ function cpuMillicores(quantity: string): bigint | undefined {
   return millicores ? BigInt(whole) : BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"))
 }
 
-const MemoryLimit = z.string()
-  .transform(value => value.trim())
-  .pipe(z.string().regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi"))
-  .refine(value => parseFloat(value) > 0, "Memory must be positive")
+const MemoryQuantity = z.string().trim().pipe(MemoryLimit)
 
 const BlueprintId = z.string().refine(
   id => DEFAULT_BLUEPRINTS.some(blueprint => blueprint.id === id),
@@ -47,7 +44,8 @@ const BlueprintId = z.string().refine(
 const StoredBlueprintOverrideSchema = z.object({
   cpu: CpuQuantity.optional(),
   cpuRequest: CpuQuantity.optional(),
-  memory: MemoryLimit.optional(),
+  memory: MemoryQuantity.optional(),
+  memoryRequest: MemoryQuantity.optional(),
   idleTimeoutSeconds: z.number().int().min(0).optional(),
   prepareCommands: PrepareCommands.optional(),
 }).strict()
@@ -55,7 +53,8 @@ const StoredBlueprintOverrideSchema = z.object({
 const BlueprintOverrideInputSchema = z.object({
   cpu: CpuQuantity.nullable().optional(),
   cpuRequest: CpuQuantity.nullable().optional(),
-  memory: MemoryLimit.nullable().optional(),
+  memory: MemoryQuantity.nullable().optional(),
+  memoryRequest: MemoryQuantity.nullable().optional(),
   idleTimeoutSeconds: z.number().int().min(0).nullable().optional(),
   prepareCommands: PrepareCommands.nullable().optional(),
 }).strict()
@@ -111,6 +110,7 @@ function cleanBlueprintOverride(override: StoredBlueprintOverride): StoredBluepr
   if (override.cpu !== undefined) cleaned.cpu = override.cpu
   if (override.cpuRequest !== undefined) cleaned.cpuRequest = override.cpuRequest
   if (override.memory !== undefined) cleaned.memory = override.memory
+  if (override.memoryRequest !== undefined) cleaned.memoryRequest = override.memoryRequest
   if (override.idleTimeoutSeconds !== undefined) cleaned.idleTimeoutSeconds = override.idleTimeoutSeconds
   if (override.prepareCommands !== undefined) cleaned.prepareCommands = override.prepareCommands
   return Object.keys(cleaned).length ? cleaned : undefined
@@ -151,6 +151,12 @@ function resolveBlueprint(
     ?? (override?.cpu !== undefined ? undefined : envResources?.cpuRequest)
     ?? (hasExplicitCpu ? undefined : base.cpuRequest)
   const memory = override?.memory ?? envResources?.memory ?? base.memoryLimit
+  const explicitMemoryRequest = override?.memoryRequest
+  const fallbackMemoryRequest = envResources?.memoryRequest ?? base.memoryRequest
+  let memoryRequest = explicitMemoryRequest ?? fallbackMemoryRequest
+  if (explicitMemoryRequest === undefined && memoryRequest !== undefined && memoryRequestExceedsLimit(memoryRequest, memory)) {
+    memoryRequest = memory
+  }
   const idleTimeoutSeconds = override?.idleTimeoutSeconds
     ?? config.blueprintIdleTimeouts?.[base.id]
     ?? base.idleTimeoutSeconds
@@ -159,6 +165,7 @@ function resolveBlueprint(
     cpuLimit: cpu,
     cpuRequest,
     memoryLimit: memory,
+    memoryRequest,
     idleTimeoutSeconds,
     // Keep admin prepareCommands out of the public Blueprint catalog returned
     // by /api/blueprints; SessionOrchestrator reads effective.blueprintPrepareCommands.
@@ -183,6 +190,7 @@ function effectiveSignature(effective: EffectiveRuntimeSettings): string {
       cpuLimit: bp.cpuLimit,
       cpuRequest: bp.cpuRequest ?? null,
       memoryLimit: bp.memoryLimit,
+      memoryRequest: bp.memoryRequest ?? null,
       idleTimeoutSeconds: bp.idleTimeoutSeconds,
     })),
   })
@@ -255,6 +263,7 @@ export class RuntimeSettings {
           cpu: baseDefault.cpuLimit,
           cpuRequest: baseDefault.cpuRequest ?? null,
           memory: baseDefault.memoryLimit,
+          memoryRequest: baseDefault.memoryRequest ?? null,
           idleTimeoutSeconds: baseDefault.idleTimeoutSeconds,
           prepareCommands: [...defaultPrepare],
         },
@@ -262,6 +271,7 @@ export class RuntimeSettings {
           cpu: override?.cpu ?? null,
           cpuRequest: override?.cpuRequest ?? null,
           memory: override?.memory ?? null,
+          memoryRequest: override?.memoryRequest ?? null,
           idleTimeoutSeconds: override?.idleTimeoutSeconds ?? null,
           prepareCommands: override?.prepareCommands ? [...override.prepareCommands] : null,
         },
@@ -269,6 +279,7 @@ export class RuntimeSettings {
           cpu: resolved.cpuLimit,
           cpuRequest: resolved.cpuRequest ?? null,
           memory: resolved.memoryLimit,
+          memoryRequest: resolved.memoryRequest ?? null,
           idleTimeoutSeconds: resolved.idleTimeoutSeconds,
           prepareCommands: [...effectivePrepare],
         },
@@ -358,6 +369,10 @@ export class RuntimeSettings {
             if (patch.memory === null) delete current.memory
             else current.memory = patch.memory
           }
+          if (patch.memoryRequest !== undefined) {
+            if (patch.memoryRequest === null) delete current.memoryRequest
+            else current.memoryRequest = patch.memoryRequest
+          }
           if (patch.idleTimeoutSeconds !== undefined) {
             if (patch.idleTimeoutSeconds === null) delete current.idleTimeoutSeconds
             else current.idleTimeoutSeconds = patch.idleTimeoutSeconds
@@ -407,12 +422,16 @@ export class RuntimeSettings {
     }
     for (const base of DEFAULT_BLUEPRINTS) {
       const override = stored.blueprints?.[base.id]
-      if (!override?.cpuRequest) continue
       const resolved = effective.blueprints.get(base.id)!
-      const request = cpuMillicores(override.cpuRequest)
-      const limit = cpuMillicores(resolved.cpuLimit)
-      if (request !== undefined && limit !== undefined && request > limit) {
-        throw new RuntimeSettingsError(`CPU request for ${base.name} must not exceed its CPU limit (${resolved.cpuLimit}).`)
+      if (override?.cpuRequest !== undefined) {
+        const request = cpuMillicores(override.cpuRequest)
+        const limit = cpuMillicores(resolved.cpuLimit)
+        if (request !== undefined && limit !== undefined && request > limit) {
+          throw new RuntimeSettingsError(`CPU request for ${base.name} must not exceed its CPU limit (${resolved.cpuLimit}).`)
+        }
+      }
+      if (override?.memoryRequest !== undefined && memoryRequestExceedsLimit(override.memoryRequest, resolved.memoryLimit)) {
+        throw new RuntimeSettingsError(`Memory request for ${base.name} must not exceed its memory limit (${resolved.memoryLimit}).`)
       }
     }
   }

@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
+import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -130,15 +131,15 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
-      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, boardScope: { kind: "all" },
-      onSelectBoardScope: noop, onMoveSessionToFolder: async () => {}, ...props,
+      onDeleteSession: async () => {}, onTogglePinSession: async () => {},
+      onMoveSessionToFolder: async () => {}, ...props,
     }))))
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
-      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onOpenSession: noop,
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {},
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     })))
   }
@@ -146,7 +147,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
       sessions: [], folders: [], harnesses: [], models: [], modelsLoading: false, modelError: "", signedIn: true,
-      scope: { kind: "all" }, search: "", harnessFilter: null, layout: "board", sidebarCollapsed: false,
+      scope: { kind: "all" }, search: "", harnessFilter: null, layout: "board",
       onSelectScope: noop, onSearchChange: noop, onHarnessFilterChange: noop, onLayoutChange: noop, onClearFilters: noop,
       onOpenSession: noop, onOrganized: async () => {}, onFolderCreated: noop, onAction: noop, onDeleteSession: noop,
       ...props,
@@ -168,7 +169,7 @@ test("Customizations explains why Knowledge is unavailable without an account an
   assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)
 })
 
-test("Customizations opens from directly below the sidebar theme toggle, not the main navigation", async t => {
+test("Customizations opens from the sidebar footer, not the main navigation", async t => {
   const { container, renderSidebar } = await sessionView(t)
   const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
   const onSelectTab = t.mock.fn()
@@ -176,12 +177,11 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "Board", "All Bots"])
-  const theme = container.querySelector('footer button[aria-label="Light mode"]')
-  assert.ok(theme)
+    ["Sessions", "alex-dot", "All Bots"])
+  assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
+    ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
   assert.ok(entry)
-  assert.equal(theme.nextElementSibling, entry)
   await act(async () => entry.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
   await renderSidebar({ account, activeTab: "customizations", onSelectTab })
@@ -233,6 +233,37 @@ test("the mobile drawer's logo includes its visible brand in the accessible name
   assert.ok(logo)
   assert.equal(logo.textContent, "Moyai")
   assert.equal(logo.getAttribute("aria-expanded"), "true")
+})
+
+test("the board says why a session needs you, opens or finishes it from the card, and folds long finished work", async t => {
+  const patches: object[] = []
+  t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
+    if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)))
+    return Response.json({ ok: true })
+  })
+  const { container, renderBoard } = await sessionView(t, "/board")
+  const now = new Date().toISOString()
+  const session = (id: string, extra: object = {}) => SessionSchema.parse({
+    id, title: `Task ${id}`, userId: "alex", harnessId: "codex", blueprintId: "test", modelId: "gpt", latestEventSeq: 2,
+    lastUserMessage: { at: now, text: "Go" }, createdAt: now, updatedAt: now, lastActiveAt: now, ...extra,
+  })
+  const onOpenSession = t.mock.fn()
+  await renderBoard({ onOpenSession, sessions: [
+    session("asked", { needsYou: "Pick a region", pullRequests: [{ repository: "example/web", prNumber: 7, branch: "work", status: "merged" }] }),
+    ...Array.from({ length: 8 }, (_, i) => session(`finished-${i}`)),
+  ] })
+  const columns = [...container.querySelectorAll(".kanban-column")]
+  assert.deepEqual(columns.map(column => column.getAttribute("aria-label")), ["Needs you", "Working", "Open PRs", "Finished"])
+  assert.equal(columns[0].querySelector(".kanban-card-reason")?.textContent, "Pick a region")
+  assert.match(columns[0].querySelector(".kanban-pr")!.textContent!, /example\/web#7 merged/)
+  await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Open Task asked"]')!.click())
+  assert.deepEqual(onOpenSession.mock.calls.map(call => call.arguments), [["asked"]])
+  await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Mark done: Task asked"]')!.click())
+  assert.deepEqual(patches, [{ boardStage: "done" }])
+
+  assert.equal(columns[3].querySelectorAll(".kanban-card").length, 6)
+  await clickButton(container, "Show 2 more")
+  assert.equal(columns[3].querySelectorAll(".kanban-card").length, 8)
 })
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
@@ -381,12 +412,15 @@ test("Session presets show empty and deletion feedback and allow creating more t
   assert.equal(fetchProfile.mock.callCount(), 1)
 })
 
-test("Session preferences show the effective default and its source without counting unsaved choices", async t => {
+const signedIn = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+const pickerValues = (container: ParentNode) =>
+  [...container.querySelectorAll(".session-pickers button.search-select")].map(picker => picker.textContent)
+
+test("Session preferences show what new sessions use and where it comes from", async t => {
   const { container, renderPersonalDefault } = await sessionView(t)
-  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
-  const personalAccount = { ...account, sessionPreference: { kind: "profile", id: "fast" } as const }
+  const personalAccount = { ...signedIn, sessionPreference: { kind: "profile", id: "fast" } as const }
   const props = {
-    account, defaultLoading: false, onAccountChange: () => {},
+    account: signedIn, defaultLoading: false, onAccountChange: () => {},
     harnesses: [computerHarness("claude-code"), computerHarness("codex")],
     defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
     models: [{ id: "anthropic/claude-fable-5", provider: "anthropic" }, { id: "openai/gpt-5.4", provider: "openai" }],
@@ -395,19 +429,134 @@ test("Session preferences show the effective default and its source without coun
   const status = () => container.querySelector('[role="status"]')?.textContent
 
   await renderPersonalDefault(props)
-  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default")
-  await clickButton(container, "No personal default")
-  await clickButton(document.body, "Preset: fast")
-  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default")
-
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  assert.equal(status(), "Using the workspace default.")
   await renderPersonalDefault({ ...props, account: personalAccount })
-  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Your personal default")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4"])
+  assert.equal(container.querySelector('.preset-use[aria-pressed="true"]')?.textContent, "fast")
   await renderPersonalDefault({ ...props, account: personalAccount, models: props.models.slice(0, 1) })
-  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default (Your personal default is unavailable.)")
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  assert.match(status()!, /saved default isn’t available/)
   await renderPersonalDefault({ ...props, defaultLoading: true, defaults: undefined })
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await renderPersonalDefault({ ...props, models: [] })
-  assert.equal(status(), "No effective default is available.")
+  assert.equal(status(), "No harness and model are available.")
+})
+
+test("Session preferences stay usable when the default's model or the model catalog is missing", async t => {
+  const { container, renderPersonalDefault } = await sessionView(t)
+  const save = t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => Response.json(
+    path.includes("/models/efforts") ? { efforts: ["low", "high"] } : { sessionPreference: JSON.parse(String(init.body)).choice }))
+  const saved = () => save.mock.calls.flatMap(({ arguments: [, init] }) => init?.body ? [JSON.parse(String(init.body)).choice] : [])
+  const props = {
+    account: signedIn, defaultLoading: false, onAccountChange: () => {},
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
+    models: [{ id: "openai/gpt-5.4", provider: "openai" }],
+    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } },
+  }
+  await renderPersonalDefault(props)
+  assert.deepEqual(pickerValues(container), ["claude-code", "Model"])
+  assert.match(container.querySelector('[role="status"]')!.textContent!, /No model is available for this harness/)
+  await clickButton(container, "claude-code")
+  await clickButton(document.body, "codex")
+  const pair = { kind: "pair", harnessId: "codex", modelId: "openai/gpt-5.4" } as const
+  assert.deepEqual(saved(), [pair])
+
+  // The effort picked for the default's model is saved with it, and a harness change that keeps the model keeps it.
+  await renderPersonalDefault({ ...props, account: { ...signedIn, sessionPreference: pair } })
+  await clickButton(container, "Effort")
+  await act(async () => document.body.querySelector<HTMLButtonElement>('.effort-stop[aria-label="High"]')!.click())
+  assert.deepEqual(saved().at(-1), { ...pair, reasoningEffort: "high" })
+  await renderPersonalDefault({ ...props, account: { ...signedIn, sessionPreference: { ...pair, reasoningEffort: "high" } } })
+  assert.equal(container.querySelector(".effort-trigger")?.textContent, "High")
+  await clickButton(container, "codex")
+  await clickButton(document.body, "claude-code")
+  assert.deepEqual(saved().at(-1), { ...pair, harnessId: "claude-code", reasoningEffort: "high" })
+
+  const preset = () => container.querySelector<HTMLButtonElement>(".preset-use")!
+  await renderPersonalDefault({ ...props, models: [], defaultLoading: true })
+  assert.equal(preset().disabled, true)
+  assert.doesNotMatch(preset().title, /unavailable/)
+  await renderPersonalDefault({ ...props, models: [], modelLoadFailed: true })
+  assert.equal(preset().disabled, false)
+  await renderPersonalDefault({ ...props, models: [{ id: "anthropic/claude-fable-5", provider: "anthropic" }] })
+  assert.equal(preset().disabled, true)
+  assert.match(preset().title, /unavailable/)
+})
+
+test("Session preferences save each pick in order, undo it, and keep the saved default when a save fails", async t => {
+  const { container, renderPersonalDefault, renderProfiles } = await sessionView(t)
+  const saves: { choice: unknown; respond: (response: Response) => void }[] = []
+  t.mock.method(globalThis, "fetch", (_path: string, init: RequestInit) => new Promise<Response>(resolve => {
+    saves.push({ choice: JSON.parse(String(init.body)).choice, respond: resolve })
+  }))
+  let account: React.ComponentProps<typeof PersonalSessionDefaults>["account"] = signedIn
+  const props = {
+    defaultLoading: false,
+    onAccountChange: (update: object) => { account = { ...account, ...update } },
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
+    models: ["anthropic/claude-fable-5", "openai/gpt-5.4", "openai/gpt-5.4-mini"].map(id => ({ id, provider: "litellm" })),
+    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4-mini" } },
+  }
+  const show = () => renderPersonalDefault({ ...props, account })
+  const settle = async (index: number, response = Response.json({ sessionPreference: saves[index].choice })) => {
+    await act(async () => { saves[index].respond(response); await new Promise(resolve => setTimeout(resolve, 0)) })
+    await show()
+  }
+  await show()
+
+  // Changing only the model keeps the harness, even across families.
+  await clickButton(container, "anthropic/claude-fable-5")
+  await clickButton(document.body, "openai/gpt-5.4")
+  assert.deepEqual(pickerValues(container), ["claude-code", "openai/gpt-5.4"])
+  // A second pick waits for the first save, and wins.
+  await clickButton(container, "fast")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4-mini"])
+  assert.equal(saves.length, 1)
+  await settle(0)
+  assert.equal(saves.length, 2)
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4-mini"])
+  await settle(1)
+  assert.deepEqual(saves.map(save => save.choice), [
+    { kind: "pair", harnessId: "claude-code", modelId: "openai/gpt-5.4" }, { kind: "profile", id: "fast" },
+  ])
+
+  await clickButton(container, "Undo")
+  await settle(2)
+  assert.deepEqual(saves[2].choice, saves[0].choice)
+
+  // Changing the harness brings a model that suits it.
+  await clickButton(container, "Use workspace default")
+  await settle(3)
+  assert.equal(saves[3].choice, null)
+  await clickButton(container, "claude-code")
+  await clickButton(document.body, "codex")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4"])
+  await settle(4, Response.json({ error: "Account changed." }, { status: 409 }))
+  assert.match(container.querySelector('[role="alert"]')!.textContent!, /Account changed/)
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  // The failed save leaves the earlier one undoable.
+  await clickButton(container, "Undo")
+  await settle(5)
+  assert.deepEqual(saves[5].choice, saves[0].choice)
+
+  // Leaving the page with saves in flight still sends them in order.
+  await clickButton(container, "fast")
+  await renderProfiles()
+  await show()
+  await clickButton(container, "Use workspace default")
+  assert.equal(saves.length, 7)
+  await settle(6)
+  assert.equal(saves.length, 8)
+  await settle(7)
+  assert.equal(saves[7].choice, null)
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  // Undo returns to the save that finished after the page was reopened.
+  await clickButton(container, "Undo")
+  await settle(8)
+  assert.deepEqual(saves[8].choice, { kind: "profile", id: "fast" })
 })
 
 test("Session preferences don’t report a fallback when the saved preset could not be loaded", async t => {
@@ -424,15 +573,15 @@ test("Session preferences don’t report a fallback when the saved preset could 
   }
   const status = () => container.querySelector('[role="status"]')?.textContent
   await renderPersonalDefault({ ...props, profileError: "Request failed" })
-  assert.equal(status(), "Couldn’t verify the effective default because presets couldn’t be loaded.")
-  assert.equal(container.querySelector("button.search-select")?.textContent, "Preset: fast")
+  assert.equal(status(), "Couldn’t load presets, so your default can’t be shown.")
+  assert.deepEqual(pickerValues(container), [])
 
   await renderPersonalDefault({ ...props, defaultLoading: true })
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await renderPersonalDefault({ ...props, profiles: {} })
-  assert.match(status()!, /Workspace default \(Your personal default is unavailable\.\)/)
+  assert.match(status()!, /saved default isn’t available/)
   await renderPersonalDefault({ ...props, profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } } })
-  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Your personal default")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4"])
 })
 
 test("Session preferences distinguish a failed model request from an empty model catalog", async t => {
@@ -444,11 +593,11 @@ test("Session preferences distinguish a failed model request from an empty model
   }
   const status = () => container.querySelector('[role="status"]')?.textContent
   await renderPersonalDefault(props)
-  assert.equal(status(), "No effective default is available.")
+  assert.equal(status(), "No harness and model are available.")
   await renderPersonalDefault({ ...props, modelLoadFailed: true })
-  assert.equal(status(), "Couldn’t verify the effective default because models couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load models, so your default can’t be shown.")
   await renderPersonalDefault({ ...props, modelLoadFailed: true, defaultError: true })
-  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load harnesses, so your default can’t be shown.")
 })
 
 test("Session preferences wait for the current account’s harness catalog and ignore stale results", async t => {
@@ -468,14 +617,14 @@ test("Session preferences wait for the current account’s harness catalog and i
   const status = () => container.querySelector('[role="status"]')?.textContent
 
   await render({ account, models })
-  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Workspace default")
+  assert.equal(status(), "Using the workspace default.")
   await render({ account: { ...account, id: "bea" }, models })
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await render({ account: { ...account, id: "chris" }, models })
   await act(() => resolveObsolete(catalog))
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await act(() => rejectCurrent(new Error("Request failed")))
-  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load harnesses, so your default can’t be shown.")
 })
 
 test("A failed gateway refresh retains the account’s catalog and never enables extra approvals without permission", async t => {
@@ -500,7 +649,7 @@ test("A failed gateway refresh retains the account’s catalog and never enables
   }
   const status = () => container.querySelector('[role="status"]')?.textContent
   const extraApprovals = () => container.querySelector('[aria-label="More allow options"]')
-  const workspaceDefault = "Effective default: codex · openai/gpt-5.4 — Workspace default"
+  const workspaceDefault = "Using the workspace default."
   await render(props)
   assert.equal(status(), workspaceDefault)
   assert.equal(extraApprovals(), null)
@@ -513,49 +662,16 @@ test("A failed gateway refresh retains the account’s catalog and never enables
 
   const next = { ...props, account: { ...props.account, id: "bea" } }
   await render(next)
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   assert.equal(extraApprovals(), null)
   await act(() => rejectNewAccount(new Error("Request failed")))
-  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load harnesses, so your default can’t be shown.")
   assert.equal(extraApprovals(), null)
   await render({ ...next, gatewayRevision: "no-policy" })
   assert.equal(status(), workspaceDefault)
   assert.equal(extraApprovals(), null)
   await render({ ...next, gatewayRevision: "allowed" })
   assert.ok(extraApprovals())
-})
-
-test("Session preferences discard an unsaved default when its preset is deleted", async t => {
-  const { container, renderPersonalDefault } = await sessionView(t)
-  const props = {
-    account: {
-      id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev",
-      sessionPreference: { kind: "harness", id: "claude-code" },
-    } as const,
-    defaultLoading: false, onAccountChange: () => {},
-    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
-    models: [{ id: "openai/gpt-5.4", provider: "openai" }],
-    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } },
-  }
-  const picker = () => container.querySelector<HTMLButtonElement>("button.search-select")!
-  const save = () => container.querySelector<HTMLButtonElement>('button[type="submit"]')!
-  await renderPersonalDefault(props)
-  await clickButton(container, "Harness: claude-code")
-  await clickButton(document.body, "Preset: fast")
-  assert.equal(picker().textContent, "Preset: fast")
-  assert.equal(save().disabled, false)
-
-  await renderPersonalDefault({ ...props, profiles: {} })
-  assert.equal(picker().textContent, "Harness: claude-code")
-  assert.equal(save().disabled, true)
-
-  await renderPersonalDefault(props)
-  assert.equal(picker().textContent, "Harness: claude-code")
-  assert.equal(save().disabled, true)
-  await clickButton(container, "Harness: claude-code")
-  await clickButton(document.body, "No personal default")
-  assert.equal(picker().textContent, "No personal default")
-  assert.equal(save().disabled, false)
 })
 
 test("Sandbox settings refresh and close a stale editor rather than retrying the save", async t => {
@@ -617,8 +733,12 @@ test("Session execution settings support per-section save/reset and unified blue
   let warmPoolMin = 2
   let warmPoolMinOverride: number | null = null
   let bpPoolId: string | undefined = "general"
+  let failNextPoolPut = false
   let bpCpu = "1"
   let bpCpuOverride: string | null = null
+  let bpMemory: string | null = "16Gi"
+  let bpMemoryRequest: string | null = "8Gi"
+  let runtimePutGate: Promise<void> | null = null
 
   const runtimeView = () => ({
     sandboxIdleTimeoutSeconds: 900,
@@ -653,9 +773,9 @@ test("Session execution settings support per-section save/reset and unified blue
       id: "portable-default",
       name: "Portable Kubernetes (Default)",
       description: "Warm Pod pool",
-      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
-      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: null, idleTimeoutSeconds: null, prepareCommands: null },
-      effective: { cpu: bpCpu, cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, idleTimeoutSeconds: null, prepareCommands: null },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), idleTimeoutSeconds: 900, prepareCommands: [] },
     }],
     updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
   })
@@ -682,6 +802,10 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as { blueprintOverrides?: Record<string, { poolId?: string }> }
         poolPuts.push(body)
+        if (failNextPoolPut) {
+          failNextPoolPut = false
+          return Response.json({ error: "Pool store unavailable" }, { status: 500 })
+        }
         bpPoolId = body.blueprintOverrides?.["portable-default"]?.poolId
       }
       return Response.json(poolsView())
@@ -690,13 +814,21 @@ test("Session execution settings support per-section save/reset and unified blue
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>
         runtimePuts.push(body)
+        if (runtimePutGate) await runtimePutGate
         if ("openSandboxWarmPoolMin" in body) {
           warmPoolMinOverride = body.openSandboxWarmPoolMin as number | null
           warmPoolMin = warmPoolMinOverride ?? 2
         }
-        const bps = body.blueprints as Record<string, { cpu?: string | null } | null> | undefined
+        const bps = body.blueprints as Record<string, BlueprintOverrideInput | null> | undefined
         if (bps && "portable-default" in bps) {
           const patch = bps["portable-default"]
+          const nextMemory = patch === null ? null : patch?.memory === undefined ? bpMemory : patch.memory
+          const nextRequest = patch === null ? null : patch?.memoryRequest === undefined ? bpMemoryRequest : patch.memoryRequest
+          if ((nextMemory ?? "4Gi") === "4Gi" && nextRequest === "8Gi") {
+            return Response.json({ error: "Memory request must not exceed its memory limit (4Gi)." }, { status: 400 })
+          }
+          bpMemory = nextMemory
+          bpMemoryRequest = nextRequest
           bpCpuOverride = patch === null ? null : (patch?.cpu ?? bpCpuOverride)
           bpCpu = bpCpuOverride ?? "1"
         }
@@ -761,6 +893,101 @@ test("Session execution settings support per-section save/reset and unified blue
   assert.equal(poolPuts.length, 1)
   assert.equal(bpPoolId, "gpu")
   assert.deepEqual(runtimePuts[2], { blueprints: { "portable-default": { cpu: "4", cpuRequest: "500m" } } })
+
+  await click("Configure")
+  const field = (name: string) => {
+    const input = Array.from(document.querySelectorAll("[role=dialog] label"))
+      .find(label => label.textContent?.startsWith(name))?.querySelector("input")
+    assert.ok(input, `Missing input: ${name}`)
+    return input
+  }
+  assert.equal(field("Memory request").value, "8Gi")
+  await setInput(field("Memory limit"), "4Gi")
+  // Lowering the limit under an untouched stored request clamps the request in the same save.
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Saving lowers this request to the 4Gi memory limit/)
+  await click("Save")
+  assert.deepEqual(runtimePuts[3], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  // An explicitly entered request above the limit still surfaces the server rejection.
+  await setInput(field("Memory request"), "8Gi")
+  await click("Save")
+  assert.match(document.body.textContent!, /Memory request must not exceed its memory limit/)
+  assert.deepEqual(runtimePuts[4], { blueprints: { "portable-default": { memoryRequest: "8Gi" } } })
+
+  await setInput(field("Memory request"), "2Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[5], { blueprints: { "portable-default": { memoryRequest: "2Gi" } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "2Gi")
+  await setInput(field("Memory request"), "")
+  await click("Save")
+  assert.deepEqual(runtimePuts[6], { blueprints: { "portable-default": { memoryRequest: null } } })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  await click("Configure")
+  await setInput(field("Memory limit"), "2Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[7], { blueprints: { "portable-default": { memory: "2Gi" } } })
+
+  await click("Configure")
+  assert.equal(field("Memory request").value, "")
+  assert.match(field("Memory request").closest("label")?.textContent ?? "", /Currently inherited: 2Gi/)
+
+  await setInput(field("Memory limit"), "16Gi")
+  await setInput(field("Memory request"), "8Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[8], { blueprints: { "portable-default": { memory: "16Gi", memoryRequest: "8Gi" } } })
+
+  // A failed placement save after an automatic request reduction leaves the dialog retryable.
+  await click("Configure")
+  await setInput(field("Memory limit"), "4Gi")
+  const retryPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(retryPoolSelect)
+  await act(async () => {
+    retryPoolSelect.value = "general"
+    retryPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  const poolPutsBefore = poolPuts.length
+  await click("Save")
+  assert.deepEqual(runtimePuts[9], { blueprints: { "portable-default": { memory: null, memoryRequest: "4Gi" } } })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "4Gi")
+  await click("Save")
+  assert.equal(runtimePuts.length, 10)
+  assert.equal(poolPuts.length, poolPutsBefore + 2)
+  assert.equal(bpPoolId, "general")
+  assert.equal(document.querySelector("[role=dialog]"), null)
+
+  // A request typed while the runtime save is in flight survives the clamp sync and is resent on retry.
+  await click("Configure")
+  assert.equal(field("Memory request").value, "4Gi")
+  await setInput(field("Memory limit"), "2Gi")
+  const gatedPoolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(gatedPoolSelect)
+  await act(async () => {
+    gatedPoolSelect.value = "gpu"
+    gatedPoolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  failNextPoolPut = true
+  let openRuntimePutGate!: () => void
+  runtimePutGate = new Promise<void>(resolve => { openRuntimePutGate = resolve })
+  await click("Save")
+  assert.deepEqual(runtimePuts[10], { blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2Gi" } } })
+  await setInput(field("Memory request"), "1Gi")
+  runtimePutGate = null
+  await act(async () => { openRuntimePutGate() })
+  assert.match(document.body.textContent!, /Resource settings were saved, but updating sandbox placement failed/)
+  assert.equal(field("Memory request").value, "1Gi")
+  await click("Save")
+  assert.deepEqual(runtimePuts[11], { blueprints: { "portable-default": { memoryRequest: "1Gi" } } })
+  assert.equal(bpPoolId, "gpu")
+  assert.equal(document.querySelector("[role=dialog]"), null)
 })
 
 test("Session execution settings ignore stale refresh and plugin-action pool reloads", async t => {
@@ -1149,13 +1376,13 @@ test("reopening the composer reloads effort levels for the same model after a ga
     Response.json(path.includes("/models/efforts") ? { efforts } : { bots: [] }))
   const { render, renderProfiles, container } = await sessionView(t)
   const open = () => render(false, null, [], undefined, [], { selectedEffort: "max", onChangeEffort: () => {} })
-  const label = () => container.querySelector(".effort-trigger")?.getAttribute("aria-label")
+  const label = () => container.querySelector(".setup-trigger")?.getAttribute("aria-label")
   await open()
-  assert.equal(label(), "Reasoning effort, Max")
+  assert.equal(label(), "Session setup, test-model, Max effort")
   await renderProfiles()
   efforts = ["low", "high"]
   await open()
-  assert.equal(label(), "Reasoning effort, model default")
+  assert.equal(label(), "Session setup, test-model")
 })
 
 test("the composer distinguishes auto routers in model options and the selected value", async t => {
@@ -1168,7 +1395,7 @@ test("the composer distinguishes auto routers in model options and the selected 
   ]
   const onChangeModel = t.mock.fn<(id: string) => void>()
   await render(false, null, [], undefined, [], { models, selectedModel: "direct-model", onChangeModel })
-  const trigger = () => form().querySelector<HTMLButtonElement>('[aria-label^="Model, "]')!
+  const trigger = () => form().querySelector<HTMLButtonElement>('[aria-label^="Session setup, "]')!
   assert.equal(trigger().querySelector(".select-badge"), null)
 
   await act(async () => trigger().click())
@@ -1186,7 +1413,7 @@ test("the composer distinguishes auto routers in model options and the selected 
   await render(false, null, [], undefined, [], { models, selectedModel: "balanced", onChangeModel })
   assert.equal(trigger().querySelector(".select-badge")?.textContent, "Auto router")
   assert.equal(trigger().querySelector(".select-value")?.textContent, "balanced")
-  assert.equal(trigger().getAttribute("aria-label"), "Model, balanced (Auto router)")
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, balanced, Auto router")
 })
 
 test("the new-session composer holds a typed draft until models finish loading", async t => {
@@ -1211,34 +1438,131 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(input.value, "")
 })
 
-test("the composer displays the applied profile name only while its choices match", async t => {
+test("the setup picker names what will run and marks the matching profile, including an unpicked default", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { render, form } = await sessionView(t)
-  const profile = { harnessId: "claude-code", modelId: "test-model" }
+  const profile = { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" }
   const onApplyProfile = t.mock.fn(async () => {})
   const choices = {
-    profiles: { fast: profile, "quick-review": profile },
+    profiles: { fast: profile, "quick-review": profile, astra: { harnessId: "codex", modelId: "openai/gpt-astra-latest" } },
+    models: [{ id: profile.modelId, provider: "anthropic" }, { id: "openai/gpt-astra-latest", provider: "openai" }],
     onApplyProfile, selectedHarness: profile.harnessId, selectedModel: profile.modelId,
   }
-  const show = (overrides = {}) => render(false, null, [], undefined, [], { ...choices, ...overrides })
-  const picker = () => form().querySelector<HTMLButtonElement>('button[aria-label^="Profile"]')!
-  const text = () => picker().querySelector(".select-value")?.textContent
+  const harnesses = [{ ...computerHarness("claude-code"), name: "Claude Code" }, computerHarness("codex")]
+  const show = (overrides = {}) => render(false, null, harnesses, undefined, [], { ...choices, ...overrides })
+  const trigger = () => form().querySelector<HTMLButtonElement>(".setup-trigger")!
+  const chips = () => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Profiles"] button')]
+  const pressed = () => chips().filter(chip => chip.getAttribute("aria-pressed") === "true").map(chip => chip.textContent)
 
   await show()
-  assert.equal(text(), "Profile")
-  await act(() => picker().click())
-  const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
-  await act(async () => options.find(option => option.textContent === "quick-review")!.click())
-  assert.deepEqual(onApplyProfile.mock.calls.map(call => call.arguments), [["quick-review", profile]])
-
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "Claude Code + Opus Latest")
+  assert.equal(form().querySelectorAll(".composer-selects > button").length, 1)
+  await act(() => trigger().click())
+  assert.deepEqual(pressed(), ["fast"])
   await show({ appliedProfileName: "quick-review" })
-  assert.equal(text(), "quick-review")
-  assert.equal(picker().title, "quick-review")
-  assert.equal(picker().getAttribute("aria-label"), "Profile, quick-review")
-  await show({ appliedProfileName: "quick-review", selectedModel: "other-model" })
-  assert.equal(text(), "Profile")
-  await show({ appliedProfileName: "quick-review", profiles: { fast: profile } })
-  assert.equal(text(), "Profile")
+  assert.deepEqual(pressed(), ["quick-review"])
+  assert.match(trigger().title, /^Profile: quick-review/)
+  await show({ appliedProfileName: "astra", defaultProfileName: "quick-review" })
+  assert.deepEqual(pressed(), ["quick-review"])
+  await show({ appliedProfileName: "quick-review", selectedModel: "openai/gpt-astra-latest" })
+  assert.deepEqual(pressed(), [])
+  await show()
+  await act(async () => chips().find(chip => chip.textContent === "astra")!.click())
+  assert.deepEqual(onApplyProfile.mock.calls.map(call => call.arguments), [["astra", choices.profiles.astra]])
+  assert.equal(document.querySelector(".setup-menu"), null)
+})
+
+test("the setup picker changes harness, model and effort in place and saves the updated setup", async t => {
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path.includes("/models/efforts") ? { efforts: ["low", "high"] } : { bots: [], installed: false, available: false }))
+  const { window, render, form, container } = await sessionView(t)
+  let choices: Partial<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>> = {
+    models: [{ id: "openai/gpt-sol-latest", provider: "openai" }, { id: "anthropic/claude-opus-latest", provider: "anthropic" }],
+    profiles: { taken: { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" } },
+    selectedHarness: "claude-code", selectedModel: "anthropic/claude-opus-latest", selectedEffort: "max",
+  }
+  let saves = 0
+  let failSave!: (error: Error) => void
+  const update = (next: typeof choices) => {
+    choices = { ...choices, ...next }
+    return render(false, null, [computerHarness("claude-code"), computerHarness("codex")], undefined, [], {
+      onApplyProfile: async () => {},
+      onSaveProfile: async (name, profile) => {
+        if (++saves === 1) return new Promise((_resolve, reject) => { failSave = reject })
+        choices.profiles = { ...choices.profiles, [name]: profile }
+      },
+      onChangeHarness: selectedHarness => { choices.selectedHarness = selectedHarness },
+      onChangeModel: selectedModel => { choices.selectedModel = selectedModel },
+      onChangeEffort: selectedEffort => { choices.selectedEffort = selectedEffort },
+      ...choices,
+    })
+  }
+  await update({})
+  const trigger = () => form().querySelector<HTMLButtonElement>(".setup-trigger")!
+  const menu = () => document.querySelector(".setup-menu")!
+  const click = async (selector: string, text: string) => {
+    await act(async () => [...menu().querySelectorAll<HTMLButtonElement>(selector)].find(item => item.textContent!.includes(text))!.click())
+    await update({})
+  }
+  await act(async () => { trigger().dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })) })
+  // The harness's own family leads, but no model is hidden.
+  assert.deepEqual([...menu().querySelectorAll("[role=option]")].map(option => option.getAttribute("title")),
+    ["anthropic/claude-opus-latest", "openai/gpt-sol-latest"])
+  // An effort the model does not accept is not shown as the default, which can clear it.
+  assert.equal(menu().querySelector("[role=radio][aria-checked=true]"), null)
+  await click("[role=radio]", "Default")
+  assert.equal(choices.selectedEffort, null)
+
+  await click(".setup-harnesses button", "codex")
+  await click("[role=option]", "GPT Sol")
+  await click("[role=radio]", "High")
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, codex + GPT Sol Latest, High effort")
+
+  await click("button", "Save as profile")
+  const input = () => menu().querySelector<HTMLInputElement>('[aria-label="Profile name"]')!
+  assert.equal(input().value, "codex-gpt-sol")
+  const type = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input(), value)
+    input().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await type("taken")
+  await click("button", "Save")
+  assert.match(menu().querySelector("[role=alert]")!.textContent!, /taken/)
+  assert.equal(saves, 0)
+
+  // A save that fails after the panel closes is reported in the composer.
+  await type("mine")
+  await click("button", "Save")
+  await act(async () => trigger().click())
+  assert.equal(menu(), null)
+  await act(async () => failSave(new Error("Couldn’t save the profile.")))
+  assert.match(container.querySelector('[role="alert"]')!.textContent!, /Couldn’t save the profile/)
+
+  await act(async () => trigger().click())
+  await click("button", "Save as profile")
+  await type("mine")
+  await click("button", "Save")
+  assert.equal(container.querySelector('[role="alert"]'), null)
+  assert.deepEqual(choices.profiles!.mine, { harnessId: "codex", modelId: "openai/gpt-sol-latest" })
+  assert.equal(menu().querySelector('[aria-label="Profiles"] [aria-pressed=true]')?.textContent, "mine")
+})
+
+test("searching models lists latest aliases first without reordering the full list", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { window, render, form } = await sessionView(t)
+  const ids = ["anthropic/claude-fable-5", "anthropic/claude-opus-5-6", "anthropic/claude-opus-5", "anthropic/claude-opus-latest"]
+  await render(false, null, [computerHarness("claude-code")], undefined, [], {
+    models: ids.map(id => ({ id, provider: "anthropic" })), selectedHarness: "claude-code", selectedModel: ids[0],
+  })
+  await act(async () => form().querySelector<HTMLButtonElement>(".setup-trigger")!.click())
+  const shown = () => [...document.querySelectorAll(".setup-menu [role=option]")].map(option => option.getAttribute("title"))
+  assert.deepEqual(shown(), ids)
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Search Model"]')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, "opus")
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.deepEqual(shown(), [ids[3], ids[1], ids[2]])
 })
 
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
@@ -1272,9 +1596,8 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
 
   await render(session({ isBotChat: true, botId: "bot1" }), [claude])
-  assert.ok(container.querySelector(".composer-selects button[aria-label^='Harness,']"))
-  assert.ok(container.querySelector(".composer-selects button[aria-label^='Model,']"))
-  assert.equal(container.querySelector(".composer-selects button[aria-label='Profile']"), null)
+  const trigger = () => container.querySelector<HTMLButtonElement>(".composer-selects .setup-trigger")!
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, Claude Code + test-model")
   await sendPrompt("!model test-model")
   assert.equal(submit.mock.callCount(), 1)
   await sendPrompt("!agent codex")
@@ -1283,24 +1606,26 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   assert.equal(submit.mock.callCount(), 3)
 
   const onApplyProfile = t.mock.fn(async () => { throw new Error("This profile’s model is unavailable.") })
-  const choices = { profiles: { fast: { harnessId: "claude", modelId: "test-model" } }, onApplyProfile }
-  const picker = () => container.querySelector<HTMLButtonElement>(".composer-selects button[aria-label='Profile']")!
+  const choices = { profiles: { fast: { harnessId: "claude", modelId: "other-model" } }, onApplyProfile }
+  const picker = () => document.querySelector<HTMLButtonElement>('[aria-label="Profiles"] button')!
   await show(true, null, [claude], false, [], choices)
+  await act(() => trigger().click())
   assert.equal(picker().disabled, true)
   await show(false, null, [claude], false, [], { ...choices, models: [] })
   assert.equal(picker().disabled, true)
   for (const current of [null, session({ isBotChat: true, botId: "bot1" })]) {
     await show(false, current, [claude], false, [], choices)
+    if (!document.querySelector(".setup-menu")) await act(() => trigger().click())
     assert.equal(picker().disabled, false)
-    assert.equal(picker().title, "Profile")
-    await act(() => picker().click())
-    await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
+    await act(async () => picker().click())
     assert.match(notice(), /model is unavailable/)
-    assert.equal(picker().querySelector(".select-value")?.textContent, "Profile")
   }
   assert.equal(onApplyProfile.mock.callCount(), 2)
   await show(false, session({ status: "running" }), [claude], false, [], choices)
+  await act(() => trigger().click())
   assert.equal(picker().disabled, true)
+  assert.match(document.querySelector(".setup-note")!.textContent!, /when this task finishes/)
+  assert.equal(document.querySelector<HTMLButtonElement>(".setup-models [role=option]")!.disabled, false)
 
   // While a turn runs, agent switches are refused like the disabled dropdown;
   // model changes, the bare info form, and the current agent (no switch — it
@@ -1340,7 +1665,7 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
     boardStage: "backlog", backlogDraft: draft,
   })
   const { container, render, startBacklog, submit } = await sessionView(t)
-  const banner = () => container.querySelector('section[aria-label="Backlog draft"]')
+  const banner = () => container.querySelector('section[aria-label="Saved draft"]')
   const start = () => banner()?.querySelector<HTMLButtonElement>("button")
   await render(false, { ...session, backlogDraft: null })
   assert.equal(banner(), null)
@@ -1653,6 +1978,62 @@ test("refreshing loaded bot work keeps older tasks and updates their status", as
   assert.doesNotMatch(container.textContent, /Task 60/)
 })
 
+test("finished bot work shows its result and opens its pull request and files beside the chat", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  const task = { ...session, id: "task", title: "Fix retries", isBotChat: false, taskKey: "task-key", parentSessionId: session.id }
+  const report = { kind: "artifact", id: "0f8fad5b-d9cb-469f-a165-70867728950e", name: "report.md", path: "report.md", size: 4 }
+  const outcome = { id: "goal", ownerId: bot.ownerId, botId: bot.id, statement: "Fewer dropped connections", state: "active", automationId: null,
+    cronExpression: "0 9 * * *", timezone: "UTC", createdAt: bot.createdAt, updatedAt: bot.updatedAt }
+  const requested: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    requested.push(path)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/outcomes") return Response.json({ outcomes: [
+      { ...outcome, botName: bot.name, primary: null, lastPostAt: null },
+      { ...outcome, id: "other", botId: "another-bot", statement: "Someone else's goal", botName: "Other", primary: null, lastPostAt: null },
+    ] })
+    if (path === "/api/outcomes/goal") return Response.json({ outcome, botName: bot.name, sessions: [], nextRunAt: null,
+      data: { dashboards: [], metrics: [{ id: "drops", name: "Dropped", unit: "", howComputed: "logs", target: 5, isPrimary: true, updatedAt: "",
+        points: [{ date: "2026-12-01", value: 19 }, { date: "2026-12-20", value: 9 }] }] },
+      feed: [
+        { id: "latest", outcomeId: "goal", kind: "update", text: "Watching the rollout", metricId: null, sessionId: null, createdAt: "2026-12-21T00:00:00Z" },
+        { id: "win", outcomeId: "goal", kind: "win", text: "Retry backoff halved drops", metricId: "drops", sessionId: task.id, createdAt: "2026-12-20T00:00:00Z" },
+        { id: "same-day", outcomeId: "goal", kind: "finding", text: "Two regions still drop", metricId: "drops", sessionId: null, createdAt: "2026-12-20T00:00:00Z" },
+      ] })
+    if (path.includes("/activity")) return Response.json({ workCount: 1, pendingApprovals: [], work: [{
+      id: task.id, title: task.title, status: "completed", automationId: null, updatedAt: bot.updatedAt, result: "Retries now back off.",
+      pullRequests: [{ repository: "acme/app", prNumber: 7, branch: "fix", status: "open" }], outputs: [report],
+    }] })
+    return Response.json({ error: "Unavailable" }, { status: 404 })
+  })
+  const { container, render } = await sessionView(t)
+  const open = t.mock.fn()
+  await render(false, session, [], undefined, [session, task], { onOpenOutcome: open })
+  const panel = () => container.querySelector('aside[aria-label="Results"]')
+  assert.match(panel()!.textContent!, /Getting closer to target.*19 to 9.*target 5/)
+  assert.match(panel()!.textContent!, /Watching the rollout/)
+  assert.doesNotMatch(panel()!.textContent!, /Someone else/)
+  await act(async () => { container.querySelector('circle[role="button"]')!.dispatchEvent(new window.MouseEvent("click", { bubbles: true })) })
+  assert.equal(container.querySelectorAll('circle[role="button"]').length, 1)
+  assert.match(panel()!.querySelector(".bot-goal-posts")!.textContent!, /Retry backoff halved drops.*Two regions still drop/)
+  assert.match(panel()!.querySelector('[aria-label="Ready for review"]')!.textContent!, /Retries now back off\./)
+  await clickButton(container, "All updates and dashboards")
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [["goal"]])
+
+  await clickButton(container, "app#7 open")
+  assert.equal(panel(), null)
+  assert.ok(container.querySelector('aside[aria-label="Pull request"]'))
+  assert.ok(requested.some(path => path.startsWith("/api/sessions/task/")))
+  await clickButton(container, "Results")
+  await clickButton(container, "report.md")
+  assert.ok(container.querySelector(".artifact-split aside[aria-label=\"Session previews\"]"))
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Collapse panel"]')!.click())
+  assert.ok(panel())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.equal(document.activeElement?.textContent, "report.md")
+})
+
 test("empty details never reserve chat space or displace bot work", async t => {
   const { bot, chat } = botChat()
   const session = chat(bot.ownerId)
@@ -1667,16 +2048,16 @@ test("empty details never reserve chat space or displace bot work", async t => {
   assert.equal(container.querySelector(".details-open"), null)
   assert.equal(details(), null)
   await render(false, session)
-  await clickButton(container, "Work0")
-  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  await clickButton(container, "Results")
+  assert.ok(container.querySelector('aside[aria-label="Results"]'))
   assert.equal(details(), null)
 
   await render(false, { ...session, botPersonalTools: true, sandboxId: "sandbox" })
   await act(async () => details()!.click())
   assert.ok(container.querySelector(".details-open"))
-  assert.equal(container.querySelector('aside[aria-label="Work"]'), null)
-  await clickButton(container, "Work0")
-  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  assert.equal(container.querySelector('aside[aria-label="Results"]'), null)
+  await clickButton(container, "Results")
+  assert.ok(container.querySelector('aside[aria-label="Results"]'))
   assert.equal(details()?.getAttribute("aria-pressed"), "false")
 })
 
@@ -1757,7 +2138,7 @@ test("Needs you opens from Workspace and routes an approval only for the review 
   assert.equal(window.document.activeElement, workspace)
   await act(async () => workspace.click())
   assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
-  await clickButton(container, "Needs you1")
+  await clickButton(container, "Results1 needs you")
   assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)
   await clickButton(container, "Review approval")
   assert.deepEqual(open.mock.calls.map(call => call.arguments), [[child.id, approval.id]])
@@ -1788,7 +2169,7 @@ test("Slack return opens Settings without focusing the bot composer", async t =>
   assert.notEqual(document.activeElement, container.querySelector("textarea"))
 })
 
-test("a late bot session opens its Slack return ahead of Work and permits revocation during an update", async t => {
+test("a late bot session opens its Slack return ahead of Results and permits revocation during an update", async t => {
   const { bot, chat } = botChat()
   const session = chat(bot.ownerId)
   t.mock.method(globalThis, "fetch", async (path: string) => {
@@ -2000,7 +2381,7 @@ test("a bot webhook trigger shows its dedicated URL and token once", async t => 
   assert.match(document.body.textContent ?? "", /"prompt":/)
 })
 
-test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
+test("a failed bot lookup offers a retry that restores Results without losing the draft", async t => {
   const { bot, chat } = botChat()
   let attempts = 0
   t.mock.method(globalThis, "fetch", async (path: string) => {
@@ -2010,7 +2391,7 @@ test("a failed bot lookup offers a retry that restores Work without losing the d
   })
   const { window, container, form, render } = await sessionView(t)
   await render(false, chat(bot.ownerId))
-  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Work"))!
+  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Results"))!
   assert.equal(work.getAttribute("aria-expanded"), "false")
   await act(async () => work.click())
   const retry = container.querySelector<HTMLButtonElement>('.bot-work-panel [role="alert"] button')
@@ -2345,6 +2726,47 @@ test("Session presets label the runtime as a harness", async t => {
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
 })
 
+test("Settings Profile changes the theme, saves the choice, and follows appearance changes", async t => {
+  const { renderSettings, container, window } = await sessionView(t)
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage })
+  t.after(() => storage ? Object.defineProperty(globalThis, "localStorage", storage) : Reflect.deleteProperty(globalThis, "localStorage"))
+  const { setAppearance } = await import("../src/appearance")
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  const root = window.document.documentElement
+  root.dataset.theme = "light"
+  await renderSettings({ account, section: "profile", onSelectSection: () => {} })
+  const theme = () => container.querySelector<HTMLSelectElement>('select[aria-label="Theme"]')!
+  assert.equal(theme().value, "light")
+
+  await act(() => {
+    theme().value = "dark"
+    theme().dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  assert.equal(root.dataset.theme, "dark")
+  assert.ok(root.classList.contains("dark"))
+  assert.equal(window.localStorage.getItem("moyai-appearance"), "dark")
+  assert.equal(theme().value, "dark")
+
+  await act(() => setAppearance("light"))
+  assert.equal(theme().value, "light")
+
+  await renderSettings({ account, section: "connections", onSelectSection: () => {} })
+  assert.equal(container.querySelector('select[aria-label="Theme"]'), null)
+})
+
+test("The sidebar keeps the theme toggle only when there is no account to open Settings", async t => {
+  const { container, renderSidebar, window } = await sessionView(t)
+  const root = window.document.documentElement
+  root.dataset.theme = "light"
+  const footer = () => [...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label"))
+  await renderSidebar({ account: undefined, activeTab: "sessions", onSelectTab: () => {} })
+  assert.deepEqual(footer(), ["Dark mode", "Customizations"])
+  await act(async () => container.querySelector<HTMLButtonElement>('footer button[aria-label="Dark mode"]')!.click())
+  assert.equal(root.dataset.theme, "dark")
+  assert.deepEqual(footer(), ["Light mode", "Customizations"])
+})
+
 test("Settings groups the same authorized sections in the sidebar and mobile picker", async t => {
   const { renderSettings, container, window } = await sessionView(t)
   const onSelectSection = t.mock.fn()
@@ -2385,7 +2807,8 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
 test("clicking the current People & access sidebar item leaves the tab open", async t => {
   const { renderSettings, container } = await sessionView(t)
   const onSelectSection = t.mock.fn()
-  await renderSettings({ section: "people-and-access", peopleTab: "roles", onSelectSection })
+  const account = { id: "ada", name: "Ada", email: "ada@example.test", teamId: null, role: "admin", mode: "accounts", signIn: "password" } as const
+  await renderSettings({ account, section: "people-and-access", peopleTab: "roles", onSelectSection })
   assert.equal(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent, "Roles & permissions")
   await clickButton(container, "People & access")
   assert.equal(onSelectSection.mock.callCount(), 0)

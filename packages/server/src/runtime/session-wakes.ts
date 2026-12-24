@@ -4,7 +4,7 @@ import type { OrchestrationToolErrorClass, Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
-import { wakePrefix } from "./tasks.js"
+import { ownerFollowupKey } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
@@ -60,6 +60,11 @@ function nextTime(expression: string, timezone: string, now: Date) {
 
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
   return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
+}
+
+/** When a quiet session will next resume by itself. Goal ticks already show as the goal's own state. */
+export function nextCheckIn(wakes: SessionWake[]): string | undefined {
+  return wakes.flatMap(wake => wake.dueAt && !wake.goalId ? [wake.dueAt] : []).sort()[0]
 }
 
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
@@ -124,9 +129,9 @@ export class SessionWakes {
         linkId: source.linkId, senderId: source.senderId, channel: source.channel, threadTs: source.threadTs,
       } : false
       // Any background turn may schedule timers, but only the owner's own turn,
-      // or a timer wake that already runs with the owner's access, can mint one
-      // that keeps it. GitHub watch wakes and delegated results never do.
-      const ownerWake = live.operationKey.startsWith(wakePrefix) && turn?.interactive === true
+      // or a timer wake or child result that already runs with the owner's access,
+      // can mint one that keeps it. GitHub watch wakes and other results never do.
+      const ownerWake = ownerFollowupKey(live.operationKey) && turn?.interactive === true
       const authorized = !!turn && (!turn.background || ownerWake) && !turn.taskOrigin
         && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
       const visible = rows.filter(w => {
@@ -307,10 +312,11 @@ export class SessionWakes {
         deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
       })
       await this.store.updateSessionPullRequest(repository, prNumber,
-        live ? { status: "closed", headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
+        live ? { status: live.state, headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
     } catch {
       await this.store.updateSessionPullRequest(repository, prNumber, {
-        closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
+        // A routine check without a pending close waits for the next round instead.
+        closeCheckAt: row.closeCheckAt ? new Date(now.getTime() + 60_000).toISOString() : null,
       }, row).catch(() => console.warn("Could not reschedule a pull request check."))
     }
   }
@@ -329,7 +335,7 @@ export class SessionWakes {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
         if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
         if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
-          pr?.state === "closed" || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
+          (pr && pr.state !== "open") || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
           return tx.removeWake(current.id, wake.id)
         }
         if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return

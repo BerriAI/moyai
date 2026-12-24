@@ -11,6 +11,7 @@ Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css
 | Home | Center the 760px composer in the remaining workspace | Send a prompt |
 | Conversation | Center the transcript and composer on the same 46rem (736px) column. The details card floats 12px from the top right; on wide screens the column stays clear of it | Reply, stop, or resolve a pending request |
 | Library | Center a column up to 1040px wide | Put the create action opposite the page title |
+| Artifacts | Sections and people in a `SidebarPane`, then a `clamp(290px, 28vw, 400px)` list, then the page. One column at 900px and below | Preview a page without leaving the list |
 | Settings | Keep navigation flush with the rail. Use up to 940px for content and 560px for a profile form | Keep Save beside the fields it affects |
 
 At 720px and below, move navigation into the drawer. Adapt each panel to its available width with container queries. Keep touch targets at least 44px high on small screens. Let long names wrap where they affect a decision.
@@ -43,9 +44,13 @@ Start from [Skills](src/components/Skills.tsx) for a collection and [Settings](s
 
 Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Use upright tactile enamel e-ink portraits on a shared square grid with transparent backgrounds. Give each a distinct silhouette that reads at 32px. Use 64px for the preview. Start custom bots with the Moyai rock. Show the selected portrait beside the name, with the built-in choices and color swatches below. Choose Original to restore the untinted preset. Keep task settings separate.
 
+## Bot chat
+
+Lead with what the bot achieved, not the sessions it ran. The Results panel beside the chat lists, in order, what needs the user, each goal with its number and chart, work ready for review, work in progress and finished work. Each finished item says what came of it in the bot's own words, and its pull requests, files and previews open beside the chat. State progress only from recorded numbers and a target. Never estimate it. Use plain text for status and links here, without icons. A task's session stays one click away as "Full log".
+
 ## Chat
 
-Keep the prompt and response readable during long runs. Group tool outcomes in one closed disclosure per turn. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
+Keep the prompt and response readable during long runs. Group tool outcomes in closed disclosures, and fold them into one "Worked for" row once the turn has an answer. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
 
 Use `/` for Skills and `@` for connectors. Opening a picker leaves the draft alone. Sending a message is always explicit, including after sign-in.
 

@@ -10,6 +10,7 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { AutomationScheduler } from "./automations.js"
+import { resultSummary } from "./bots.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 
@@ -375,6 +376,54 @@ describe("bot customization and delegation", () => {
     for (const session of [spoof, slack, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
     await store.deleteBot(alexBot.id)
     await store.deleteBot(samBot.id)
+  })
+
+  it("shortens an answer to its opening paragraph as plain text", () => {
+    assert.equal(resultSummary("## Done\n\n**Drops fell** to `0.3%`, see [the PR](https://example.com).\n\nMore."), "Drops fell to 0.3%, see the PR.")
+    assert.equal(resultSummary("```\nlog\n```\n\n- Fixed the\n  retry"), "Fixed the retry")
+    assert.equal(resultSummary("a".repeat(500)).length, 280)
+    assert.equal(resultSummary(" \n"), "")
+  })
+
+  for (const mode of ["memory", "postgres"]) it(`reports what finished bot work produced in ${mode}`, {
+    skip: mode === "postgres" && !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    const store = mode === "postgres" ? new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!) : new MemoryStore()
+    const { app, close } = await createServer({
+      store, config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      sandboxes: new WarmEndpointPoolProvider([]),
+    })
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    const chat = (await app.inject({ method: "POST", url: `/api/bots/${bot.id}/chat` })).json().session
+    const add = async (status: "completed" | "running") => {
+      const session = await store.createSession({ ...chat, id: randomUUID(), isBotChat: false, taskKey: randomUUID() })
+      const now = new Date().toISOString()
+      await store.createRun(RunSchema.parse({ id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status, prompt: "Go",
+        harnessId: session.harnessId, modelId: session.modelId, writerEpoch: 0, startedAt: now, finishedAt: status === "completed" ? now : null }))
+      return session
+    }
+    const [finished, running] = [await add("completed"), await add("running")]
+    for (const { id } of [finished, running]) {
+      await store.appendEvent(id, null, "assistant_message", { text: "Looking." })
+      await store.appendEvent(id, null, "assistant_message", { text: "**Fixed** the retry.\n\nDetails." })
+    }
+    const file = () => ({ id: randomUUID(), name: "report.md", path: "out/report.md", size: 3 })
+    const newest = file()
+    const preview = { id: `${"a".repeat(32)}-${"b".repeat(16)}`, name: "app", port: 3000 }
+    await store.appendEvent(finished.id, null, "artifact_published", file())
+    await store.appendEvent(finished.id, null, "preview_published", preview)
+    await store.appendEvent(finished.id, null, "preview_published", { ...preview, port: 4000 })
+    await store.appendEvent(finished.id, null, "artifact_published", { id: "not-a-publication" })
+    await store.appendEvent(finished.id, null, "artifact_published", newest)
+    const { work } = (await app.inject({ url: `/api/bots/${bot.id}/activity` })).json()
+    const row = (id: string) => work.find((item: { id: string }) => item.id === id)
+    assert.equal(row(finished.id).result, "Fixed the retry.")
+    assert.deepEqual(row(finished.id).outputs, [{ kind: "artifact", ...newest }, { kind: "preview", ...preview, port: 4000 }])
+    assert.equal(row(running.id).result, undefined)
+    assert.deepEqual(row(running.id).outputs, [])
+    for (const { id } of [finished, running, chat]) await store.deleteSession(id)
+    await store.deleteBot(bot.id)
   })
 
   for (const mode of ["memory", "postgres"]) it(`protects bot dependencies during deletion in ${mode}`, {

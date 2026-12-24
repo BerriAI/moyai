@@ -6,6 +6,7 @@ import { api, ApiError } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { botState } from "./botWorkState"
 import { botTemplates, type BotDraft } from "./botTemplates"
 import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
 import "./bots.css"
@@ -221,7 +222,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     <h2>{error ? "Outcomes" : "Other outcomes"}</h2><BotOutcomeRows showBot outcomes={orphans} onSelect={onSelectOutcome} />
   </section>
   return <div className="management-panel"><div className="panel-content">
-    <PanelHeader title="All Bots" description="Bots you create are private by default."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
+    <PanelHeader title="All Bots"><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
     <div className="management-toolbar">
       <div className="management-filters" role="group" aria-label="Bot status">
         <button aria-pressed={!archived} onClick={() => setArchived(false)}>Active</button>
@@ -310,15 +311,14 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
   }, [current.botId])
-  const tasks = sessions.filter(s => !s.isBotChat && (s.taskKey
-    ? (s.botId === current.botId || s.parentSessionId === current.id)
-    : (s.botId === current.botId && !s.parentSessionId)))
   const mine = bots.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = bots.filter(bot => accountId && bot.ownerId !== accountId)
+  const state = (bot: Bot) => botState(sessions.filter(session => session.botId === bot.id))
   const row = (bot: Bot) => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
     aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
     onClick={() => void chat.open(bot)}>
-    <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
+    <BotAvatar bot={bot} /><span className="bot-sidebar-copy"><span className="session-title">{bot.name}</span>
+      {state(bot) && <small>{state(bot)}</small>}</span>
   </button>
   return <>
     <header>
@@ -331,13 +331,6 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
       {shared.length > 0 && <>
         <h3>Shared with me</h3>
         {shared.map(row)}
-      </>}
-      {tasks.length > 0 && <>
-        <h3>Sessions</h3>
-        {tasks.map(task => <button key={task.id} className="sidebar-link" onClick={() => onOpenSession(task.id)}
-          aria-current={task.id === current.id ? "page" : undefined}>
-          <span className="session-title">{task.title}</span>
-        </button>)}
       </>}
     </div>
     <button className="sidebar-link" onClick={onManage}>All Bots</button>

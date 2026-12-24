@@ -4,14 +4,16 @@ import test from "node:test"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
-import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { SessionSchema, type Session } from "@moyai/shared"
+import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { UnseenSessions } from "../src/desktop"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
 const first = SessionSchema.parse({
   id: "first", title: "Slack · can we fix this", userId: "person", modelId: "test", harnessId: "test", blueprintId: "test",
-  createdAt: original, updatedAt: "2026-11-25T12:00:00Z", lastActiveAt: "2026-11-25T12:00:00Z",
+  // Active recently: quiet fixtures should exercise Recent, not the auto-archive of long-inactive families.
+  createdAt: original, updatedAt: "2026-11-25T12:00:00Z", lastActiveAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
   lastUserMessage: { at: original, text: "The recording will not open" },
 })
 
@@ -138,6 +140,13 @@ test("pinned sessions inside folders surface above folders instead of being hidd
   assert.match(markup, /<summary>Pinned/)
   assert.ok(markup.indexOf("Urgent pin") < markup.indexOf("folder-link"))
   assert.doesNotMatch(markup, /Backlog item/)
+  // With the folder open, the pinned session is neither listed nor counted there.
+  const open = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([pinnedInFolder, unpinnedInFolder], new Set()), folders: [{ id: "work", name: "Work" }],
+    selected: unpinnedInFolder.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(open.split("folder-link")[1], /<small>1<\/small>.*folder-history.*Backlog item/s)
+  assert.equal(open.match(/class="session-title">Urgent pin</g)?.length, 1)
 })
 
 test("an empty project in session history tells users to move sessions to a project", () => {
@@ -199,6 +208,20 @@ test("large child families collapse behind a toggle and page when expanded", () 
   assert.ok((active.match(/class="sidebar-session"/g) ?? []).length < 200)
 })
 
+test("a blocked child opens its family and leads the first page, however big the fan-out", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kids = Array.from({ length: 60 }, (_, i) => ({ ...first, id: `kid-${i}`, title: `Kid ${i}`, parentSessionId: "parent" }))
+  const blocked = { ...first, id: "kid-blocked", title: "Stuck kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, ...kids.slice(0, 30), blocked, ...kids.slice(30)], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // The family auto-expands despite its size, and the blocked child renders before every idle sibling.
+  assert.match(markup, /aria-expanded="true"[^>]*>.*61 child sessions · 1 needs you/s)
+  const stuck = markup.indexOf("Stuck kid")
+  assert.ok(stuck !== -1 && stuck < markup.indexOf("Kid "), "blocked child should lead the page")
+})
+
 test("rows say whether work is in progress, needs you, or just finished", () => {
   const now = Date.parse("2026-11-25T13:00:00Z")
   const sent = new Date(original)
@@ -245,7 +268,55 @@ test("the pull request badge takes GitHub's state: open, then merged, then close
   assert.equal(badge([]), undefined)
 })
 
-test("a teammate's session names who started it and offers no owner actions", () => {
+test("the list answers what needs you, what is working, and what happened, in that order", () => {
+  const blocked = { ...first, id: "blocked", title: "Blocked on approval", status: "waiting_approval" as const }
+  const running = { ...first, id: "running", title: "Running task", status: "running" as const }
+  const idle = { ...first, id: "idle", title: "Old question" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([idle, running, blocked], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Needs you<small>1<.*Blocked on approval.*<summary>Working<small>1<.*Running task.*<summary>Recent<small>1<.*Old question/s)
+  // Search results keep the ranked order in one flat list.
+  const flat = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([idle, running, blocked], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.doesNotMatch(flat, /<summary>(Needs you|Working)/)
+})
+
+test("quiet families collapse; small families with live work stay visible and the toggle says what is inside", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const runningKid = { ...first, id: "kid-run", title: "Live kid", parentSessionId: "parent", status: "running" as const }
+  const blockedKid = { ...first, id: "kid-block", title: "Blocked kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, runningKid, blockedKid], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // Live work auto-expands and the toggle summarizes it.
+  assert.match(markup, /aria-expanded="true"[^>]*>.*2 child sessions · 1 working · 1 needs you/s)
+  assert.match(markup, /Live kid/)
+})
+
+test("sessions on the same pull request cluster under the most recent one", () => {
+  const pr = { repository: "o/r", prNumber: 7, branch: "fix", status: "open" }
+  const head = { ...first, id: "head", title: "Fix the retry loop", pullRequests: [pr], lastUserMessage: { at: later, text: "Fix the retry loop" } }
+  const followUp = { ...first, id: "follow", title: "Address review comments", pullRequests: [pr] }
+  const unrelated = { ...first, id: "unrelated", title: "Something else", pullRequests: [{ ...pr, prNumber: 8 }] }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([head, followUp, unrelated], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /aria-label="Related sessions of Fix the retry loop"/)
+  assert.match(markup, /1 related session · linked PRs</)
+  // The follow-up only appears inside the cluster; the session on another PR stays a top-level row.
+  assert.doesNotMatch(markup.split('class="session-children"')[0], /Address review comments/)
+  assert.match(markup, /<summary>Recent<small>2</)
+  assert.equal(markup.match(/class="session-title">Something else</g)?.length, 1)
+  // Search results stay flat.
+  const flat = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([head, followUp, unrelated], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.doesNotMatch(flat, /session-children/)
+})
+
+test("a teammate's session names who started it", () => {
   const shared = { ...first, id: "shared", title: "Fix billing", sharedBy: "Olivia Owner" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
@@ -253,7 +324,204 @@ test("a teammate's session names who started it and offers no owner actions", ()
   assert.match(markup, /<summary>Recent/)
   assert.match(markup, /Started by Olivia Owner</)
   assert.match(markup, /From Slack/)
-  // They can pin it for themselves, but not rename, move or delete it.
+  // They can pin it for themselves. sessionLink.test.ts covers its menu.
   assert.match(markup, /Pin session: Fix billing/)
-  assert.doesNotMatch(markup, /Actions for/)
+})
+
+test("the filter narrows Recent by the session that started each family, and leaves the rest alone", () => {
+  const history = (props: Partial<Parameters<typeof SessionHistory>[0]> & Pick<Parameters<typeof SessionHistory>[0], "rows">) =>
+    renderToStaticMarkup(createElement(SessionHistory,
+      { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {}, ...props }))
+  const mine = { ...first, id: "mine", title: "My own work" }
+  const nested = { ...first, id: "nested", title: "Nested child", parentSessionId: "mine" }
+  const theirs = { ...first, id: "theirs", title: "Their request", sharedBy: "Olivia Owner", status: "running" as const }
+  const theirsPinned = { ...first, id: "kept", title: "Their pinned thread", sharedBy: "Olivia Owner", pinned: true }
+  const rows = historyRows([mine, nested, theirs, theirsPinned], new Set())
+  const onlyMine = (row: (typeof rows)[number]) => !row.session.sharedBy
+  // Running work leads in its own group.
+  assert.match(history({ rows }), /<summary>Pinned<small>1<.*<summary>Working<small>1<.*Their request.*<summary>Recent<small>1<.*My own work/s)
+  const markup = history({ rows, matches: onlyMine })
+  // The quiet child collapses behind its toggle to keep the list short.
+  assert.match(markup, /Their pinned thread.*<summary>Recent<small>1<.*My own work.*1 child session/s)
+  assert.doesNotMatch(markup, /Nested child/)
+  assert.doesNotMatch(markup, /Their request/)
+  // Search looks through everything.
+  assert.match(history({ rows, flat: true, matches: onlyMine }), /Their request/)
+
+  const ids = (given: typeof rows) => given.map(row => row.session.id).sort()
+  // The filter is offered families, not nested children or pinned sessions.
+  assert.deepEqual(ids(filterableRows(rows, [])), ["mine", "theirs"])
+  // A child whose parent is filed in a folder stands alone in Recent; the filed parent heads its folder's
+  // families, and the filter is offered both so a teammate who only appears inside a project still separates.
+  const filed = { ...first, id: "filed", title: "Filed parent", folderId: "work", sharedBy: "Olivia Owner" }
+  const loose = { ...first, id: "loose", title: "Unfiled child", parentSessionId: "filed" }
+  const folders = [{ id: "work", name: "Work" }]
+  const withFolders = historyRows([filed, loose, mine, nested, theirsPinned], new Set())
+  assert.deepEqual(ids(filterableRows(withFolders, folders)), ["filed", "loose", "mine"])
+  const foldered = history({ rows: withFolders, folders, matches: onlyMine, selected: "filed" })
+  // A Started by filter narrows project contents too, so the teammate's filed parent steps out of its section.
+  assert.match(foldered, /Their pinned thread.*folder-history.*<summary>Recent<small>2</s)
+  assert.doesNotMatch(foldered, /Filed parent/)
+})
+
+test("a sleeping session with a timer says when it checks back instead of Finished", () => {
+  const now = Date.parse("2026-11-25T13:00:00Z")
+  const state = (patch: object) => rowState({ ...first, latestEventSeq: 4, lastActiveAt: "2026-11-25T12:55:00Z", ...patch }, new Date(original), now)
+  assert.deepEqual(state({ checkInAt: "2026-11-25T13:10:00Z" }), { tone: "waiting", label: "Checks back in 10 minutes" })
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "paused" }).label, "Checks back in 10 minutes")
+  assert.equal(state({ checkInAt: "2026-11-25T12:59:50Z" }).label, "Checking back")
+  // Later timers name the clock time today, or the day.
+  assert.match(state({ checkInAt: "2026-11-25T15:30:00Z" }).label, /^Checks back \d/)
+  assert.match(state({ checkInAt: "2026-11-28T13:00:00Z" }).label, /^Checks back \D+ 2\d$/)
+  assert.equal(state({}).label, "Finished")
+  // A turn in progress, an approval or a failure still says so.
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "running" }).label, "Working")
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "waiting_approval" }).label, "Needs approval")
+  assert.equal(state({ checkInAt: "2026-11-25T13:10:00Z", status: "failed" }).label, "Failed")
+})
+
+test("a blocked or live child surfaces its quiet family under Needs you or Working", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const blockedKid = { ...first, id: "kid", title: "Blocked kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, blockedKid], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Needs you<small>1<.*Fan out/s)
+  assert.doesNotMatch(markup, /<summary>Recent/)
+})
+
+test("a collapsed family shows the unread dot for updates tucked inside", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kids = [1, 2, 3, 4].map(n => ({ ...first, id: `kid-${n}`, title: `Kid ${n}`, parentSessionId: "parent" }))
+  const markup = renderToStaticMarkup(createElement(UnseenSessions.Provider, { value: new Set(["kid-2"]) },
+    createElement(SessionHistory, {
+      rows: historyRows([parent, ...kids], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    })))
+  assert.match(markup, /aria-expanded="false"[^>]*>.*4 child sessions.*session-unseen/s)
+})
+
+test("an older session linked to two pull-request clusters joins them into one family", () => {
+  const pr = { repository: "o/r", prNumber: 7, branch: "fix", status: "open" }
+  const head = { ...first, id: "head", title: "Fix the retry loop", pullRequests: [pr], lastUserMessage: { at: later, text: "Fix the retry loop" } }
+  const other = { ...first, id: "other", title: "Tune the backoff", pullRequests: [{ ...pr, prNumber: 8 }] }
+  // The bridge lists the older cluster's pull request first; the newest session still leads.
+  const bridge = { ...first, id: "bridge", title: "Start the retry work", pullRequests: [{ ...pr, prNumber: 8 }, pr],
+    lastUserMessage: { at: new Date(Date.parse(first.createdAt) - 86_400_000).toISOString(), text: "Start the retry work" } }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([head, other, bridge], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // Both newer heads and the session that links them show as one family under the most recent.
+  assert.match(markup, /<summary>Recent<small>1</)
+  assert.match(markup, /2 related sessions · linked PRs</)
+  assert.doesNotMatch(markup.split('class="session-children"')[0], /Tune the backoff|Start the retry work/)
+  assert.match(markup.split('class="session-children"')[0], /Fix the retry loop/)
+})
+
+test("while a filter is active, a related pull-request session stands on its own and is filterable", () => {
+  const pr = { repository: "o/r", prNumber: 7, branch: "fix", status: "open" }
+  const head = { ...first, id: "head", title: "Fix the retry loop", pullRequests: [pr], lastUserMessage: { at: later, text: "Fix the retry loop" } }
+  const followUp = { ...first, id: "follow", title: "Address review comments", pullRequests: [pr], sharedBy: "Olivia Owner" }
+  const rows = historyRows([head, followUp], new Set())
+  // Both sessions are offered to the filter, not just the cluster head.
+  assert.deepEqual(filterableRows(rows, []).map(row => row.session.id), ["head", "follow"])
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows, matches: row => Boolean(row.session.sharedBy),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // The matching follow-up shows even though its cluster head is filtered out.
+  assert.match(markup, /Address review comments/)
+  assert.doesNotMatch(markup, /Fix the retry loop|session-children/)
+})
+
+test("a quiet family opens on its own when nested work turns live, and the user's collapse sticks", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kid = { ...first, id: "kid", title: "The kid", parentSessionId: "parent" }
+  const render = (sessions: Session[]) => act(() => root.render(createElement(SessionHistory, {
+    rows: historyRows(sessions, new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  })))
+  const toggle = () => container.querySelector<HTMLButtonElement>("button.session-children-toggle")!
+  try {
+    render([parent, kid])
+    assert.equal(toggle().getAttribute("aria-expanded"), "false")
+    // The child starts running: the family opens without waiting for a remount.
+    render([parent, { ...kid, status: "running" as const }])
+    assert.equal(toggle().getAttribute("aria-expanded"), "true")
+    // The user tucks it away; their choice outlives the family moving between groups.
+    act(() => toggle().click())
+    assert.equal(toggle().getAttribute("aria-expanded"), "false")
+    render([parent, { ...kid, status: "waiting_approval" as const }])
+    assert.equal(toggle().getAttribute("aria-expanded"), "false")
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
+test("a family quiet past the archive window (default 2 days) archives itself, children and all, behind a closed Archive section", () => {
+  const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
+  const parent = { ...first, id: "parent", title: "Old fan out", lastActiveAt: stale }
+  const kid = { ...first, id: "kid", title: "Old kid", parentSessionId: "parent", lastActiveAt: stale }
+  const fresh = { ...first, id: "fresh", title: "Fresh question" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, kid, fresh], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // The stale family leaves Recent for an Archive that renders closed; the fresh session stays in Recent.
+  assert.match(markup, /<summary>Recent<small>1<.*Fresh question/s)
+  assert.match(markup, /<details class="session-day"(?![^>]*open)[^>]*><summary>Archive<small>1<.*Old fan out/s)
+  // One recently active child keeps the whole family out of the Archive.
+  const liveKid = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, { ...kid, lastActiveAt: first.lastActiveAt }, fresh], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.doesNotMatch(liveKid, /<summary>Archive/)
+  // The open session never archives out from under the user.
+  const selected = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, kid, fresh], new Set()), selected: "kid", onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.doesNotMatch(selected, /<summary>Archive/)
+  // An unread update keeps its family in Recent instead of tucking it into the closed Archive unseen.
+  const unread = renderToStaticMarkup(createElement(UnseenSessions.Provider, { value: new Set(["kid"]) },
+    createElement(SessionHistory, {
+      rows: historyRows([parent, kid, fresh], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    })))
+  assert.doesNotMatch(unread, /<summary>Archive/)
+  assert.match(unread, /<summary>Recent<small>2</)
+})
+
+test("the project facet applies per session: pinned rows and children filed elsewhere step aside, the chosen project opens", () => {
+  const filed = { ...first, id: "filed", title: "Filed work", folderId: "work" }
+  const pinnedElsewhere = { ...first, id: "pin-other", title: "Pinned elsewhere", folderId: "other", pinned: true }
+  const parent = { ...first, id: "parent", title: "Unfiled parent" }
+  const filedChild = { ...first, id: "filed-child", title: "Filed child", parentSessionId: "parent", folderId: "work" }
+  const rows = historyRows([filed, pinnedElsewhere, parent, filedChild], new Set())
+  const render = (props: Partial<Parameters<typeof SessionHistory>[0]>) =>
+    renderToStaticMarkup(createElement(SessionHistory, {
+      rows, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {}, ...props,
+    }))
+  const inWork = (row: { session: Session }) => row.session.folderId === "work"
+  // Choosing Work renders only its section, revealed, without the pinned session from another project.
+  const work = render({ folders: [{ id: "work", name: "Work" }], matches: inWork, inProject: inWork, openFolder: "work" })
+  assert.match(work, /folder-link" aria-expanded="true".*Filed work/s)
+  assert.doesNotMatch(work, /Pinned elsewhere/)
+  // Choosing No project hides a child filed in a project even under its unfiled parent.
+  const unfiled = (row: { session: Session }) => !row.session.folderId
+  const none = render({ folders: [], matches: unfiled, inProject: unfiled })
+  assert.match(none, /Unfiled parent/)
+  assert.doesNotMatch(none, /Filed work|Filed child|Pinned elsewhere|child session/)
 })

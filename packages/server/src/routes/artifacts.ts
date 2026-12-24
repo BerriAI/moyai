@@ -14,14 +14,23 @@ const sharing = z.object({
 }).strict()
 const summary = z.object({
   artifact_id: id, title: z.string(), updated_at: z.string().nullable(), visibility, can_edit: z.boolean(),
+  owner_user_id: z.string().nullish(), owner_user_email: z.string().nullish(), in_explore: z.boolean().default(false),
+  /** How someone else's page reached this person. The gateway leaves it empty on their own pages. */
+  shared_via: z.object({ kind: z.enum(["direct", "team"]), team_alias: z.string().nullish() }).nullish(),
+  /** Filled only for someone who may change the sharing. */
+  shared_with: z.array(z.object({ user_id: z.string(), user_email: z.string().nullish() })).default([]),
 })
 const opened = summary.extend({
   source: z.object({ format: z.enum(["html", "markdown"]), content: z.string() }),
   team_id: z.string().nullish(), organization_id: z.string().nullish(),
   max_audience: z.string().nullish(), allow_sharing_with_everyone: z.boolean().optional(),
-  shared_with: z.array(z.object({ user_id: z.string() })).default([]),
 })
 const list = z.object({ artifacts: summary.array(), next_offset: z.number().nullable() })
+
+const listing = z.object({
+  search: z.string().max(256).default(""), offset: z.coerce.number().int().nonnegative().default(0),
+  owner: z.string().max(256).optional(),
+})
 
 export function registerArtifacts(app: FastifyInstance, config: AppConfig, gateway: LiteLLMGateway) {
   for (const method of ["GET", "PATCH"] as const) {
@@ -34,8 +43,9 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
         return reply.code(403).send({ error: "Artifacts require a personal gateway connection." })
       }
       const item = url.endsWith(":id") ? z.object({ id }).parse(request.params).id : undefined
-      const params = z.object({ search: z.string().max(256).default(""), offset: z.coerce.number().int().nonnegative().default(0) }).parse(request.query)
-      const path = item ? "/artifact/" + item : "/artifact/list?" + new URLSearchParams({ search: params.search, offset: String(params.offset) })
+      const params = listing.parse(request.query)
+      // "accessible" is every page this person can open: their own, those shared with them, and open ones.
+      const path = item ? "/artifact/" + item : "/artifact/list?" + new URLSearchParams({ search: params.search, offset: String(params.offset), scope: "accessible" })
       const body = method === "PATCH" ? JSON.stringify(sharing.parse(request.body)) : undefined
       try {
         const { revision } = await login.account(user.id)
@@ -50,7 +60,14 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
             : item ? "This artifact is unavailable or you don’t have access." : "Artifacts are unavailable for this gateway account."
           return reply.code(status >= 400 ? status : 502).send({ error })
         }
-        return (item ? method === "PATCH" ? summary : opened : list).parse(await response.json())
+        if (item) return (method === "PATCH" ? summary : opened).parse(await response.json())
+        // A filtered page can be short or empty while next_offset still points at more.
+        const page = list.parse(await response.json())
+        // The owner filter takes the creator's id or the email (or its start) shown in the list.
+        const owner = params.owner?.toLowerCase()
+        const byOwner = (row: z.infer<typeof summary>) =>
+          !owner || row.owner_user_id?.toLowerCase() === owner || row.owner_user_email?.toLowerCase().startsWith(owner)
+        return { ...page, artifacts: page.artifacts.filter(byOwner) }
       } catch (error) {
         if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
         return reply.code(502).send({ error: "Couldn’t reach gateway artifacts. Check your connection and retry." })

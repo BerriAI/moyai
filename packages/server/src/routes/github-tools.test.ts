@@ -2,9 +2,12 @@ import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
+import { isDeepStrictEqual } from "node:util"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { z } from "zod"
-import { githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { MemoryStore } from "../db/store.js"
@@ -332,6 +335,21 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     }
   })
 
+  it("lists the moyai tools for Claude Code to load with their schemas up front", async t => {
+    const { app, run, mcpToken } = await createLiveFixture()
+    t.after(() => app.close())
+    const listed = await app.inject({
+      method: "POST", url: `/api/internal/delegation/${run.id}`,
+      headers: { authorization: `Bearer ${mcpToken}`, accept: "application/json, text/event-stream" },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    })
+    assert.equal(listed.statusCode, 200)
+    const tools = listed.json<{ result: { tools: { name: string; _meta?: unknown }[] } }>().result.tools
+    const names = tools.map(tool => tool.name)
+    for (const name of ["open_pull_request", "github_view_pr", "github_pr_events"]) assert.ok(names.includes(name), name)
+    assert.deepEqual(tools.filter(tool => !isDeepStrictEqual(tool._meta, ALWAYS_LOAD_TOOL_META)).map(tool => tool.name), [])
+  })
+
   it("forwards percent signs in labels and slash-separated branch names without rewriting the path", async t => {
     const { app, run, mcpToken, requests } = await createLiveFixture(path => {
       if (path.endsWith("/labels/100%25%20coverage")) return new Response(null, { status: 204 })
@@ -465,12 +483,166 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       /^Moyai tool error: github\.comment_on_issue_github_transport_error\nGitHub operation failed: github_transport_error\. GitHub could not be reached\. Try again shortly\.$/)
   })
 
+  for (const { action, path, args, accepted, permission } of [
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, accepted: "actions=read", permission: "Actions: read" },
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, permission: "Actions: read" },
+    { action: "workflow_runs", path: "/actions/runs/301/rerun", args: { action: "rerun", runId: 301 }, accepted: "actions=write", permission: "Actions: write" },
+    { action: "workflow_runs", path: "/actions/runs/301/rerun", args: { action: "rerun", runId: 301 }, permission: "Actions: write" },
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, accepted: "unknown=read,actions=invalid", permission: "Actions: read" },
+    { action: "pr_checks", path: "/pulls/10", args: { prNumber: 10 }, permission: "Pull requests: read" },
+    { action: "pr_checks", path: "/check-runs", args: { prNumber: 10 }, permission: "Checks: read" },
+    { action: "pr_checks", path: "/status", args: { prNumber: 10 }, permission: "Commit statuses: read" },
+    { action: "ci_job_logs", path: "/actions/jobs/301/logs", args: { jobId: 301 }, permission: "Actions: read" },
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, accepted: "actions=read,metadata=read;actions=write", permission: "Actions: read and Metadata: read or Actions: write" },
+  ]) {
+    it(`names the missing GitHub App permission for ${path} (${accepted === undefined ? "fallback" : permission})`, async t => {
+      const { app, run, mcpToken } = await createLiveFixture(requestPath => {
+        if (!requestPath.endsWith(path)) return
+        const response = json({ message: "Resource not accessible by integration" }, 403)
+        if (accepted) response.headers.set("x-accepted-github-permissions", accepted)
+        return response
+      })
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, `github_${action}`, { repository: "Example/repo-1", ...args },
+        new RegExp(`^Moyai tool error: github\\.${action}_http_403_app_permission_missing\\n[^\\n]*${permission}[^\\n]*Ask a GitHub organization owner to grant or approve[^\\n]*Moyai GitHub App\\.$`))
+    })
+  }
+
+  for (const { action, path, args, accepted } of [
+    { action: "comment_on_issue", path: "/issues/21/comments", args: { issueNumber: 21, body: "Comment" }, accepted: "issues=write; pull_requests=write" },
+    { action: "comment_on_issue", path: "/issues/21/comments", args: { issueNumber: 21, body: "Comment" } },
+    { action: "update_issue", path: "/issues/21", args: { issueNumber: 21, state: "closed" }, accepted: "issues=write; pull_requests=write" },
+    { action: "create_issue", path: "/issues", args: { title: "Title" } },
+    { action: "add_labels", path: "/issues/21/labels", args: { number: 21, labels: ["bug"] }, accepted: "issues=write; pull_requests=write" },
+    { action: "remove_labels", path: "/issues/21/labels/bug", args: { number: 21, labels: ["bug"] } },
+    { action: "add_assignees", path: "/issues/21/assignees", args: { number: 21, assignees: ["octocat"] }, accepted: "issues=write; pull_requests=write" },
+    { action: "remove_assignees", path: "/issues/21/assignees", args: { number: 21, assignees: ["octocat"] } },
+    { action: "create_label", path: "/labels", args: { name: "bug", color: "ff0000" }, accepted: "issues=write; pull_requests=write" },
+  ]) {
+    const permission = accepted ? "Issues: write or Pull requests: write" : "Issues: write"
+    it(`names Issues: write and stops retries when ${action} is denied ${accepted ? "with" : "without"} accepted permissions`, async t => {
+      const { app, run, mcpToken, requests } = await createLiveFixture(requestPath => {
+        if (!requestPath.endsWith(path)) return
+        const response = json({ message: "Resource not accessible by integration" }, 403)
+        if (accepted) response.headers.set("x-accepted-github-permissions", accepted)
+        return response
+      })
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, `github_${action}`, { repository: "Example/repo-1", ...args },
+        new RegExp(`^Moyai tool error: github\\.${action}_http_403_app_permission_missing\\n[^\\n]*GitHub requires ${permission} for this operation\\. Do not retry until that permission is granted\\. Ask a GitHub organization owner[^\\n]*$`))
+      assert.equal(requests.filter(request => request.path.endsWith(path)).length, 1)
+    })
+  }
+
+  it("names the missing GitHub App permission before minting a workflow write token", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+      if (!path.endsWith("/repo-1/installation")) return
+      return json({
+        id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+        permissions: { contents: "write", actions: "read" },
+      })
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1", action: "rerun", runId: 301 },
+      /^Moyai tool error: github\.workflow_runs_app_permission_missing\n[^\n]*Actions: write[^\n]*Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
+    assert.ok(!requests.some(request => request.path.endsWith("/actions/runs/301/rerun")))
+  })
+
+  it("names Issues: write and stops retries before minting an issue comment token", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+      if (!path.endsWith("/repo-1/installation")) return
+      return json({
+        id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+        permissions: { contents: "write" },
+      })
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_issue", { repository: "Example/repo-1", issueNumber: 21, body: "Comment" },
+      /^Moyai tool error: github\.comment_on_issue_app_permission_missing\n[^\n]*GitHub requires Issues: write or Pull requests: write for this operation\. Do not retry until that permission is granted\./)
+    assert.ok(!requests.some(request => request.path.endsWith("/issues/21/comments")))
+  })
+
+  it("does not infer a missing GitHub App permission from other 403 denials", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.endsWith("/actions/runs/301/rerun")) return
+      const response = json({ message: "Must have push access" }, 403)
+      response.headers.set("x-accepted-github-permissions", "actions=write")
+      return response
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1", action: "rerun", runId: 301 },
+      /^Moyai tool error: github\.workflow_runs_http_403_access_denied\n/)
+  })
+
+  it("records the upstream 403 detail on the tool span without credentials", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    const leaked = "ghs_" + randomBytes(18).toString("hex")
+    const cases = [
+      { message: "Resource not accessible by integration", accepted: "actions=read", reason: "app_permission_missing",
+        attributes: { "moyai.github.upstream_403_detail": "Resource not accessible by integration", "moyai.github.accepted_permissions": "actions=read" } },
+      { message: `Must have admin rights\nto Repository. token ${leaked} Bearer ${leaked}`, reason: "access_denied",
+        attributes: { "moyai.github.upstream_403_detail": "Must have admin rights to Repository. token [redacted] [redacted]" } },
+    ]
+    let current = cases[0]!
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.endsWith("/actions/runs")) return
+      const response = json({ message: current.message }, 403)
+      if (current.accepted) response.headers.set("x-accepted-github-permissions", current.accepted)
+      return response
+    })
+    t.after(() => app.close())
+    for (const [index, entry] of cases.entries()) {
+      current = entry
+      span = tracer.getTracer("test").startSpan("tool")
+      await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1" },
+        new RegExp(`^Moyai tool error: github\\.workflow_runs_http_403_${entry.reason}\\n`))
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans()[index]?.attributes, entry.attributes)
+    }
+  })
+
+  it("keeps a swallowed 403 off the span and records two denials as one matching pair", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.includes("/check-runs")) {
+        const response = json({ message: "Resource not accessible by integration" }, 403)
+        response.headers.set("x-accepted-github-permissions", "checks=read")
+        return response
+      }
+      if (path.endsWith("/status")) return json({ message: "Must have admin rights to Repository." }, 403)
+    })
+    t.after(() => app.close())
+    const pull = { repository: "Example/repo-1", prNumber: 10 }
+    const view = await callMcpTool(app, run.id, mcpToken, "github_view_pr", pull)
+    assert.deepEqual(view.unavailable, ["checks"])
+    span.end()
+    assert.deepEqual(exporter.getFinishedSpans()[0]?.attributes, {})
+
+    span = tracer.getTracer("test").startSpan("tool")
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", pull, /^Moyai tool error: github\.pr_checks_http_403_/)
+    span.end()
+    const attributes = exporter.getFinishedSpans()[1]?.attributes
+    assert.ok([
+      { "moyai.github.upstream_403_detail": "Resource not accessible by integration", "moyai.github.accepted_permissions": "checks=read" },
+      { "moyai.github.upstream_403_detail": "Must have admin rights to Repository." },
+    ].some(pair => { try { assert.deepEqual(attributes, pair); return true } catch { return false } }), JSON.stringify(attributes))
+  })
+
   it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {
     const responses = [
       { message: "Forbidden", headers: { "x-ratelimit-remaining": "0" } },
       { message: "Forbidden", headers: { "retry-after": "30" } },
       { message: "You have exceeded a secondary rate limit.", headers: {} },
       { message: "Abuse detection triggered.", headers: {} },
+      { message: "Resource not accessible by integration", headers: { "retry-after": "30", "x-accepted-github-permissions": "checks=read" } },
     ]
     let failure = responses[0]!
     const { app, run, mcpToken } = await createLiveFixture(path => {
@@ -549,6 +721,61 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(snapshot.timedOut, true)
     assert.equal(polls, 1)
   })
+
+  for (const laterPoll of ["sleeping between polls", "stalled in a later poll"] as const) {
+    it(`returns the pending snapshot when the replica drains while ${laterPoll}`, async t => {
+      let polls = 0
+      let markPolled!: () => void
+      const polled = new Promise<void>(resolve => { markPolled = resolve })
+      const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
+        if (!path.endsWith("/check-runs")) return
+        if (++polls === 1) {
+          if (laterPoll === "sleeping between polls") markPolled()
+          return json({ check_runs: [{ id: 901, status: "in_progress" }] })
+        }
+        markPolled()
+        return sleep(60_000, undefined, { signal: init?.signal ?? undefined, ref: false }).then(() => json({ check_runs: [] }))
+      })
+      const exporter = new InMemorySpanExporter()
+      const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+      t.after(() => tracer.shutdown())
+      const span = tracer.getTracer("test").startSpan("tool")
+      t.mock.method(trace, "getActiveSpan", () => span)
+      await app.listen({ port: 0, host: "127.0.0.1" })
+      const address = app.server.address() as { port: number }
+      const call = fetch(`http://127.0.0.1:${address.port}/api/internal/delegation/${run.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "github_pr_checks", arguments: {
+            repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 240,
+            pollIntervalSeconds: laterPoll === "sleeping between polls" ? 60 : 2,
+          } },
+        }),
+      })
+      await polled
+      // The production shutdown: stop accepting, wait out the drain window, then cut what is still open.
+      const cut = setTimeout(() => app.server.closeAllConnections(), 1_000)
+      const closed = app.close()
+      t.after(async () => {
+        clearTimeout(cut)
+        app.server.closeAllConnections()
+        await closed
+      })
+      const response = await call
+      clearTimeout(cut)
+      const body = await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      assert.notEqual(body.result.isError, true)
+      const snapshot = JSON.parse(body.result.content[0]!.text)
+      assert.equal(snapshot.pending, true)
+      assert.equal(snapshot.timedOut, true)
+      assert.equal(snapshot.checkRuns[0].id, 901)
+      assert.equal(polls, laterPoll === "sleeping between polls" ? 1 : 2)
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans()[0]?.attributes, { "moyai.github.checks_wait_ended": "server_draining" })
+    })
+  }
 
   it("returns the last pending PR snapshot when a subsequent poll stalls", async t => {
     let polls = 0
@@ -829,7 +1056,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
   it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async () => {
     const { app, broker, store, session, run, installToken, requests } = await createLiveFixture()
     try {
-      const relay = broker.github.apiRelay(session, run, ["Example/repo-1"])!
+      const relay = (await broker.github.apiRelay(session, run, ["Example/repo-1"]))!
       assert.ok(!relay.token.includes(installToken))
 
       // Authorized repo works via /api/v3 prefix (as gh CLI sends it)

@@ -20,6 +20,8 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/customizations/knowledge?q=helm", { tab: "customizations", section: "knowledge", q: "helm" }],
     ["/settings/connections?provider=microsoft-teams&view=workspace", { tab: "settings", section: "connections", provider: "microsoft-teams", workspace: true }],
     ["/settings/connections?provider=onepassword&view=workspace", { tab: "settings", section: "connections", provider: "onepassword", workspace: true }],
+    ["/artifacts", { tab: "artifacts", artifactId: null, q: "" }],
+    ["/artifacts/page%201?q=plan", { tab: "artifacts", artifactId: "page 1", q: "plan" }],
     ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
     ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
@@ -38,6 +40,10 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     assert.deepEqual(parseAppRoute(pathname, search), state, path)
     assert.equal(appRouteUrl(state), path)
   }
+  // Old section and person links open the one list; the person becomes the search box's from: filter.
+  assert.deepEqual(parseAppRoute("/artifacts", "?view=shared-with-me&owner=ana%40example.com&q=plan"),
+    { tab: "artifacts", artifactId: null, q: "from:ana@example.com plan" })
+  assert.deepEqual(parseAppRoute("/artifacts", "?view=manage"), { tab: "artifacts", artifactId: null, q: "" })
   assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
@@ -163,6 +169,17 @@ test("OAuth returns choose the relevant connection and strip only consumed param
   assert.deepEqual(readAppRoute(new URL("/settings/git?gitlab_error=denied", base), false).gitlab, { result: null, error: "denied" })
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), true).slackError, "denied")
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), false).slackError, null)
+})
+
+test("a scoped workspace grant opens only its own workspace apps", () => {
+  const slackOnly = new Set(["slack"] as const)
+  assert.equal(readAppRoute(new URL("/?slack_error=denied", base), slackOnly).slackError, "denied")
+  assert.deepEqual(readAppRoute(new URL("/settings/connections?provider=slack&view=workspace", base), slackOnly).route,
+    { tab: "settings", section: "connections", provider: "slack", workspace: true })
+  assert.deepEqual(readAppRoute(new URL("/settings/connections?provider=github&view=workspace", base), slackOnly).route,
+    { tab: "settings", section: "connections", provider: "github" })
+  assert.deepEqual(readAppRoute(new URL("/settings/connections?provider=onepassword&view=workspace", base), slackOnly).route,
+    { tab: "settings", section: "connections" })
 })
 
 test("Slack OAuth errors survive a reload until settings handles them", () => {

@@ -1,5 +1,6 @@
 import { z } from "zod"
-import type { Approval, RunStatus, Session } from "./sessions.js"
+import type { ArtifactPublication, PreviewPublication } from "./publications.js"
+import type { Approval, RunStatus, Session, SessionPullRequestSummary } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -27,6 +28,12 @@ export const GatewayMcpServerSchema = z.object({
   // connected this server on the gateway, so its tools are left out of
   // sessions. Absent for servers without per-user auth or when unknown.
   userConnection: z.enum(["connected", "needed"]).optional(),
+  /**
+   * Catalog name of a server nobody can sign in to until an admin adds its
+   * OAuth client. The gateway reports it to admins only, so absent can also
+   * mean "not allowed to know".
+   */
+  needsOAuthClient: z.string().optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 
@@ -191,9 +198,18 @@ export const AutomationTriggerFilterSchema = z.object({
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
 
+/** A file or running app a piece of work published. */
+export type BotWorkOutput =
+  | ({ kind: "artifact" } & ArtifactPublication)
+  | ({ kind: "preview" } & PreviewPublication)
+
 export interface BotActivity {
   work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
     status: RunStatus | "not_started"
+    /** What finished work reported: the opening of its last answer, as plain text. */
+    result?: string
+    pullRequests?: SessionPullRequestSummary[]
+    outputs?: BotWorkOutput[]
   }>
   workCount: number
   pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>

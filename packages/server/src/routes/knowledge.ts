@@ -6,7 +6,7 @@ import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
-import { automationMcpCreator } from "../credentials/gateway.js"
+import { automationCreator } from "../credentials/grants.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
 import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
@@ -35,7 +35,7 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
   // A delegated bot task records its creator for owner-checked grants only;
   // the owner's knowledge connector must not attach to it.
   if (run.initiatorSource === "delegation") return
-  if (run.initiatorSource === "automation" && !await automationMcpCreator(store, run, session)) return
+  if (run.initiatorSource === "automation" && !await automationCreator(store, run, session)) return
   if (session.botId && !await BotPolicy.load(store, session)) return
   const account = await gateway.login.account(principal, revision, "task")
   if (account.user.teamId !== session.teamId) return

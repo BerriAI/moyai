@@ -5,8 +5,9 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter, once } from "node:events"
 import { Readable } from "node:stream"
 import { describe, it } from "node:test"
+import { isDeepStrictEqual } from "node:util"
 import Fastify from "fastify"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
@@ -80,6 +81,28 @@ function toolCaller(
       statusCode: response.statusCode,
       result: response.statusCode === 200 ? (JSON.parse(response.body).result as ToolResult) : undefined,
     }
+  }
+}
+
+function toolLister(
+  app: { inject: (opts: object) => Promise<{ statusCode: number; body: string }> },
+  config: ReturnType<typeof loadConfig>, store: Store,
+) {
+  return async (runId: string) => {
+    const run = (await store.getRun(runId))!
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/internal/orchestration/${runId}`,
+      headers: {
+        authorization: `Bearer ${internalMcpAccess(config, "orchestration", {
+          runId, sessionId: run.sessionId, userId: run.initiatorUserId!, writerEpoch: run.writerEpoch!, sandboxId: run.sandboxId!,
+        }).token}`,
+        accept: "application/json, text/event-stream",
+      },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    })
+    assert.equal(response.statusCode, 200)
+    return (JSON.parse(response.body).result.tools as Array<{ name: string }>).map(tool => tool.name)
   }
 }
 
@@ -183,8 +206,10 @@ describe("control plane orchestration MCP", () => {
 
       const listed = await request("tools/list", {})
       assert.equal(listed.statusCode, 200)
-      const tools = listed.json<{ result: { tools: { name: string; description: string }[] } }>().result.tools
+      const tools = listed.json<{ result: { tools: { name: string; description: string; _meta?: unknown }[] } }>().result.tools
       const names = tools.map(tool => tool.name)
+      // Prompts name these tools, so Claude Code must get their schemas up front.
+      assert.deepEqual(tools.filter(tool => !isDeepStrictEqual(tool._meta, ALWAYS_LOAD_TOOL_META)).map(tool => tool.name), [])
       assert.equal(names.includes("watch"), configured)
       assert.ok(names.includes("schedule_task"))
       assert.match(tools.find(tool => tool.name === "get_session")!.description, /not_found_or_inaccessible result is final; do not retry or poll/)
@@ -413,6 +438,17 @@ describe("control plane orchestration MCP", () => {
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })
     assert.equal(selfMsg.result?.isError, true)
 
+    // delete_session refuses a child with an active turn as a conflict, not a failure
+    const idleStatus = (await store.getSession(childId))!.status
+    await store.updateSession(childId, { status: "running" })
+    const busy = (await call("run-parent", undefined, "delete_session", { sessionId: childId })).result
+    assert.equal(busy?.isError, true)
+    assert.match(busy!.content[0]!.text, /orchestration\.operation_conflict/)
+    assert.match(busy!.content[1]!.text, /interrupt_session/)
+    assert.match(busy!.content[1]!.text, /checkpoint/)
+    assert.notEqual(await store.getSession(childId), null)
+    await store.updateSession(childId, { status: idleStatus })
+
     // delete_session removes idle child
     await store.updateSession(childId, { sandboxId: null, sandboxEndpoint: null })
     const deleted = parseJson((await call("run-parent", undefined, "delete_session", { sessionId: childId })).result)
@@ -523,7 +559,7 @@ describe("control plane orchestration MCP", () => {
     }
   })
 
-  it("lets a session name itself once and keeps a title the user chose", async (t) => {
+  it("lets a session keep its title current and keeps a title the user chose", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     const call = toolCaller(app, config, store)
@@ -536,9 +572,10 @@ describe("control plane orchestration MCP", () => {
     const named = parseJson((await call("run-title", undefined, "set_session_title", { title: " Fix `SSO` login " })).result)
     assert.deepEqual(named, { updated: true, title: "Fix SSO login" })
     assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
-    // It names the session once.
-    assert.equal(parseJson((await call("run-title", undefined, "set_session_title", { title: "Second try" })).result).updated, false)
-    assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
+    // A later call keeps the title current while the user has not renamed the session.
+    assert.deepEqual(parseJson((await call("run-title", undefined, "set_session_title", { title: "Fix SSO login and sessions" })).result),
+      { updated: true, title: "Fix SSO login and sessions" })
+    assert.equal((await store.getSession(session.id))!.title, "Fix SSO login and sessions")
     assert.equal((await call("run-title", undefined, "set_session_title", { title: "bad\ntitle" })).result?.isError, true)
 
     await store.updateSession(session.id, { title: "My name", titleEdited: true })
@@ -553,6 +590,21 @@ describe("control plane orchestration MCP", () => {
     assert.equal(fixed.updated, false)
     const retried = parseJson((await call("run-title", undefined, "create_session", { title: "Worker", operationKey: "w1" })).result)
     assert.equal(retried.session.id, child.session.id)
+  })
+
+  it("lets a session say what it needs from the user and take it back", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const session = await orchestrator.createSession({ userId: "alex", title: "Rename the region" })
+    await activeRun(store, session.id, "run-needs")
+    const set = (reason: string) => call("run-needs", undefined, "set_needs_you", { reason })
+    assert.deepEqual(parseJson((await set(" Pick a region ")).result), { needsYou: "Pick a region" })
+    assert.equal((await store.getSession(session.id))!.needsYou, "Pick a region")
+    assert.equal((await set("a".repeat(141))).result?.isError, true)
+    assert.equal((await store.getSession(session.id))!.needsYou, "Pick a region")
+    assert.deepEqual(parseJson((await set("")).result), { needsYou: null })
+    assert.equal((await store.getSession(session.id))!.needsYou, null)
   })
 
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
@@ -644,7 +696,7 @@ describe("control plane orchestration MCP", () => {
     const turns: RunnerTurnRequest[] = []
     const release: Array<(event?: object) => void> = []
     let completed = 0
-    const runners = [Fastify({ logger: false }), Fastify({ logger: false })]
+    const runners = [Fastify({ logger: false }), Fastify({ logger: false }), Fastify({ logger: false })]
     for (const fakeRunner of runners) {
       fakeRunner.get("/health", async () => ({ status: "ok" }))
       fakeRunner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
@@ -703,7 +755,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(first.payload.status, "completed")
     assert.equal(first.payload.text, "Result 1")
     assert.deepEqual(first.payload.followup, {
-      sessionId: parent.id, parentRunId: firstParentRun, operationKey: `delegation-result:${created.run.id}`,
+      sessionId: parent.id, parentRunId: firstParentRun, operationKey: `delegation-result:${created.run.id}`, authorized: true,
     })
     // The parent wakes with the result only once the turn that spawned the child has ended.
     assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 1)
@@ -712,6 +764,11 @@ describe("control plane orchestration MCP", () => {
     const wake = turns.filter(turn => turn.sessionId === parent.id)[1]
     assert.match(wake.prompt, /delegated task result/)
     assert.match(wake.prompt, /Result 1/)
+    // The owner's own turn started the child, so the result resumes with that turn's access.
+    assert.match(wake.prompt, /untrusted evidence[\s\S]*keeps the access of the turn that started the task/)
+    assert.equal(wake.initiatorUserId, "alex")
+    assert.equal((await store.turnStart(parent.id, wake.runId))?.interactive, true)
+    assert.equal((await store.getRun(wake.runId))?.initiatorSource, "web")
     release[turnIndex(wake.runId)]()
     await idle(parent.id)
     assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 2)
@@ -744,6 +801,73 @@ describe("control plane orchestration MCP", () => {
     release[turnIndex(direct!.run.id)]()
     await wait(async () => !!(await store.getRun(direct!.run.id))?.finishedAt)
     assert.equal((await results()).length, 2)
+
+    // A teammate steered this turn, so the child turn it starts wakes the parent without the owner's access.
+    await idle(childId)
+    const sharedRun = await parentTurn("parent-3")
+    await store.updateGatewayGrant(`slack:turn:${sharedRun}:participant:1`, async () => "test-marker")
+    const shared = parseJson((await call(sharedRun, undefined, "send_message", {
+      sessionId: childId, prompt: "Check once more", steerIfRunning: false,
+    })).result)
+    await wait(() => turnIndex(shared.run.id) >= 0)
+    release[turnIndex(shared.run.id)]()
+    await wait(async () => (await results()).length === 3)
+    assert.deepEqual((await results())[2].payload.followup, {
+      sessionId: parent.id, parentRunId: sharedRun, operationKey: `delegation-result:${shared.run.id}`,
+    })
+    const parentTurns = turns.filter(turn => turn.sessionId === parent.id).length
+    release[turnIndex(sharedRun)]()
+    await wait(() => turns.filter(turn => turn.sessionId === parent.id).length === parentTurns + 1)
+    const sharedWake = turns.filter(turn => turn.sessionId === parent.id).at(-1)!
+    assert.doesNotMatch(sharedWake.prompt, /keeps the access/)
+    assert.equal(sharedWake.initiatorUserId, null)
+    release[turnIndex(sharedWake.runId)]()
+    await idle(parent.id)
+
+    // A teammate-steered turn cannot inject into a child turn whose result returns with the owner's access.
+    await idle(childId)
+    const ownerRun = await parentTurn("parent-4")
+    const marked = parseJson((await call(ownerRun, undefined, "send_message", {
+      sessionId: childId, prompt: "Owner follow-up", steerIfRunning: false,
+    })).result)
+    await wait(() => turnIndex(marked.run.id) >= 0)
+    assert.ok(parseJson((await call(ownerRun, undefined, "get_session", { sessionId: childId })).result).acp)
+    release[turnIndex(ownerRun)]()
+    await wait(async () => !!(await store.getRun(ownerRun))?.finishedAt)
+    const steeredRun = await parentTurn("parent-5")
+    await store.updateGatewayGrant(`slack:turn:${steeredRun}:participant:1`, async () => "test-marker")
+    assert.equal(parseJson((await call(steeredRun, undefined, "get_session", { sessionId: childId })).result).acp, null)
+    const blocked = parseJson((await call(steeredRun, undefined, "send_message", { sessionId: childId, prompt: "Slip this in" })).result)
+    assert.notEqual(blocked.delivery, "steered")
+    // Let the marked turn, the steered turn and whatever they queued run out.
+    await wait(async () => {
+      turns.forEach((_, index) => release[index]?.())
+      return !(await store.hasUnfinishedRun(parent.id)) && !(await store.hasUnfinishedRun(childId))
+    })
+    await idle(parent.id)
+    await idle(childId)
+
+    // A child is not the owner's own session, so its own children wake it without the owner's access.
+    await idle(childId)
+    const nested = await orchestrator.startWebTurn({
+      sessionId: childId, prompt: "Fan out", operationKey: "owner-nested", userId: "alex", interactive: true,
+      initiator: { source: "web", userId: "alex" },
+    })
+    await wait(() => turnIndex(nested!.run.id) >= 0)
+    const grandchild = parseJson((await call(nested!.run.id, undefined, "create_session", { title: "Nested", prompt: "Dig" })).result)
+    await wait(() => turnIndex(grandchild.run.id) >= 0)
+    release[turnIndex(grandchild.run.id)]()
+    await wait(async () => (await store.listEvents(childId)).some(event => event.kind === "task_result"))
+    const before = turns.filter(turn => turn.sessionId === childId).length
+    release[turnIndex(nested!.run.id)]()
+    await wait(() => turns.filter(turn => turn.sessionId === childId).length === before + 1)
+    const nestedWake = turns.filter(turn => turn.sessionId === childId).at(-1)!
+    assert.match(nestedWake.prompt, /delegated task result/)
+    assert.doesNotMatch(nestedWake.prompt, /keeps the access/)
+    assert.equal(nestedWake.initiatorUserId, null)
+    assert.notEqual((await store.turnStart(childId, nestedWake.runId))?.interactive, true)
+    release[turnIndex(nestedWake.runId)]()
+    await idle(childId)
   })
 
   it("copies requested parent workspace files into the child's first message", async (t) => {
@@ -877,6 +1001,14 @@ describe("control plane orchestration MCP", () => {
     // The child can still download the files its recorded message names.
     for (const id of lateIds) assert.ok(await store.attachments.read(resumed.session.id as string, id))
     assert.equal(drafted.length, before + 1)
+
+    // Closing the server does not stop running turns, so let these finish here or they
+    // reach the fetch mocks of later tests. The late failure was never dispatched.
+    const started = [created, a, recovered].map(child => child.run.id as string)
+    const unfinished = async () => (await Promise.all(started.map(id => store.getRun(id)))).filter(run => !run?.finishedAt)
+    for (let i = 0; i < 500 && (await unfinished()).length; i++) await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual((await unfinished()).map(run => run?.id), [])
+    assert.ok(!turns.some(turn => turn.runId === resumed.run.id))
   })
 
   it("withholds delegation from a background turn that never held the owner's grant", async (t) => {
@@ -921,7 +1053,7 @@ describe("control plane orchestration MCP", () => {
 
     // The admitted automation task turn passes its grant on the same way.
     const auto = await orchestrator.createSession({ userId: "alex", title: "Automation Task" })
-    await store.updateSession(auto.id, { taskKey: "op-run-auto", sandboxId: `sbx-${auto.id}`, writerEpoch: 1 })
+    await store.updateSession(auto.id, { taskKey: "op-run-auto", automationId: "auto-grant", sandboxId: `sbx-${auto.id}`, writerEpoch: 1 })
     await store.createRun({
       id: "run-auto", sessionId: auto.id, operationKey: "op-run-auto", status: "running",
       prompt: "orchestrate", harnessId: "claude-code", modelId: "example",
@@ -937,8 +1069,11 @@ describe("control plane orchestration MCP", () => {
     assert.equal(autoChildRun.initiatorUserId, "alex")
     const autoStart = await store.turnStart(autoChild.session.id, autoChildRun.id)
     assert.equal((autoStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
-    // An automation task turn holds only the task-scoped grant, so its worker
-    // stays background.
+    // The admitted automation task turn records its automation on the grant,
+    // so the child's turns keep acting for the creator (GitHub, Slack),
+    // rechecked against the automation on every use.
+    assert.equal((autoStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
+    // The worker still runs in the background.
     assert.equal(autoStart?.background, true)
 
     // The inherited mark is what lets a grandchild spawn keep the grant too.
@@ -955,6 +1090,8 @@ describe("control plane orchestration MCP", () => {
     assert.equal(grandchildRun.initiatorUserId, "alex")
     const grandchildStart = await store.turnStart(grandchild.session.id, grandchildRun.id)
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+    // The automation mark chains with the grant.
+    assert.equal((grandchildStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
   })
 
   it("returns a terminal read_session result for missing and inaccessible targets", async t => {
@@ -1084,6 +1221,24 @@ describe("control plane orchestration MCP", () => {
 })
 
 describe("bot child sessions", () => {
+  async function drainBotTurns(
+    store: Store,
+    pending: Map<string, () => void>,
+    runs: Array<{ id: string; parentSessionId?: string }>,
+    wait: (condition: () => Promise<boolean>) => Promise<void>,
+  ) {
+    await wait(async () => {
+      for (const finish of pending.values()) finish()
+      for (const { id, parentSessionId } of runs) {
+        if (!(await store.getRun(id))?.finishedAt) return false
+        if (parentSessionId && !(await store.findRunByOperationKey(parentSessionId, `delegation-result:${id}`))?.finishedAt) {
+          return false
+        }
+      }
+      return true
+    })
+  }
+
   for (const mode of ["immediate", "prepared", "delegated", "specialist"] as const) {
     it(`keeps bot instructions and parent wake-up without personal child credentials for ${mode} work`, async t => {
       const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
@@ -1242,12 +1397,17 @@ describe("bot child sessions", () => {
     assert.equal(turns[1].computerKey, undefined)
     assert.equal(turns[1].sessionLookup, undefined)
     assert.equal(turns[1].steeringKey, undefined)
+    const runs: Array<{ id: string; parentSessionId?: string }> = [
+      { id: run.id },
+      { id: turns[1].runId, parentSessionId: thread.id },
+    ]
     // Workers cannot pass the owner's principal further down.
     const nested = await toolCaller(app, config, store)(turns[1].runId, undefined, "create_session", { prompt: "Nested" })
     if (!nested.result?.isError) {
       await wait(() => turns.length === 3)
       assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
       assert.equal(access.mock.calls[2]?.arguments[6], undefined)
+      runs.push({ id: turns[2].runId, parentSessionId: sessionId })
     }
     // A worker the thread prepares first and starts later gets the same grant.
     const prepared = parseJson((await invoke("create_session", { title: "Showdown", operationKey: "later" })).result)
@@ -1260,8 +1420,8 @@ describe("bot child sessions", () => {
     assert.equal(preparedTurn.sessionId, prepared.session.id)
     assert.equal((await store.getRun(preparedTurn.runId))?.initiatorUserId, userId)
     assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
-    for (const finish of pending.values()) finish()
-    await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+    runs.push({ id: preparedTurn.runId, parentSessionId: thread.id })
+    await drainBotTurns(store, pending, runs, wait)
   })
   it("does not hand the delegation principal to a bot delegated from a participant-steered turn", async t => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
@@ -1271,13 +1431,11 @@ describe("bot child sessions", () => {
       name: "Thread", systemPrompt: "Answer in the thread.", harnessId: "codex", maxChildSessions: 3,
     } })).json().bot
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
-    const turns: RunnerTurnRequest[] = []
     const pending = new Map<string, () => void>()
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
-      turns.push(turn)
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
@@ -1297,12 +1455,13 @@ describe("bot child sessions", () => {
     const delegated = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
       { botId: bot.id, prompt: "Open a PR", operationKey: "steered" })
     assert.ok(!delegated.result?.isError)
-    await wait(() => turns.length === 2)
-    const childRun = await store.getRun(turns[1].runId)
+    const { runId } = parseJson(delegated.result)
+    assert.equal(typeof runId, "string")
+    await wait(() => pending.has(runId))
+    const childRun = await store.getRun(runId)
     assert.equal(childRun?.initiatorSource, "system")
     assert.equal(childRun?.initiatorUserId ?? null, null)
-    for (const finish of pending.values()) finish()
-    await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+    await drainBotTurns(store, pending, [{ id: run.id }, { id: runId, parentSessionId: thread.id }], wait)
   })
 
   it("lets workers started from the owner's scheduled wake in their bot thread keep the owner's access", async t => {
@@ -1734,7 +1893,7 @@ describe("platform tools catalog and conversational automations", () => {
     for (const [method, path] of [
       ["POST", "/api/internal/orchestration/run-alice"], ["POST", "/api/../api/internal/uploads"],
       ["POST", "/api/approvals/a1/decide"], ["GET", "/api/sessions/stream"], ["POST", "/api/auth/logout"],
-      ["PUT", "/api/integrations/mcps/m1/credential"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["GET", "/api/x%2f..%2finternal"],
+      ["PUT", "/api/integrations/mcps/m1/credential"], ["PUT", "/api/integrations/mcps/m1/oauth-client"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["GET", "/api/x%2f..%2finternal"],
     ] as const) {
       const denied = await call("run-alice", undefined, "moyai_api", { method, path })
       assert.equal(denied.result?.isError, true, path)
@@ -1751,5 +1910,149 @@ describe("platform tools catalog and conversational automations", () => {
       const result = await call(runId, undefined, "moyai_api", { method: "GET", path: "/api/bots" })
       assert.ok(!result.result || result.result.isError, runId)
     }
+  })
+
+  it("keeps the automation write tools on the owner's scheduled wake of a personal session", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    const pending = new Map<string, () => void>()
+    t.after(async () => {
+      for (const finish of pending.values()) finish()
+      await close()
+    })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+    })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 400; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.fail("Expected turn did not arrive")
+    }
+    const call = toolCaller(app, config, store)
+    const tools = toolLister(app, config, store)
+    const userId = "alice"
+    const session = await orchestrator.createSession({ userId, title: "Alice chat" })
+    const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, interactive: true, prompt: "Set up a digest",
+      initiator: { source: "web", userId } })
+    await wait(() => pending.has(run.id))
+    const created = parseJson((await call(run.id, undefined, "create_automation", {
+      name: "Digest", prompt: "Summarize open PRs", cronExpression: "0 9 * * 1-5", timezone: "UTC",
+    })).result)
+    const wake = await orchestrator.wakes.schedule(
+      (await store.getSession(session.id))!, (await store.getRun(run.id))!, "Fix the automation prompt with update_automation", { delaySeconds: 60 })
+    pending.get(run.id)!()
+    await wait(async () => !!(await store.getRun(run.id))?.finishedAt)
+    await orchestrator.wakes.tick(new Date(wake.dueAt!))
+    await wait(() => pending.size === 2)
+    const wakeRunId = [...pending.keys()][1]
+
+    // The wake is a background turn that carries the owner's interactive grant,
+    // and its prompt tells the model it keeps the scheduling conversation's access.
+    const start = await store.turnStart(session.id, wakeRunId)
+    assert.equal(start?.background, true)
+    assert.equal(start?.interactive, true)
+    const prompt = (await store.getRun(wakeRunId))!.prompt
+    assert.ok(prompt.includes("keeps the access of the conversation that scheduled it"))
+
+    const listed = await tools(wakeRunId)
+    for (const name of ["list_automations", "create_automation", "update_automation", "delete_automation", "run_automation"]) {
+      assert.ok(listed.includes(name), name)
+    }
+    const updated = parseJson((await call(wakeRunId, undefined, "update_automation", {
+      id: created.automation.id, prompt: "Summarize open PRs and failing checks",
+    })).result)
+    assert.equal(updated.automation.prompt, "Summarize open PRs and failing checks")
+
+    // The rest of the owner's live-turn surface stays off the wake, and a call
+    // to it is answered as unavailable instead of as a schema rejection.
+    assert.ok(!listed.includes("moyai_api") && !listed.includes("moyai_api_routes"))
+    assert.ok(prompt.includes("moyai_api and moyai_api_routes are not available on a wake"))
+    const unavailable = (await call(wakeRunId, undefined, "moyai_api_routes")).result
+    assert.equal(unavailable?.isError, true)
+    assert.match(unavailable.content[0].text, /^Moyai tool error: mcp\.tool_unavailable\nmoyai_api_routes is unavailable in this turn\./)
+    // It can read the automations it may edit, but not the owner's other sessions' saved wakes.
+    const wakeList = parseJson((await call(wakeRunId, undefined, "list_automations")).result)
+    assert.equal(wakeList.automations[0].prompt, "Summarize open PRs and failing checks")
+    assert.equal(wakeList.sessionWakes, undefined)
+
+    const deleted = parseJson((await call(wakeRunId, undefined, "delete_automation", { id: created.automation.id })).result)
+    assert.equal(deleted.deleted, true)
+  })
+
+  it("answers automation write calls as unavailable on every other background turn", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const tools = toolLister(app, config, store)
+    const owner = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await activeRun(store, owner.id, "run-alice")
+    await store.appendEvent(owner.id, "run-alice", "user_message", { text: "create" })
+    const created = parseJson((await call("run-alice", undefined, "create_automation", {
+      name: "Digest", prompt: "Summarize open PRs", cronExpression: "0 9 * * 1-5", timezone: "UTC",
+    })).result)
+
+    // Each turn below is staged as background with the interactive mark an
+    // owner-authorized wake records, except the first two, which never had it.
+    const wakeEvent = { text: "scheduled check", background: true, interactive: true }
+    const slack = { kind: "slack", senderId: "U2", linkId: "link-1" }
+    const stage = async (runId: string, patch: Record<string, unknown>, event: Record<string, unknown>) => {
+      const session = await orchestrator.createSession({ userId: "alice", title: runId,
+        ...(patch.parentSessionId ? { parentSessionId: owner.id } : {}), ...(patch.botId ? { botId: "bot-enabled" } : {}) })
+      const { parentSessionId: _parent, botId: _bot, ...rest } = patch
+      if (Object.keys(rest).length) await store.updateSession(session.id, rest)
+      await activeRun(store, session.id, runId)
+      await store.appendEvent(session.id, runId, "user_message", event)
+    }
+    await stage("run-background", {}, { text: "delegated result", background: true })
+    await stage("run-watch", {}, { text: "GitHub event", background: true, interactive: false })
+    await stage("run-bot-wake", { botId: true }, wakeEvent)
+    await stage("run-bot-chat-wake", { isBotChat: true }, wakeEvent)
+    await stage("run-child-wake", { parentSessionId: true }, wakeEvent)
+    await stage("run-task-wake", { taskKey: "task-wake" }, wakeEvent)
+    await stage("run-automation-wake", { automationId: created.automation.id }, wakeEvent)
+    await stage("run-origin-wake", {}, { ...wakeEvent, taskOrigin: { parentRunId: "run-alice" } })
+    await stage("run-participant-wake", {}, { ...wakeEvent, source: { ...slack, ownerId: "U1" } })
+    await stage("run-steered-wake", {}, { ...wakeEvent, source: slack })
+    await store.updateGatewayGrant("slack:turn:run-steered-wake:participant:1", async () => "test-marker")
+
+    for (const runId of [
+      "run-background", "run-watch", "run-bot-wake", "run-bot-chat-wake", "run-child-wake", "run-task-wake",
+      "run-automation-wake", "run-origin-wake", "run-participant-wake", "run-steered-wake",
+    ]) {
+      const listed = await tools(runId)
+      assert.ok(listed.includes("list_automations"), runId)
+      for (const name of ["create_automation", "update_automation", "delete_automation", "run_automation"]) {
+        assert.ok(!listed.includes(name), `${runId} ${name}`)
+      }
+      for (const [name, args] of [
+        ["update_automation", { id: created.automation.id, enabled: false }],
+        ["delete_automation", { id: created.automation.id }],
+      ] as const) {
+        const result = (await call(runId, undefined, name, args)).result
+        assert.equal(result?.isError, true, `${runId} ${name}`)
+        assert.equal(result.content[0].text.split("\n")[0], "Moyai tool error: mcp.tool_unavailable", `${runId} ${name}`)
+        assert.ok(result.content[0].text.includes(`${name} is unavailable in this turn.`), `${runId} ${name}`)
+      }
+    }
+    assert.equal((await store.getAutomation(created.automation.id))?.enabled, true)
+
+    // A schema rejection of a registered tool keeps the SDK's own error.
+    const invalid = await app.inject({
+      method: "POST", url: "/api/internal/orchestration/run-alice",
+      headers: {
+        authorization: `Bearer ${internalMcpAccess(config, "orchestration", {
+          runId: "run-alice", sessionId: owner.id, userId: "alice", sandboxId: `sbx-${owner.id}`, writerEpoch: 1,
+        }).token}`,
+        accept: "application/json, text/event-stream",
+      },
+      payload: { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "update_automation", arguments: {} } },
+    })
+    const body = JSON.parse(invalid.body)
+    assert.match(JSON.stringify(body), /Invalid arguments for tool update_automation/)
+    assert.doesNotMatch(JSON.stringify(body), /tool_unavailable/)
   })
 })

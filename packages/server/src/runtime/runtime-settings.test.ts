@@ -103,6 +103,45 @@ test("RuntimeSettings persists overrides across instances and resets back to def
   assert.equal(reset.blueprints.find(b => b.id === "portable-default")?.effective.cpu, DEFAULT_BLUEPRINTS[0]!.cpuLimit)
 })
 
+test("RuntimeSettings keeps the portable memory request when raising the limit and clamps it when lowering the limit", async () => {
+  const settings = new RuntimeSettings(loadConfig({ MOYAI_AUTH_MODE: "dev" }), new MemoryStore())
+
+  const raised = await settings.save({ blueprints: { "portable-default": { memory: "16Gi" } } })
+  const portable = raised.blueprints.find(b => b.id === "portable-default")!
+  assert.equal(portable.defaults.memoryRequest, "4Gi")
+  assert.equal(portable.overrides.memoryRequest, null)
+  assert.equal(portable.effective.memory, "16Gi")
+  assert.equal(portable.effective.memoryRequest, "4Gi")
+
+  const lowered = await settings.save({ blueprints: { "portable-default": { memory: "2Gi" } } })
+  assert.equal(lowered.blueprints.find(b => b.id === "portable-default")?.effective.memoryRequest, "2Gi")
+})
+
+test("RuntimeSettings persists and clears explicit memory requests", async () => {
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+  const store = new MemoryStore()
+  const settings = new RuntimeSettings(config, store)
+
+  const saved = await settings.save({ blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2.1G" } } })
+  assert.equal(saved.blueprints.find(b => b.id === "portable-default")?.overrides.memoryRequest, "2.1G")
+  const reloaded = new RuntimeSettings(config, store)
+  assert.equal((await reloaded.load()).blueprints.get("portable-default")?.memoryRequest, "2.1G")
+  let notified = 0
+  reloaded.onChange(() => { notified++ })
+
+  const cleared = await reloaded.save({ blueprints: { "portable-default": { memoryRequest: null } } })
+  assert.equal(cleared.blueprints.find(b => b.id === "portable-default")?.effective.memoryRequest, "2Gi")
+  assert.equal(notified, 1)
+})
+
+test("RuntimeSettings rejects an explicit memory request above its limit", async () => {
+  const settings = new RuntimeSettings(loadConfig({ MOYAI_AUTH_MODE: "dev" }), new MemoryStore())
+  await assert.rejects(
+    () => settings.save({ blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2.2G" } } }),
+    { name: "Error", message: /Memory request .* must not exceed its memory limit \(2Gi\)/ },
+  )
+})
+
 test("RuntimeSettings rejects invalid warm pool bounds, CPU requests above limits, unknown blueprints, and oversized checkpoints", async () => {
   const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
   const settings = new RuntimeSettings(config, new MemoryStore())

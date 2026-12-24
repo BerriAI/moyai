@@ -2,6 +2,9 @@ import { memo, useLayoutEffect, useRef } from "react"
 import { Check, ChevronRight, Circle, FileCode, LoaderCircle, Terminal } from "lucide-react"
 import type { PlanEntry } from "@moyai/shared"
 import type { ToolStep } from "./sessionTimeline"
+import { workspaceRelativePath } from "./artifactTabs"
+
+export type OpenFile = (file: string, opener: HTMLElement) => void
 
 const number = new Intl.NumberFormat()
 
@@ -31,7 +34,15 @@ function LiveOutputPre({ output, live, label = "Output" }: { output: string; liv
   >{output}</pre>
 }
 
-export function EditPreview({ path, oldText, newText, truncated }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number]) {
+function FileCaption({ path, onOpenFile }: { path: string; onOpenFile?: OpenFile }) {
+  const file = onOpenFile && workspaceRelativePath(path)
+  const content = <><FileCode size={14} aria-hidden /><code>{path}</code></>
+  if (!file) return <div className="tool-caption">{content}</div>
+  return <button type="button" className="tool-caption tool-file" title={`Open ${path}`}
+    onClick={event => onOpenFile(file, event.currentTarget)}>{content}</button>
+}
+
+export function EditPreview({ path, oldText, newText, truncated, onOpenFile }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number] & { onOpenFile?: OpenFile }) {
   const before = oldText ? oldText.split("\n") : []
   const after = newText ? newText.split("\n") : []
   let start = 0
@@ -42,7 +53,7 @@ export function EditPreview({ path, oldText, newText, truncated }: NonNullable<N
   const removed = before.slice(start, before.length - end)
   const added = after.slice(start, after.length - end)
   return <div className="tool-preview">
-    <div className="tool-caption"><FileCode size={14} aria-hidden /><code>{path}</code></div>
+    <FileCaption path={path} onOpenFile={onOpenFile} />
     <pre className="approval-diff" tabIndex={0} aria-label={`Changes to ${path}`}>
       {before.slice(Math.max(start - 2, 0), start).map(line => `  ${line}\n`).join("")}
       {removed.length > 0 && <span data-change="-">{removed.map(line => "- " + line).join("\n")}{"\n"}</span>}
@@ -98,7 +109,7 @@ function hasDetails({ details }: ToolStep) {
     details.exitCode !== undefined || details.edits?.length || details.editsTruncated))
 }
 
-const ToolContent = memo(function ToolContent({ step, running }: { step: ToolStep; running: boolean }) {
+const ToolContent = memo(function ToolContent({ step, running, onOpenFile }: { step: ToolStep; running: boolean; onOpenFile?: OpenFile }) {
   const { state, details } = step
   if (!details) return null
   const live = running && state === "pending"
@@ -111,7 +122,8 @@ const ToolContent = memo(function ToolContent({ step, running }: { step: ToolSte
       <pre tabIndex={0} aria-label="Command">{details.command}</pre>
     </div>}
     {details.path && !details.command && !details.edits?.length &&
-      <div className="tool-caption"><FileCode size={14} aria-hidden /><code>{details.path}</code></div>}
+      // A search or an unnamed tool can point at a folder, which has no preview.
+      <FileCaption path={details.path} onOpenFile={["read", "edit"].includes(toolType(step)) ? onOpenFile : undefined} />}
     {!details.command && details.exitCode !== undefined && <div className="tool-caption">Exit code {details.exitCode}</div>}
     {details.output && details.output !== details.stderr && <div className="tool-preview">
       <LiveOutputPre output={details.output} live={live} label={outputLabel} />
@@ -119,17 +131,17 @@ const ToolContent = memo(function ToolContent({ step, running }: { step: ToolSte
     {details.stderr && <div className="tool-preview">
       <LiveOutputPre output={details.stderr} live={live} label="Standard error" />
     </div>}
-    {details.edits?.map((edit, i) => <EditPreview key={i} {...edit} />)}
+    {details.edits?.map((edit, i) => <EditPreview key={i} {...edit} onOpenFile={onOpenFile} />)}
     {details.editsTruncated && <p>Additional edits truncated.</p>}
   </>
 })
 
-const ToolCard = memo(function ToolCard({ step, running }: { step: ToolStep; running: boolean }) {
+const ToolCard = memo(function ToolCard({ step, running, onOpenFile }: { step: ToolStep; running: boolean; onOpenFile?: OpenFile }) {
   const title = <ToolTitle step={step} running={running} />
   if (!hasDetails(step)) return <div className="tool-heading">{title}</div>
   return <details className="tool-card">
     <summary>{title}<ChevronRight size={14} aria-hidden /></summary>
-    <ToolContent step={step} running={running} />
+    <ToolContent step={step} running={running} onOpenFile={onOpenFile} />
   </details>
 })
 
@@ -145,7 +157,7 @@ function PlanList({ entries }: { entries: PlanEntry[] }) {
   </ul>
 }
 
-export const SessionActivity = memo(function SessionActivity({ tools, omitted, thought, plan, reasoningTokens, running, active, thinking }: {
+export const SessionActivity = memo(function SessionActivity({ tools, omitted, thought, plan, reasoningTokens, running, active, thinking, onOpenFile }: {
   tools: ToolStep[]
   omitted: number
   thought?: string
@@ -154,6 +166,7 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, t
   running: boolean
   active?: boolean
   thinking?: boolean
+  onOpenFile?: OpenFile
 }) {
   const total = tools.length + omitted
   const single = total === 1 && tools.length === 1 ? tools[0] : undefined
@@ -179,8 +192,8 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, t
       {plan && <PlanList entries={plan} />}
       {thought && <pre className="thought-body" tabIndex={0} aria-label="Reasoning">{thought}</pre>}
       {omitted > 0 && <p>{omitted} earlier tool {omitted === 1 ? "call" : "calls"} omitted.</p>}
-      {single ? <ToolContent step={single} running={running} /> : tools.length > 0 &&
-        <ol>{tools.map(step => <li key={step.id}><ToolCard step={step} running={running} /></li>)}</ol>}
+      {single ? <ToolContent step={single} running={running} onOpenFile={onOpenFile} /> : tools.length > 0 &&
+        <ol>{tools.map(step => <li key={step.id}><ToolCard step={step} running={running} onOpenFile={onOpenFile} /></li>)}</ol>}
       {reasoningTokens && <p>{number.format(reasoningTokens)} reasoning token{reasoningTokens === 1 ? "" : "s"}</p>}
     </div>
   </details>

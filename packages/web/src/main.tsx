@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
+import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -16,7 +16,7 @@ import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { SidebarLogo } from "./brand"
-import { ArtifactLibrary } from "./components/Artifacts"
+import { ArtifactLibrary } from "./components/ArtifactLibrary"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
@@ -37,10 +37,10 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
-import type { ConnectionProvider } from "./appRoute"
+import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
-import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
+import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
@@ -51,6 +51,15 @@ import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 
+/** The workspace apps this account may configure: every app for Admin, otherwise those its role grants. */
+function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions: GatewayAccount["permissions"]): WorkspaceApps {
+  if (role === "admin") return true
+  const apps = new Set<ConnectionProvider>()
+  if (permissions?.includes("github.manage")) apps.add("github")
+  if (permissions?.includes("slack.manage")) apps.add("slack")
+  return apps
+}
+
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -59,7 +68,8 @@ const defaultBoardScope: BoardScope = { kind: "all" }
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
-  const isAdmin = account?.role === "admin"
+  const workspaceApps = React.useMemo(() => workspaceAppsFor(account?.role, account?.permissions),
+    [account?.role, account?.permissions])
   const {
     route,
     githubReturn,
@@ -68,7 +78,7 @@ function App({ account, onAccountChange }: {
     slackError,
     clearSlackError,
     navigate: navigateRoute,
-  } = useAppRoute(isAdmin)
+  } = useAppRoute(workspaceApps)
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
@@ -84,7 +94,6 @@ function App({ account, onAccountChange }: {
   if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
   if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
-  const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
@@ -174,7 +183,7 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
+  const { project, changed, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
       || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
   )
@@ -344,8 +353,8 @@ function App({ account, onAccountChange }: {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
   }
-  const openSlackSettings = isAdmin ? () => openConnection("slack", true) : undefined
-  const openGitHubSettings = () => openConnection("github", isAdmin ? true : undefined)
+  const openSlackSettings = canManageWorkspaceApp(workspaceApps, "slack") ? () => openConnection("slack", true) : undefined
+  const openGitHubSettings = () => openConnection("github", canManageWorkspaceApp(workspaceApps, "github") ? true : undefined)
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
@@ -832,7 +841,7 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
-  useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
+  const unseen = useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
     newSession: () => navigateSession(null),
     showSessions: () => {
       setSessionsCollapsed(false)
@@ -845,16 +854,16 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><div className="app">
       <Sidebar
         account={account}
-        collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
-        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : activeTab === "board" ? setBoardCollapsed : setSessionsCollapsed)(value => !value)}
+        collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
+        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
-        onOpenSlackConnection={workspace => openConnection("slack", workspace && isAdmin ? true : undefined)}
+        onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
@@ -877,8 +886,6 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
-        boardScope={boardScope}
-        onSelectBoardScope={selectBoardScope}
         onMoveSessionToFolder={async (sessionId, folderId) => {
           try {
             await api.editSession(sessionId, { folderId })
@@ -929,14 +936,18 @@ function App({ account, onAccountChange }: {
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
+            accountName={account?.name}
             key={activeSessionId}
+            slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}
             session={activeSession && listed ? {
               ...activeSession,
-              // Only the sidebar response includes pull request summaries.
+              // Only the sidebar response includes pull request summaries, and it is also the
+              // live source for titles: agent renames update it without setting titleEdited.
               pullRequests: listed.pullRequests,
-              ...(listed.titleEdited && { title: listed.title, titleEdited: true }),
+              title: listed.title,
+              titleEdited: listed.titleEdited,
             } : activeSession}
             sessions={sessions}
             timeline={timeline}
@@ -949,7 +960,12 @@ function App({ account, onAccountChange }: {
             profiles={profiles}
             appliedProfileName={appliedProfile?.accountId === accountId && appliedProfile?.sessionId === activeSessionId
               ? appliedProfile.name : undefined}
+            defaultProfileName={account?.sessionPreference?.kind === "profile" ? account.sessionPreference.id : undefined}
             onApplyProfile={applyProfile}
+            onSaveProfile={async (name, profile) => {
+              onProfilesChange((await api.createProfile(name, profile)).profiles)
+              if (activeSessionIdRef.current === activeSessionId) setAppliedProfile({ accountId, sessionId: activeSessionId, name })
+            }}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
@@ -961,6 +977,7 @@ function App({ account, onAccountChange }: {
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions().catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
+            onOpenOutcome={outcomeId => navigate({ tab: "bots", q: "", outcomeId, archived: false })}
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
@@ -1039,7 +1056,15 @@ function App({ account, onAccountChange }: {
             modelError={modelError}
             signedIn={Boolean(account)}
             scope={boardScope}
-            sidebarCollapsed={boardCollapsed}
+            onDock={() => {
+              // Dock means "back to the docked list", so a previously collapsed pane reopens with it.
+              setSessionsCollapsed(false)
+              selectSession(activeSessionId)
+            }}
+            onNewSession={() => {
+              setSessionsCollapsed(false)
+              selectSession(null)
+            }}
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}
@@ -1061,9 +1086,7 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
-        {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
-          open={artifactId => navigate({ ...route, artifactId })}
-          search={q => navigate({ ...route, q }, { replace: true })} />}
+        {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
@@ -1113,7 +1136,7 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
               connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
-                admin={isAdmin} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
+                workspaceApps={workspaceApps} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
                 allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
                 gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
@@ -1123,10 +1146,6 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
-              onOpenSession={(id) => {
-                navigateSession(id)
-                void refreshSessions().catch(() => {})
-              }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
@@ -1134,13 +1153,14 @@ function App({ account, onAccountChange }: {
                   personalGateway: settings.method === "personal-key" && !account?.subject,
                   skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
                   skillsHubUrl: settings.url + "/ui/skills",
+                  usageUrl: gatewayUsageUrl(settings.url) ?? undefined,
                 })
               }}
               collapsed={settingsCollapsed} />
           </React.Suspense>
         )}
       </main>
-    </div></SlackSessions.Provider>
+    </div></UnseenSessions.Provider></SlackSessions.Provider>
   )
 }
 
@@ -1191,7 +1211,8 @@ if (desktop) document.documentElement.dataset.desktop = desktop.platform
 
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
-    <BrowserRouter>
+    {/* Search fields live in the URL. A deferred route update would drop letters typed before it renders. */}
+    <BrowserRouter useTransitions={false}>
       <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
     </BrowserRouter>
   </ErrorBoundary>,

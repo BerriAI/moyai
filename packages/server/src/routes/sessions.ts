@@ -26,8 +26,10 @@ import {
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
+import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -35,7 +37,8 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
+import { isDotSession, WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
+import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
@@ -83,6 +86,7 @@ const participantRoutes = new Set([
   "GET /api/sessions/:id/workspace/files",
   "GET /api/sessions/:id/workspace/file",
   "GET /api/sessions/:id/workspace/image",
+  "GET /api/sessions/:id/workspace/media",
   // Only their own pin; the handler refuses every other change.
   "PATCH /api/sessions/:id",
   "POST /api/sessions/:id/messages",
@@ -113,11 +117,39 @@ export function registerSessionRoutes(
       return goal ? { ...session, goal: goalSummary(goal) } : session
     })
   }
+  // A quiet session with a timer says when it will pick its work back up.
+  // A list without check-ins is still worth sending.
+  async function attachCheckIns(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
+    const wakes = await Promise.resolve().then(() => store.sessionWakes({ userId: user.id })).catch(() => [])
+    if (!wakes.length) return sessions
+    return sessions.map(session => {
+      const checkInAt = session.userId === user.id && nextCheckIn(wakes.filter(wake => wake.sessionId === session.id))
+      return checkInAt ? { ...session, checkInAt } : session
+    })
+  }
+  // A working child says whether its parent is waiting on it: only a turn whose result wakes the parent counts.
+  // Only children that can report are looked up: a task by its one admitted turn, a plain child by its
+  // unfinished turns. A list without this is still worth sending.
+  async function attachReports(sessions: Session[]): Promise<Session[]> {
+    return Promise.all(sessions.map(async session => {
+      if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
+      if (session.botId && !session.taskKey) return session
+      const wakes = await Promise.resolve().then(async () => {
+        const admitted = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
+        const runs = session.taskKey ? (admitted && !admitted.finishedAt ? [admitted] : []) : await store.listRuns(session.id, { unfinishedOnly: true })
+        for (const run of runs) {
+          if (await runWakesParent(store, session, run)) return true
+        }
+        return false
+      }).catch(() => false)
+      return wakes ? { ...session, wakesParent: true } : session
+    }))
+  }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -150,6 +182,9 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
+    if (session && isDotSession(session) && (actingUser(request) || session.userId !== user.id)) {
+      return reply.status(404).send({ error: "Session not found" })
+    }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
       && await isParticipant(user, session)) return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
@@ -230,7 +265,8 @@ export function registerSessionRoutes(
       if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
         return reply.code(403).send({ error: new YoloDisabledError().message })
       }
-      const session = await store.updateSession(id, input)
+      // Placing a card by hand answers whatever it was waiting on.
+      const session = await store.updateSession(id, "boardStage" in input ? { ...input, needsYou: null } : input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
     } else if (!await store.moveSession(user.id, id, input.folderId)) {
@@ -245,7 +281,7 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachGoals([...owned, ...shared.sessions])
+    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id)))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -313,8 +349,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          // A snapshot without goals is still worth sending.
-          sendSse({ sessions: await attachGoals(next).catch(() => next) })
+          // A snapshot without goals, check-ins or report-back flags is still worth sending.
+          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
         }
       } finally {
         flushing = false
@@ -351,6 +387,19 @@ export function registerSessionRoutes(
     reply.raw.on("close", close)
 
     return reply
+  })
+
+  app.post("/api/dot", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (actingUser(request)) return reply.code(403).send({ error: "Open your Dot in the web app" })
+    const first = user.name.trim().split(/[\s@]+/)[0]?.toLowerCase()
+    const session = await orchestrator.createSession({
+      conversation: { key: `dot:${JSON.stringify([user.id, user.teamId])}` },
+      userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
+      title: first ? `${first}-dot` : "My Dot", titleEdited: true,
+    })
+    return { id: session.id }
   })
 
   app.post("/api/sessions", async (request, reply) => {
@@ -585,7 +634,8 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.code(404).send()
     const query = WorkspaceFileQuery.parse(request.query)
-    const file = await orchestrator.workspaceFile(session, query.file)
+    // Screenshots are often larger than the text preview limit.
+    const file = await orchestrator.sharedWorkspaceFile(session, query.file)
     if (file.truncated) return reply.code(404).send()
     const bytes = Buffer.from(file.content, "base64")
     const mediaType = imageType(bytes)
@@ -594,10 +644,23 @@ export function registerSessionRoutes(
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
-  // Owner only: these act on the Git host as the caller, and only for pull requests this session opened.
+  app.route<{ Params: { id: string } }>({
+    method: ["GET", "HEAD"], url: "/api/sessions/:id/workspace/media",
+    async handler(request, reply) {
+      const session = await store.getSession(request.params.id)
+      if (!session || request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+      const { file } = WorkspaceFileQuery.parse(request.query)
+      reply.header("cache-control", "private, no-store").header("cross-origin-resource-policy", "same-origin")
+      return proxyMedia(request, reply, WORKSPACE_MEDIA_TYPES, (signal, range) =>
+        orchestrator.workspaceMedia(session, file, { method: request.method, signal, range }))
+    },
+  })
+
+  // Owner only: these act on the Git host as the caller, and only for pull requests this session published,
+  // including one a follow-up session has since taken over.
   const trackedChange = async (id: string, ref: PullRequestRef) => {
     const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
-    if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
+    if (!tracked || (tracked.sessionId !== id && !tracked.sessionIds.includes(id))) throw new GitHubAccessError("This session has no such pull request.", 404)
     const { provider, repo } = await orchestrator.git.registry.route(ref.repository)
     return { provider, ref: { repo, number: ref.number } }
   }
@@ -819,7 +882,10 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    const owned = new Set((await store.listSessions(user.id)).map((session) => session.id))
+    // Other sessions acting as the owner must not read a Dot's approvals.
+    const acting = actingUser(request)
+    const owned = new Set((await store.listSessions(user.id))
+      .filter((session) => !acting || !isDotSession(session)).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

@@ -5,6 +5,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { PullRequestEvents } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { hookVerificationRequired } from "./integrations.js"
@@ -52,7 +53,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get("/api/github/status", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return github.status(user.id, user.role === "admin")
+    return github.status(user.id, can(user, "github.manage"))
   })
 
   app.get("/api/github/repositories", async (request, reply) => {
@@ -64,7 +65,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.put("/api/admin/integrations/github", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     const body = z.object({
       clientId: z.string().trim().min(1).max(128),
       clientSecret: z.string().trim().min(1).max(256),
@@ -80,14 +81,14 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get(webhookSettingsPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     return { configured: await service.webhookConfigured(), url: `${requestOrigin(request, config)}${webhookPath}` }
   })
 
   app.put(webhookSettingsPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     const body = webhookSettingsSchema.safeParse(request.body)
     if (!body.success) return reply.status(400).send({ error: "Enter a GitHub webhook signing secret or explicitly clear it." })
     await service.saveWebhookSecret(body.data.secret)
@@ -97,7 +98,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.post(webhookSettingsPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     const secret = randomBytes(32).toString("hex")
     await service.saveWebhookSecret(secret)
     return reply.header("Cache-Control", "no-store").send({ configured: true, url: `${requestOrigin(request, config)}${webhookPath}`, secret })

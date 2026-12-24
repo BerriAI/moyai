@@ -1,6 +1,6 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
-import { appRouteUrl, readAppRoute, type AppRoute } from "../appRoute"
+import { appRouteUrl, readAppRoute, type AppRoute, type WorkspaceApps } from "../appRoute"
 
 const emptyGitLabReturn = { result: null, error: null }
 
@@ -21,12 +21,12 @@ export interface AppNavigation {
   navigate: (next: AppRoute, options?: NavigateOptions) => void
 }
 
-export function useAppRoute(isAdmin: boolean): AppNavigation {
+export function useAppRoute(workspaceApps: WorkspaceApps): AppNavigation {
   const routerLocation = useLocation()
   const routerNavigate = useNavigate()
   const parsed = React.useMemo(
-    () => readAppRoute(routerLocation, isAdmin),
-    [isAdmin, routerLocation],
+    () => readAppRoute(routerLocation, workspaceApps),
+    [workspaceApps, routerLocation],
   )
   const routeRef = React.useRef(parsed.route)
   routeRef.current = parsed.route

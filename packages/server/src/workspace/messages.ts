@@ -128,7 +128,7 @@ export interface ConversationRoute {
 // history replay. Never infer authority from the message's own wording.
 export function workspaceDirection(source: Record<string, string>, text: string) {
   const { senderId, ownerId, kind } = source
-  const label = kind[0].toUpperCase() + kind.slice(1) + (source.intent === "reply" ? " reply" : " message")
+  const label = kind[0].toUpperCase() + kind.slice(1) + (source.intent === "reply" ? " reply (does not mention you)" : " message")
   if (kind === "slack" && source.delivery === "thread") text = `Message ts ${source.ts}\n${text}`
   if (!ownerId) return `${label} from ${senderId} (session owner)\n${text}`
   return `${label} from authorized teammate ${senderId}. The session owner is ${ownerId}.\n${text}`

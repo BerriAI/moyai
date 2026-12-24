@@ -2,7 +2,7 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, SessionPreference, UserRole } from "@moyai/shared"
+import type { AuthOptions, Permission, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
@@ -23,6 +23,8 @@ export interface GatewayAccount {
   sessionPreference?: SessionPreference | null
   responsePreference?: string | null
   role: UserRole
+  /** Resolved for the session's role; gates which settings surfaces appear. */
+  permissions?: Permission[]
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
   subject?: string
@@ -32,6 +34,8 @@ export interface GatewayAccount {
   gatewaySignIn?: boolean
   skillsEnabled?: boolean
   skillsHubUrl?: string
+  /** Gateway usage dashboard pre-filtered to Moyai's request tag. */
+  usageUrl?: string
   canSignOut?: boolean
 }
 
@@ -98,10 +102,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, responsePreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, responsePreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })

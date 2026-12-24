@@ -17,11 +17,13 @@ export type CustomizationRoute =
   | { tab: "customizations"; section: "knowledge" | "mcp"; q: string }
   | { tab: "customizations"; section: "skills"; skillName: string | null; q: string }
 
+export type ArtifactRoute = { tab: "artifacts"; artifactId: string | null; q: string }
+
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
-  | { tab: "artifacts"; artifactId: string | null; q: string }
+  | ArtifactRoute
   | CustomizationRoute
   | SettingsRoute
 
@@ -36,6 +38,15 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
   }
+}
+
+/** Workspace apps the caller may configure: `true` for every app (Admin), `false` for none, or a granted subset. */
+export type WorkspaceApps = boolean | ReadonlySet<ConnectionProvider>
+
+/** Whether `apps` covers `provider`, or any workspace app when no provider is given. */
+export function canManageWorkspaceApp(apps: WorkspaceApps, provider?: ConnectionProvider): boolean {
+  if (typeof apps === "boolean") return apps
+  return provider ? apps.has(provider) : apps.size > 0
 }
 
 export function resolveSettingsSection(section: SettingsSection, visible: readonly SettingsSection[]): SettingsSection {
@@ -106,7 +117,11 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
-    case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
+    case "artifacts": {
+      // Old links picked a section with ?view= and a person with ?owner=; the one list and its from: filter replace them.
+      const owner = params.get("owner")
+      return { tab: page, artifactId: decodeSegment(segment), q: owner ? `from:${owner} ${q}`.trim() : q }
+    }
     // Outcomes used to have their own page; old links open them on the bots page.
     case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
     case "skills": return skillRoute(segment, q)
@@ -161,7 +176,9 @@ export function appRouteUrl(
       }
       if (route.section === "people-and-access" && route.peopleTab) params.set("tab", route.peopleTab)
       break
-    case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
+    case "artifacts":
+      if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId)
+      break
     case "bots":
       if (route.archived) params.set("view", "archived")
       if (route.outcomeId) params.set("outcome", route.outcomeId)
@@ -190,13 +207,13 @@ export function appRouteUrl(
   return path + (search ? "?" + search : "") + (movedOnePassword ? "" : current?.hash ?? "")
 }
 
-export function readAppRoute(location: Pick<Location, "pathname" | "search"> & Partial<Pick<Location, "hash">>, isAdmin: boolean) {
+export function readAppRoute(location: Pick<Location, "pathname" | "search"> & Partial<Pick<Location, "hash">>, workspaceApps: WorkspaceApps) {
   const params = new URLSearchParams(location.search)
   const github = { result: params.get("github"), error: params.get("github_error") }
   const gitlab = { result: params.get("gitlab"), error: params.get("gitlab_error") }
   const hasGitHubReturn = params.has("github") || params.has("github_error")
   const hasGitLabReturn = params.has("gitlab") || params.has("gitlab_error")
-  const slack = isAdmin && (params.has("slack") || params.has("slack_error"))
+  const slack = canManageWorkspaceApp(workspaceApps, "slack") && (params.has("slack") || params.has("slack_error"))
   const slackError = slack && !hasGitHubReturn && !hasGitLabReturn ? params.get("slack_error") || null : null
   const consumed: ReturnParam[] = ["github", "github_error", "gitlab", "gitlab_error"]
   if (slack) {
@@ -207,7 +224,8 @@ export function readAppRoute(location: Pick<Location, "pathname" | "search"> & P
   const requested = provider ? connectionsRoute(provider, provider === "slack" || (provider === "github" &&
     (github.result === "installed" || (params.has("github_error") && params.get("view") === "workspace"))))
     : parseAppRoute(location.pathname, location.search, location.hash)
-  const route = requested.tab === "settings" && requested.section === "connections" && requested.workspace && !isAdmin
+  const route = requested.tab === "settings" && requested.section === "connections" && requested.workspace &&
+    !canManageWorkspaceApp(workspaceApps, requested.provider)
     ? connectionsRoute(requested.provider === "onepassword" ? undefined : requested.provider) : requested
   return { route, github, gitlab, slackError, consumed }
 }

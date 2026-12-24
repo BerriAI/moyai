@@ -3,7 +3,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
+import { alwaysLoadTools, BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
@@ -56,6 +56,15 @@ const OpenPullRequestToolInput = z.object(openPullRequestInputSchema)
 const prInputFields = new Set(Object.keys(openPullRequestInputSchema))
 const knownDelegationTools = new Set(["open_pull_request", "update_bot_instructions", "delegate_task"])
 
+function invalidPullRequestArgumentsHint(error: z.ZodError) {
+  const details = [...new Set(error.issues.flatMap(issue => {
+    const field = issue.path[0]
+    return typeof field === "string" && prInputFields.has(field) ? [`${field}: ${issue.message}`] : []
+  }))]
+  if (details.length) return `Invalid pull request arguments:\n${details.join("\n")}`
+  return "Check the pull request arguments."
+}
+
 function delegationToolCall(body: unknown): { id?: string | number; name: string; arguments: unknown } | undefined {
   if (!body || typeof body !== "object") return
   const payload = body as { id?: unknown; method?: unknown; params?: { name?: unknown; arguments?: unknown } }
@@ -83,6 +92,9 @@ function pushRequestErrorCode(error: unknown) {
 }
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
+  // Held check waits end when this replica starts draining, before the drain cuts their connections.
+  const draining = new AbortController()
+  app.addHook("preClose", async () => draining.abort())
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
     const toolCall = delegationToolCall(request.body)
@@ -124,14 +136,14 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         // handler runs; answer with the classified tool error instead so telemetry can read it.
         if (toolCall.id !== undefined) {
           const result = githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
-            `Check the pull request arguments${fields.length ? `: ${fields.join(", ")}` : ""}.`)
+            invalidPullRequestArgumentsHint(checked.error))
           return reply.code(200).header("content-type", "application/json")
             .send({ jsonrpc: "2.0", id: toolCall.id, result })
         }
       }
     }
 
-    const server = new McpServer({ name: "moyai", version: "1.0.0" })
+    const server = alwaysLoadTools(new McpServer({ name: "moyai", version: "1.0.0" }))
 
     if (grant.repositories !== undefined && !grant.handoffOnly) {
       server.registerTool("export_local_handoff", {
@@ -179,7 +191,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           })
           span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
           return githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
-            `Check the pull request arguments${fields.length ? `: ${fields.join(", ")}` : ""}.`)
+            invalidPullRequestArgumentsHint(parsed.error))
         }
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
@@ -223,7 +235,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     if (github && grant.repositories?.length) {
       registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
-        run.initiatorUserId, grant.repositories)
+        run.initiatorUserId, grant.repositories, draining.signal)
     }
 
     // Available only to bot chats with sub-task delegation configured.

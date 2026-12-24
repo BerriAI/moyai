@@ -719,7 +719,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const cookies = { [login.sessionCookie]: cookie }
     assert.equal((await app.inject({ method: "GET", url: library })).statusCode, 401)
     const listing = await app.inject({ method: "GET", url: library, cookies })
-    assert.deepEqual(listing.json().artifacts, [artifact])
+    assert.deepEqual(listing.json().artifacts, [{ ...artifact, in_explore: false, shared_with: [] }])
     const url = library + "/" + artifact.artifact_id
     const opened = await app.inject({ method: "GET", url, cookies })
     assert.equal(opened.json().source.content, "<h1>Release</h1>")
@@ -1905,9 +1905,14 @@ describe("OIDC recovery during a running turn", () => {
           const response = await post()
           if (mode === "gateway-mcp-connector-401" || mode === "gateway-mcp-replay-connector-401") {
             const replay = mode === "gateway-mcp-replay-connector-401"
-            assert.equal(response.statusCode, 401)
+            assert.equal(response.statusCode, 200)
             assert.equal(response.headers["x-moyai-mcp-error"], undefined)
-            assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
+            assert.deepEqual(response.json(), { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{
+              type: "text", text: JSON.stringify({ error: {
+                code: "upstream_auth", status: 401,
+                message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+              } }),
+            }] } })
             assert.equal(refreshes, replay ? 1 : 0)
             assert.equal(requests, replay ? 3 : 2)
             return

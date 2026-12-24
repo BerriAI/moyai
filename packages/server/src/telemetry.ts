@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { IncomingHttpHeaders } from "node:http"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
@@ -32,6 +35,23 @@ import type { Store } from "./db/store.js"
 const w3cPropagator = new W3CTraceContextPropagator()
 const serviceInstanceId = randomUUID()
 
+let serviceVersion: string | undefined
+
+export function getServiceVersion(): string {
+  const release = process.env.MOYAI_RELEASE?.trim()
+  if (release) return release
+  if (!serviceVersion) {
+    try {
+      serviceVersion = String(JSON.parse(
+        readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"),
+      ).version)
+    } catch {
+      serviceVersion = "unknown"
+    }
+  }
+  return serviceVersion
+}
+
 let sdk: NodeSDK | null = null
 
 export function initTelemetry(config: AppConfig): void {
@@ -42,7 +62,7 @@ export function initTelemetry(config: AppConfig): void {
     resource: new Resource({
       [ATTR_SERVICE_INSTANCE_ID]: serviceInstanceId,
       [ATTR_SERVICE_NAME]: config.otelServiceName,
-      [ATTR_SERVICE_VERSION]: "2.0.0",
+      [ATTR_SERVICE_VERSION]: getServiceVersion(),
     }),
     textMapPropagator: w3cPropagator,
     traceExporter: new OTLPTraceExporter({ url: `${base}/v1/traces` }),
@@ -115,13 +135,7 @@ export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
 ): () => void {
-  const poolMeter = metrics.getMeter("moyai-server", "2.0.0")
-  const connections = poolMeter.createObservableGauge("moyai.postgres.pool.connections", {
-    description: "PostgreSQL connections currently in the pool",
-  })
-  const waiting = poolMeter.createObservableGauge("moyai.postgres.pool.waiting", {
-    description: "Requests currently queued for a PostgreSQL connection",
-  })
+  const { meter: poolMeter, connections, waiting } = getMoyaiMetrics().postgresPool
   const collect: Parameters<typeof poolMeter.addBatchObservableCallback>[0] = result => {
     result.observe(connections, pool.totalCount - pool.idleCount, { pool: name, state: "in_use" })
     result.observe(connections, pool.idleCount, { pool: name, state: "idle" })
@@ -137,6 +151,15 @@ function createMoyaiMetrics(meter: Meter) {
     explicitBucketBoundaries: [100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10_000, 12_000, 15_000, 20_000, 30_000, 60_000, 120_000, 300_000],
   } }
   return {
+    postgresPool: {
+      meter,
+      connections: meter.createObservableGauge("moyai.postgres.pool.connections", {
+        description: "PostgreSQL connections currently in the pool",
+      }),
+      waiting: meter.createObservableGauge("moyai.postgres.pool.waiting", {
+        description: "Requests currently queued for a PostgreSQL connection",
+      }),
+    },
     warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
       description: "Number of sandbox allocations served from warm pool",
     }),
@@ -145,11 +168,11 @@ function createMoyaiMetrics(meter: Meter) {
     }),
     timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
       description: "Latency from run start to first streamed token",
-      unit: "ms",
+      ...ttfr,
     }),
     resumedTimeToFirstOutputMs: meter.createHistogram("moyai.run.resumed_time_to_first_output_ms", {
       description: "Latency from run recovery to first streamed delta on a reattached runner stream",
-      unit: "ms",
+      ...ttfr,
     }),
     timeToModelFirstTokenMs: meter.createHistogram("moyai.run.time_to_model_first_token_ms", {
       description: "Latency from turn start to first model content observed at the gateway (first bytes for unclassified protocols)",
@@ -160,7 +183,7 @@ function createMoyaiMetrics(meter: Meter) {
       ...ttfr,
     }),
     timeToFirstVisibleReplyMs: meter.createHistogram("moyai.run.time_to_first_visible_reply_ms", {
-      description: "Latency from turn start to first reply written to live Web SSE or confirmed by Slack",
+      description: "Latency from turn submission to first reply written to live Web SSE or confirmed by Slack (one sample per run; includes queue wait behind the session's previous turn)",
       ...ttfr,
     }),
     checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
@@ -194,23 +217,33 @@ export function getMoyaiMetrics() {
   return instruments
 }
 
-type TimingRun = Pick<Run, "id" | "sessionId" | "harnessId" | "startedAt" | "traceId">
+type TimingRun = Pick<Run, "id" | "sessionId" | "harnessId" | "startedAt" | "executingAt" | "initiatorSource" | "traceId">
 
 export function recordRunTiming(
   store: Store, run: TimingRun, phase: "model" | "web" | "slack", kind: string, at: number,
   parentContext = context.active(),
 ): void {
   const elapsed = Math.max(0, at - Date.parse(run.startedAt))
-  void store.claimRunTiming(run.id, phase).then(claimed => {
+  // startedAt is submission time: a turn queued behind the session's previous
+  // turn accrues queue wait before it executes, which is not platform latency.
+  const queueWait = run.executingAt ? Math.min(elapsed, Math.max(0, Date.parse(run.executingAt) - Date.parse(run.startedAt))) : undefined
+  // A run mirrored to several surfaces (e.g. Slack thread + live web viewer)
+  // still yields one visible-reply sample: whichever surface confirmed first.
+  void store.claimRunTiming(run.id, phase === "model" ? "model" : "visible").then(claimed => {
     if (!claimed) return
-    const attributes = { harness: run.harnessId, kind }
+    const attributes = { harness: run.harnessId, kind, ...(run.initiatorSource && { source: run.initiatorSource }) }
     const name = phase === "model" ? "model_first_token" : "first_visible_reply"
     const span = getTracer().startSpan(`moyai.run.${name}`, { startTime: at, attributes: {
       "moyai.session_id": run.sessionId,
       "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId,
       "moyai.run.trace_id": run.traceId ?? undefined,
+      "moyai.run.initiator_source": run.initiatorSource,
       [`moyai.run.${name}_ms`]: elapsed,
+      ...(queueWait !== undefined && {
+        "moyai.run.queue_wait_ms": queueWait,
+        [`moyai.run.${name}_executing_ms`]: elapsed - queueWait,
+      }),
       ...(phase === "model" ? { "moyai.first_token.kind": kind } : { "moyai.reply.surface": phase, "moyai.reply.kind": kind }),
     } }, parentContext)
     span.addEvent(name, at)
@@ -225,6 +258,9 @@ export interface WithSpanOptions {
   kind?: SpanKind
   parentContext?: Context
   earlyParent?: boolean
+  recordSandboxTransportError?: boolean
+  /** Names an expected refusal. The span keeps an unset status and records the reason instead of an error. */
+  skipReason?: (error: unknown) => string | undefined
 }
 
 export function startEarlyParent(name: string, attributes: Attributes, parent: Context): Context {
@@ -234,6 +270,8 @@ export function startEarlyParent(name: string, attributes: Attributes, parent: C
 }
 
 const recordingSpans = new WeakMap<Span, Span>()
+const sandboxTransportSpans = new WeakSet<Span>()
+const pendingSandboxTransportErrorCodes = new WeakMap<Span, string>()
 
 export function earlyParentContext(parent: Context, recording: Span): Context {
   const marker = trace.getSpan(parent)
@@ -246,6 +284,36 @@ export function getActiveRecordingSpan(): Span | undefined {
   return active && (recordingSpans.get(active) ?? active)
 }
 
+const sandboxTransportErrorCodes = new Set([
+  "ABORT_ERR", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH",
+  "ENOTFOUND", "EPIPE", "ERR_TLS_CERT_ALTNAME_INVALID", "ETIMEDOUT",
+  "UND_ERR_ABORTED", "UND_ERR_BODY_TIMEOUT", "UND_ERR_CLOSED", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+])
+
+function sandboxTransportErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof TypeError) || (error.message !== "fetch failed" && error.message !== "terminated")) return
+
+  let cause: unknown = error.cause
+  for (let depth = 0; depth < 8 && cause !== null && typeof cause === "object"; depth++) {
+    const code = "code" in cause ? cause.code : undefined
+    if (typeof code === "string" && sandboxTransportErrorCodes.has(code)) return code
+    cause = "cause" in cause ? cause.cause : undefined
+  }
+}
+
+export function recordSandboxTransportError(error: unknown): void {
+  const span = getActiveRecordingSpan()
+  if (!span || !sandboxTransportSpans.has(span)) return
+  const code = sandboxTransportErrorCode(error)
+  if (code) pendingSandboxTransportErrorCodes.set(span, code)
+}
+
+export function clearSandboxTransportError(): void {
+  const span = getActiveRecordingSpan()
+  if (span) pendingSandboxTransportErrorCodes.delete(span)
+}
+
 export async function withSpan<T>(
   name: string,
   attributes: Attributes,
@@ -256,6 +324,7 @@ export async function withSpan<T>(
   const incoming = options.parentContext ?? context.active()
   const parent = options.earlyParent ? startEarlyParent(name, attributes, incoming) : incoming
   const span = tracer.startSpan(name, { kind: options.kind ?? SpanKind.INTERNAL, attributes }, parent)
+  if (options.recordSandboxTransportError) sandboxTransportSpans.add(span)
   return context.with(
     options.earlyParent ? earlyParentContext(parent, span) : trace.setSpan(parent, span),
     async () => {
@@ -273,6 +342,15 @@ export async function withSpan<T>(
         }
         return result
       } catch (err) {
+        const skipReason = options.skipReason?.(err)
+        if (skipReason) {
+          span.setAttribute("moyai.skip_reason", skipReason)
+          throw err
+        }
+        if (options.recordSandboxTransportError) {
+          const code = sandboxTransportErrorCode(err) ?? pendingSandboxTransportErrorCodes.get(span)
+          if (code) span.setAttribute("moyai.sandbox.transport_error_code", code)
+        }
         span.recordException(err instanceof Error ? err : new Error(String(err)))
         originalSetStatus({
           code: SpanStatusCode.ERROR,
@@ -280,6 +358,7 @@ export async function withSpan<T>(
         })
         throw err
       } finally {
+        pendingSandboxTransportErrorCodes.delete(span)
         span.end()
       }
     },
