@@ -4906,6 +4906,7 @@ describe("ACP process reuse", () => {
   })
 
   it("guides artifact publishing and visibility recovery in the product prompt", () => {
+    assert.match(MOYAI_PRODUCT_PROMPT, /When someone asks for an artifact, they mean a LiteLLM artifact unless they say otherwise/)
     assert.match(MOYAI_PRODUCT_PROMPT, /Publish new artifacts privately by default, then adjust sharing with litellm_share_artifact/)
     assert.match(MOYAI_PRODUCT_PROMPT, /When updating an existing artifact, omit visibility to preserve its current sharing/)
     assert.match(MOYAI_PRODUCT_PROMPT, /non-private visibility is refused.*republish once with private visibility, then use litellm_share_artifact/)
