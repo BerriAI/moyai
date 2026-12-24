@@ -13,6 +13,7 @@ import { Tunnel } from "@moyai/shared/tunnel"
 import { checkpointSecret } from "./checkpoint-auth.js"
 import type { AppConfig } from "../config.js"
 import type { Computer, Store } from "../db/store.js"
+import { readYoloAllowed } from "../harness-policy.js"
 import { injectTraceHeaders } from "../telemetry.js"
 import { SecretBox } from "../workspace/messages.js"
 import { WarmPoolExhausted, type AllocatedSandbox, type AllocateOptions, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
@@ -28,6 +29,12 @@ const KEEPALIVE_MS = 15_000
 const DIAL_TIMEOUT_MS = 10_000
 /** Starting a runner on a busy computer takes longer than probing one that is already up. */
 const ACTIVITY_TIMEOUT_MS = 30_000
+/** The runner keeps at most this much of a turn, so no single event is larger. */
+const MAX_EVENT_BYTES = 32 * 1024 * 1024
+const MAX_ACTIVITY_BYTES = 1024 * 1024
+const stopKey = (runId: string) => `local-stop:${runId}`
+/** Runner requests that carry callback addresses. Everything else, such as a preview upload, passes through untouched. */
+const CALLBACK_REQUESTS = new Set(["/turns", "/git/push", "/git/rebase", "/acp/prepared-mcp-attach"])
 const TERMINAL = new Set(["complete", "error", "interrupted"])
 
 export const isLocalSandbox = (sandboxId: string) => sandboxId.startsWith(LOCAL_PREFIX)
@@ -36,6 +43,11 @@ export const localSandboxId = (sessionId: string) => LOCAL_PREFIX + sessionId
 export async function readLocalSessionSettings(store: Pick<Store, "getSetting">): Promise<LocalSessionSettings> {
   return LocalSessionSettingsSchema.catch({ enabled: false, requireApproval: false })
     .parse((await store.getSetting(LOCAL_SESSIONS_KEY))?.value ?? {})
+}
+
+/** Whether this session may run commands without asking, under both the organization's rule and the one for local sessions. */
+export async function sessionYoloAllowed(store: Pick<Store, "getSetting">, session: Pick<Session, "computerId">): Promise<boolean> {
+  return await readYoloAllowed(store) && !(session.computerId && (await readLocalSessionSettings(store)).requireApproval)
 }
 
 export class ComputerUnavailable extends Error {
@@ -47,22 +59,23 @@ const appClosed = "The Moyai app on your computer restarted before this finished
 
 /** The parts of a request to a runner that only make sense, or are only safe, in a sandbox. */
 export function localizeRunnerRequest(path: string, body: Buffer, config: Pick<AppConfig, "internalUrl" | "publicUrl">, callbackUrl: string): Buffer {
-  if (!body.length) return body
-  let text = body.toString("utf8")
+  if (!body.length || !CALLBACK_REQUESTS.has(path)) return body
+  const request = JSON.parse(body.toString("utf8")) as Record<string, unknown>
+  // What people wrote, and files built from it, must arrive as written.
+  const { prompt, history, workspaceFiles, workspaceInstructions, ...turn } = request as Record<string, unknown> & { env?: Record<string, string> }
   if (path === "/turns") {
-    const turn = JSON.parse(text) as { env?: Record<string, string>; gitHubRefresh?: unknown; workspacePreparation?: unknown }
     // Git on the computer already has the person's own credentials, and sandbox paths do not exist there.
     const { ANTHROPIC_API_KEY } = turn.env ?? {}
     turn.env = ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY } : {}
     delete turn.gitHubRefresh
     delete turn.workspacePreparation
-    text = JSON.stringify(turn)
   }
+  let text = JSON.stringify(turn)
   // Runner callbacks use an address inside the deployment. The app carries them back over its connection instead.
   for (const base of new Set([config.internalUrl, config.publicUrl])) {
     text = text.replaceAll(`${base.replace(/\/+$/, "")}/api/internal/`, `${callbackUrl}/api/internal/`)
   }
-  return Buffer.from(text)
+  return Buffer.from(JSON.stringify({ ...JSON.parse(text) as object, prompt, history, workspaceFiles, workspaceInstructions }))
 }
 
 interface Connection { id: string; computer: ComputerHello; userId: string; tunnel: Tunnel; end(code: number, reason: string): void }
@@ -75,8 +88,6 @@ interface Connection { id: string; computer: ComputerHello; userId: string; tunn
  */
 export class LocalSessions {
   private readonly connections = new Map<string, Connection>()
-  /** Turns whose stream is waiting for the computer to come back, so Stop can end them. */
-  private readonly waiting = new Map<string, () => void>()
   private readonly forwardKey = randomBytes(32).toString("base64url")
   private readonly secret: string
   private readonly box: SecretBox
@@ -259,20 +270,19 @@ export class LocalSessions {
     try {
       upstream = await this.send(sandboxId, method, path, headers, body)
     } catch (error) {
-      const stop = interrupt && this.waiting.get(decodeURIComponent(interrupt[1]))
-      if (!stop) throw error
-      // The computer is asleep or offline. End the turn here; its runner is told when it is next used.
-      stop()
+      if (!interrupt || !(error instanceof ComputerUnavailable) || !error.retry) throw error
+      // The computer is asleep or offline. Whichever replica is waiting for it ends the turn.
+      await this.store.recordWebhookDelivery(stopKey(decodeURIComponent(interrupt[1])), "local_stop")
       return void response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}')
     }
     const { [RUNNER_BOOT_ID_HEADER]: _boot, connection: _connection, "keep-alive": _keepAlive, ...reply } = upstream.headers
+    response.once("close", () => upstream.destroy())
     if (route === "/activity" && upstream.statusCode === 200) {
       // A new runner process means the app restarted, not that the workspace is gone. The files never moved.
-      const { bootId: _bootId, ...activity } = JSON.parse((await read(upstream)).toString("utf8")) as RunnerActivity
+      const { bootId: _bootId, ...activity } = JSON.parse((await read(upstream, MAX_ACTIVITY_BYTES)).toString("utf8")) as RunnerActivity
       return void response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(activity))
     }
     response.writeHead(upstream.statusCode ?? 502, reply)
-    response.once("close", () => upstream.destroy())
     upstream.once("error", () => response.destroy())
     upstream.pipe(response)
   }
@@ -315,18 +325,23 @@ export class LocalSessions {
       }
       if (upstream) {
         start()
-        const result = await this.pump(upstream, response, () => { seen++ })
+        const result = await this.pump(upstream, response, () => { seen++ }).catch(error => error as Error)
+        if (result instanceof Error) {
+          upstream.destroy()
+          return giveUp({ type: "error", message: result.message })
+        }
         if (result !== "dropped") return void response.end()
       }
       // Dropped. Wait for the computer, then pick up the journal where this left off.
       start()
       upstream = undefined
       const keepalive = setInterval(() => response.write("\n"), KEEPALIVE_MS)
-      this.waiting.set(turn.runId, () => { stopped = true; wake.abort() })
       try {
         while (!upstream && !closed && !stopped) {
           await delay(OFFLINE_POLL_MS, undefined, { signal: wake.signal }).catch(() => {})
-          if (closed || stopped) break
+          if (closed) break
+          stopped = await this.store.hasWebhookDelivery(stopKey(turn.runId)).catch(() => false)
+          if (stopped) break
           const resume = new URLSearchParams({ sessionId: turn.sessionId, epoch: String(turn.writerEpoch), after: String(seen) })
           const { "content-type": _type, ...rest } = headers
           try {
@@ -337,10 +352,8 @@ export class LocalSessions {
         }
       } finally {
         clearInterval(keepalive)
-        this.waiting.delete(turn.runId)
       }
       if (stopped) {
-        upstream?.destroy()
         this.stopLater(sandboxId, turn.runId, headers)
         return giveUp({ type: "interrupted" })
       }
@@ -365,14 +378,19 @@ export class LocalSessions {
 
   /** Copies whole events only, so a drop mid-line is replayed rather than corrupted. */
   private async pump(upstream: IncomingMessage, response: ServerResponse, counted: () => void): Promise<"finished" | "ended" | "dropped"> {
-    let rest = Buffer.alloc(0), finished = false
+    let partial: Buffer[] = [], partialBytes = 0, finished = false
     try {
       for await (const chunk of upstream as AsyncIterable<Buffer>) {
-        rest = Buffer.concat([rest, chunk])
-        const end = rest.lastIndexOf(10)
-        if (end < 0) continue
-        const lines = rest.subarray(0, end + 1)
-        rest = rest.subarray(end + 1)
+        const end = chunk.lastIndexOf(10)
+        if (end < 0) {
+          partial.push(chunk)
+          partialBytes += chunk.length
+          if (partialBytes > MAX_EVENT_BYTES) throw new OversizedEvent()
+          continue
+        }
+        const lines = Buffer.concat([...partial, chunk.subarray(0, end + 1)])
+        partial = [chunk.subarray(end + 1)]
+        partialBytes = partial[0].length
         for (const text of lines.toString("utf8").split("\n")) {
           if (!text) continue
           counted()
@@ -387,7 +405,8 @@ export class LocalSessions {
         }
       }
       return finished ? "finished" : upstream.complete ? "ended" : "dropped"
-    } catch {
+    } catch (error) {
+      if (error instanceof OversizedEvent) throw error
       return finished ? "finished" : "dropped"
     }
   }
@@ -457,9 +476,18 @@ export class LocalSessions {
   }
 }
 
-async function read(stream: IncomingMessage): Promise<Buffer> {
+class OversizedEvent extends Error {
+  constructor() { super("The computer sent an event that is too large.") }
+}
+
+async function read(stream: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const chunks: Buffer[] = []
-  for await (const chunk of stream) chunks.push(chunk as Buffer)
+  let bytes = 0
+  for await (const chunk of stream) {
+    bytes += (chunk as Buffer).length
+    if (bytes > maxBytes) throw new Error("The computer sent a response that is too large.")
+    chunks.push(chunk as Buffer)
+  }
   return Buffer.concat(chunks)
 }
 

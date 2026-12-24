@@ -64,7 +64,7 @@ import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
-import { readLocalSessionSettings } from "./local-sessions.js"
+import { sessionYoloAllowed } from "./local-sessions.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -2501,7 +2501,7 @@ export class SessionOrchestrator {
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
       modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       // Governance can turn YOLO off for everyone; the session's own choice applies only when it is allowed.
-      permissionMode: await readYoloAllowed(this.store) && !(session.computerId && (await readLocalSessionSettings(this.store)).requireApproval) ? session.permissionMode ?? harnessDefaults(harness.id).permissionMode : "ask",
+      permissionMode: await sessionYoloAllowed(this.store, session) ? session.permissionMode ?? harnessDefaults(harness.id).permissionMode : "ask",
       steeringKey, uploadToken: fileToken,
       publication: {
         token: publicationToken(this.config, run.id, session.writerEpoch),
@@ -3573,6 +3573,7 @@ export class SessionOrchestrator {
         const run = await this.store.getRun(approval.runId)
         if (run?.finishedAt) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         const session = await this.store.getSession(approval.sessionId)
+        if (always && session && !await sessionYoloAllowed(this.store, session)) throw new YoloDisabledError()
         if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
 
         if (this.durable) {

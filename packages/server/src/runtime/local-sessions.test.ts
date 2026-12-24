@@ -82,7 +82,11 @@ class TestComputer {
 
   async drop() { this.socket!.terminate(); await once(this.socket!, "close").catch(() => {}) }
 
+  /** Answers streams directly, to play a computer that misbehaves. */
+  serveRaw?: (stream: Duplex) => void
+
   private async serve(target: LocalRunnerTarget, stream: Duplex) {
+    if (this.serveRaw) return this.serveRaw(stream)
     let runner = this.runners.get(target.sandboxId)
     if (!runner) this.runners.set(target.sandboxId, runner = this.start(target))
     pair(connect((await runner).port, "127.0.0.1"), stream)
@@ -241,6 +245,39 @@ it("stops a turn while the computer is away, and tells the computer when it retu
   assert.equal((await settled(id)).status, "idle", JSON.stringify((await store.listEvents(id)).at(-1)))
 })
 
+it("ends a turn whose computer sends an endless event", async t => {
+  const { store, computer, enable, start, settled } = await setup(t)
+  await enable()
+  await computer.connect()
+  computer.serveRaw = stream => {
+    stream.once("data", request => {
+      if (!String(request).startsWith("POST /turns ")) return void stream.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+      stream.write("HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\n\r\n")
+      const chunk = Buffer.alloc(1024 * 1024, 120)
+      const more = () => { if (!stream.destroyed) stream.write(chunk, () => setImmediate(more)) }
+      more()
+    })
+  }
+  const { body } = await start("hi")
+  assert.equal((await settled(body.session.id)).status, "failed")
+  assert.match(String((await store.listEvents(body.session.id)).at(-1)!.payload.message), /too large/)
+})
+
+it("does not let Always allow skip required approvals", async t => {
+  const { store, api, computer, enable, start, settled } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("write it")
+  const session = await settled(body.session.id)
+  await enable({ enabled: true, requireApproval: true })
+  assert.equal((await api("PATCH", `/api/sessions/${session.id}`, { permissionMode: "yolo" })).status, 403)
+  const run = (await store.listRuns(session.id))[0]
+  await store.updateRun(run.id, { finishedAt: null, status: "running" })
+  await store.createApproval({ id: "ap-1", sessionId: session.id, runId: run.id, toolName: "Bash", summary: "", input: {}, status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
+  assert.equal((await api("POST", "/api/approvals/ap-1/decide", { approved: true, always: true })).status, 403)
+  assert.equal((await store.getApproval("ap-1"))?.status, "pending")
+})
+
 it("reports a turn as failed when the app restarted while it ran", async t => {
   const { store, computer, enable, start, settled, until } = await setup(t)
   await enable()
@@ -288,6 +325,15 @@ it("reaches a computer connected to another replica", async t => {
   await computer.connect()
   await settled(session.id)
   assert.match(String(reply(await store.listEvents(session.id))), /^tick1 tick2 .*tick8/)
+
+  // Stop reaches a replica that is not the one waiting for the computer.
+  await fetch(`${elsewhere}/api/sessions/${session.id}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "SLOW" }) })
+  await until(async () => (await store.listEvents(session.id)).filter(event => String(event.payload.text).includes("tick2")).length > 2)
+  await computer.drop()
+  await delay(300)
+  assert.equal((await fetch(`${computer.origin}/api/sessions/${session.id}/interrupt`, { method: "POST" })).status, 200)
+  await settled(session.id)
+  assert.equal((await store.listRuns(session.id)).filter(run => run.status === "interrupted").length, 1)
   // Only a sealed grant from a replica opens a stream.
   const stranger = new WebSocket(computer.origin.replace("http", "ws") + "/api/internal/computers/streams", { headers: { authorization: "Bearer nope" } })
   assert.equal((await once(stranger, "close"))[0], 1008)
@@ -312,11 +358,13 @@ it("removes sandbox-only parts of a turn and rewrites callback addresses", () =>
   const config = { internalUrl: "http://moyai.svc:8787", publicUrl: "https://moyai.example.com" }
   const body = localizeRunnerRequest("/turns", Buffer.from(JSON.stringify({
     env: { GITHUB_TOKEN: "t", MISE_DATA_DIR: "/workspace/x", ANTHROPIC_API_KEY: "k" }, gitHubRefresh: { capability: "c" }, workspacePreparation: {},
-    delegation: { url: "http://moyai.svc:8787/api/internal/delegation/1" }, prompt: "see https://moyai.example.com/sessions/1",
+    delegation: { url: "http://moyai.svc:8787/api/internal/delegation/1" }, prompt: "see http://moyai.svc:8787/api/internal/delegation/1",
   })), config, "http://127.0.0.1:5000")
   assert.deepEqual(JSON.parse(body.toString()), {
-    env: { ANTHROPIC_API_KEY: "k" }, delegation: { url: "http://127.0.0.1:5000/api/internal/delegation/1" }, prompt: "see https://moyai.example.com/sessions/1",
+    env: { ANTHROPIC_API_KEY: "k" }, delegation: { url: "http://127.0.0.1:5000/api/internal/delegation/1" }, prompt: "see http://moyai.svc:8787/api/internal/delegation/1",
   })
   const push = localizeRunnerRequest("/git/push", Buffer.from('{"relay":{"url":"https://moyai.example.com/api/internal/git/a/b.git"}}'), config, "http://127.0.0.1:5000")
   assert.equal(push.toString(), '{"relay":{"url":"http://127.0.0.1:5000/api/internal/git/a/b.git"}}')
+  const upload = Buffer.from([0xff, 0xfe, 0x00, 0x80])
+  assert.ok(localizeRunnerRequest("/preview/upload", upload, config, "http://127.0.0.1:5000").equals(upload))
 })

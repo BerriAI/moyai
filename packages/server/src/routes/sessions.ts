@@ -1,4 +1,4 @@
-import { readLocalSessionSettings } from "../runtime/local-sessions.js"
+import { readLocalSessionSettings, sessionYoloAllowed } from "../runtime/local-sessions.js"
 import { randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
@@ -44,7 +44,7 @@ import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
-import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
+import { YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
@@ -263,7 +263,7 @@ export function registerSessionRoutes(
         return reply.code(404).send({ error: "Session not found" })
       }
     } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input || "permissionMode" in input) {
-      if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
+      if ("permissionMode" in input && input.permissionMode === "yolo" && !await sessionYoloAllowed(store, await store.getSession(id) ?? {})) {
         return reply.code(403).send({ error: new YoloDisabledError().message })
       }
       // Placing a card by hand answers whatever it was waiting on.
