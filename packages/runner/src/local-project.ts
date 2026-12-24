@@ -1,0 +1,60 @@
+import { timingSafeEqual } from "node:crypto"
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
+
+/** Sent by the desktop app with every request. Other programs on the computer can reach the runner's port too. */
+export const RUNNER_ACCESS_KEY_HEADER = "x-moyai-runner-key"
+
+/** Marks a folder the runner created for itself, so it never empties one that was already in use. */
+export const WORKSPACE_MARKER = ".moyai-runner-workspace"
+
+function contains(parent: string, path: string): boolean {
+  const local = relative(parent, path)
+  return !isAbsolute(local) && local.split(sep)[0] !== ".."
+}
+
+/**
+ * On someone's own computer the agent works in a folder that belongs to them. The runner empties its
+ * workspace whenever a session binds, so that must be a separate folder of its own. Everything that
+ * deletes, restores or uploads takes the workspace, never the project.
+ */
+export function resolveProject(projectDir: string, workspaceDir: string | undefined): string {
+  if (!workspaceDir) throw new Error("Set MOYAI_WORKSPACE_DIR to a folder for the runner's own files.")
+  if (!isAbsolute(projectDir) || !isAbsolute(workspaceDir)) throw new Error("The project and workspace folders must be absolute paths.")
+  const project = realpathSync(projectDir)
+  if (!statSync(project).isDirectory()) throw new Error("The project folder is not a folder.")
+  mkdirSync(workspaceDir, { recursive: true, mode: 0o700 })
+  if (contains(realpathSync(workspaceDir), project)) {
+    throw new Error("The project folder cannot be the runner's workspace or inside it. The workspace is emptied between sessions.")
+  }
+  const marker = join(workspaceDir, WORKSPACE_MARKER)
+  if (!existsSync(marker)) {
+    if (readdirSync(workspaceDir).length > 0) throw new Error("The runner's workspace must be an empty folder. It is emptied between sessions.")
+    writeFileSync(marker, "Moyai empties this folder between sessions.\n", { flag: "wx", mode: 0o600 })
+  }
+  return project
+}
+
+/** Where a path the agent wants to share lives. Relative paths start in the project, its working directory. */
+export function shareLocation(workspace: string, path: string, project?: string): { root: string; path: string } {
+  if (!project) return { root: workspace, path }
+  const absolute = resolve(project, path)
+  // A home folder contains the workspace, so check the workspace first.
+  return contains(workspace, absolute) || !contains(project, absolute)
+    ? { root: workspace, path: isAbsolute(path) ? path : absolute }
+    : { root: project, path: isAbsolute(path) ? path : absolute }
+}
+
+export function projectInstructions(project: string, workspace: string): string {
+  return [
+    `You are running on the person's own computer, not in a sandbox. Your working directory is ${project}. Its files are their real files, and changes take effect immediately.`,
+    "Use their existing checkouts, tools and Git credentials in place. Clone a repository only when it is not already on the computer.",
+    `Moyai's own files for this session are in ${workspace}. Resolve Moyai workspace-relative paths such as .moyai/handoff-context.md against that folder.`,
+  ].join("\n")
+}
+
+export function validAccessKey(expected: string, supplied: unknown): boolean {
+  if (typeof supplied !== "string") return false
+  const a = Buffer.from(expected), b = Buffer.from(supplied)
+  return a.length === b.length && timingSafeEqual(a, b)
+}

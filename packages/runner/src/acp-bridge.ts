@@ -23,6 +23,7 @@ import {
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
+import { projectInstructions } from "./local-project.js"
 import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
@@ -1368,6 +1369,8 @@ export class AcpBridge {
   private readonly cancelledAttaches = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly earlyAttaches = new Map<string, LiveProcess>()
 
+  private readonly projectDir?: string
+
   constructor(options: {
     maxProcesses?: number
     idleMs?: number
@@ -1376,7 +1379,10 @@ export class AcpBridge {
     promptTimeoutMs?: number
     maxPromptDurationMs?: number
     toolUpdateIntervalMs?: number
+    /** The person's own folder, when this runner works on their computer. */
+    projectDir?: string
   } = {}) {
+    this.projectDir = options.projectDir
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
     this.idleMs = positiveInteger(idleMs, 5 * 60_000)
@@ -1527,11 +1533,15 @@ export class AcpBridge {
     return init
   }
 
+  private async workingDirectory(workspaceRoot: string): Promise<string> {
+    return this.projectDir ?? repositoryCwd(workspaceRoot)
+  }
+
   async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
-    const cwd = await repositoryCwd(workspaceDir)
+    const cwd = await this.workingDirectory(workspaceDir)
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
@@ -1561,7 +1571,7 @@ export class AcpBridge {
     if (!req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
       || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
       || this.closed || this.prepared.size || this.processes.size) return
-    const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
+    const [cwd, available] = await Promise.all([this.workingDirectory(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
     if (!available || signal.aborted || this.closed) return
     const relayBase = await this.relay.listen()
     if (signal.aborted || this.closed || this.prepared.size || this.processes.size) return
@@ -1939,7 +1949,7 @@ export class AcpBridge {
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
-      const cwd = await repositoryCwd(workspaceRoot)
+      const cwd = await this.workingDirectory(workspaceRoot)
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
       } else {
@@ -2793,7 +2803,7 @@ export class AcpBridge {
                     req.skillServer && receivesHttpMcp(entry) ? req.skillServer.instructions : null,
                     req.additionalServers?.wait && receivesHttpMcp(entry)
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
-                    cwd !== workspaceRoot ? [
+                    this.projectDir ? projectInstructions(this.projectDir, workspaceRoot) : cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
                       "Keep the current working directory for commands within the checked-out repository.",

@@ -186,7 +186,8 @@ export async function withCheckout<T>(root: string, path: string, use: (cwd: str
   }
 }
 
-export async function workspaceRepositories(root: string, path?: string): Promise<SessionGitStatus> {
+/** `rootOnly` skips nested folders. A home folder holds private ones that macOS asks about when anything opens them. */
+export async function workspaceRepositories(root: string, path?: string, rootOnly = false): Promise<SessionGitStatus> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   const defaultBranches = await catalogDefaultBranches(root)
   if (path !== undefined) {
@@ -197,10 +198,10 @@ export async function workspaceRepositories(root: string, path?: string): Promis
       return { repositories: [], truncated: true }
     }
   }
-  const children = await directories(root)
+  const children = rootOnly ? { paths: [], truncated: false } : await directories(root)
   let truncated = children.truncated
   const catalog = join(root, "repositories")
-  const catalogDir = await lstat(catalog).catch(() => null)
+  const catalogDir = rootOnly ? null : await lstat(catalog).catch(() => null)
   const candidates = [root]
   if (catalogDir?.isDirectory()) {
     const owners = await directories(catalog)
