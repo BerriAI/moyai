@@ -4,6 +4,7 @@ import type { A2AGatewayOptionsInput, A2AGatewayOptionsView } from "@moyai/share
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
+import { stripTrailingSlashes } from "./url.js"
 
 export const A2A_GATEWAY_OPTIONS_KEY = "a2a_gateway_options"
 export const DEFAULT_AGENT_TEMPLATE = "moyai-{botId}"
@@ -124,7 +125,7 @@ export class A2AGatewayOptions {
             throw new A2AGatewayError("The A2A gateway URL must be an HTTP or HTTPS base URL without credentials, query or fragment.")
           }
           if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE)
-          next.url = input.url.replace(/\/+$/, "")
+          next.url = stripTrailingSlashes(input.url)
         }
       }
       if (input.agentTemplate !== undefined) {

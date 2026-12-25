@@ -1113,7 +1113,9 @@ export function registerOrchestration(
       // through it as an A2A message/send so gateway policy applies. The
       // signed assertion carries the owner and parent turn, and the inbound
       // A2A route runs the same admission checks startTask would here.
-      if (caller.botId && a2aGateway) {
+      // An incognito bot only takes work from its own sessions and is never
+      // exposed over A2A, so its self-delegation stays in-process.
+      if (caller.botId && a2aGateway && !bot.incognito) {
         // Fail closed: if the setting cannot be read, an in-process start
         // would skip the gateway policy the admin asked for.
         let gateway: Awaited<ReturnType<A2AGatewayOptions["current"]>>
@@ -1128,19 +1130,28 @@ export function registerOrchestration(
           return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
         }
         if (gateway) {
+          // Fixed before the call so a retry after an ambiguous failure can
+          // reuse it and land on the same child task.
+          const gatewayKey = operationKey ?? randomUUID()
           const signed = signDelegation(config.sessionSecret, {
             ownerId: caller.userId,
             teamId: caller.teamId ?? null,
             botId: bot.id,
             parentSessionId: caller.id,
             parentRunId: run.id,
-            messageId: `${run.id}:${operationKey ?? randomUUID()}`,
+            messageId: `${run.id}:${gatewayKey}`,
           })
           try {
             const result = await sendGatewayDelegation(gateway, signed, prompt)
             return textResult({ botId: bot.id, sessionId: result.taskId, status: result.state, via: "a2a-gateway" })
           } catch (error) {
-            return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
+            // The gateway may have forwarded the message before failing or
+            // timing out, so the task may be running. Hand back the key: a
+            // retry with it is deduplicated instead of starting a second task.
+            return textResult({
+              error: `${error instanceof Error ? error.message : String(error)} The task may still have started. To retry in this turn, pass this operationKey so it is not started twice.`,
+              operationKey: gatewayKey,
+            }, "orchestration.operation_failed")
           }
         }
       }
