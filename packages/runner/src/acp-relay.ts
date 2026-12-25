@@ -10,10 +10,9 @@ import { Agent } from "undici"
 import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 import { artifactHttpErrorClass, isShareArtifactTool, shareArtifactDenial, shareArtifactOutcome } from "./artifact-tool-errors.js"
 import { failedTool } from "./tool-errors.js"
+import { listenOnLoopback, readRequestBody } from "./loopback-relay.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
-const relayPorts = new Set<number>()
-export const isAcpRelayPort = (port: number) => relayPorts.has(port)
 type Endpoint = { url: string; headers: Record<string, string> }
 type Gateway = Endpoint & {
   scriptToken?: string
@@ -204,14 +203,9 @@ function forwardedHeaders(request: IncomingMessage) {
 }
 
 async function requestBody(request: IncomingMessage): Promise<string> {
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of request) {
-    size += chunk.length
-    if (size > GATEWAY_REQUEST_BYTES) throw new Error("Relay request too large")
-    chunks.push(chunk)
-  }
-  return Buffer.concat(chunks).toString("utf8")
+  const body = await readRequestBody(request, GATEWAY_REQUEST_BYTES)
+  if (!body) throw new Error("Relay request too large")
+  return body.toString("utf8")
 }
 
 export class AcpRelaySession {
@@ -683,16 +677,9 @@ export class AcpRelay {
   private listening?: Promise<string>
 
   listen(): Promise<string> {
-    this.listening ??= new Promise((resolve, reject) => {
-      this.server.once("error", reject)
-      this.server.listen(0, "127.0.0.1", () => {
-        const address = this.server.address()
-        if (!address || typeof address === "string") return reject(new Error("ACP relay did not bind"))
-        relayPorts.add(address.port)
-        this.server.once("close", () => relayPorts.delete(address.port))
-        this.server.unref()
-        resolve(`http://127.0.0.1:${address.port}`)
-      })
+    this.listening ??= listenOnLoopback(this.server).then(port => {
+      this.server.unref()
+      return `http://127.0.0.1:${port}`
     })
     return this.listening
   }

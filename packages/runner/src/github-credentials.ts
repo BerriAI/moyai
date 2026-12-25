@@ -7,12 +7,16 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { agentDirectoryMode, agentFileMode, agentIsolation } from "./agent-isolation.js"
 import { configuredServer } from "./relay.js"
+import { reveal, Secret } from "@moyai/shared"
+import { listenOnLoopback, LoopbackRelay, newPlaceholder, readRequestBody } from "./loopback-relay.js"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
 const socketKey = "MOYAI_GITHUB_CREDENTIAL_SOCKET"
 const gitRelayKey = "MOYAI_GIT_READ_RELAY"
 const githubApiRelayKey = "MOYAI_GITHUB_API_RELAY"
+// The Moyai route behind the relay takes no more than this.
+const githubApiBodyBytes = 10 * 1024 * 1024
 
 interface InstallationCredential {
   token: string
@@ -121,6 +125,16 @@ class SessionGitDefaults {
   private readonly dir = mkdtempSync(join(tmpdir(), "moyai-git-"))
   private readonly defaultsConfig = join(this.dir, "gitconfig")
   private readonly identityConfig = join(this.dir, "identity")
+  private readonly relay = new LoopbackRelay()
+
+  /** Set when the turn's Git grant needs the loopback relay and it is still starting. */
+  pending(turnEnv: Record<string, string>): Promise<void> | undefined {
+    return turnEnv[gitRelayKey] && !this.relay.listening ? this.relay.ready : undefined
+  }
+
+  ready(): Promise<void> {
+    return this.relay.ready
+  }
 
   constructor(private readonly workspaceRoot: string) {
     chmodSync(this.dir, agentDirectoryMode)
@@ -143,6 +157,7 @@ class SessionGitDefaults {
 
   begin(turnEnv: Record<string, string>): void {
     excludeWorkspaceGitConfig(this.workspaceRoot)
+    this.relay.release()
     const identity = gitIdentity(turnEnv)
     const relay = turnEnv[gitRelayKey] && JSON.parse(turnEnv[gitRelayKey]) as { baseUrl: string; token: string; hosts?: unknown; identities?: Record<string, unknown> }
     let entries = identity ? gitIdentityConfig(identity) : ""
@@ -154,9 +169,10 @@ class SessionGitDefaults {
         || !Array.isArray(hosts) || hosts.some(host => typeof host !== "string" || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?$/.test(host) || host === "github.com")) {
         throw new Error("Invalid Git read relay")
       }
-      entries += `[url ${configValue(url.href)}]\n\tinsteadOf = https://github.com/\n`
+      const local = this.relay.bind(url, new Secret(relay.token))
+      entries += `[url ${configValue(local.url)}]\n\tinsteadOf = https://github.com/\n`
       // Other providers keep their host in the relay path: https://gitlab.example.com/a/b -> <relay>gitlab.example.com/a/b
-      for (const host of hosts as string[]) entries += `[url ${configValue(`${url.href}${host}/`)}]\n\tinsteadOf = https://${host}/\n`
+      for (const host of hosts as string[]) entries += `[url ${configValue(`${local.url}${host}/`)}]\n\tinsteadOf = https://${host}/\n`
       // Commits in a checkout of another provider use that provider's account, not the GitHub one above.
       for (const [index, host] of (hosts as string[]).entries()) {
         const hostIdentity = validIdentity(relay.identities?.[host])
@@ -165,17 +181,19 @@ class SessionGitDefaults {
         writeFileSync(path, gitIdentityConfig(hostIdentity), { mode: agentFileMode })
         entries += `[includeIf ${configValue(`hasconfig:remote.*.url:https://${host}/**`)}]\n\tpath = ${configValue(path)}\n`
       }
-      entries += `[http ${configValue(url.href)}]\n\textraHeader = Authorization: Bearer ${relay.token}\n\tfollowRedirects = false\n`
+      entries += `[http ${configValue(local.url)}]\n\textraHeader = Authorization: Bearer ${local.placeholder}\n\tfollowRedirects = false\n`
     }
     if (entries) writeFileSync(this.identityConfig, entries, { mode: agentFileMode })
     else this.end()
   }
 
   end(): void {
+    this.relay.release()
     rmSync(this.identityConfig, { force: true })
   }
 
   close(): void {
+    this.relay.close()
     rmSync(this.dir, { recursive: true, force: true })
   }
 }
@@ -231,7 +249,7 @@ export async function withGitHubCredentialFile<T>(
   const dir = await mkdtemp(join(tmpdir(), "moyai-github-"))
   const defaults = workspaceRoot !== undefined ? new SessionGitDefaults(workspaceRoot) : undefined
   try {
-    await chmod(dir, agentDirectoryMode)
+    await Promise.all([chmod(dir, agentDirectoryMode), defaults?.ready()])
     const files: GitHubTurnFiles = {}
     if (scoped) {
       files.credentials = join(dir, "credentials.json")
@@ -291,7 +309,7 @@ export function withGitHubCredentials(
   return env
 }
 
-function parseGitHubApiRelay(raw: string | undefined): { baseUrl: string; token: string } | undefined {
+function parseGitHubApiRelay(raw: string | undefined): { baseUrl: string; token: Secret } | undefined {
   if (!raw) return
   const parsed = JSON.parse(raw) as { baseUrl?: string; token?: string }
   if (!parsed?.baseUrl || !parsed?.token) throw new Error("Invalid GitHub API relay")
@@ -300,7 +318,7 @@ function parseGitHubApiRelay(raw: string | undefined): { baseUrl: string; token:
     || !url.pathname.endsWith("/api/internal/github/api/") || !/^[\w-]+$/.test(parsed.token)) {
     throw new Error("Invalid GitHub API relay")
   }
-  return { baseUrl: url.href, token: parsed.token }
+  return { baseUrl: url.href, token: new Secret(parsed.token) }
 }
 
 function ghWrapperScript(binDir: string, relayStateFile: string): string {
@@ -348,7 +366,7 @@ if (relay && relay.host && relay.token && relay.cert) {
   if (!hasRepoFlag && !env.GH_REPO && args[0] !== "api" && args[0] !== "auth" && args[0] !== "search") {
     try {
       const origin = execFileSync("git", ["remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-      const m = /(?:github\\.com[/:]|\\/api\\/internal\\/git\\/)([A-Za-z0-9-]+)\\/([A-Za-z0-9._-]+?)(?:\\.git)?$/.exec(origin);
+      const m = /(?:github\\.com[/:]|\\/api\\/internal\\/git\\/|^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/)([A-Za-z0-9-]+)\\/([A-Za-z0-9._-]+?)(?:\\.git)?$/.exec(origin);
       if (m) env.GH_REPO = relay.host + "/" + m[1] + "/" + m[2];
     } catch {}
   } else if (env.GH_REPO && /^[A-Za-z0-9-]+\\/[A-Za-z0-9._-]+$/.test(env.GH_REPO)) {
@@ -420,7 +438,8 @@ export class GitHubCredentialLease {
     return env
   }
 
-  private startApiRelay(relay: { baseUrl: string; token: string }): Promise<void> {
+  private startApiRelay(relay: { baseUrl: string; token: Secret }): Promise<void> {
+    const placeholder = newPlaceholder()
     const serverRoot = configuredServer()
     if (!serverRoot) return Promise.resolve()
     const baseHref = `${serverRoot}/api/internal/github/api/`
@@ -438,6 +457,11 @@ export class GitHubCredentialLease {
     }, async (req, res) => {
       try {
         const rawUrl = req.url || "/"
+        if (req.headers.authorization?.split(" ")[1] !== placeholder) {
+          res.writeHead(401, { "content-type": "application/json" })
+          res.end(JSON.stringify({ message: "Bad credentials" }))
+          return
+        }
         if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\")) {
           res.writeHead(400, { "content-type": "application/json" })
           res.end(JSON.stringify({ message: "Invalid GitHub API relay path" }))
@@ -451,11 +475,14 @@ export class GitHubCredentialLease {
           return
         }
         const safePath = `/${rawSegments.map(segment => encodeURIComponent(decodeURIComponent(segment))).join("/")}${incoming.search}`
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-        const body = chunks.length ? Buffer.concat(chunks) : undefined
+        const body = await readRequestBody(req, githubApiBodyBytes)
+        if (!body) {
+          res.writeHead(413, { "content-type": "application/json", connection: "close" })
+          res.end(JSON.stringify({ message: "Request body is too large" }))
+          return
+        }
         const headers: Record<string, string> = {
-          authorization: `Bearer ${relay.token}`,
+          authorization: `Bearer ${reveal(relay.token)}`,
           "x-moyai-github-path": safePath,
         }
         for (const key of ["accept", "content-type", "if-none-match", "if-modified-since", "x-github-api-version"]) {
@@ -465,8 +492,8 @@ export class GitHubCredentialLease {
         const upstream = await fetch(baseHref, {
           method: req.method || "GET",
           headers,
-          body: req.method !== "GET" && req.method !== "HEAD" && body?.length ? new Uint8Array(body) : undefined,
-          signal: AbortSignal.timeout(60_000),
+          body: req.method !== "GET" && req.method !== "HEAD" && body.length ? new Uint8Array(body) : undefined,
+          signal: AbortSignal.timeout(60_000), redirect: "error",
         })
         const outHeaders: Record<string, string> = { "cache-control": "no-store" }
         for (const key of ["content-type", "link", "etag", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "x-ratelimit-used", "x-oauth-scopes"]) {
@@ -482,23 +509,21 @@ export class GitHubCredentialLease {
       }
     })
     this.apiRelayServer = server
-    return new Promise<void>((resolve, reject) => {
-      server.once("error", reject)
-      server.listen(0, "127.0.0.1", () => {
-        server.removeListener("error", reject)
-        const addr = server.address()
-        if (!addr || typeof addr === "string") return reject(new Error("Invalid GitHub API relay address"))
-        writeFileSync(this.apiRelayState, JSON.stringify({
-          host: `127.0.0.1:${addr.port}`,
-          token: relay.token,
-          cert: this.apiRelayCert,
-        }), { mode: agentFileMode })
-        resolve()
-      })
+    return listenOnLoopback(server).then(port => {
+      writeFileSync(this.apiRelayState, JSON.stringify({
+        host: `127.0.0.1:${port}`,
+        token: placeholder,
+        cert: this.apiRelayCert,
+      }), { mode: agentFileMode })
     })
   }
 
   begin(turnEnv: Record<string, string>, refresh?: GitHubCredentialRefresh): void | Promise<void> {
+    const pending = this.defaults.pending(turnEnv)
+    return pending ? pending.then(() => this.start(turnEnv, refresh)) : this.start(turnEnv, refresh)
+  }
+
+  private start(turnEnv: Record<string, string>, refresh?: GitHubCredentialRefresh): void | Promise<void> {
     this.end()
     const apiRelay = parseGitHubApiRelay(turnEnv[githubApiRelayKey])
     const scoped = turnEnv[scopedTokensKey]

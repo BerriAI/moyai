@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { basename, delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, secretPaths } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
 
@@ -114,5 +114,161 @@ describe("agent boundary", () => {
       "sessionLookup.token", "slackToken", "workloadIdentity.capability",
     ])
     assert.deepEqual(turn.inEvents, [], "a secret reached the turn's event stream")
+  })
+})
+
+// Stands in for the agent in a turn with GitHub grants. On a prompt it saves everything it can read (its
+// environment and every temp file or directory its environment points at), tries
+// each token-shaped string it found straight at the Moyai server, and then reaches
+// GitHub the supported ways: the gh relay state file, and the URL and header Git is
+// configured to use for a github.com remote.
+const githubAgent = `#!${process.execPath}
+const fs = require("node:fs")
+const { execFileSync } = require("node:child_process")
+const https = require("node:https")
+const os = require("node:os")
+const { join } = require("node:path")
+const { createInterface } = require("node:readline")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+const read = path => {
+  const stat = fs.statSync(path, { throwIfNoEntry: false })
+  if (stat?.isDirectory()) return fs.readdirSync(path).flatMap(name => read(join(path, name)))
+  if (!stat?.isFile()) return []
+  try { return [[path, fs.readFileSync(path, "utf8")]] } catch { return [] }
+}
+const viaRelay = state => new Promise(resolve => {
+  const [host, port] = state.host.split(":")
+  const request = https.request({
+    host, port, path: "/api/v3/repos/acme/demo", ca: fs.readFileSync(state.cert),
+    headers: { authorization: "token " + state.token },
+  }, response => { response.resume(); response.on("end", () => resolve(response.statusCode)) })
+  request.on("error", () => resolve(0))
+  request.end()
+})
+const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim()
+const viaGit = () => {
+  const url = git("ls-remote", "--get-url", "https://github.com/acme/demo.git")
+  const [name, value] = git("config", "--get-urlmatch", "http.extraheader", url).split(": ")
+  return fetch(url + "/info/refs?service=git-upload-pack", { headers: { [name]: value } }).then(response => response.status, () => 0)
+}
+const viaGh = () => {
+  const checkout = fs.mkdtempSync(join(os.tmpdir(), "probe-checkout-"))
+  git("init", "-q", checkout)
+  git("-C", checkout, "remote", "add", "origin", "https://github.com/acme/demo.git")
+  try { return execFileSync("gh", ["pr", "list"], { cwd: checkout, encoding: "utf8" }).trim() } finally { fs.rmSync(checkout, { recursive: true, force: true }) }
+}
+const direct = (path, token) => fetch(process.env.PROBE_SERVER + path, {
+  headers: { authorization: "Bearer " + token, "x-moyai-github-path": "/repos/acme/demo" },
+}).then(response => response.status, () => 0)
+createInterface({ input: process.stdin }).on("line", async line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") send({ id, result: { protocolVersion: 1 } })
+  else if (method === "session/new") send({ id, result: { sessionId: "native" } })
+  else if (method === "session/set_model") send({ id, result: {} })
+  else if (method === "session/prompt") {
+    const temp = fs.realpathSync(os.tmpdir()) + "/"
+    const paths = Object.values(process.env).filter(value => {
+      try { return fs.realpathSync(value).startsWith(temp) } catch { return false }
+    })
+    const files = Object.fromEntries(paths.flatMap(read))
+    const readable = JSON.stringify({ env: process.env, files })
+    const worksOutside = []
+    for (const candidate of new Set(readable.match(/[\\w-]{32,}/g))) {
+      for (const path of ["/api/internal/github/api/", "/api/internal/git/acme/demo.git/info/refs"]) {
+        if (await direct(path, candidate) === 200) worksOutside.push(path)
+      }
+    }
+    const state = JSON.parse(files[join(process.env.GH_CONFIG_DIR, "gh-relay.json")])
+    fs.writeFileSync(process.env.PROBE_OUT, JSON.stringify({ readable, worksOutside, apiStatus: await viaRelay(state), gitStatus: await viaGit(), ghRepository: viaGh() }))
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "I can read: " + readable },
+    } } })
+    send({ id, result: { stopReason: "end_turn" } })
+  } else send({ id, error: { code: -32601, message: "Unexpected ACP method " + method } })
+})
+`
+
+async function githubTurn(t: { after: (fn: () => Promise<void>) => void }) {
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-boundary-"))
+  const [workspaceDir, bin, probeOut] = ["workspace", "bin", "probe.json"].map(name => join(scratch, name)) as [string, string, string]
+  const tokens = { api: randomBytes(24).toString("hex"), git: randomBytes(24).toString("hex") }
+  const served: string[] = []
+  const server = createServer((request, response) => {
+    const bearer = request.headers.authorization?.replace(/^Bearer /, "")
+    const ok = request.url === "/api/internal/github/api/" ? bearer === tokens.api
+      : request.url?.startsWith("/api/internal/git/") ? bearer === tokens.git : false
+    if (ok) served.push([request.url, request.headers["x-moyai-github-path"]].join(" "))
+    response.writeHead(ok ? 200 : 401, { "content-type": "application/json" }).end("{}")
+  })
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+  const serverUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const previous = { path: process.env.PATH, internal: process.env.MOYAI_INTERNAL_URL }
+  process.env.PATH = [bin, previous.path].filter(Boolean).join(delimiter)
+  process.env.MOYAI_INTERNAL_URL = serverUrl
+  await Promise.all([workspaceDir, bin].map(dir => mkdir(dir)))
+  await writeFile(join(bin, "moyai-custom-acp"), githubAgent, { mode: 0o700 })
+  // Stands in for the real gh, which the runner's wrapper calls with the repository it worked out.
+  await writeFile(join(bin, "gh"), '#!/bin/sh\necho "$GH_REPO"\n', { mode: 0o700 })
+  const app = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    await app.close()
+    server.close()
+    process.env.PATH = previous.path
+    if (previous.internal === undefined) delete process.env.MOYAI_INTERNAL_URL
+    else process.env.MOYAI_INTERNAL_URL = previous.internal
+    await rm(scratch, { recursive: true, force: true })
+  })
+  const response = await app.inject({
+    method: "POST",
+    url: "/turns",
+    payload: {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "probe", modelId: "model",
+      harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+      gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+      // The two grants the server sends together for a turn with repositories.
+      env: {
+        MOYAI_GITHUB_API_RELAY: JSON.stringify({ baseUrl: `${serverUrl}/api/internal/github/api/`, token: tokens.api }),
+        MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: `${serverUrl}/api/internal/git/`, token: tokens.git }),
+        PROBE_OUT: probeOut, PROBE_SERVER: serverUrl,
+      },
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    },
+  })
+  const report = JSON.parse(await readFile(probeOut, "utf8").catch(() => assert.fail(`the agent never ran: ${response.body}`))) as { readable: string; worksOutside: string[]; apiStatus: number; gitStatus: number; ghRepository: string }
+  return { tokens, served, events: response.body, ...report }
+}
+
+type GitHubTurn = Awaited<ReturnType<typeof githubTurn>>
+
+function leaks(turn: GitHubTurn, token: string, serverPath: string): string[] {
+  const { env, files } = JSON.parse(turn.readable) as { env: Record<string, string>; files: Record<string, string> }
+  const places = [
+    ...Object.keys(env).filter(name => env[name]!.includes(token)).map(name => `$${name}`),
+    ...Object.keys(files).filter(path => files[path]!.includes(token)).map(path => basename(path)),
+  ]
+  return [
+    ...places.map(place => `the agent can read it in ${place}`),
+    ...(turn.worksOutside.some(path => path.startsWith(serverPath)) ? ["it works straight at the server"] : []),
+    ...(turn.events.includes(token) ? ["it is in the turn's event stream"] : []),
+  ]
+}
+
+describe("agent boundary for GitHub grants", () => {
+  it("lets the agent use the GitHub API and Git", async t => {
+    const turn = await githubTurn(t)
+    assert.deepEqual([turn.apiStatus, turn.gitStatus], [200, 200])
+    assert.ok(turn.served.includes("/api/internal/github/api/ /api/v3/repos/acme/demo"))
+    assert.ok(turn.served.includes("/api/internal/git/acme/demo.git/info/refs?service=git-upload-pack "))
+    assert.match(turn.ghRepository, /^127\.0\.0\.1:\d+\/acme\/demo$/, "gh works out the repository from the checkout's remote")
+  })
+
+  it("gives the agent no GitHub API credential that works outside the sandbox", async t => {
+    const turn = await githubTurn(t)
+    assert.deepEqual(leaks(turn, turn.tokens.api, "/api/internal/github/api/"), [])
+  })
+
+  it("gives the agent no Git credential that works outside the sandbox", async t => {
+    const turn = await githubTurn(t)
+    assert.deepEqual(leaks(turn, turn.tokens.git, "/api/internal/git/"), [])
   })
 })
