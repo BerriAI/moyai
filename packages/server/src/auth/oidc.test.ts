@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
-import { describe, it } from "node:test"
+import { describe, it, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -60,7 +60,7 @@ function baseClaims(nonce: string, nowSec: number, overrides: Record<string, unk
     nonce,
     email: "alice@example.test",
     name: "Alice Example",
-    groups: ["eng-platform", "all-staff"],
+    groups: ["all-staff"],
     ...overrides,
   }
 }
@@ -421,7 +421,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     }
 
     // Valid RS256 ID token succeeds and extracts deterministic teamId independent of group order.
-    issuedIdToken = signJwt(rsaKey, baseClaims(nonce1, nowSec))
+    issuedIdToken = signJwt(rsaKey, baseClaims(nonce1, nowSec, { groups: ["eng-platform", "all-staff"] }))
     const session1 = await login.finish(flow1.flow, state1, "code-1")
     const user1 = await login.identify(session1)
     assert.equal(user1.email, "alice@example.test")
@@ -473,7 +473,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
           assert.equal(body.get("client_secret"), null)
           accessJwt1 = signJwt(key, {
             iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
-            iat: nowSec, exp: nowSec + 600, groups: ["all-staff", "eng-platform"],
+            iat: nowSec, exp: nowSec + 600, groups: ["all-staff"],
           })
           return Response.json({
             id_token: signJwt(key, baseClaims(expectedNonce, nowSec)),
@@ -488,7 +488,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
           assert.equal(body.get("refresh_token"), "oidc-refresh-1")
           accessJwt2 = signJwt(key, {
             iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
-            iat: nowSec, exp: nowSec + 600, groups: ["all-staff", "eng-platform"],
+            iat: nowSec, exp: nowSec + 600, groups: ["all-staff"],
           })
           return Response.json({
             id_token: signJwt(key, baseClaims("ignored-on-refresh", nowSec)),
@@ -1569,6 +1569,65 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     now += 550_000
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
     assert.equal(await store.getGatewayGrant(user.id), null)
+  })
+})
+
+describe("Team from the groups in an OIDC login", () => {
+  type Groups = string | readonly string[] | undefined
+
+  /** An identity provider whose ID and access tokens carry these groups. `undefined` leaves the claim out. */
+  function provider(t: TestContext, groups: { id: Groups; access: Groups }) {
+    const key = makeKeyPair("ES256", "groups")
+    const state = { ...groups, now: Date.now(), nonce: "" }
+    t.mock.method(Date, "now", () => state.now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url !== `${idpIssuer}/oauth2/token`) throw new Error(`Unexpected fetch: ${url}`)
+      const claims = baseClaims(state.nonce, Math.floor(state.now / 1000))
+      return Response.json({
+        id_token: signJwt(key, { ...claims, groups: state.id }),
+        access_token: signJwt(key, { ...claims, aud: "litellm-gateway", groups: state.access }),
+        refresh_token: "example-refresh",
+      })
+    })
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const signIn = async () => {
+      const { url, flow } = await login.begin()
+      const params = new URL(url).searchParams
+      state.nonce = params.get("nonce")!
+      return login.identify(await login.finish(flow, params.get("state"), "code"))
+    }
+    return { state, login, signIn }
+  }
+
+  const accountKey = (...parts: unknown[]) => `oidc-${createHash("sha256").update(JSON.stringify(parts)).digest("base64url")}`
+
+  for (const [name, id, access, team] of [
+    ["a single name", " team-a ", undefined, "team-a"],
+    ["the first of several names", ["team-b", " team-a "], undefined, "team-a"],
+    ["the access token over the ID token", ["team-a"], ["team-b"], "team-b"],
+    ["no team when the access token lists no groups", ["team-a"], [], null],
+  ] as const) it(`uses ${name}`, async t => {
+    const user = await provider(t, { id, access }).signIn()
+    assert.equal(user.teamId, team)
+    // Sessions and automations are stored under these IDs, so an existing person must keep theirs.
+    assert.equal(user.id, accountKey(idpIssuer, "oidc-user-1", team))
+    assert.equal(user.subject, accountKey(idpIssuer, "oidc-user-1"))
+  })
+
+  for (const [name, before, after, kept] of [
+    ["keeps the login while the ID token has the same team", { id: ["team-a"], access: undefined }, { id: ["team-a"], access: undefined }, true],
+    ["ends the login when the ID token has another team", { id: ["team-a"], access: undefined }, { id: ["team-b"], access: undefined }, false],
+    ["ends the login when the ID token has no team", { id: ["team-a"], access: undefined }, { id: undefined, access: undefined }, false],
+    ["ends the login when the access token stops listing groups", { id: ["team-a"], access: ["team-a"] }, { id: ["team-a"], access: undefined }, false],
+  ] as const) it(`${name} on renewal`, async t => {
+    const { state, login, signIn } = provider(t, before)
+    const user = await signIn()
+    Object.assign(state, after, { now: state.now + 3_000_000 })
+    if (kept) assert.equal((await login.account(user.id)).user.teamId, "team-a")
+    else await assert.rejects(login.account(user.id), SignInRequired)
+    assert.equal(await login.hasActiveGrant(user.id), kept)
   })
 })
 

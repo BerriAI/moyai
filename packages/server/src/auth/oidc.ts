@@ -130,7 +130,7 @@ interface VerifiedIdToken {
   email: string | null
   emailVerified: boolean
   name: string | null
-  teamId: string | null
+  groups: string[]
   exp: number
 }
 
@@ -183,16 +183,17 @@ function normalizeScopes(raw: string): string {
   return parts.join(" ")
 }
 
-function extractTeamClaim(claims: Record<string, unknown>, claimName: string): string | null {
+/** Every group in the claim, sorted so the first one does not depend on the provider's order. */
+function claimedGroups(claims: Record<string, unknown>, claimName: string): string[] {
   const value = claims[claimName]
-  if (typeof value === "string" && value.trim()) return value.trim()
-  if (Array.isArray(value)) {
-    const groups = Array.from(
-      new Set(value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).map((entry) => entry.trim())),
-    ).sort()
-    if (groups.length > 0) return groups[0]
-  }
-  return null
+  const groups = (Array.isArray(value) ? value : [value])
+    .flatMap(entry => typeof entry === "string" && entry.trim() ? [entry.trim()] : [])
+  return [...new Set(groups)].sort()
+}
+
+/** Whether a renewed login still has the account's team. */
+function keepsTeam(user: AuthUser, groups: string[]): boolean {
+  return (groups[0] ?? null) === user.teamId
 }
 
 function computeRenewAt(nowMs: number, expiresAtMs: number): number {
@@ -436,13 +437,13 @@ export class OidcLogin implements DelegatedGatewayLogin {
       : typeof claims.preferred_username === "string" && claims.preferred_username.trim()
         ? claims.preferred_username.trim()
         : null
-    const teamId = extractTeamClaim(claims, this.teamClaim)
+    const groups = claimedGroups(claims, this.teamClaim)
 
     // The admin-configured organization IdP vouches for emails in its signed ID token unless it
     // marks one unverified. Many providers (for example Microsoft Entra ID) omit the claim entirely;
     // any value other than boolean true or an absent claim counts as unverified.
     const emailVerified = email !== null && (claims.email_verified === undefined || claims.email_verified === true)
-    return { sub: (claims.sub as string).trim(), email, emailVerified, name, teamId, exp: claims.exp as number }
+    return { sub: (claims.sub as string).trim(), email, emailVerified, name, groups, exp: claims.exp as number }
   }
 
   private buildTokenState(
@@ -597,21 +598,21 @@ export class OidcLogin implements DelegatedGatewayLogin {
     const revision = random()
     let accessSub: string | null = null
     let accessIss: string | null = null
-    let accessHasTeamClaim = false
-    let accessTeamId: string | null = null
+    let accessGroups: string[] | undefined
     if (this.hasGatewayExchange && tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
       const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri, null)
       accessSub = (accessClaims.sub as string).trim()
       accessIss = stripTrailingSlashes(accessClaims.iss as string)
-      accessHasTeamClaim = this.teamClaim in accessClaims
-      if (accessHasTeamClaim) accessTeamId = extractTeamClaim(accessClaims, this.teamClaim)
+      if (this.teamClaim in accessClaims) accessGroups = claimedGroups(accessClaims, this.teamClaim)
     }
-    const teamId = accessHasTeamClaim ? accessTeamId : verified.teamId
-    if (teamId === null) {
+    const groups = accessGroups ?? verified.groups
+    if (!groups.length) {
       console.warn(`OIDC sign-in has no usable team claim ${JSON.stringify(this.teamClaim)} in the verified token (requested scopes: ${JSON.stringify(flow.scopes ?? this.scopes)}). Configure the identity provider to emit the team claim.`)
     }
+    const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
+    const teamId = groups[0] ?? null
     const user: AuthUser = {
-      id: `oidc-${digest(JSON.stringify([this.issuer, verified.sub, teamId]))}`,
+      id: this.accountId(verified.sub, teamId),
       email: verified.email ?? "",
       name: (verified.name ?? verified.email ?? verified.sub).slice(0, 160),
       role: "member",
@@ -619,13 +620,12 @@ export class OidcLogin implements DelegatedGatewayLogin {
       subject: `oidc-${digest(JSON.stringify([this.issuer, verified.sub]))}`,
       emailVerified: verified.emailVerified,
     }
-    const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
     const grant: OidcGrant = {
       user,
       sub: verified.sub,
       accessSub,
       accessIss,
-      accessHasTeamClaim,
+      accessHasTeamClaim: accessGroups !== undefined,
       revision,
       expires: Date.now() + SESSION_SECONDS * 1000,
       signedInAt: Date.now(),
@@ -656,6 +656,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     await this.subjects.save(user)
     return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
+  }
+
+  private accountId(sub: string, teamId: string | null): string {
+    return `oidc-${digest(JSON.stringify([this.issuer, sub, teamId]))}`
   }
 
   /**
@@ -731,17 +735,16 @@ export class OidcLogin implements DelegatedGatewayLogin {
           refresh_token: saved.tokens.refreshToken,
         })
         let idExp: number | null = null
-        let refreshedIdTeam: string | null | undefined
+        let idGroups: string[] | undefined
         if (tokenRes.id_token) {
           const verified = await this.verifyIdToken(tokenRes.id_token, null, metadata.jwksUri)
           if (verified.sub !== saved.sub) {
             return null
           }
-          refreshedIdTeam = verified.teamId
+          idGroups = verified.groups
           idExp = verified.exp
         }
-        let refreshedAccessHasTeam = false
-        let refreshedAccessTeam: string | null = null
+        let accessGroups: string[] | undefined
         if (tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
           const expectedAccessIss = saved.accessIss ?? this.issuer
           const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri, expectedAccessIss)
@@ -749,16 +752,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
           if ((accessClaims.sub as string).trim() !== expectedAccessSub) {
             return null
           }
-          refreshedAccessHasTeam = this.teamClaim in accessClaims
-          if (refreshedAccessHasTeam) refreshedAccessTeam = extractTeamClaim(accessClaims, this.teamClaim)
+          if (this.teamClaim in accessClaims) accessGroups = claimedGroups(accessClaims, this.teamClaim)
         }
-        if (refreshedAccessHasTeam || saved.accessHasTeamClaim) {
-          if (refreshedAccessTeam !== saved.user.teamId) {
-            return null
-          }
-        } else if (refreshedIdTeam !== undefined && refreshedIdTeam !== saved.user.teamId) {
-          return null
-        }
+        const groups = accessGroups ?? (saved.accessHasTeamClaim ? [] : idGroups)
+        if (groups && !keepsTeam(saved.user, groups)) return null
         const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens)
         if (gatewayRejected(saved.tokens, rejectedBearer) && nextTokens.bearerToken === saved.tokens.bearerToken) {
           throw new ReauthenticationRequired()
