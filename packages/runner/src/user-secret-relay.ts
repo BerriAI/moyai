@@ -2,6 +2,12 @@ import { createServer, type IncomingHttpHeaders } from "node:http"
 import { reveal, type RelayedSecret } from "@moyai/shared"
 import { forward, listenOnLoopback, newPlaceholder } from "./loopback-relay.js"
 
+/** Tells the agent how to send a request with a placeholder. */
+export const placeholderUse = (target: string, relay: string, placeholder: string) =>
+  `Send a request for ${target} to ${relay} instead, with the same path, and put the placeholder in the header where the key goes. ` +
+  `For example: curl "${relay}/path" -H "Authorization: Bearer ${placeholder}". ` +
+  "A placeholder does not work in a URL or a body, or when sent straight to the host."
+
 type Held = RelayedSecret & { placeholder: string }
 
 /** The headers with each placeholder replaced, and the hosts those secrets belong to. */
@@ -25,7 +31,7 @@ function withRealValues(headers: IncomingHttpHeaders, held: Held[]) {
 }
 
 /**
- * Lets the agent use a person's secrets that have a host without holding them. The agent sends a
+ * Lets the agent use secrets that have a host without holding them. The agent sends a
  * request here with a placeholder in a header, and the relay sends it to that secret's host.
  */
 export class UserSecretRelay {
@@ -36,7 +42,7 @@ export class UserSecretRelay {
       outgoing.writeHead(status, { "content-type": "text/plain" }).end(reason + "\n")
     }
     const { headers, hosts: [host, ...others] } = withRealValues(incoming.headers, this.held)
-    if (!host) return refuse(401, "Put a MOYAI_SECRET_ placeholder from this turn in a request header.")
+    if (!host) return refuse(401, "Put a placeholder from this turn in a request header.")
     if (others.length) return refuse(400, "These placeholders belong to different hosts. Send one request to each host.")
     const path = incoming.url ?? "/"
     // TRACE answers with the request's own headers, which hold the real value by then.
@@ -64,11 +70,18 @@ export class UserSecretRelay {
       instructions: [
         "These environment variables hold placeholders, not the real secrets. Each works for one host only:",
         ...named.map(({ variable, host }) => `- ${variable} for https://${host}`),
-        "Send a request for that host to $MOYAI_SECRETS_URL instead, with the same path, and put the placeholder in the header where the key goes. " +
-          `For example: curl "$MOYAI_SECRETS_URL/path" -H "Authorization: Bearer $${named[0]!.variable}". ` +
-          "A placeholder does not work in a URL or a body, or when sent straight to the host.",
+        placeholderUse("that host", "$MOYAI_SECRETS_URL", `$${named[0]!.variable}`),
       ].join("\n"),
     }
+  }
+
+  /** Adds a secret the agent asked for during the turn. */
+  async hold(secret: RelayedSecret, turn: AbortSignal): Promise<{ placeholder: string; url: string }> {
+    const port = await this.listening
+    turn.throwIfAborted()
+    const placeholder = newPlaceholder()
+    this.held = [...this.held, { ...secret, placeholder }]
+    return { placeholder, url: `http://127.0.0.1:${port}` }
   }
 
   end(): void {

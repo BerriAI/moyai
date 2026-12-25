@@ -15,7 +15,7 @@ import { SecretSources, type SecretSource } from "./secret-sources.js"
 type Tree = { [name: string]: Tree | string }
 
 /** A manager with folders of any depth and a two-part sign-in, which 1Password has neither of. */
-function folders(id: string, tree: Tree): SecretSource {
+function folders(id: string, tree: Tree, host?: string): SecretSource {
   const at = (path: string[]) => path.reduce<Tree | string | undefined>(
     (node, name) => typeof node === "object" ? node[name] : undefined, tree)
   return {
@@ -31,7 +31,7 @@ function folders(id: string, tree: Tree): SecretSource {
         },
         async read(path) {
           const node = at(path)
-          return typeof node === "string" ? new Secret(node) : undefined
+          return typeof node === "string" ? { value: new Secret(node), host } : undefined
         },
       }
     },
@@ -89,6 +89,17 @@ test("a manager with its own depth and sign-in needs only an adapter", async () 
   assert.equal(await read("shop", "prod", "db"), 404)
   assert.equal(await list("elsewhere"), 404)
   assert.equal(await read(), 400)
+})
+
+test("a value with a host is answered in a shape an older runner cannot hand to the agent", async () => {
+  const answer = async (host: string) => {
+    const { session, run, secretSources, ask } = await fixture([folders("vaulty", { a: { key: "one" } }, host)])
+    await secretSources.get("vaulty")!.change(credential)
+    const [grant] = await secretSources.forTurn(session, run)
+    return ask(grant!.token, { action: "read", source: "vaulty", path: ["a", "key"] })
+  }
+  assert.deepEqual(await answer(" API.example.com:8443 "), { relayed: { host: "api.example.com:8443", value: "one" } })
+  for (const host of ["", "https://api.example.com", "api.example.com/v1", "one.example two.example"]) assert.equal(await answer(host), 422, host)
 })
 
 test("two connected managers stay apart", async () => {

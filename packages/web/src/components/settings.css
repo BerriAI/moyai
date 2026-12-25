@@ -52,7 +52,7 @@
 .onepassword-vaults li + li { border-top: 1px solid var(--ui-border); }
 .onepassword-vaults svg { flex: 0 0 auto; color: var(--ui-muted); }
 .onepassword-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 20px 20px; }
-.onepassword-vaults + .onepassword-actions { padding-top: 16px; }
+.onepassword-host-help { color: var(--ui-muted); font-size: 14px; line-height: 1.55; padding: 16px 20px; }
 .settings-card, .settings-card-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .settings-card-footer, .profile-summary, .settings-person { display: flex; align-items: center; gap: 12px; }
 .settings-card-footer { justify-content: flex-end; flex-wrap: wrap; }

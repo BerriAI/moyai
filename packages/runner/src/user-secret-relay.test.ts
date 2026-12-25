@@ -135,3 +135,19 @@ test("a host with a certificate the runner does not trust never sees the key", a
   assert.equal(response.status, 502)
   assert.deepEqual(reached, [])
 })
+
+test("a secret the agent asks for during the turn works beside the others until the turn ends", async t => {
+  const [one, two] = [await api(t), await api(t)]
+  const { relay, env } = await begin(t, { ONE: { host: one.host, value: "first key" } })
+  const turn = new AbortController()
+  const { placeholder, url } = await relay.hold({ host: two.host, value: new Secret("vault key") }, turn.signal)
+  const send = (headers: Record<string, string>) => fetch(url, { headers }).then(response => response.status)
+  assert.equal(await send({ "x-key": env.MOYAI_SECRET_ONE! }), 201)
+  assert.equal(await send({ "x-key": placeholder }), 201)
+  assert.equal(await send({ "x-key": env.MOYAI_SECRET_ONE!, "x-app": placeholder }), 400)
+  assert.deepEqual([one, two].map(({ reached }) => reached.map(({ headers }) => headers["x-key"])), [["first key"], ["vault key"]])
+  turn.abort()
+  relay.end()
+  assert.equal(await send({ "x-key": placeholder }), 401)
+  await assert.rejects(relay.hold({ host: two.host, value: new Secret("late key") }, turn.signal), "a lookup that ends after its turn adds nothing")
+})

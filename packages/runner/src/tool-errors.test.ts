@@ -50,7 +50,7 @@ it("reads upstream error classes only for the matching MCP tool", () => {
 it("reads secret manager error classes for both tools in every tool name form", () => {
   for (const tool of ["list_secrets", "use_secret"]) {
     for (const errorClass of ["secrets.no_match", "secrets.unavailable", "secrets.lookup_failed", "secrets.cancelled",
-      "secrets.access_denied", "secrets.invalid_request", "secrets.upstream_error"]) {
+      "secrets.access_denied", "secrets.invalid_request", "secrets.invalid_host", "secrets.upstream_error"]) {
       const { text } = toolErrorContent(errorClass, "safe guidance")
       assert.equal(readToolErrorClass(`mcp__secrets__${tool}`, text), errorClass)
       assert.equal(readToolErrorClass(`secrets: ${tool}`, text), errorClass)

@@ -38,7 +38,7 @@ const skillsClasses = new Set<string>(skillsErrorClasses)
 // A cancelled lookup is the turn ending first.
 const secretErrorClasses = [
   "secrets.no_match", "secrets.unavailable", "secrets.lookup_failed", "secrets.cancelled",
-  "secrets.access_denied", "secrets.invalid_request", "secrets.upstream_error",
+  "secrets.access_denied", "secrets.invalid_request", "secrets.invalid_host", "secrets.upstream_error",
 ] as const
 export type SecretErrorClass = typeof secretErrorClasses[number]
 const secretClasses = new Set<string>(secretErrorClasses)

@@ -11,10 +11,12 @@ import Fastify from "fastify"
 import { z } from "zod"
 import { AcpBridge } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
+import { isRelayPort } from "./loopback-relay.js"
 import { registerSecretSources } from "./secret-sources.js"
 import { readToolErrorClass } from "./tool-errors.js"
 
 const onePassword = (token: string) => ({ id: "onepassword", label: "1Password", levels: ["vault", "item", "field"], token: new Secret(token) })
+const noRelay = { hold: () => assert.fail("nothing here has a host") }
 const listing = { source: "onepassword", path: [] as string[] }
 const field = { source: "onepassword", path: ["v", "item", "key"] }
 
@@ -28,7 +30,7 @@ test("MCP returns metadata and a turn-local path, redacts the field and removes 
     return request.body.action === "read" ? { value } : { entries: [{ id: "v", title: "Test", value }] }
   })
   const url = await app.listen({ host: "localhost", port: 0 })
-  const tools = registerSecretSources(runner, url)
+  const tools = registerSecretSources(runner, noRelay, url)
   const client = new Client({ name: "test", version: "1" })
   t.after(async () => {
     await client.close()
@@ -67,7 +69,7 @@ test("one pair of tools serves every connected manager, each with its own grant 
     return reply.code(403).send()
   })
   const url = await app.listen({ host: "localhost", port: 0 })
-  const tools = registerSecretSources(runner, url)
+  const tools = registerSecretSources(runner, noRelay, url)
   const client = new Client({ name: "test", version: "1" })
   t.after(async () => {
     tools.end()
@@ -112,7 +114,7 @@ test("a lookup miss, a refused grant, a dropped connection and a cancelled turn 
     return reply.code(answer).send({ error: privateDetail })
   })
   const url = await app.listen({ host: "localhost", port: 0 })
-  const tools = registerSecretSources(runner, url)
+  const tools = registerSecretSources(runner, noRelay, url)
   const client = new Client({ name: "test", version: "1" })
   t.after(async () => {
     tools.end()
@@ -140,6 +142,8 @@ test("a lookup miss, a refused grant, a dropped connection and a cancelled turn 
   assert.equal(await call("list_secrets", listing, answer), "secrets.access_denied")
   answer = 400
   assert.equal(await call("list_secrets", listing, answer), "secrets.invalid_request")
+  answer = 422
+  assert.equal(await call("use_secret", field), "secrets.invalid_host")
   answer = 502
   assert.equal(await call("use_secret", field, answer), "secrets.upstream_error")
   answer = 429
@@ -215,4 +219,64 @@ test("a field read retires native history even on recovery, replay and a racing 
   assert.equal((await turn("stale")).json().type, "complete")
   assert.equal((await turn("resumed", "replacement")).json().type, "complete")
   assert.deepEqual(resumeIds, ["previous", "previous", null, null, null, null, "replacement"])
+})
+
+test("a value with a host reaches the agent as a placeholder, and the session carries on", async t => {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-secrets-test-"))
+  const broker = Fastify()
+  const value = randomUUID()
+  let answer: object = { relayed: { host: "api.example.test", value } }
+  broker.post("/api/internal/secrets", async () => answer)
+  const previous = process.env.MOYAI_INTERNAL_URL
+  process.env.MOYAI_INTERNAL_URL = await broker.listen({ host: "localhost", port: 0 })
+  const runner = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MOYAI_INTERNAL_URL
+    else process.env.MOYAI_INTERNAL_URL = previous
+    await Promise.all([runner.close(), broker.close(), rm(workspaceDir, { recursive: true, force: true })])
+  })
+  await runner.listen({ host: "localhost", port: 0 })
+  const seen: { result: string; file?: string }[] = []
+  const runTurn: AcpBridge["runTurn"] = async (req, _dir, _signal, emit) => {
+    const server = req.additionalServers?.secrets
+    assert.ok(server)
+    const client = new Client({ name: "test", version: "1" })
+    const headers = { authorization: `Bearer ${server.token}` }
+    await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }))
+    const result = await client.callTool({ name: "use_secret", arguments: field })
+    await client.close()
+    const { text } = z.array(z.object({ text: z.string() })).parse(result.content)[0]
+    seen.push({ result: text, file: result.isError ? undefined : await readFile(JSON.parse(text).path, "utf8") })
+    emit({ type: "tool_result", callId: "call", output: `the host echoed ${value}`, isError: false })
+    emit({ type: "native_session", nativeSessionId: "kept" })
+    emit({ type: "complete", text: "ok" })
+  }
+  t.mock.method(AcpBridge.prototype, "runTurn", runTurn)
+  const turn = async (runId: string) => {
+    const response = await runner.inject({
+      method: "POST", url: "/turns", payload: {
+        sessionId: "session", runId, writerEpoch: 1, prompt: "test", modelId: "model",
+        secretSources: [{ ...onePassword("grant"), token: "grant" }],
+        harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    return response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+  }
+  assert.deepEqual(await turn("hosted"), [
+    { type: "tool_result", callId: "call", output: "the host echoed [REDACTED]", isError: false },
+    { type: "native_session", nativeSessionId: "kept" },
+    { type: "complete", text: "ok" },
+  ])
+  const [{ result, file }] = seen
+  assert.ok(file && file !== value && !result.includes(value))
+  const { host, relay, instructions } = JSON.parse(result)
+  assert.equal(host, "api.example.test")
+  assert.ok(isRelayPort(Number(new URL(relay).port)))
+  assert.ok(instructions.includes(relay) && instructions.includes(`https://${host}`))
+
+  answer = { relayed: { host: "not a host", value } }
+  await turn("bad-host")
+  assert.equal(seen[1].file, undefined, "an answer it cannot relay gives the agent no file")
+  assert.ok(!seen[1].result.includes(value))
 })

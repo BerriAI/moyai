@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { ItemFieldType, ItemState } from "@1password/sdk"
-import { reveal, RunSchema, SessionSchema, type Run, type Secret, type Session } from "@moyai/shared"
+import { reveal, RunSchema, SessionSchema, type Run, type Session } from "@moyai/shared"
 import Fastify from "fastify"
 import { registerProxyApiAuthentication } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
@@ -31,7 +31,8 @@ function connection(...args: ConstructorParameters<typeof SecretSources>) {
     },
     async request(grant: string, request: Parameters<typeof sources.request>[1]) {
       const result = await sources.request(grant, request)
-      return result && "value" in result ? { value: reveal(result.value as Secret) } : result
+      if (result && "relayed" in result) return { relayed: { ...result.relayed, value: reveal(result.relayed.value) } }
+      return result && "value" in result ? { value: reveal(result.value) } : result
     },
   }
 }
@@ -53,7 +54,7 @@ async function fixture() {
     ...session, id: "run", sessionId: session.id, operationKey: "turn", initiatorUserId: user.id,
     initiatorSource: "slack", startedAt: now, prompt: "work",
   }))
-  const field = { id: "key", title: "API key", value: randomUUID(), fieldType: ItemFieldType.Concealed }
+  const field = { id: "key", title: "API key", value: randomUUID() as string, fieldType: ItemFieldType.Concealed }
   const reader = {
     vaults: { list: async () => vaults },
     items: {
@@ -64,7 +65,7 @@ async function fixture() {
       get: async (vault: string, item: string) => {
         assert.equal(vault, "v4")
         assert.equal(item, "active")
-        return { fields: [field] }
+        return { fields: [field] as (typeof field)[] }
       },
     },
   }
@@ -159,6 +160,25 @@ test("a connection and a turn grant from before the shared interface still work"
     sandboxId: "sandbox", writerEpoch: 1, expires: Date.now() + 60_000,
   })
   assert.deepEqual(await secrets.request(grant, lookup), { value: field.value })
+})
+
+test("a moyai_host field gives every value in its item a host", async () => {
+  const { secrets, session, run, field, reader } = await fixture()
+  await secrets.change(randomUUID())
+  const grant = await secrets.forTurn(session, run)
+  assert.ok(grant)
+  const text = (id: string, title: string, value: string) => ({ ...field, id, title, value, fieldType: ItemFieldType.Text })
+  const user = text("user", "username", "someone")
+  const read = (fields: (typeof field)[], name: string) => {
+    reader.items.get = async () => ({ fields })
+    return secrets.request(grant, { ...lookup, path: [...path.slice(0, 2), name] })
+  }
+  const hosted = [user, field, text("host", " Moyai_Host ", "api.example.com")]
+  assert.deepEqual(await read(hosted, "API key"), { relayed: { host: "api.example.com", value: field.value } })
+  assert.deepEqual(await read(hosted, "username"), { relayed: { host: "api.example.com", value: "someone" } })
+  assert.deepEqual(await read([...hosted, text("second", "moyai_host", "api.example.com")], "API key"), { invalidHost: true })
+  assert.deepEqual(await read([field, text("host", "moyai_host", "")], "API key"), { invalidHost: true })
+  assert.deepEqual(await read([field, text("host", "hostname", "db.example.com")], "API key"), { value: field.value }, "only the Moyai field counts")
 })
 
 test("a runner from before the shared interface can still list and read", async () => {

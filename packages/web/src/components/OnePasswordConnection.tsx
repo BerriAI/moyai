@@ -69,6 +69,7 @@ export function OnePasswordConnection() {
           <ul className="onepassword-vaults" aria-label="Connected vaults">
             {vaults.map((vault, index) => <li key={`${vault}:${index}`}><LockKeyhole size={16} aria-hidden="true" />{vault}</li>)}
           </ul>
+          <p className="onepassword-host-help">To keep an API key from the agent, add a text field named <code>moyai_host</code> to its item, with a value such as <code>api.example.com</code>. Moyai then sends the item’s values only to that host.</p>
           <div className="onepassword-actions">
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild><Button ref={actionButton} variant="outline">Manage connection <ChevronDown /></Button></DropdownMenu.Trigger>
