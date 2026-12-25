@@ -1626,7 +1626,7 @@ export class AcpBridge {
         const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
           : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
         return git ? git.environment(spawnEnv) : spawnEnv
-      }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore.env) ? workspaceRoot : undefined)
+      }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore) ? workspaceRoot : undefined)
     } catch (error) {
       if (profile) await rm(profile.directory, { recursive: true, force: true })
       throw error
@@ -1990,10 +1990,10 @@ export class AcpBridge {
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
-      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
+      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh || req.gitRelay) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret, files), workspaceRoot)
+        await withGitHubCredentialFile(req, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret, files), workspaceRoot)
       }
       return
     }
@@ -2063,7 +2063,7 @@ export class AcpBridge {
         const moyaiGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
         const isAntigravity = req.harness.command === "agy"
         const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
-        const hasGitCredentials = hasGitHubCredentials(req.env)
+        const hasGitCredentials = hasGitHubCredentials(req)
         const prewarmEligible = canUsePrewarm(req)
         const scriptToken = req.gatewayScriptToken && gatewayBase === configuredRelay() ? reveal(req.gatewayScriptToken) : undefined
         const gatewayApiKey = req.gatewayApiKey ? reveal(req.gatewayApiKey) : ""
@@ -2081,7 +2081,7 @@ export class AcpBridge {
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
         const needsRelay = useGatewayRelay || upstreamMcp.length > 0
-        const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY)) && hasGitCredentials
+        const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.gitRelay)) && hasGitCredentials
 
         let isOpenAiDirect = false
         try {
@@ -2110,7 +2110,7 @@ export class AcpBridge {
             ...(turnScoped && acpTraceHeaders.traceparent ? { TRACEPARENT: acpTraceHeaders.traceparent } : {}),
             ...(turnScoped && acpTraceHeaders.tracestate ? { TRACESTATE: acpTraceHeaders.tracestate } : {}),
           }
-          return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubFiles)
+          return git ? git.environment(env) : withGitHubCredentials(env, req, githubFiles)
         }
 
         const directGatewayKey = useGatewayRelay ? undefined : gatewayApiKey
@@ -2606,7 +2606,7 @@ export class AcpBridge {
               const refresh = req.gitHubRefresh
               const server = refresh && configuredServer()
               const refreshUrl = server && new URL("/api/internal/github/credential", server)
-              await entry.git?.begin(req.env, refresh && {
+              await entry.git?.begin(req, refresh && {
                 expiresAt: refresh.expiresAt,
                 repositories: refresh.repositories,
                 refresh: async repository => {

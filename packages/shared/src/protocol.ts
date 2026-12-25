@@ -148,6 +148,12 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: secretOrEmpty(),
   gitHubRefresh: z.object({ capability: secret(), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
+  // Relays on the Moyai server that hold the GitHub credentials. `hosts` are the other Git hosts behind the first one.
+  gitRelay: z.object({
+    baseUrl: z.string().min(1), token: secret(), hosts: z.array(z.string()).optional(),
+    identities: z.record(z.string(), z.unknown()).optional(),
+  }).optional(),
+  gitHubApiRelay: z.object({ baseUrl: z.string().min(1), token: secret() }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
   workloadIdentity: z.object({ url: z.string().min(1), capability: secret(), expiresAt: z.number().finite() }).optional(),
   workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
@@ -174,6 +180,7 @@ export const RunnerTurnRequestSchema = z.object({
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string(), z.string()).default({}),
+  // The agent reads all of it. A credential goes in its own secret() field instead.
   env: z.record(z.string(), z.string()).default({}),
   personalSecrets: z.record(z.string(), secret(z.string())).optional(),
   callbackUrl: z.string().optional(),

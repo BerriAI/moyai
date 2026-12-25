@@ -1,4 +1,4 @@
-import { RunnerTurnRequestSchema, seal, Secret, type RunnerTurnRequest } from "@moyai/shared"
+import { reveal, RunnerTurnRequestSchema, seal, Secret, secretsIn, withGrantsInEnv, type RunnerTurnRequest } from "@moyai/shared"
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
@@ -7,6 +7,7 @@ import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } fro
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
+import { MoyaiTurnEnv } from "../credentials/turn-env.js"
 import { activeCredentialGrant, delegatedAutomationCreator, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
@@ -2556,12 +2557,15 @@ export class SessionOrchestrator {
       workspaceFiles: { ...memories.files, ...handoff.workspaceFiles, ...bundle.workspaceFiles },
       env: {
         ...blueprint.env,
-        ...bundle.env,
-        ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
-        ...testServices,
+        ...MoyaiTurnEnv.parse({
+          ...bundle.env,
+          ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
+          ...testServices,
+        }),
       },
     }
-    const body = JSON.stringify(RunnerTurnRequestSchema.encode(turnRequest))
+    secrets.push(...secretsIn(turnRequest).map(reveal))
+    const body = JSON.stringify(withGrantsInEnv(RunnerTurnRequestSchema.encode(turnRequest)))
     return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
   }
 

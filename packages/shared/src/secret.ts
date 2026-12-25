@@ -51,6 +51,12 @@ export function secretOrEmpty() {
   })
 }
 
+/** Every secret inside a value, wherever it is. */
+export function secretsIn(value: unknown): Secret[] {
+  if (value instanceof Secret) return [value]
+  return value && typeof value === "object" ? Object.values(value).flatMap(secretsIn) : []
+}
+
 const plainKinds = new Set(["string", "number", "boolean", "enum", "literal", "null", "unknown"])
 
 /**

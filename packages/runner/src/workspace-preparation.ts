@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { stripVTControlCharacters } from "node:util"
-import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
+import { reveal, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
 import { redactRunnerText, withRedactedSecrets } from "./telemetry.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
@@ -166,13 +166,11 @@ export async function prepareWorkspace(
       const script = join(scratch, "prepare.sh")
       await writeFile(script, commands.join("\n") + "\n", { mode: agentFileMode })
       const env = preparationEnvironment(turn.env)
-      const relay = turn.env.MOYAI_GIT_READ_RELAY
-      delete env.MOYAI_GIT_READ_RELAY
       const secrets = proxyCredentials(env)
-      if (relay) secrets.push(JSON.parse(relay).token)
-      outcome = await withRedactedSecrets(secrets, () => withGitHubCredentialFile(turn.env, file =>
-        runScript(script, directory, withGitHubCredentials(env, turn.env, file), signal, timeoutMs),
-      relay ? directory : undefined))
+      if (turn.gitRelay) secrets.push(reveal(turn.gitRelay.token))
+      outcome = await withRedactedSecrets(secrets, () => withGitHubCredentialFile(turn, file =>
+        runScript(script, directory, withGitHubCredentials(env, turn, file), signal, timeoutMs),
+      turn.gitRelay ? directory : undefined))
     } finally {
       await rm(scratch, { recursive: true, force: true })
     }

@@ -7,3 +7,13 @@ Always read [VISION.md](VISION.md) before designing or reviewing a change. If a 
 - Install dev dependencies with `npm ci --include=dev` from the repository root.
 - Run `npm run typecheck` at the root, or `npm run typecheck -w @moyai/<workspace>` for a single workspace. Use these scripts rather than raw `tsc --noEmit`: consumers resolve workspace packages through their generated `dist` declarations.
 - Put tests that launch a built app in `e2e/` and run them with `npm run test:e2e`. Keep `npm test` working without a build of the app.
+
+# Secrets
+
+The agent can read its environment, its files, and every message the runner sends it. Never put anything there that works outside the sandbox. `personalSecrets` is the one exception, because the agent has to use them.
+
+- Declare a credential in the turn request with `secret()`. Never use `z.string()` or `env` for one. The runner then redacts it from events without further work.
+- Call `reveal()` only on the line that sends the credential.
+- When the agent needs to use a credential, give it a placeholder and let a relay in the runner swap in the real one. Start the relay with `listenOnLoopback`, which also closes its port to previews.
+- Add the new field to the request in `packages/runner/src/agent-boundary.test.ts`. A new name in that test's expected lists is a leak, so explain it in the pull request.
+- That test runs a stand-in agent. If one harness gets the credential in its own way, such as a config file, test that harness too.

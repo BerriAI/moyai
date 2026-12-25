@@ -4588,10 +4588,10 @@ describe("ACP process reuse", () => {
     await turn(bridge, {
       ...req,
       personalSecrets: { EXAMPLE: new Secret(randomUUID()) },
-      env: { ...req.env, MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: "https://gateway.example/api/internal/git/", token }) },
+      gitRelay: { baseUrl: "https://gateway.example/api/internal/git/", token: new Secret(token) },
     })
     assert.equal(verify.mock.callCount(), 1)
-    assert.match(verify.mock.calls[0]!.arguments[0].MOYAI_GIT_READ_RELAY!, new RegExp(token))
+    assert.equal(reveal(verify.mock.calls[0]!.arguments[0].gitRelay!.token), token)
     assert.equal(close.mock.callCount(), 1)
     await waitForExit((await messages()).at(-1)!.pid)
   })

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { canUseSessionGit, type OpenSessionPullRequest, type Run, type Session } from "@moyai/shared"
+import { canUseSessionGit, Secret, type OpenSessionPullRequest, type Run, type Session } from "@moyai/shared"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -52,9 +52,9 @@ export class GitHubCredentials {
     return {
       env: {
         ...(committer ? { MOYAI_GIT_COMMITTER: committer } : {}),
-        ...(relay ? { MOYAI_GIT_READ_RELAY: JSON.stringify({ ...relay, identities: context.gitIdentities }) } : {}),
-        ...(apiRelay ? { MOYAI_GITHUB_API_RELAY: JSON.stringify(apiRelay) } : {}),
       },
+      gitRelay: relay && { ...relay, token: new Secret(relay.token), identities: context.gitIdentities },
+      gitHubApiRelay: apiRelay && { ...apiRelay, token: new Secret(apiRelay.token) },
       redactions: [
         ...(relay ? [relay.token] : []),
         ...(apiRelay ? [apiRelay.token] : []),
