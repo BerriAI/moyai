@@ -31,7 +31,7 @@ export function stoppedReplies({ items, runQueueStates }: Pick<SessionTimeline, 
   let prompts = 0
   for (const item of items) {
     if (item.kind !== "message") continue
-    if (isPrompt(item)) prompts++
+    if (isPrompt(item) && !item.event.payload.steered) prompts++
     // Older copied turns have no ID, so only their prompts tell them apart.
     const turn = eventTurn(item.event) ?? `copied-${prompts}`
     // A copied turn has no run here and is always over.

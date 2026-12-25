@@ -51,6 +51,8 @@ test("a turn that ended without an answer offers its last reply instead", () => 
   const copied = say("Copied.", 1, null), later = say("Later.", 5, null)
   assert.deepEqual(replies([prompt(0, null), copied, prompt(2, null), say("Step.", 3, null), answer(4, null), prompt(4, null), later]),
     [copied.id, later.id], "copied turns are split by their prompts")
+  assert.deepEqual(replies([prompt(0, null), say("Step.", 1, null), event("user_message", { text: "also this", steered: true }, 2, null), answer(3, null)]),
+    [], "a steer stays in its turn")
 })
 
 test("a running turn keeps its steps open under a clock, and only the last part of a steered turn is timed", () => {
