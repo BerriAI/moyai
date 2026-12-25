@@ -114,6 +114,8 @@ it("turns Dot chats and the sessions they started into incognito chats once", { 
   await add("sess-dot-1")
   await add("sess-child", "sess-dot-1")
   await add("sess-grandchild", "sess-child")
+  await add("sess-switched")
+  await pool.query("UPDATE sessions SET linked_from_session_id = 'sess-grandchild' WHERE id = 'sess-switched'")
   await add("sess-other")
   const upgrade = async () => {
     const upgraded = new PostgresStore(new pg.Pool({ connectionString }))
@@ -124,6 +126,7 @@ it("turns Dot chats and the sessions they started into incognito chats once", { 
   }
   assert.deepEqual(await upgrade(), [
     ["sess-child", true, false], ["sess-dot-1", true, true], ["sess-grandchild", true, false], ["sess-other", false, false],
+    ["sess-switched", true, false],
   ])
   // A later start leaves an unpinned chat unpinned.
   await pool.query("UPDATE sessions SET pinned = FALSE")

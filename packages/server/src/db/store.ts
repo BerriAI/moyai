@@ -1413,7 +1413,8 @@ export class PostgresStore implements Store {
   async hideBotSessions(botId: string, userId: string): Promise<void> {
     await this.db.execute(sql`WITH RECURSIVE hidden AS (
         SELECT id FROM sessions WHERE bot_id = ${botId} AND user_id = ${userId}
-        UNION SELECT child.id FROM sessions child JOIN hidden ON child.parent_session_id = hidden.id AND child.user_id = ${userId}
+        UNION SELECT child.id FROM sessions child
+          JOIN hidden ON hidden.id IN (child.parent_session_id, child.linked_from_session_id) AND child.user_id = ${userId}
       ) UPDATE sessions SET incognito = TRUE WHERE id IN (SELECT id FROM hidden)`)
     await this.notifyUserSessions(this.db, userId)
   }
@@ -2876,7 +2877,8 @@ export class MemoryStore implements Store {
     const pending = owned.filter(session => session.botId === botId)
     for (const session of pending) {
       session.incognito = true
-      pending.push(...owned.filter(child => child.parentSessionId === session.id && !pending.includes(child)))
+      pending.push(...owned.filter(child => !pending.includes(child)
+        && (child.parentSessionId === session.id || child.linkedFromSessionId === session.id)))
     }
     this.notifyUserSessions(userId)
   }

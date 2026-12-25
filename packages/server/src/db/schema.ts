@@ -342,7 +342,7 @@ $$`,
 // Dot chats, and the sessions they started, become incognito once. Only the chats themselves are pinned.
 `WITH RECURSIVE dot AS (
   SELECT id FROM sessions WHERE id LIKE 'sess-dot-%' AND NOT incognito
-  UNION SELECT child.id FROM sessions child JOIN dot ON child.parent_session_id = dot.id
+  UNION SELECT child.id FROM sessions child JOIN dot ON dot.id IN (child.parent_session_id, child.linked_from_session_id)
 )
 UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WHERE id IN (SELECT id FROM dot)`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,

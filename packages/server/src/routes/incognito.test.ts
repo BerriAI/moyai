@@ -169,12 +169,18 @@ it("makes a bot personal and hides its past sessions when incognito is turned on
   assert.equal((await api("POST", "/api/bots", { name: "Both", incognito: true, visibility: "public" })).json().bot.visibility, "private")
 })
 
-it("keeps a chat incognito when it switches harness", async t => {
-  const { store, api } = await fixture(t)
+it("keeps a chat incognito and within reach of its own work when it switches harness", async t => {
+  const { store, api, chat, found } = await fixture(t)
   const { session } = (await api("POST", "/api/sessions", { title: "Secret", incognito: true, harnessId: "claude-code" })).json()
   const switched = await api("POST", `/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
   assert.equal(switched.statusCode, 201, switched.body)
-  assert.equal((await store.getSession(switched.json().session.id))?.incognito, true)
+  const { id } = switched.json().session
+  assert.equal((await store.getSession(id))?.incognito, true)
+  const child = await chat("Child", { parentSessionId: id })
+  const plain = await chat("Plain")
+  const all = [session.id, id, child.id, plain.id].sort()
+  for (const caller of [session.id, id, child.id]) assert.deepEqual(await found(caller), all)
+  assert.deepEqual(await found(plain.id), [plain.id])
 })
 
 it("stores the incognito flag on sessions and bots", async t => {
@@ -192,10 +198,12 @@ it("stores the incognito flag on sessions and bots", async t => {
     const save = (extra: object) => store.createSession({ ...template, id: `sess-${crypto.randomUUID()}`, ...extra })
     const root = await save({ botId })
     const child = await save({ parentSessionId: root.id })
-    const grandchild = await save({ parentSessionId: child.id })
+    // A harness switch keeps only the link to the session it continues.
+    const switched = await save({ linkedFromSessionId: child.id })
+    const grandchild = await save({ parentSessionId: switched.id })
     const other = await save({})
     await store.hideBotSessions(botId, userId)
-    const flags = await Promise.all([root, child, grandchild, other].map(async ({ id }) => Boolean((await store.getSession(id))?.incognito)))
-    assert.deepEqual(flags, [true, true, true, false])
+    const flags = await Promise.all([root, child, switched, grandchild, other].map(async ({ id }) => Boolean((await store.getSession(id))?.incognito)))
+    assert.deepEqual(flags, [true, true, true, true, false])
   })
 })
