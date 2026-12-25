@@ -138,9 +138,9 @@ interface TranscriptProps {
 export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
-  const workingRunId = running && !queued ? activeRunId : undefined
-  const rows = React.useMemo(() => transcriptRows(timeline, { shared, activeRunId: workingRunId }), [timeline, shared, workingRunId])
-  const stopped = React.useMemo(() => stoppedReplies(items, workingRunId), [items, workingRunId])
+  const rows = React.useMemo(() => transcriptRows(timeline, { shared, activeRunId: running && !queued ? activeRunId : undefined }),
+    [timeline, shared, running, queued, activeRunId])
+  const stopped = React.useMemo(() => stoppedReplies(timeline), [timeline])
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -243,7 +243,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
           {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
         </span>}
-        {(kind === "assistant_message" || (stopped.has(id) && !(running && item === last))) && text && <div className="response-actions">
+        {(kind === "assistant_message" || stopped.has(id)) && text && <div className="response-actions">
           <CopyResponse text={text} /><MessageTime at={event.createdAt} />
         </div>}
       </article>

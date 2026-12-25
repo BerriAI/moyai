@@ -25,13 +25,19 @@ export function hasOtherSpeakers(items: Item[]) {
   return messages.some(({ mine }) => mine === false) || new Set(messages.map(({ senderId }) => senderId)).size > 1
 }
 
-/** The last reply of each turn that stopped or failed before its answer, which stands in for one. */
-export function stoppedReplies(items: Item[], activeRunId?: string): Set<string> {
-  const answered = new Set(items.filter(isAnswer).map(itemTurn))
+/** The last reply of each turn that ended without an answer, which stands in for one. */
+export function stoppedReplies({ items, runQueueStates }: Pick<SessionTimeline, "items" | "runQueueStates">): Set<string> {
   const last = new Map<string, string>()
+  let prompts = 0
   for (const item of items) {
-    const turn = itemTurn(item)
-    if (item.kind === "message" && isStep(item) && turn && turn !== activeRunId && !answered.has(turn)) last.set(turn, item.event.id)
+    if (item.kind !== "message") continue
+    if (isPrompt(item)) prompts++
+    // Older copied turns have no ID, so only their prompts tell them apart.
+    const turn = eventTurn(item.event) ?? `copied-${prompts}`
+    // A copied turn has no run here and is always over.
+    const over = !item.event.runId || runQueueStates.get(item.event.runId)?.state === "finished"
+    if (isAnswer(item)) last.delete(turn)
+    else if (isStep(item) && over) last.set(turn, item.event.id)
   }
   return new Set(last.values())
 }

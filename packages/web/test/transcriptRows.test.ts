@@ -40,12 +40,17 @@ test("a turn without steps, or one that failed or stopped, has nothing folded", 
 
 test("a turn that ended without an answer offers its last reply instead", () => {
   const first = say("Looking.", 2), final = say("Found it.", 4)
-  const stopped = [prompt(0), running(1), first, tool(3), final, event("status", { status: "interrupted" }, 5)]
-  const replies = (events: SessionEvent[], activeRunId?: string) =>
-    [...stoppedReplies(createSessionTimeline(events).snapshot().items, activeRunId)]
-  assert.deepEqual(replies(stopped), [final.id])
-  assert.deepEqual(replies(stopped.slice(0, -1), "run"), [], "a working turn has no final reply yet")
-  assert.deepEqual(replies([...stopped.slice(0, -1), answer(6)]), [], "an answered turn has its answer")
+  const working = [prompt(0), running(1), first, tool(3), final]
+  const replies = (events: SessionEvent[]) => [...stoppedReplies(createSessionTimeline(events).snapshot())]
+  for (const end of [event("status", { status: "interrupted" }, 5), event("error", { message: "Failed" }, 5)]) {
+    assert.deepEqual(replies([...working, end]), [final.id])
+    assert.deepEqual(replies([...working, end, prompt(6, "next"), running(7, "next"), say("Next.", 8, "next")]), [final.id], "the next turn changes nothing")
+  }
+  assert.deepEqual(replies([...working, tool(5)]), [], "a working turn has no final reply yet")
+  assert.deepEqual(replies([...working, answer(6)]), [], "an answered turn has its answer")
+  const copied = say("Copied.", 1, null), later = say("Later.", 5, null)
+  assert.deepEqual(replies([prompt(0, null), copied, prompt(2, null), say("Step.", 3, null), answer(4, null), prompt(4, null), later]),
+    [copied.id, later.id], "copied turns are split by their prompts")
 })
 
 test("a running turn keeps its steps open under a clock, and only the last part of a steered turn is timed", () => {
