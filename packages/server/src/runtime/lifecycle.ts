@@ -1,3 +1,4 @@
+import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
@@ -4109,6 +4110,7 @@ export class SessionOrchestrator {
       linkedFromSessionId: source.id,
       permissionMode: source.permissionMode,
     })
+    if (isDotSession(source)) linked.id = `${dotSessionPrefix}${randomUUID()}`
 
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
     const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
@@ -4231,9 +4233,8 @@ export class SessionOrchestrator {
     run: Run,
     before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
-    const previousBotHarness = session.isBotChat
-      ? await this.store.pendingBotChatHandoff(session.id, before)
-      : undefined
+    // Any chat that switched harness in place, including an old Dot chat, still has its handoff due.
+    const previousBotHarness = await this.store.pendingBotChatHandoff(session.id, before)
     const source = previousBotHarness ? { id: session.id, harnessId: previousBotHarness }
       : session.linkedFromSessionId && !await this.store.hasCompletedRun(session.id)
         ? await this.store.getSession(session.linkedFromSessionId) : undefined

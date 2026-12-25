@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
+import { injectAsUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
@@ -51,6 +52,38 @@ function toolCaller(app: { inject: (opts: object) => Promise<{ statusCode: numbe
 }
 
 describe("session lookup MCP", () => {
+  it("keeps an old Dot chat away from sessions acting as its owner, also after a harness switch", async t => {
+    const { app, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const id = "sess-dot-old"
+    const dot = await store.createSession({ ...await orchestrator.createSession({ userId: "user-dev", teamId: "team-default", harnessId: "claude-code" }), id })
+    const run = await store.createRun({
+      id: "run-dot", sessionId: id, operationKey: "op-run-dot", status: "running", prompt: "edit", harnessId: dot.harnessId,
+      modelId: dot.modelId, sandboxId: null, writerEpoch: 0, traceId: null, error: null,
+      initiatorUserId: dot.userId, initiatorSource: "web", startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    await store.createApproval({
+      id: "ap-dot", sessionId: id, runId: run.id, toolName: "write_file", summary: "private", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    const seen = async (headers: Record<string, string> = {}) => {
+      const get = (url: string) => app.inject({ method: "GET", url, headers })
+      return [
+        (await get("/api/approvals")).json().approvals.length,
+        (await get(`/api/sessions/${id}`)).statusCode,
+        (await get("/api/sessions")).json().sessions.some((session: Session) => session.id === id),
+      ]
+    }
+    assert.deepEqual(await seen(), [1, 200, true])
+    const acting = { id: dot.userId, email: "", name: "", role: "admin" as const, teamId: dot.teamId ?? null }
+    assert.deepEqual(await injectAsUser(acting, seen), [0, 404, false])
+    await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+    await store.updateSession(id, { status: "idle" })
+    const switched = await app.inject({ method: "POST", url: `/api/sessions/${id}/switch-harness`, payload: { harnessId: "codex" } })
+    assert.equal(switched.statusCode, 201, switched.body)
+    assert.match(switched.json().session.id, /^sess-dot-/)
+  })
+
   it("requires the active run credential without a browser session in proxy mode", async t => {
     const { app, store, orchestrator, config, close } = await fixture("proxy")
     t.after(close)
@@ -68,6 +101,7 @@ describe("session lookup MCP", () => {
     const call = toolCaller(app, config, store)
 
     const mine = await orchestrator.createSession({ userId: "alex", title: "Fix kubernetes deploy" })
+    const dot = await store.createSession({ ...mine, id: "sess-dot-old", title: "private" })
     const other = await orchestrator.createSession({ userId: "alex", title: "Investigate flaky tests" })
     const foreign = await orchestrator.createSession({ userId: "sam", title: "Secret kubernetes work" })
     await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky" })
@@ -92,6 +126,15 @@ describe("session lookup MCP", () => {
     // Title and transcript search stay within the owner's scope.
     const byTitle = await call("run-mine", undefined, "search_sessions", { query: "kubernetes" })
     assert.deepEqual(JSON.parse(byTitle.result!.content[0].text).sessions.map((s: { id: string }) => s.id), [mine.id])
+    // A more recent matching Dot never takes a result slot from an ordinary session.
+    await store.appendEvent(dot.id, null, "user_message", { text: "dot note about kubernetes" })
+    await store.updateSession(dot.id, { updatedAt: new Date(Date.now() + 60_000).toISOString() })
+    for (const args of [{ query: "kubernetes", limit: 1 }, { limit: 1 }]) {
+      const limited = await call("run-mine", undefined, "search_sessions", args)
+      const ids = JSON.parse(limited.result!.content[0].text).sessions.map((s: { id: string }) => s.id)
+      assert.equal(ids.length, 1)
+      assert.notEqual(ids[0], dot.id)
+    }
     const byContent = await call("run-mine", undefined, "search_sessions", { query: "temporal timeout" })
     const contentMatches = JSON.parse(byContent.result!.content[0].text).sessions as Array<{ id: string; match?: string }>
     assert.deepEqual(contentMatches.map(s => s.id), [other.id])
@@ -111,7 +154,7 @@ describe("session lookup MCP", () => {
     assert.deepEqual(JSON.parse(paged.result!.content[0].text).messages.map((m: { role: string }) => m.role), ["user"])
 
     // Another user's session reads as missing, exactly like a nonexistent one.
-    for (const sessionId of [foreign.id, "sess-missing"]) {
+    for (const sessionId of [foreign.id, dot.id, "sess-missing"]) {
       const denied = await call("run-mine", undefined, "read_session", { sessionId })
       assert.notEqual(denied.result!.isError, true)
       assert.deepEqual(JSON.parse(denied.result!.content[0].text), {

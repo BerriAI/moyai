@@ -2678,6 +2678,19 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
+  it("delivers a handoff an old Dot chat still had due", async t => {
+    const { server, createSource, send, prompts, workspaceFor } = await harnessSwitchFixture(t)
+    const id = await createSource("Start the conversation")
+    await server.store.appendEvent(id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
+    await server.store.appendEvent(id, null, "status", { message: "Switched harness", botChatPreviousHarness: "codex" })
+    await send(id, "Continue from the switch")
+    const handoff = await readFile(join(await workspaceFor(id), ".moyai", "handoff-context.md"), "utf8")
+    assert.match(handoff, /Found a regression/)
+    assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+    await send(id, "Continue on the same harness")
+    assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+  })
+
   it("hands off unfinished streamed replies before subsequent background tasks", async t => {
     const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Start the conversation")
