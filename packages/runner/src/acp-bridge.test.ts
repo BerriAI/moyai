@@ -3525,11 +3525,11 @@ describe("ACP process reuse", () => {
           { type: "text", text: "Could not verify the outcome due to a network error. Check gateway state before retrying." },
         ] } } } },
       { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
-        action: "navigate", route: "grafana.example",
+        action: "navigate", route: "grafana.example", operation: "page.goto", browserCause: "HTTP 504",
         start: { rawInput: { action: "navigate" } },
         terminal: { status: "completed", rawInput: { action: "navigate", url: "https://grafana.example/d/abc?auth=" + secrets[0] },
           rawOutput: { result: { isError: true, content: [
-            { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
+            { type: "text", text: output("Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504).\nBrowser failure: page.goto (HTTP 504)") },
           ] } } } },
       { name: "Computer · browser", reason: "computer.browser_timeout", errorClass: "computer.browser_timeout",
         action: "click",
@@ -3537,6 +3537,15 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { isError: true, content: [
           { type: "text", text: "Moyai tool error: computer.browser_timeout\nBrowser operation timed out." },
         ] } } } },
+      { name: "Computer · browser", reason: "computer.browser_navigation_network_error", errorClass: "computer.browser_navigation_network_error",
+        operation: "page.goto", browserCause: "net::ERR_CONNECTION_REFUSED",
+        terminal: { content: content("```\nMoyai tool error: computer.browser_navigation_network_error\nBrowser operation failed.\nBrowser failure: page.goto (net::ERR_CONNECTION_REFUSED)\n```") } },
+      { name: "Computer · browser", reason: "computer.browser_action_failed", errorClass: "computer.browser_action_failed",
+        terminal: { content: content("Moyai tool error: computer.browser_action_failed\nBrowser operation failed.\nBrowser failure: page.goto (" + sensitive[0] + ")") } },
+      { name: "Computer · browser", reason: "computer.browser_action_failed", errorClass: "computer.browser_action_failed",
+        terminal: { content: content("Moyai tool error: computer.browser_action_failed\nBrowser operation failed.\nBrowser failure: locator." + secrets[0] + " (TimeoutError)") } },
+      { name: "Computer · browser",
+        terminal: { status: "completed", content: content("Request a private sign-in.") } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
@@ -3606,12 +3615,12 @@ describe("ACP process reuse", () => {
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, operation, browserCause, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
     for (const [i, outcome] of cases.entries()) {
-      const { name, reason, errorClass, nonExecutionKind, decisionReasonType, action, route } = outcome
+      const { name, reason, errorClass, nonExecutionKind, decisionReasonType, action, route, operation, browserCause } = outcome
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
@@ -3621,6 +3630,8 @@ describe("ACP process reuse", () => {
       assert.equal(span.attributes["moyai.tool.mcp.server"], reason ? mcpServer : undefined, name)
       assert.equal(span.attributes["moyai.tool.action"], action, name)
       assert.equal(span.attributes["moyai.tool.route"], route, name)
+      assert.equal(span.attributes["moyai.tool.error.operation"], operation, name)
+      assert.equal(span.attributes["moyai.tool.error.reason"], browserCause, name)
       if (errorClass?.startsWith("mcp.") && reason?.startsWith("HTTP ")) {
         assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)), name)
       }

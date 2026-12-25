@@ -1,3 +1,4 @@
+import { getSystemErrorMap } from "node:util"
 import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
@@ -50,11 +51,42 @@ const slackAvatarErrorClasses = [
 const browserErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed", "computer.browser_network_error",
-  "computer.browser_locator_ambiguous", "computer.browser_element_detached",
+  "computer.browser_locator_timeout", "computer.browser_locator_ambiguous", "computer.browser_element_detached",
   "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
   "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
 ] as const
 export type BrowserErrorClass = typeof browserErrorClasses[number]
+const browserOperations = [
+  "input.validate", "desktop.acquire", "display.page", "page.bringToFront", "context.newPage",
+  "page.goto", "page.close", "page.goBack", "mouse.wheel", "keyboard.press", "locator.click",
+  "locator.getAttribute", "locator.fill", "locator.selectOption", "locator.evaluateAll",
+  "page.title", "page.ariaSnapshot",
+] as const
+export type BrowserOperation = typeof browserOperations[number]
+const browserOperationSet = new Set<string>(browserOperations)
+const browserFailurePattern = /^Browser failure: ([A-Za-z.]+) \(([^\r\n]{1,72})\)$/
+const browserFailureCauses = new Set([
+  "AbortError", "BrowserActionError", "BrowserDeadlineError", "Error", "NetworkError",
+  "PasswordCheckTimeoutError", "TargetClosedError", "TimeoutError", "TypeError", "UnknownError",
+  "ERR_INVALID_URL", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+  ...Array.from(getSystemErrorMap().values(), ([code]) => code),
+])
+
+export function isBrowserFailureCause(cause: string) {
+  return browserFailureCauses.has(cause) || /^(?:HTTP [45]\d{2}|net::ERR_[A-Z0-9_]{1,64})$/.test(cause)
+}
+
+export function readBrowserFailure(text: string, errorClass: string) {
+  // ACP adapters can strip structured MCP fields and fence the text result.
+  const start = text.startsWith("```\n") ? 4 : 0
+  if (!text.startsWith(prefix + errorClass + "\n", start)) return
+  const [, , diagnostic] = text.slice(start, start + 1024).split(/\r?\n/, 4)
+  const match = diagnostic && browserFailurePattern.exec(diagnostic)
+  if (match && browserOperationSet.has(match[1]) && isBrowserFailureCause(match[2])) {
+    return { operation: match[1], cause: match[2] }
+  }
+}
+
 const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
   "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
