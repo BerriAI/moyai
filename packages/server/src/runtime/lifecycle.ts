@@ -1064,9 +1064,9 @@ export class SessionOrchestrator {
       params = { ...params, permissionMode: "ask" }
     }
     // Whatever an incognito chat or bot starts is incognito too, unless the caller already settled it.
-    if (params.incognito === undefined && (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito))) {
+    if (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito)) {
       if (params.acting) throw taskError(404, "Session not found")
-      params = { ...params, incognito: true }
+      params = { ...params, incognito: params.incognito ?? true }
     }
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)

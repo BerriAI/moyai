@@ -220,6 +220,7 @@ it("keeps an incognito bot's automations and outcomes from other sessions, howev
   const as = { userId: owner, teamId: "team-default", botId: late.id, acting: true }
   await assert.rejects(orchestrator.createSession({ ...as, isBotChat: true, title: "Taken" }), { statusCode: 404 })
   await assert.rejects(orchestrator.createSession(as), { statusCode: 404 })
+  await assert.rejects(orchestrator.createSession({ ...as, incognito: true }), { statusCode: 404 })
   assert.equal((await store.getSession(kept.id))?.title, kept.title)
 })
 
