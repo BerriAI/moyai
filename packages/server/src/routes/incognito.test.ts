@@ -171,7 +171,7 @@ it("gives an agent acting as the owner no way into incognito work", async t => {
 })
 
 it("keeps an incognito bot's automations and outcomes from other sessions, however they are named", async t => {
-  const { api, call, chat } = await fixture(t)
+  const { store, api, call, chat } = await fixture(t)
   const { bot } = (await api("POST", "/api/bots", { name: "Hidden", incognito: true })).json()
   const { automation } = (await api("POST", "/api/automations", { name: "Digest", prompt: "private prompt", cronExpression: "0 9 * * *", botId: bot.id })).json()
   const created = await api("POST", "/api/outcomes", { statement: "Private goal", botId: bot.id })
@@ -207,10 +207,11 @@ it("keeps an incognito bot's automations and outcomes from other sessions, howev
   assert.equal((await api("GET", `/api/outcomes/${outcome.id}`)).statusCode, 200)
 
   // Once the bot is standard again, the chat it kept is still incognito.
-  assert.equal((await api("PATCH", `/api/bots/${bot.id}`, { incognito: false })).statusCode, 200)
+  assert.equal((await api("PATCH", `/api/bots/${bot.id}`, { incognito: false, name: "Renamed" })).statusCode, 200)
   await injectAsUser({ id: owner, email: "", name: "", role: "admin", teamId: "team-default" }, async headers => {
     assert.equal((await api("POST", `/api/bots/${bot.id}/chat`, undefined, headers)).statusCode, 404)
   })
+  assert.equal((await store.getSession(own.id))?.title, own.title)
 })
 
 it("runs a bot's new standalone work by its current setting", async t => {

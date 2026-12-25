@@ -298,10 +298,12 @@ export function registerBotRoutes(
     const bot = await store.getBot(id)
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
+    // The one chat a bot keeps can still be incognito from an earlier setting. Check before opening it, which can retitle it.
+    if (actingUser(request) && (await store.listSessions(user.id)).some(chat => chat.isBotChat && chat.botId === id && chat.incognito)) {
+      return reply.status(404).send({ error: "Bot chat not found" })
+    }
     const settings = chatSettings(bot.ownerId === user.id ? bot : sharedBot(bot))
     const session = await orchestrator.createSession({ ...settings, userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
-    // The one chat a bot keeps can still be incognito from an earlier setting.
-    if (session.incognito && actingUser(request)) return reply.status(404).send({ error: "Bot chat not found" })
     return { session }
   })
 
