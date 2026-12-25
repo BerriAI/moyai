@@ -25,6 +25,17 @@ export function hasOtherSpeakers(items: Item[]) {
   return messages.some(({ mine }) => mine === false) || new Set(messages.map(({ senderId }) => senderId)).size > 1
 }
 
+/** The last reply of each turn that stopped or failed before its answer, which stands in for one. */
+export function stoppedReplies(items: Item[], activeRunId?: string): Set<string> {
+  const answered = new Set(items.filter(isAnswer).map(itemTurn))
+  const last = new Map<string, string>()
+  for (const item of items) {
+    const turn = itemTurn(item)
+    if (item.kind === "message" && isStep(item) && turn && turn !== activeRunId && !answered.has(turn)) last.set(turn, item.event.id)
+  }
+  return new Set(last.values())
+}
+
 /**
  * Fold what a turn did on the way to its answer into one row. A turn that ended without an
  * answer stays open, and everything it shared, such as an image, stays in view.

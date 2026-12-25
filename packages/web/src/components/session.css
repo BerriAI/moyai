@@ -61,7 +61,10 @@
 .message-time { font-size: 12px; line-height: 15px; color: var(--ui-muted); white-space: nowrap; opacity: 0; }
 .message:is(:hover, :focus-within) .message-time { opacity: 1; }
 /* A prompt has no footer, so its time sits in the gap below. */
-.user-message > .message-time { position: absolute; inset-block-start: calc(100% + 1px); inset-inline-end: 4px; pointer-events: none; }
+.shared-message { position: relative; }
+.message > .message-time { position: absolute; inset-block-start: calc(100% + 1px); pointer-events: none; }
+.user-message > .message-time { inset-inline-end: 4px; }
+.shared-message > .message-time { inset-inline-start: 0; }
 .slack-message > a { display: flex; align-items: center; gap: 6px; width: fit-content; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
 .slack-message > a:hover { color: var(--ui-accent); }
 .slack-message > a strong { font-weight: 550; }

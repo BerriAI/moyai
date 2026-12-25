@@ -12,7 +12,7 @@ import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
-import { hasOtherSpeakers, transcriptRows, type TranscriptRow, type WorkRow } from "./transcriptRows"
+import { hasOtherSpeakers, stoppedReplies, transcriptRows, type TranscriptRow, type WorkRow } from "./transcriptRows"
 import { ErrorNotice } from "./ManagementUI"
 import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
@@ -138,8 +138,9 @@ interface TranscriptProps {
 export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
-  const rows = React.useMemo(() => transcriptRows(timeline, { shared, activeRunId: running && !queued ? activeRunId : undefined }),
-    [timeline, shared, running, queued, activeRunId])
+  const workingRunId = running && !queued ? activeRunId : undefined
+  const rows = React.useMemo(() => transcriptRows(timeline, { shared, activeRunId: workingRunId }), [timeline, shared, workingRunId])
+  const stopped = React.useMemo(() => stoppedReplies(items, workingRunId), [items, workingRunId])
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -218,7 +219,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       const queuedRunId = event.runId
       const author = session.sharedBy
       const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
-      return <article key={id} className={author ? "message shared-message" : "message user-message"} aria-label={author ?? "You"}>
+      return <article key={id} className={author ? "message shared-message" : "message user-message"} aria-label={author ?? "You"} tabIndex={0}>
         {author && <strong>{author}</strong>}
         <MessageText text={text} mentions={payload.mentions} />
         {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
@@ -242,7 +243,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
           {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
         </span>}
-        {kind === "assistant_message" && text && <div className="response-actions">
+        {(kind === "assistant_message" || (stopped.has(id) && !(running && item === last))) && text && <div className="response-actions">
           <CopyResponse text={text} /><MessageTime at={event.createdAt} />
         </div>}
       </article>

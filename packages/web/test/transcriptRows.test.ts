@@ -3,7 +3,7 @@ import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
 import { slackTimeline } from "../src/components/slackTimeline"
-import { hasOtherSpeakers, transcriptRows } from "../src/components/transcriptRows"
+import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
 
 let seq = 0
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], at: number, runId: string | null = "run"): SessionEvent {
@@ -36,6 +36,16 @@ test("a turn without steps, or one that failed or stopped, has nothing folded", 
     const list = rows([prompt(0), running(1), say("Partial.", 2), tool(3), end], { activeRunId: "run" })
     assert.deepEqual(shape(list), ["user_message", "assistant_segment", "activity", end.kind])
   }
+})
+
+test("a turn that ended without an answer offers its last reply instead", () => {
+  const first = say("Looking.", 2), final = say("Found it.", 4)
+  const stopped = [prompt(0), running(1), first, tool(3), final, event("status", { status: "interrupted" }, 5)]
+  const replies = (events: SessionEvent[], activeRunId?: string) =>
+    [...stoppedReplies(createSessionTimeline(events).snapshot().items, activeRunId)]
+  assert.deepEqual(replies(stopped), [final.id])
+  assert.deepEqual(replies(stopped.slice(0, -1), "run"), [], "a working turn has no final reply yet")
+  assert.deepEqual(replies([...stopped.slice(0, -1), answer(6)]), [], "an answered turn has its answer")
 })
 
 test("a running turn keeps its steps open under a clock, and only the last part of a steered turn is timed", () => {
