@@ -7,7 +7,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
-import { GoalManager, goalWakeId } from "./goals.js"
+import { GoalManager, goalWakeId, UNREPORTABLE_NOTE } from "./goals.js"
 
 function fixture(store: Store) {
   const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" })
@@ -15,14 +15,17 @@ function fixture(store: Store) {
     createCheckpointStorage(config), new LiteLLMGateway(config))
 }
 
-async function setup(store: Store) {
+/** `owner` makes the creating turn the owner's own web turn, so the goal's checks keep their access. */
+async function setup(store: Store, options: { owner?: boolean } = {}) {
   const sessions = fixture(store)
   const session = await sessions.createSession({ userId: randomUUID() })
   const run = await store.createRun({
     id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
     prompt: "/goal get the build green", harnessId: session.harnessId, modelId: session.modelId,
+    ...(options.owner && { initiatorUserId: session.userId, initiatorSource: "web" as const }),
     sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
   })
+  if (options.owner) await store.appendEvent(session.id, run.id, "user_message", { text: "/goal get the build green" })
   return { session, run }
 }
 
@@ -88,7 +91,7 @@ it("reports goal changes so live session-list watchers refresh", async () => {
 
 it("schedules the next check on continue and stops scheduling on done", async () => {
   const store = new MemoryStore()
-  const { session, run } = await setup(store)
+  const { session, run } = await setup(store, { owner: true })
   const clock = clockFrom("2026-01-01T00:00:00Z")
   const goals = new GoalManager(store, clock)
   await goals.create(session, run, params)
@@ -368,7 +371,7 @@ it("tracks per-criterion verification across turns and validates criterion index
 
 it("verification can reject a done claim, and a pause defers verification to the owner", async () => {
   const store = new MemoryStore()
-  const { session, run } = await setup(store)
+  const { session, run } = await setup(store, { owner: true })
   const clock = clockFrom("2026-01-01T00:00:00Z")
   const goals = new GoalManager(store, clock)
   await goals.create(session, run, params)
@@ -546,4 +549,67 @@ it("enforces maxTicks on blocked reports and watchdog recovery re-arms", async (
   assert.equal((await store.sessionGoal(crashed.session.id))?.state, "expired")
   const [wrapUp] = await store.sessionWakes({ sessionId: crashed.session.id })
   assert.match(wrapUp.prompt, /ran out of budget/)
+})
+
+it("parks a goal instead of starting a check that has no goal tools", async () => {
+  const store = new MemoryStore()
+  const sessions = fixture(store)
+  Object.assign(sessions, { dispatchTaskFollowup() {} })
+  const changes: string[] = []
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, { ...clock, onChange: userId => changes.push(userId) })
+  Object.assign(sessions, { goals })
+  // A child session never keeps the owner's access on a wake, whoever started its turn.
+  const parent = await sessions.createSession({ userId: randomUUID() })
+  const child = await sessions.createSession({ userId: parent.userId, parentSessionId: parent.id })
+  const run = await store.createRun({
+    id: randomUUID(), sessionId: child.id, operationKey: randomUUID(), status: "running",
+    prompt: "drive the PR to merge", harnessId: child.harnessId, modelId: child.modelId,
+    initiatorUserId: child.userId, initiatorSource: "web",
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  await store.appendEvent(child.id, run.id, "user_message", { text: "drive the PR to merge" })
+  await goals.create(child, run, params)
+  await goals.update(child, run, { status: "continue", note: "PR opened", nextCheckSeconds: 300 })
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  changes.length = 0
+
+  clock.advance(5 * 60_000)
+  await sessions.wakes.tick(clock.now())
+  assert.deepEqual((await store.listRuns(child.id)).filter(queued => queued.id !== run.id), [], "no turn starts for a check that cannot report")
+  assert.deepEqual(await store.sessionWakes({ sessionId: child.id }), [])
+  const parked = await store.sessionGoal(child.id)
+  assert.equal(parked?.state, "paused")
+  assert.equal(parked?.note, `${UNREPORTABLE_NOTE}\n\nPR opened`)
+  assert.deepEqual(changes, [child.userId])
+
+  // The watchdog leaves it alone, and a resume parks it again without repeating the notice or spending a turn.
+  clock.advance(60 * 60_000)
+  await goals.sweep()
+  assert.deepEqual(await store.sessionWakes({ sessionId: child.id }), [])
+  await goals.resume(child)
+  await sessions.wakes.tick(clock.now())
+  const again = await store.sessionGoal(child.id)
+  assert.equal(again?.state, "paused")
+  assert.equal(again?.note, `${UNREPORTABLE_NOTE}\n\nPR opened`)
+  assert.deepEqual((await store.listRuns(child.id)).filter(queued => queued.id !== run.id), [])
+})
+
+it("still delivers the wrap-up of an expired goal whose checks had no goal tools", async () => {
+  const store = new MemoryStore()
+  const sessions = fixture(store)
+  Object.assign(sessions, { dispatchTaskFollowup() {} })
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  Object.assign(sessions, { goals })
+  const { session, run } = await setup(store)
+  await goals.create(session, run, { ...params, maxHours: 1 })
+  await goals.update(session, run, { status: "blocked", note: "need a reviewer" })
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  clock.advance(2 * 60 * 60_000)
+  await goals.sweep()
+  await sessions.wakes.tick(clock.now())
+  assert.equal((await store.sessionGoal(session.id))?.state, "expired")
+  const wrapUp = (await store.listRuns(session.id)).find(queued => queued.status === "queued")
+  assert.match(wrapUp?.prompt ?? "", /ran out of budget/)
 })
