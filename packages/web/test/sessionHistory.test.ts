@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session } from "@moyai/shared"
 import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
 
 const original = "2026-11-22T12:00:00Z"
@@ -211,7 +212,7 @@ test("large child families collapse behind a toggle and page when expanded", () 
 test("a blocked child opens its family and leads the first page, however big the fan-out", () => {
   const parent = { ...first, id: "parent", title: "Fan out" }
   const kids = Array.from({ length: 60 }, (_, i) => ({ ...first, id: `kid-${i}`, title: `Kid ${i}`, parentSessionId: "parent" }))
-  const blocked = { ...first, id: "kid-blocked", title: "Stuck kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const blocked = { ...first, id: "kid-blocked", title: "Stuck kid", parentSessionId: "parent", needsYou: "Pick a region" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, ...kids.slice(0, 30), blocked, ...kids.slice(30)], new Set()),
     selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
@@ -228,6 +229,8 @@ test("rows say whether work is in progress, needs you, or just finished", () => 
   const state = (patch: Partial<typeof first>) => rowState({ ...first, ...patch }, sent, now)
   assert.deepEqual(state({ status: "running" }), { tone: "working", label: "Working" })
   assert.deepEqual(state({ status: "waiting_approval" }), { tone: "attention", label: "Needs approval" })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, needsYou: "Pick a region" }), { tone: "attention", label: "Needs you" })
+  assert.equal(state({ status: "running", needsYou: "Pick a region" }).label, "Working")
   assert.deepEqual(state({ status: "failed" }), { tone: "failed", label: "Failed" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4 }), { tone: "finished", label: "Finished" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastUserMessage: undefined }), { tone: "finished", label: "Finished" })
@@ -269,13 +272,13 @@ test("the pull request badge takes GitHub's state: open, then merged, then close
 })
 
 test("the list answers what needs you, what is working, and what happened, in that order", () => {
-  const blocked = { ...first, id: "blocked", title: "Blocked on approval", status: "waiting_approval" as const }
+  const blocked = { ...first, id: "blocked", title: "Blocked on a choice", needsYou: "Pick a region" }
   const running = { ...first, id: "running", title: "Running task", status: "running" as const }
   const idle = { ...first, id: "idle", title: "Old question" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([idle, running, blocked], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
-  assert.match(markup, /<summary>Needs you<small>1<.*Blocked on approval.*<summary>Working<small>1<.*Running task.*<summary>Recent<small>1<.*Old question/s)
+  assert.match(markup, /<summary>Needs you<small>1<.*Blocked on a choice.*<summary>Working<small>1<.*Running task.*<summary>Recent<small>1<.*Old question/s)
   // Search results keep the ranked order in one flat list.
   const flat = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([idle, running, blocked], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
@@ -286,7 +289,7 @@ test("the list answers what needs you, what is working, and what happened, in th
 test("quiet families collapse; small families with live work stay visible and the toggle says what is inside", () => {
   const parent = { ...first, id: "parent", title: "Fan out" }
   const runningKid = { ...first, id: "kid-run", title: "Live kid", parentSessionId: "parent", status: "running" as const }
-  const blockedKid = { ...first, id: "kid-block", title: "Blocked kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const blockedKid = { ...first, id: "kid-block", title: "Blocked kid", parentSessionId: "parent", needsYou: "Pick a region" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, runningKid, blockedKid], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
@@ -382,7 +385,7 @@ test("a sleeping session with a timer says when it checks back instead of Finish
 
 test("a blocked or live child surfaces its quiet family under Needs you or Working", () => {
   const parent = { ...first, id: "parent", title: "Fan out" }
-  const blockedKid = { ...first, id: "kid", title: "Blocked kid", parentSessionId: "parent", status: "waiting_approval" as const }
+  const blockedKid = { ...first, id: "kid", title: "Blocked kid", parentSessionId: "parent", needsYou: "Pick a region" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, blockedKid], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
@@ -524,4 +527,29 @@ test("the project facet applies per session: pinned rows and children filed else
   const none = render({ folders: [], matches: unfiled, inProject: unfiled })
   assert.match(none, /Unfiled parent/)
   assert.doesNotMatch(none, /Filed work|Filed child|Pinned elsewhere|child session/)
+})
+
+test("the sidebar's Needs you holds the same sessions as the board's, wherever they are filed", () => {
+  const goal = { objective: "Ship", criteria: [], state: "blocked" as const, note: "", ticks: 1, maxTicks: null, expiresAt: null, updatedAt: original }
+  const ask = { needsYou: "Pick a region" }
+  const sessions: Session[] = [
+    { ...first, id: "plain", ...ask }, { ...first, id: "pinned", pinned: true, ...ask }, { ...first, id: "filed", folderId: "work", ...ask },
+    { ...first, id: "pinned-parent", pinned: true }, { ...first, id: "pinned-kid", parentSessionId: "pinned-parent", ...ask },
+    { ...first, id: "chat", isBotChat: true, botId: "bot", ...ask },
+    { ...first, id: "approval", status: "waiting_approval" }, { ...first, id: "failed", status: "failed" }, { ...first, id: "goal", goal },
+    { ...first, id: "marked-done", boardStage: "done", ...ask }, { ...first, id: "running", status: "running", ...ask },
+    { ...first, id: "idle" }, { ...first, id: "filed-idle", folderId: "work" },
+  ].map(session => ({ ...session, title: `Task ${session.id}.`, titleEdited: true }) as Session)
+  for (const folders of [[], [{ id: "work", name: "Work" }]]) {
+    const markup = renderToStaticMarkup(createElement(SessionHistory, {
+      rows: historyRows(sessions, new Set()), folders, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+    }))
+    const section = (label: string) => [...(markup.split(`<summary>${label}<`)[1]?.split("</details>")[0] ?? "")
+      .matchAll(/class="session-title">Task ([\w-]+)\./g)].map(match => match[1]).sort()
+    const board = boardTasks(sessions, folders, new Set()).filter(task => task.column === "needs_input").map(task => task.session.id).sort()
+    assert.deepEqual(board, ["chat", "filed", "pinned", "pinned-kid", "plain"])
+    assert.deepEqual(section("Needs you"), board)
+    assert.deepEqual(section("Pinned"), ["pinned-parent"])
+    assert.deepEqual(section("Working"), ["approval", "running"])
+  }
 })
