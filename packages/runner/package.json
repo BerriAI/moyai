@@ -39,7 +39,7 @@
     "playwright-core": "1.66.0",
     "undici": "^7.30.1",
     "ws": "8.23.2",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@agentclientprotocol/claude-agent-acp": "0.118.0",

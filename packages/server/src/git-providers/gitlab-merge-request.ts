@@ -47,7 +47,7 @@ const Project = z.object({
   }).nullish(),
 })
 
-function parse<T extends z.ZodTypeAny>(schema: T, value: unknown): z.output<T> {
+function parse<T extends z.ZodType>(schema: T, value: unknown): z.output<T> {
   const parsed = schema.safeParse(value)
   if (!parsed.success) throw new GitAccessError("GitLab returned invalid merge request details.", 502, "invalid_gitlab_response")
   return parsed.data

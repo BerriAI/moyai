@@ -1,6 +1,7 @@
 import { parse as parseYaml } from "yaml"
 import { z } from "zod"
 import { PrepareCommands, RuntimeProfileSchema, type Blueprint } from "./catalog.js"
+import { partialUpdate } from "./partial.js"
 
 export const SandboxPluginIdSchema = z.string()
   .trim()
@@ -25,13 +26,13 @@ export type SandboxToleration = z.infer<typeof SandboxTolerationSchema>
 export const SandboxPlacementSchema = z.object({
   runtimeClassName: z.string().trim().min(1).optional(),
   nodePool: z.string().trim().min(1).optional(),
-  nodeSelector: z.record(z.string()).default({}),
+  nodeSelector: z.record(z.string(), z.string()).default({}),
   tolerations: z.array(SandboxTolerationSchema).default([]),
 })
 export type SandboxPlacement = z.infer<typeof SandboxPlacementSchema>
 
 const SandboxPoolIdSchema = z.string().max(63).regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/)
-export const SandboxPoolSchema = SandboxPlacementSchema.partial().extend({
+export const SandboxPoolSchema = partialUpdate(SandboxPlacementSchema).extend({
   id: SandboxPoolIdSchema,
   name: z.string().trim().min(1),
   nodePool: z.string().trim().min(1),
@@ -57,7 +58,7 @@ export const SandboxPoolsConfigSchema = z.object({
   }
 })
 export type SandboxPoolsConfig = z.infer<typeof SandboxPoolsConfigSchema>
-export const SandboxPoolsUpdateSchema = SandboxPoolsConfigSchema.and(z.object({ revision: z.string().uuid().nullable() }))
+export const SandboxPoolsUpdateSchema = SandboxPoolsConfigSchema.and(z.object({ revision: z.string().guid().nullable() }))
 export type SandboxPoolsUpdate = z.infer<typeof SandboxPoolsUpdateSchema>
 export type SandboxPoolsView = SandboxPoolsUpdate & {
   blueprints: Array<{ id: string; name: string; defaultImageRef: string; imageRef: string; nodePool?: string }>
@@ -97,17 +98,17 @@ export const SandboxPluginManifestSchema = z.object({
   entrypoint: z.array(z.string().min(1)).min(1).optional(),
   computerUseEnabled: z.boolean().optional(),
   runtimeProfile: RuntimeProfileSchema.optional(),
-  resources: SandboxResourcesSchema.partial().optional(),
-  security: SandboxSecuritySchema.partial().optional(),
-  placement: SandboxPlacementSchema.partial().optional(),
-  network: SandboxNetworkSchema.partial().optional(),
-  lifecycle: SandboxLifecycleSchema.partial().optional(),
+  resources: partialUpdate(SandboxResourcesSchema).optional(),
+  security: partialUpdate(SandboxSecuritySchema).optional(),
+  placement: partialUpdate(SandboxPlacementSchema).optional(),
+  network: partialUpdate(SandboxNetworkSchema).optional(),
+  lifecycle: partialUpdate(SandboxLifecycleSchema).optional(),
   prepareCommands: PrepareCommands.optional(),
-  env: z.record(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
 }).superRefine((manifest, ctx) => {
   if (!manifest.image && !manifest.extends) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["image"],
       message: "Specify either 'image' or 'extends' in sandbox.yaml.",
     })
@@ -138,13 +139,13 @@ export const SandboxPluginSchema = z.object({
   entrypoint: z.array(z.string().min(1)).optional(),
   computerUseEnabled: z.boolean().default(false),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
-  resources: SandboxResourcesSchema.default({}),
-  security: SandboxSecuritySchema.default({}),
-  placement: SandboxPlacementSchema.default({}),
-  network: SandboxNetworkSchema.default({}),
-  lifecycle: SandboxLifecycleSchema.default({}),
+  resources: SandboxResourcesSchema.prefault({}),
+  security: SandboxSecuritySchema.prefault({}),
+  placement: SandboxPlacementSchema.prefault({}),
+  network: SandboxNetworkSchema.prefault({}),
+  lifecycle: SandboxLifecycleSchema.prefault({}),
   prepareCommands: PrepareCommands.default([]),
-  env: z.record(z.string()).default({}),
+  env: z.record(z.string(), z.string()).default({}),
   installedBy: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -159,11 +160,11 @@ export const InstallGitSandboxPluginInputSchema = z.object({
   name: z.string().trim().min(1).max(80).optional(),
   allowedTeamIds: z.array(z.string().trim().min(1)).nullable().optional(),
   imageRef: z.string().trim().min(1).optional(),
-  security: SandboxSecuritySchema.partial().optional(),
-  placement: SandboxPlacementSchema.partial().optional(),
-  network: SandboxNetworkSchema.partial().optional(),
-  lifecycle: SandboxLifecycleSchema.partial().optional(),
-  resources: SandboxResourcesSchema.partial().optional(),
+  security: partialUpdate(SandboxSecuritySchema).optional(),
+  placement: partialUpdate(SandboxPlacementSchema).optional(),
+  network: partialUpdate(SandboxNetworkSchema).optional(),
+  lifecycle: partialUpdate(SandboxLifecycleSchema).optional(),
+  resources: partialUpdate(SandboxResourcesSchema).optional(),
 })
 export type InstallGitSandboxPluginInput = z.infer<typeof InstallGitSandboxPluginInputSchema>
 
@@ -179,21 +180,18 @@ export const CreateSandboxPluginInputSchema = z.object({
   computerUseEnabled: z.boolean().optional(),
   runtimeProfile: RuntimeProfileSchema.optional(),
   allowedTeamIds: z.array(z.string().trim().min(1)).nullable().optional(),
-  resources: SandboxResourcesSchema.partial().optional(),
-  security: SandboxSecuritySchema.partial().optional(),
-  placement: SandboxPlacementSchema.partial().optional(),
-  network: SandboxNetworkSchema.partial().optional(),
-  lifecycle: SandboxLifecycleSchema.partial().optional(),
+  resources: partialUpdate(SandboxResourcesSchema).optional(),
+  security: partialUpdate(SandboxSecuritySchema).optional(),
+  placement: partialUpdate(SandboxPlacementSchema).optional(),
+  network: partialUpdate(SandboxNetworkSchema).optional(),
+  lifecycle: partialUpdate(SandboxLifecycleSchema).optional(),
   prepareCommands: PrepareCommands.optional(),
-  env: z.record(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
   enabled: z.boolean().default(true),
 })
 export type CreateSandboxPluginInput = z.infer<typeof CreateSandboxPluginInputSchema>
 
-export const UpdateSandboxPluginInputSchema = CreateSandboxPluginInputSchema
-  .omit({ id: true })
-  .partial()
-  .strict()
+export const UpdateSandboxPluginInputSchema = partialUpdate(CreateSandboxPluginInputSchema.omit({ id: true })).strict()
 export type UpdateSandboxPluginInput = z.infer<typeof UpdateSandboxPluginInputSchema>
 
 const BUILTIN_TIMESTAMP = "2026-01-01T00:00:00.000Z"

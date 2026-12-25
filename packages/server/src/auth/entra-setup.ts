@@ -40,7 +40,7 @@ export const EntraFinishInput = z.object({ attempt: z.string().min(1).max(8192) 
 function tenantOf(idToken: string): string {
   // Read straight from Microsoft's token endpoint over TLS, so the signature adds nothing here.
   const claims = JSON.parse(Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8")) as unknown
-  return z.object({ tid: z.string().uuid() }).parse(claims).tid
+  return z.object({ tid: z.string().guid() }).parse(claims).tid
 }
 
 const assignUrl = (app: { principalId: string; appId: string }) =>

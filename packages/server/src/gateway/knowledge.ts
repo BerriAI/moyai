@@ -115,7 +115,7 @@ export class Knowledge {
     const chosen = scope ? { scope, scope_id: id } : await this.saveDestination()
     const { request, ...destination } = this.target(chosen.scope, chosen.scope_id)
     const row = await send(request, memory, "POST", { content, ...destination })
-    return z.object({ memory_id: z.string().uuid() }).parse(row)
+    return z.object({ memory_id: z.string().guid() }).parse(row)
   }
 
   async change(id: string, content?: string) {

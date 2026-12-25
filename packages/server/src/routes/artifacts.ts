@@ -6,7 +6,7 @@ import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 
-const id = z.string().uuid()
+const id = z.string().guid()
 const visibility = z.enum(["private", "team", "org", "everyone", "public"])
 const sharing = z.object({
   expected_updated_at: z.string().min(1), visibility,

@@ -110,7 +110,7 @@ export const SessionSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   sandboxId: z.string().nullable().default(null),
   sandboxEndpoint: z.string().nullable().default(null),
-  sandboxBootId: z.string().uuid().nullable().optional(),
+  sandboxBootId: z.string().guid().nullable().optional(),
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   checkpointStartedAt: z.string().nullable().optional(),
@@ -198,7 +198,7 @@ export const SessionEventSchema = z.object({
   runId: z.string().nullable().default(null),
   seq: z.number().int().min(1),
   kind: SessionEventKindSchema,
-  payload: z.record(z.unknown()),
+  payload: z.record(z.string(), z.unknown()),
   createdAt: z.string(),
 })
 export type SessionEvent = z.infer<typeof SessionEventSchema>
@@ -209,7 +209,7 @@ export const ApprovalSchema = z.object({
   runId: z.string(),
   toolName: z.string(),
   summary: z.string(),
-  input: z.record(z.unknown()).default({}),
+  input: z.record(z.string(), z.unknown()).default({}),
   status: ApprovalStatusSchema.default("pending"),
   decidedBy: z.string().nullable().default(null),
   decidedAt: z.string().nullable().default(null),

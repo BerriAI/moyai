@@ -117,7 +117,7 @@ export function latestReviews(reviews: z.infer<typeof ReviewSchema>[]): PullRequ
   return [...verdicts].map(([author, state]) => ({ author, state }))
 }
 
-function parse<T extends z.ZodTypeAny>(schema: T, value: unknown): z.output<T> {
+function parse<T extends z.ZodType>(schema: T, value: unknown): z.output<T> {
   const parsed = schema.safeParse(value)
   if (!parsed.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
   return parsed.data
@@ -168,7 +168,7 @@ async function allowedMergeMethods(read: ReturnType<typeof reader>, baseBranch: 
 export async function pullRequestDetails(github: PullRequestGitHub, userId: string,
   { repository, number }: PullRequestRef): Promise<PullRequestDetails> {
   const read = reader(github, userId, repository)
-  const pages = async <T>(path: string, schema: z.ZodType<T[], z.ZodTypeDef, unknown>, max: number, query = "") => {
+  const pages = async <T>(path: string, schema: z.ZodType<T[]>, max: number, query = "") => {
     const items: T[] = []
     for (let page = 1; items.length < max; page++) {
       const next = parse(schema, await read(`${path}?${query}per_page=${PAGE}&page=${page}`))

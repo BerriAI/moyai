@@ -4,7 +4,7 @@ export const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 export const ArtifactPath = z.string().min(1).max(1024).refine(path =>
   !/[\\\p{Cc}]/u.test(path) && path.split("/").every(part => part && part !== "." && part !== ".."))
 export const ArtifactPublication = z.object({
-  id: z.string().uuid(),
+  id: z.string().guid(),
   name: z.string().min(1).max(255).regex(/^[^/\\\p{Cc}]+$/u),
   size: z.number().int().min(0).max(MAX_ARTIFACT_BYTES),
   path: ArtifactPath,

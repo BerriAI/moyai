@@ -26,8 +26,8 @@ export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
 } as const
 export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
 export const RunnerResetSchema = z.object({
-  challenge: z.string().uuid(),
-  nonce: z.string().uuid(),
+  challenge: z.string().guid(),
+  nonce: z.string().guid(),
   expiresAt: z.number().int(),
   sessionId: z.string().min(1),
   action: z.enum(["bind", "release"]),
@@ -139,7 +139,7 @@ export const RunnerTurnRequestSchema = z.object({
   harness: HarnessEntrySchema,
   // Admin-managed settings document deep-merged into the harness's native
   // config file in the workspace before the harness starts.
-  harnessSettings: z.record(z.unknown()).optional(),
+  harnessSettings: z.record(z.string(), z.unknown()).optional(),
   modelId: z.string(),
   // Absent means the harness default, so older control planes get the same behavior.
   permissionMode: PermissionModeSchema.optional(),
@@ -172,9 +172,9 @@ export const RunnerTurnRequestSchema = z.object({
   acpPeerToken: z.string().min(1).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
-  workspaceFiles: z.record(z.string()).default({}),
-  env: z.record(z.string()).default({}),
-  personalSecrets: z.record(z.string()).optional(),
+  workspaceFiles: z.record(z.string(), z.string()).default({}),
+  env: z.record(z.string(), z.string()).default({}),
+  personalSecrets: z.record(z.string(), z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
   steeringKey: z.string().min(1).optional(),
@@ -247,12 +247,12 @@ export const RunnerActivitySchema = z.object({
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
   sandboxId: z.string().optional(),
-  bootId: z.string().uuid().optional(),
+  bootId: z.string().guid().optional(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
   resetting: z.boolean().optional(),
-  turnAdmissionScope: z.string().uuid().optional(),
+  turnAdmissionScope: z.string().guid().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsConditionScripts: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
@@ -311,9 +311,9 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("plan"), entries: z.array(PlanEntrySchema).max(PLAN_LIMITS.entries) }),
   z.object({ type: z.literal("message"), text: z.string() }),
   z.object({ type: z.literal("peer_direction"), operationKey: z.string().min(1), text: z.string().min(1) }),
-  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
+  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.string(), z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
-  z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
+  z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.string(), z.unknown()) }),
   z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
   z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing", "long_wait"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
@@ -321,7 +321,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
     type: z.literal("complete"),
     text: z.string(),
     segments: z.array(z.string()).optional(),
-    usage: z.record(z.number()).optional(),
+    usage: z.record(z.string(), z.number()).optional(),
     // The turn ended on a dropped invisible-only segment: an intentionally
     // blank reply. Without it the previous visible segment looks final.
     blankFinal: z.boolean().optional(),

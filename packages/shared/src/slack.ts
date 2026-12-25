@@ -30,7 +30,7 @@ export type BotSlackSetup = z.infer<typeof BotSlackSetup>
 export const BotSlackDirectory = z.enum(["members", "channels"])
 export type BotSlackDirectory = z.infer<typeof BotSlackDirectory>
 export const BotSlackAccess = z.object({
-  revision: z.string().uuid().nullable(),
+  revision: z.string().guid().nullable(),
   audience: z.enum(["owner", "shared"]),
   members: z.array(z.string().regex(/^[UW][A-Z0-9]{1,31}$/)).max(200),
   allowedChannels: z.array(z.string().regex(/^C[A-Z0-9]{1,31}$/)).max(200),
@@ -89,21 +89,21 @@ const manifest = z.object({
     app_home: z.object({
       messages_tab_enabled: z.boolean().optional(),
       messages_tab_read_only_enabled: z.boolean().optional(),
-    }).passthrough().default({}),
-  }).passthrough().default({}),
+    }).passthrough().prefault({}),
+  }).passthrough().prefault({}),
   oauth_config: z.object({
     redirect_urls: strings,
-    scopes: z.object({ bot: strings, user: strings }).passthrough().default({}),
-  }).passthrough().default({}),
+    scopes: z.object({ bot: strings, user: strings }).passthrough().prefault({}),
+  }).passthrough().prefault({}),
   settings: z.object({
     socket_mode_enabled: z.boolean().optional(),
     event_subscriptions: z.object({
       request_url: z.string().optional(), bot_events: strings,
-    }).passthrough().default({}),
+    }).passthrough().prefault({}),
     interactivity: z.object({
       is_enabled: z.boolean().optional(), request_url: z.string().optional(), message_menu_options_url: z.string().optional(),
-    }).passthrough().default({}),
-  }).passthrough().default({}),
+    }).passthrough().prefault({}),
+  }).passthrough().prefault({}),
 }).passthrough()
 
 export interface SlackManifestUrls {

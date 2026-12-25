@@ -38,7 +38,7 @@ const BlueprintResourcesSchema = z.record(
     const limit = cpuMillicores(override.cpu ?? blueprint.cpuLimit)
     if (request !== undefined && limit !== undefined && request > limit) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: [blueprint.id, "cpuRequest"],
         message: "CPU request must not exceed the CPU limit",
       })

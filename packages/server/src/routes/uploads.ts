@@ -91,7 +91,7 @@ export function registerUploads(app: FastifyInstance, config: AppConfig, store: 
   app.delete<{ Params: { id: string } }>("/api/uploads/:id", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    await store.attachments.discard(user, z.string().uuid().parse(request.params.id))
+    await store.attachments.discard(user, z.string().guid().parse(request.params.id))
     return { ok: true }
   })
 

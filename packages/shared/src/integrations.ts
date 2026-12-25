@@ -85,7 +85,7 @@ export const ConnectionSchema = z.object({
   ownerId: z.string(),
   displayName: z.string(),
   status: z.enum(["connected", "disconnected", "error"]).default("connected"),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.string(),
   updatedAt: z.string(),
 })

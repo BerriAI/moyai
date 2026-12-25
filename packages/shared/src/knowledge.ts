@@ -5,7 +5,7 @@ export const KnowledgeSpace = z.object({
   scope: KnowledgeScope, scope_id: z.string().min(1), name: z.string(),
 })
 export const KnowledgeEntry = KnowledgeSpace.omit({ name: true }).extend({
-  memory_id: z.string().uuid(), value: z.string(), updated_at: z.string(), can_edit: z.boolean(),
+  memory_id: z.string().guid(), value: z.string(), updated_at: z.string(), can_edit: z.boolean(),
 })
 export const KnowledgePage = z.object({
   spaces: z.array(KnowledgeSpace), memories: z.array(KnowledgeEntry), total: z.number().int().nonnegative(),

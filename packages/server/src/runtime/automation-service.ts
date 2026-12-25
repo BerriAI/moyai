@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
+import { AutomationSchema, partialUpdate, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
-const EditableAutomationSchema = AutomationSchema.pick({
+const EditableAutomationSchema = partialUpdate(AutomationSchema.pick({
   name: true,
   botId: true,
   triggerType: true,
@@ -20,7 +20,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   blueprintId: true,
   maxConcurrency: true,
   enabled: true,
-}).partial()
+}))
 
 export type CreateAutomationInput = {
   name: string

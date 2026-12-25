@@ -27,24 +27,15 @@ const prCommitGuidance = `run ${prCommitCommand} after committing`
 const prCommitFormat = "full 40- or 64-character lowercase hex SHA"
 const openPullRequestInputSchema = {
   path: z.string({
-    required_error: `Missing checkout path (use ${prPathGuidance})`,
-    invalid_type_error: `Expected a string (use ${prPathGuidance})`,
+    error: issue => `${issue.input === undefined ? "Missing checkout path" : "Expected a string"} (use ${prPathGuidance})`,
   }).min(1, `Expected a nonempty path (use ${prPathGuidance})`).describe(`Use ${prPathGuidance}.`),
   repository: GitRepoName.describe("Repository from .moyai/repositories.json: GitHub owner/name, or GitLab host/group/project"),
   branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
   commit: z.string({
-    errorMap: (issue, ctx) => {
-      if (issue.code === "invalid_type") {
-        const reason = ctx.data === undefined ? "Missing commit SHA" : "Expected a string"
-        return { message: `${reason} (${prCommitGuidance})` }
-      }
-      if (issue.code === "invalid_string") {
-        const reason = ctx.data === "" ? "Empty commit SHA, expected" : "Expected"
-        return { message: `${reason} a ${prCommitFormat} (${prCommitGuidance})` }
-      }
-      return { message: ctx.defaultError }
-    },
-  }).regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe(`The ${prCommitFormat} of HEAD. After committing, run ${prCommitCommand}.`),
+    error: issue => `${issue.input === undefined ? "Missing commit SHA" : "Expected a string"} (${prCommitGuidance})`,
+  }).regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/, {
+    error: issue => `${issue.input === "" ? "Empty commit SHA, expected" : "Expected"} a ${prCommitFormat} (${prCommitGuidance})`,
+  }).describe(`The ${prCommitFormat} of HEAD. After committing, run ${prCommitCommand}.`),
   title: z.string().trim().min(1).max(256).describe("Pull request title"),
   body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
   baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
