@@ -265,6 +265,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   let reattachRun: string | undefined
   let fallbackRun: string | undefined
   let warmFollowUp: string | undefined
+  let unobservedModel = false
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (reattachRun) {
       assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
@@ -288,7 +289,11 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
       { type: "tool_result", callId: "compact", output: "", isError: false },
     ] : []
-    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked" }]
+    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked",
+      ...(fallbackRun || reattachRun ? {} : {
+        ttfr: { preparationMs: 1, setupMs: 2, promptMs: 3, ...(unobservedModel ? {} : { modelMs: 2 }) },
+      }) }]
+    if (!fallbackRun && !reattachRun && !warmFollowUp) await delay(10)
     return new Response([...compaction, ...output, { type: "complete", text: "Warm turn worked" }]
       .map(event => JSON.stringify(event) + "\n").join(""))
   })
@@ -376,11 +381,19 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       assert.ok(span, name)
       assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
       const firstTokenMs = span.attributes["moyai.run.first_token_ms"]
+      const stages = ["pre_admission", "admission", "runner_transport", "runner_preparation", "harness_setup",
+        "model_stream_active", "harness_prompt_other", "runner_unresolved"].map(stage => span.attributes[`moyai.run.ttfr.${stage}_ms`])
       if (count) {
         assert.ok(typeof firstTokenMs === "number" && firstTokenMs >= 0)
+        assert.ok(stages.every(stage => typeof stage === "number" && stage >= 0), "missing TTFR stages")
+        assert.equal(stages.reduce<number>((sum, stage) => sum + Number(stage), 0), firstTokenMs)
+        assert.deepEqual(stages.slice(3, 7), id === run.id ? [1, 2, 2, 1] : [0, 0, 0, 0])
+        if (id === run.id) assert.equal(stages[7], 0)
+        else assert.equal(stages[2], 0, "legacy runner has no phase timings")
         firstTokenTimes.push(firstTokenMs)
       } else {
         assert.equal(firstTokenMs, undefined)
+        assert.deepEqual(stages, Array(8).fill(undefined))
       }
       if (id === fallback.id) {
         assert.deepEqual(span.events.filter(event => event.name === "runner_first_output" || event.name === "first_token")
@@ -401,6 +414,22 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       mode: point.attributes.stream_mode,
       count: typeof point.value === "object" && "count" in point.value ? point.value.count : undefined,
     })), [{ mode, count }])
+  }
+  fallbackRun = undefined
+  unobservedModel = true
+  const { run: bypass } = await sessions.startTurn({
+    sessionId: session.id, userId: session.userId, prompt: "Bypass relay", initiator: principal,
+  })
+  await execute(bypass.id)
+  for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+    const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === bypass.id)
+    assert.ok(span, name)
+    const attributes = span.attributes
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_unobserved_ms"], 3)
+    assert.equal(attributes["moyai.run.ttfr.model_stream_active_ms"], undefined)
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_other_ms"], undefined)
+    const stages = Object.entries(attributes).filter(([key]) => key.startsWith("moyai.run.ttfr."))
+    assert.equal(stages.reduce((sum, [, value]) => sum + Number(value), 0), attributes["moyai.run.first_token_ms"])
   }
 })
 

@@ -801,6 +801,9 @@ describe("ACP process reuse", () => {
       const response = await app.inject({ method: "POST", url: "/turns", payload: { ...req, runId: prompt, prompt } })
       assert.equal(response.statusCode, 200)
       const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+      const delta = events.find(event => event.type === "delta")
+      assert.ok(delta?.ttfr)
+      assert.equal(delta.ttfr.modelMs, undefined)
       const statuses = events.filter(event => event.type === "status")
       assert.equal(statuses.length, prompt === "compact silently" ? 1 : 0)
       if (statuses.length) {
