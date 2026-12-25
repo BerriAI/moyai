@@ -439,6 +439,7 @@ export function registerSessionRoutes(
       parentSessionId: input.parentSessionId,
       botId: input.botId,
       incognito: input.incognito || undefined,
+      acting: Boolean(actingUser(request)),
     })
 
     const started = !backlog && input.prompt?.trim()

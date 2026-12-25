@@ -112,6 +112,8 @@ interface NewSession extends HarnessSubject {
   botId?: string | null
   isBotChat?: boolean
   incognito?: boolean
+  /** An agent is asking as the owner, so it may not open or start under something already incognito. */
+  acting?: boolean
   permissionMode?: Session["permissionMode"]
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
@@ -1020,6 +1022,9 @@ export class SessionOrchestrator {
             const bot = await tx.getBot(botId)
             if (!bot || !await canUseBot(tx, bot, params.userId, effectiveTeamId)) throw taskError(404, "Bot not found")
             if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
+            // Checked under the lock that turning incognito on also takes. The kept chat can be incognito from an earlier setting.
+            if (params.acting && (await tx.listSessions(params.userId))
+              .some(chat => chat.isBotChat && chat.botId === botId && chat.incognito)) throw taskError(404, "Bot chat not found")
             return await tx.reuseBotChat(params.userId, botId, params.title?.trim() || "New session") ?? create(tx)
           })
         } else {
@@ -1060,6 +1065,7 @@ export class SessionOrchestrator {
     }
     // Whatever an incognito chat or bot starts is incognito too, unless the caller already settled it.
     if (params.incognito === undefined && (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito))) {
+      if (params.acting) throw taskError(404, "Session not found")
       params = { ...params, incognito: true }
     }
     const { harnessId, modelId } = params

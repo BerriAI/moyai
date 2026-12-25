@@ -171,7 +171,7 @@ it("gives an agent acting as the owner no way into incognito work", async t => {
 })
 
 it("keeps an incognito bot's automations and outcomes from other sessions, however they are named", async t => {
-  const { store, api, call, chat } = await fixture(t)
+  const { store, orchestrator, api, call, chat } = await fixture(t)
   const { bot } = (await api("POST", "/api/bots", { name: "Hidden", incognito: true })).json()
   const { automation } = (await api("POST", "/api/automations", { name: "Digest", prompt: "private prompt", cronExpression: "0 9 * * *", botId: bot.id })).json()
   const created = await api("POST", "/api/outcomes", { statement: "Private goal", botId: bot.id })
@@ -212,6 +212,15 @@ it("keeps an incognito bot's automations and outcomes from other sessions, howev
     assert.equal((await api("POST", `/api/bots/${bot.id}/chat`, undefined, headers)).statusCode, 404)
   })
   assert.equal((await store.getSession(own.id))?.title, own.title)
+
+  // The same holds when incognito is turned on after the request was admitted.
+  const late = (await api("POST", "/api/bots", { name: "Late" })).json().bot
+  const kept = (await api("POST", `/api/bots/${late.id}/chat`)).json().session
+  assert.equal((await api("PATCH", `/api/bots/${late.id}`, { incognito: true })).statusCode, 200)
+  const as = { userId: owner, teamId: "team-default", botId: late.id, acting: true }
+  await assert.rejects(orchestrator.createSession({ ...as, isBotChat: true, title: "Taken" }), { statusCode: 404 })
+  await assert.rejects(orchestrator.createSession(as), { statusCode: 404 })
+  assert.equal((await store.getSession(kept.id))?.title, kept.title)
 })
 
 it("runs a bot's new standalone work by its current setting", async t => {
