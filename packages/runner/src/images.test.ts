@@ -7,7 +7,7 @@ import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, RunnerTurnRequestSchema, Secret, type RunnerStreamEvent } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { registerImages } from "./images.js"
 
@@ -46,7 +46,7 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
     attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "codex" },
   })
   const controller = new AbortController()
-  const req = { ...base, gatewayImageToken: "example-image" }
+  const req = { ...base, gatewayImageToken: new Secret("example-image") }
   const untrusted = { ...req, gatewayBaseUrl: "https://other.example.test/api/internal/gateway/v1" }
   assert.equal(images.begin(untrusted, controller.signal, emit), undefined)
   assert.equal(images.begin(base, controller.signal, emit), undefined)
@@ -56,7 +56,7 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   assert.deepEqual(turnMcpServers({ ...base, additionalServers }), [])
   const http = { mcpCapabilities: { http: true } }
   assert.deepEqual(turnMcpServers({ ...base, additionalServers }, http).map(s => s.name), ["images"])
-  assert.ok(!("additionalServers" in RunnerTurnRequestSchema.parse({ ...req, additionalServers })))
+  assert.ok(!("additionalServers" in RunnerTurnRequestSchema.parse({ ...RunnerTurnRequestSchema.encode(req), additionalServers })))
   const client = new Client({ name: "example", version: "1" })
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + imageServer.token }

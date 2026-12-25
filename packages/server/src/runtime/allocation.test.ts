@@ -10,7 +10,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { metrics, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { BotSchema, DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, DEFAULT_BLUEPRINTS, type RunnerTurnRequestWire } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -861,7 +861,7 @@ it(failure === "fresh-prompt-disconnect"
     })
     runner.addHook("preHandler", async request => {
       if (request.routeOptions.url !== "/turns") return
-      const turn = request.body as RunnerTurnRequest
+      const turn = request.body as RunnerTurnRequestWire
       turn.harness.command = "fixture-gateway-direct"
       turn.gatewayBaseUrl = `${endpoint}/v1`
     })

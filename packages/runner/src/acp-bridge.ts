@@ -16,9 +16,9 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, reveal, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
-  type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
+  type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type Secret, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
@@ -770,7 +770,7 @@ export function gatewayMcpServers(
   const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
   if (!base.pathname.endsWith("/api/internal/gateway/v1")) return []
   const headers: Array<{ name: string; value: string }> = [
-    { name: "Authorization", value: `Bearer ${req.gatewayMcpToken}` },
+    { name: "Authorization", value: `Bearer ${reveal(req.gatewayMcpToken)}` },
   ]
   for (const [name, value] of Object.entries(traceHeaders)) {
     if (name.toLowerCase() === "traceparent" || name.toLowerCase() === "tracestate") {
@@ -1118,7 +1118,7 @@ export function turnMcpServers(
     }
     mcpServers.push({
       name: "moyai", type: "http", url: parsed.href,
-      headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }, ...extraTraceHeaders],
+      headers: [{ name: "Authorization", value: `Bearer ${reveal(req.delegation.token)}` }, ...extraTraceHeaders],
     })
   }
   if (req.sessionLookup) {
@@ -1128,7 +1128,7 @@ export function turnMcpServers(
     }
     mcpServers.push({
       name: "sessions", type: "http", url: parsed.href,
-      headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
+      headers: [{ name: "Authorization", value: `Bearer ${reveal(req.sessionLookup.token)}` }, ...extraTraceHeaders],
     })
   }
   if (req.knowledge) {
@@ -1138,7 +1138,7 @@ export function turnMcpServers(
     }
     mcpServers.push({
       name: "knowledge", type: "http", url: parsed.href,
-      headers: [{ name: "Authorization", value: `Bearer ${req.knowledge.token}` }, ...extraTraceHeaders],
+      headers: [{ name: "Authorization", value: `Bearer ${reveal(req.knowledge.token)}` }, ...extraTraceHeaders],
     })
   }
   if (req.orchestration) {
@@ -1148,7 +1148,7 @@ export function turnMcpServers(
     }
     mcpServers.push({
       name: "orchestration", type: "http", url: parsed.href,
-      headers: [{ name: "Authorization", value: `Bearer ${req.orchestration.token}` }, ...extraTraceHeaders],
+      headers: [{ name: "Authorization", value: `Bearer ${reveal(req.orchestration.token)}` }, ...extraTraceHeaders],
     })
   }
   return mcpServers
@@ -1454,7 +1454,7 @@ export class AcpBridge {
     sessionId: string
     writerEpoch: number
     gatewayBaseUrl: string
-    gatewayMcpToken?: string
+    gatewayMcpToken?: Secret
     slack?: { url: string; token: string }
     slackFiles?: { url: string; token: string }
   }): Promise<{ attached: boolean; servers: string[] }> {
@@ -2050,7 +2050,7 @@ export class AcpBridge {
       },
       async (span) => {
         const personalEnv = Object.fromEntries(Object.entries(req.personalSecrets ?? {})
-          .map(([name, value]) => [`MOYAI_SECRET_${name}`, value]))
+          .map(([name, value]) => [`MOYAI_SECRET_${name}`, reveal(value)]))
         const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || Object.keys(personalEnv).length > 0
         let cacheOutcome: CacheOutcome | undefined = turnScoped ? "turn_scoped" : undefined
         const reportCache = (outcome: CacheOutcome) => {
@@ -2065,7 +2065,8 @@ export class AcpBridge {
         const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
-        const scriptToken = req.gatewayScriptToken && gatewayBase === configuredRelay() ? req.gatewayScriptToken : undefined
+        const scriptToken = req.gatewayScriptToken && gatewayBase === configuredRelay() ? reveal(req.gatewayScriptToken) : undefined
+        const gatewayApiKey = req.gatewayApiKey ? reveal(req.gatewayApiKey) : ""
         const isHermes = req.harness.command === "hermes"
         const useGatewayRelay = isAntigravity || Boolean(scriptToken || req.gatewayModelMetadata) || taggedDirectGateway ||
           (moyaiGateway && (!turnScoped || isHermes))
@@ -2095,14 +2096,14 @@ export class AcpBridge {
         const anthropicApiKey =
           isOpenAiDirect && req.env.ANTHROPIC_API_KEY
             ? req.env.ANTHROPIC_API_KEY
-            : req.gatewayApiKey
+            : gatewayApiKey
 
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
           const env = {
             ...(useGatewayRelay
               ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
+                req.gatewayBaseUrl, gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
@@ -2112,7 +2113,7 @@ export class AcpBridge {
           return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubFiles)
         }
 
-        const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
+        const directGatewayKey = useGatewayRelay ? undefined : gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
           // Admin harness settings are read by the harness at startup, so a
           // changed document must invalidate a kept process.
@@ -2147,7 +2148,7 @@ export class AcpBridge {
             AsyncLocalStorage.bind((text: string) => redactRunnerText(text)),
           )
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
-          const modelApiKey = useGatewayRelay ? "<RUNNER_RELAY>" : req.gatewayApiKey
+          const modelApiKey = useGatewayRelay ? "<RUNNER_RELAY>" : gatewayApiKey
           const agent = entry.connection.agent
           const rebindingCheckout = Boolean(entry.capabilities && entry.sessionId) && resolve(entry.cwd) !== resolve(cwd)
           let promptSent = false
@@ -2595,7 +2596,7 @@ export class AcpBridge {
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
                 headers: {
                   ...(taggedDirectGateway && req.attribution),
-                  authorization: `Bearer ${req.gatewayApiKey}`,
+                  authorization: `Bearer ${gatewayApiKey}`,
                 },
                 scriptToken,
                 codexCatalog: codexGatewayCatalog,
@@ -2612,7 +2613,7 @@ export class AcpBridge {
                   if (!refreshUrl) return null
                   const response = await fetch(refreshUrl, {
                     method: "POST", headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ capability: refresh.capability, repository }),
+                    body: JSON.stringify({ capability: reveal(refresh.capability), repository }),
                     signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error",
                   })
                   if (!response.ok || signal.aborted) return null
@@ -3028,7 +3029,7 @@ export class AcpBridge {
     const url = `${stripTrailingSlashes(base.toString())}/chat/completions`
     const headers: Record<string, string> = injectRunnerTraceHeaders({
       "content-type": "application/json",
-      authorization: `Bearer ${req.gatewayApiKey}`,
+      authorization: `Bearer ${req.gatewayApiKey ? reveal(req.gatewayApiKey) : ""}`,
       ...req.attribution,
     })
 

@@ -9,7 +9,7 @@ import sharp from "sharp"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { AutomationSchema, BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { AutomationSchema, BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequestWire } from "@moyai/shared"
 import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -79,12 +79,12 @@ async function fixture(
     beforeMembers: async (_channel: string) => {},
   }
   const notices: string[] = []
-  const turns: RunnerTurnRequest[] = []
+  const turns: RunnerTurnRequestWire[] = []
   let finish!: () => void
   const done = new Promise<void>(resolve => { finish = resolve })
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     assert.equal(url, "https://runner.example/turns")
-    const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+    const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
     turns.push(turn)
     if (controls.body) return new Response(controls.body)
     await done

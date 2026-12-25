@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify"
-import { ComputerActionSchema, ComputerStreamSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { ComputerActionSchema, ComputerStreamSchema, reveal, type RunnerTurnRequest } from "@moyai/shared"
 import { StaleWriterError } from "../activity.js"
 import { sendFile } from "../file-response.js"
 import { registerTurnMcp } from "../turn-mcp.js"
@@ -60,8 +60,9 @@ export function registerComputer(app: FastifyInstance) {
     },
     begin(req: RunnerTurnRequest, signal: AbortSignal) {
       if (!req.computerKey) return
-      if (ownerKey && ownerKey !== req.computerKey) throw new StaleWriterError("Desktop binding changed")
-      ownerKey = req.computerKey
+      const key = reveal(req.computerKey)
+      if (ownerKey && ownerKey !== key) throw new StaleWriterError("Desktop binding changed")
+      ownerKey = key
       epoch = req.writerEpoch
       const endpoint = mcp.begin(signal, (active, reply) => {
         const connection = new AbortController()

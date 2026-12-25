@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { createRunnerApp } from "@moyai/runner"
-import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequestWire } from "@moyai/shared"
 import { WorkloadIdentity } from "../auth/workload-identity.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
@@ -28,10 +28,10 @@ test("a teammate's Slack turn is told why a matching workload identity grant was
   t.mock.method(sandboxes, "allocate", async () => ({
     endpoint: "https://runner.example.test", sandboxId: "sandbox", fromWarmPool: false, profile: "portable",
   }))
-  const turns: RunnerTurnRequest[] = []
+  const turns: RunnerTurnRequestWire[] = []
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url.endsWith("/turns")) {
-      turns.push(JSON.parse(String(init.body)) as RunnerTurnRequest)
+      turns.push(JSON.parse(String(init.body)) as RunnerTurnRequestWire)
       return new Response('{"type":"complete","text":"done"}\n')
     }
     return Response.json({ canRelease: true, ok: true })
@@ -81,12 +81,12 @@ async function historyFixture(t: TestContext) {
   t.mock.method(sandboxes, "allocate", async () => ({
     endpoint: "https://runner.example.test", sandboxId: "sandbox", fromWarmPool: false, profile: "portable",
   }))
-  const turns: RunnerTurnRequest[] = []
+  const turns: RunnerTurnRequestWire[] = []
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     if (_url.endsWith("/activity")) return Response.json({ canRelease: true })
     if (_url.endsWith("/checkpoint") || _url.endsWith("/reset")) return Response.json({ ok: true })
     if (_url.endsWith("/steer")) return Response.json({ outcome: "injected" })
-    const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+    const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
     turns.push(turn)
     if (turns.length === 1) {
       await sessions.steerTurn({

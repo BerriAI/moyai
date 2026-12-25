@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import {
+  reveal,
   GATEWAY_REQUEST_BYTES, GeneratedImageName, imageFailureReasons, ImageRequestSchema, MAX_IMAGE_REFERENCES,
   type RunnerStreamEvent, type RunnerTurnRequest,
 } from "@moyai/shared"
@@ -103,7 +104,7 @@ export function registerImages(app: FastifyInstance, workspace: string, serverUr
   const mcp = registerTurnMcp(app, "/images/mcp")
   return {
     begin(req: RunnerTurnRequest, abort: AbortSignal, emit: Emit) {
-      const credential = req.gatewayImageToken
+      const credential = req.gatewayImageToken && reveal(req.gatewayImageToken)
       if (!credential || !relay || relay !== configuredServer(req.gatewayBaseUrl)) return
       return mcp.begin(abort, signal => imageMcp(relay + "/images/generations", credential, workspace, signal, emit))
     },

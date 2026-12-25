@@ -8,7 +8,7 @@ import Fastify from "fastify"
 import { zipSync, strToU8 } from "fflate"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, Secret } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { registerSkills } from "./skills.js"
@@ -68,7 +68,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   })
   const controller = new AbortController()
   assert.equal(await skills.begin(request, controller.signal), undefined)
-  const authorized = { ...request, skills: { token: "example-skills", selected: [] } }
+  const authorized = { ...request, skills: { token: new Secret("example-skills"), selected: [] } }
   const equivalent = registerSkills(Fastify(), "https://moyai.example")
   assert.ok(await equivalent.begin({
     ...authorized, gatewayBaseUrl: "https://MOYAI.example:443/api/internal/gateway/v1",
@@ -83,7 +83,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.notEqual(local.token, authorized.skills.token)
   assert.deepEqual(turnMcpServers({ ...request, skillServer: local }), [])
   assert.deepEqual(turnMcpServers({ ...request, skillServer: local }, { mcpCapabilities: { http: true } }).map(s => s.name), ["skills"])
-  assert.ok(!("skillServer" in RunnerTurnRequestSchema.parse({ ...authorized, skillServer: local })))
+  assert.ok(!("skillServer" in RunnerTurnRequestSchema.parse({ ...RunnerTurnRequestSchema.encode(authorized), skillServer: local })))
   const client = new Client({ name: "test", version: "1" })
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + local.token }

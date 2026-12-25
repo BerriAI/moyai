@@ -17,7 +17,7 @@ import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "
 import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
-import type { RunnerTurnRequest, Session } from "@moyai/shared"
+import type { RunnerTurnRequestWire, Session } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
@@ -902,7 +902,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   const prompts: string[] = []
   const failures = new Map<string, string>()
   const runnerStreams = new Map<string, Record<string, unknown>[]>()
-  const runnerRequests = new Map<string, RunnerTurnRequest>()
+  const runnerRequests = new Map<string, RunnerTurnRequestWire>()
   const gateway = createHttpServer(async (req, res) => {
     try {
       const chunks: Buffer[] = []
@@ -932,7 +932,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     runner.app.addHook("preHandler", async (request, reply) => {
       if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
-      const turn = request.body as RunnerTurnRequest
+      const turn = request.body as RunnerTurnRequestWire
       runnerRequests.set(turn.prompt, turn)
       turn.harness.command = "fixture-gateway-direct"
       const stream = runnerStreams.get(turn.prompt)
@@ -2180,7 +2180,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const runner = createRunnerApp({ workspaceDir: wsDir, bindPublicKey: publicKey })
     runner.addHook("preHandler", async request => {
       if (request.method !== "POST" || request.url !== "/turns") return
-      const turn = request.body as RunnerTurnRequest
+      const turn = request.body as RunnerTurnRequestWire
       turn.harness.command = "fixture-gateway-direct"
     })
     let rejectCheckpoint = false
@@ -4565,7 +4565,7 @@ describe("stale approval expiry", () => {
     })
     t.after(() => server.close())
     const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "hermes" })
-    await server.store.updateSession(session.id, { sandboxId: "sb-expired-hermes", sandboxEndpoint: endpoint })
+    await server.store.updateSession(session.id, { sandboxId: "sb-expired-hermes", sandboxEndpoint: endpoint, writerEpoch: 1 })
     const submitted = await server.app.inject({
       method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Write notes" },
     })
@@ -4624,7 +4624,7 @@ describe("stale approval expiry", () => {
     t.after(() => server.close())
 
     const session = await server.orchestrator.createSession({ userId: "user-dev" })
-    await server.store.updateSession(session.id, { sandboxId: "sb-approval", sandboxEndpoint: endpoint })
+    await server.store.updateSession(session.id, { sandboxId: "sb-approval", sandboxEndpoint: endpoint, writerEpoch: 1 })
     const response = await server.app.inject({
       method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Run tests" },
     })

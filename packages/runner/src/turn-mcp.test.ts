@@ -3,19 +3,19 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { it } from "node:test"
-import { DEFAULT_HARNESSES } from "@moyai/shared"
+import { DEFAULT_HARNESSES, Secret } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
 
 const http = { mcpCapabilities: { http: true } }
 const gatewayBaseUrl = "https://gateway.example.test/api/internal/gateway/v1"
-const delegation = { url: "https://app.example.test/api/internal/delegation/run-1", token: "example-delegation" }
-const sessionLookup = { url: "https://app.example.test/api/internal/session-lookup/run-1", token: "example-lookup" }
-const knowledge = { url: "https://app.example.test/api/internal/knowledge/run-1", token: "example-knowledge" }
-const orchestration = { url: "https://app.example.test/api/internal/orchestration/run-1", token: "example-orch" }
+const delegation = { url: "https://app.example.test/api/internal/delegation/run-1", token: new Secret("example-delegation") }
+const sessionLookup = { url: "https://app.example.test/api/internal/session-lookup/run-1", token: new Secret("example-lookup") }
+const knowledge = { url: "https://app.example.test/api/internal/knowledge/run-1", token: new Secret("example-knowledge") }
+const orchestration = { url: "https://app.example.test/api/internal/orchestration/run-1", token: new Secret("example-orch") }
 
 it("offers each authorized MCP independently and only over negotiated HTTP", () => {
-  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, knowledge, orchestration }
+  const req = { gatewayBaseUrl, gatewayMcpToken: new Secret("example-relay"), delegation, sessionLookup, knowledge, orchestration }
   assert.deepEqual(turnMcpServers(req), [])
   assert.deepEqual(turnMcpServers(req, { mcpCapabilities: { sse: true } }), [])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl }, http), [])
@@ -42,7 +42,7 @@ it("limits the gateway host exception to the delegation route", t => {
     else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previous
   })
   process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test"
-  const externalEndpoint = { url: "https://external.example.test/mcp", token: "<EXTERNAL_TOKEN>" }
+  const externalEndpoint = { url: "https://external.example.test/mcp", token: new Secret("<EXTERNAL_TOKEN>") }
   assert.equal(turnMcpServers({ gatewayBaseUrl, delegation }, http)[0]?.name, "moyai")
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: externalEndpoint }, http), /Invalid delegation/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: { ...delegation, url: "file:///example" } }, http))

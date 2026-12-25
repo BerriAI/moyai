@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto"
-import type { Run, Session } from "@moyai/shared"
+import { Secret, seal, type Run, type Session } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -47,11 +47,13 @@ export class CredentialBroker {
     return {
       credentials: {
         initiatorUserId: run.initiatorSource === "automation" ? `automation:${run.id}` : userId,
-        nativeStateKey, personalSecrets,
-        slackToken: slack?.slackToken, slackScope: slack?.slackScope, slackOrigin: slack?.slackOrigin,
-        gatewayBaseUrl: gateway.gatewayBaseUrl, gatewayApiKey: gateway.gatewayApiKey,
-        gatewayImageToken: gateway.gatewayImageToken, gatewayScriptToken: gateway.gatewayScriptToken,
-        gatewayMcpToken, skills: gateway.skills,
+        nativeStateKey: seal(nativeStateKey),
+        personalSecrets: Object.fromEntries(Object.entries(personalSecrets).map(([name, value]) => [name, new Secret(value)])),
+        slackToken: seal(slack?.slackToken), slackScope: slack?.slackScope, slackOrigin: slack?.slackOrigin,
+        gatewayBaseUrl: gateway.gatewayBaseUrl, gatewayApiKey: seal(gateway.gatewayApiKey),
+        gatewayImageToken: seal(gateway.gatewayImageToken), gatewayScriptToken: seal(gateway.gatewayScriptToken),
+        gatewayMcpToken: seal(gatewayMcpToken),
+        skills: gateway.skills && { ...gateway.skills, token: new Secret(gateway.skills.token), management: seal(gateway.skills.management) },
       },
       workspaceFiles: repositories.workspaceFiles,
       env,

@@ -5,7 +5,7 @@ import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, Secret, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge } from "./acp-bridge.js"
 import { GitHubCredentialLease, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { workspaceRepositories } from "./session-git.js"
@@ -327,7 +327,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       try {
         const refresh = {
           ...request,
-          gitHubRefresh: { capability: "<CAPABILITY>", expiresAt: Date.now() - 1, repositories: ["example/repo"] },
+          gitHubRefresh: { capability: new Secret("<CAPABILITY>"), expiresAt: Date.now() - 1, repositories: ["example/repo"] },
         }
         delete process.env.MOYAI_INTERNAL_URL
         delete process.env.MOYAI_PUBLIC_URL
@@ -380,8 +380,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   it("accepts Git refresh grants without an endpoint and ignores a supplied endpoint", () => {
     const grant = { capability: "<CAPABILITY>", expiresAt: Date.now(), repositories: ["example/repo"] }
     const schema = RunnerTurnRequestSchema.shape.gitHubRefresh
-    assert.deepEqual(schema.parse(grant), grant)
-    assert.deepEqual(schema.parse({ ...grant, url: "https://moyai.example/api/internal/github/credential" }), grant)
+    const wire = (value: unknown) => schema.encode(schema.parse(value))
+    assert.deepEqual(wire(grant), grant)
+    assert.deepEqual(wire({ ...grant, url: "https://moyai.example/api/internal/github/credential" }), grant)
   })
 
   it("keeps credentials out of repository config, credential stores, and checkpoints", async () => {

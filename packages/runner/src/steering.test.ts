@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { test } from "node:test"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, Secret } from "@moyai/shared"
 import Fastify from "fastify"
 import { AcpBridge } from "./acp-bridge.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -82,15 +82,16 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 test("steering is bound to an active turn and retries share the same adapter result", async t => {
   const app = Fastify()
   t.after(() => app.close())
-  const turn = { runId: "run", writerEpoch: 2, sessionId: "session", steeringKey: randomUUID() }
+  const steeringKey = randomUUID()
+  const turn = { runId: "run", writerEpoch: 2, sessionId: "session", steeringKey: new Secret(steeringKey) }
   const input = new TurnSteering(turn)
   registerSteering(app, () => input)
-  const submit = (change = {}, key = turn.steeringKey, runId = "run") => app.inject({
+  const submit = (change = {}, key = steeringKey, runId = "run") => app.inject({
     method: "POST", url: `/turns/${runId}/steer`, headers: { "x-moyai-steering": key },
     payload: { sessionId: turn.sessionId, writerEpoch: 2, text: "update", operationKey: "reply", ...change },
   })
   assert.equal((await submit({}, randomUUID())).statusCode, 403)
-  assert.equal((await submit({}, turn.steeringKey, "other")).statusCode, 403)
+  assert.equal((await submit({}, steeringKey, "other")).statusCode, 403)
   assert.equal((await submit({ writerEpoch: 1 })).statusCode, 409)
   assert.equal((await submit({ sessionId: "other" })).statusCode, 409)
   assert.equal((await submit({ modelId: "different" })).statusCode, 400)

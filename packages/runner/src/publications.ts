@@ -3,6 +3,7 @@ import { basename, relative, resolve } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import {
+  reveal,
   ArtifactPath, MAX_ARTIFACT_BYTES, MAX_SHARED_FILE_PREFIX_BYTES, MEDIA_SNIFF_BYTES, PreviewName, PreviewPort, PreviewPorts, SharedFile, SharedFileUpload,
   sharedMediaInfo, sharedMediaType, type RunnerTurnRequest, type SharedMediaKind,
 } from "@moyai/shared"
@@ -84,14 +85,14 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
       const base = configuredServer()
       if (!grant || !base) return
       const endpoint = base + "/api/internal/publications/" + encodeURIComponent(turn.runId)
-      current = { endpoint, token: grant.token, writerEpoch: turn.writerEpoch }
+      current = { endpoint, token: reveal(grant.token), writerEpoch: turn.writerEpoch }
       abort.addEventListener("abort", () => { if (current?.endpoint === endpoint) current = undefined }, { once: true })
       return mcp.begin(abort, signal => {
         const server = new McpServer({ name: "publications", version: "1.0.0" })
         const publish = async (data: object, toolSignal: AbortSignal) => {
           const response = await fetch(endpoint, {
             method: "POST", redirect: "error", signal: AbortSignal.any([signal, toolSignal, AbortSignal.timeout(15000)]),
-            headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },
+            headers: { authorization: `Bearer ${reveal(grant.token)}`, "content-type": "application/json" },
             body: JSON.stringify({ ...data, writerEpoch: turn.writerEpoch }),
           })
           await response.body?.cancel()

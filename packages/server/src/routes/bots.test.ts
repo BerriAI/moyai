@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import { randomUUID } from "node:crypto"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
-import { ApprovalSchema, RunSchema, botAvatarPresets, type RunnerTurnRequest, type Session } from "@moyai/shared"
+import { ApprovalSchema, RunSchema, botAvatarPresets, type RunnerTurnRequestWire, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
@@ -587,11 +587,11 @@ describe("bot customization and delegation", () => {
     const bot = created.json().bot
     await store.upsertBot({ ...bot, ownerId: "alex" })
     await store.upsertBot({ ...bot, id: "reviewer", ownerId: "alex", visibility: "organization" })
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     let listedDelegation = false
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(url, "https://runner.example.test/turns")
-      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       turns.push(turn)
       if (turn.delegation) {
         const listed = await app.inject({
@@ -612,7 +612,7 @@ describe("bot customization and delegation", () => {
       { userId: "alex", botId: "reviewer", isBotChat: false },
     ]) {
       const session = await orchestrator.createSession(options)
-      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test", writerEpoch: 1 })
       await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
       const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review",
         initiator: { source: "web", userId: session.userId } })
@@ -632,12 +632,12 @@ describe("bot customization and delegation", () => {
     t.after(close)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
     const session = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
-    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test", writerEpoch: 1 })
     let listed: { statusCode: number; body: string } | undefined
-    let payloadSent: RunnerTurnRequest | undefined
+    let payloadSent: RunnerTurnRequestWire | undefined
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(url, "https://runner.example.test/turns")
-      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       if (turn.delegation) {
         listed = await app.inject({
           method: "POST", url: new URL(turn.delegation.url).pathname,
@@ -672,7 +672,7 @@ describe("bot customization and delegation", () => {
     const saves: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(url, "https://runner.example.test/turns")
-      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       prompts.push(turn.prompt)
       if (turn.delegation) {
         const mcp = (payload: object) => app.inject({
@@ -697,7 +697,7 @@ describe("bot customization and delegation", () => {
     })
     const turn = async (userId: string, operationKey?: string) => {
       const session = await orchestrator.createSession({ userId, botId: bot.id, isBotChat: true })
-      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test", writerEpoch: 1 })
       const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes", operationKey,
         initiator: operationKey ? undefined : { source: "web", userId } })
       for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {

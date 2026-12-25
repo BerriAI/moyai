@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { BotSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, type RunnerStreamEvent, type RunnerTurnRequestWire } from "@moyai/shared"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
@@ -88,7 +88,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       async getUploadUrl() { return "file:///checkpoint" },
       async getDownloadUrl() { return "file:///checkpoint" },
     }, new LiteLLMGateway(config))
-    const active = new Map<string, { request: RunnerTurnRequest; finish: (event: RunnerStreamEvent) => void }>()
+    const active = new Map<string, { request: RunnerTurnRequestWire; finish: (event: RunnerStreamEvent) => void }>()
     const submissions = new Map<string, number>()
     let checkpoint: (() => void) | undefined
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
@@ -102,7 +102,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
         return Response.json({ ok: true })
       }
       assert.equal(url, "http://runner.test/turns")
-      const request = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const request = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       submissions.set(request.runId, (submissions.get(request.runId) ?? 0) + 1)
       const result = await new Promise<RunnerStreamEvent>(finish => active.set(request.runId, { request, finish }))
       return new Response(JSON.stringify(result) + "\n")

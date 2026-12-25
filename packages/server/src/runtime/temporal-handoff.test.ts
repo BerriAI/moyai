@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url"
 import { after, it, type TestContext } from "node:test"
 import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
-import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
+import type { Run, RunnerTurnRequestWire, Session, SessionEvent } from "@moyai/shared"
 import { Client, Connection, defaultPayloadConverter, WorkflowNotFoundError } from "@temporalio/client"
 import { bundleWorkflowCode, NativeConnection, Worker } from "@temporalio/worker"
 import pg from "pg"
@@ -114,7 +114,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
   runner.addHook("preHandler", async (req, reply) => {
     if (req.method === "POST" && req.routeOptions.url === "/reset") await allocationGate
     if (req.method === "POST" && req.routeOptions.url === "/turns") {
-      const turn = req.body as RunnerTurnRequest
+      const turn = req.body as RunnerTurnRequestWire
       turn.harness.command = "fixture-gateway-direct"
       admissions.push(turn.runId)
       if (stallFirstStream && admissions.length === 1) {

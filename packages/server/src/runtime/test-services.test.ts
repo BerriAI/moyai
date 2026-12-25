@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, type RunnerTurnRequestWire } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -29,11 +29,11 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv) {
   t.mock.method(sandboxes, "allocate", async () => ({
     endpoint: "https://runner.example.test", sandboxId: "sandbox", fromWarmPool: false, profile: "portable" as const,
   }))
-  const turns: RunnerTurnRequest[] = []
+  const turns: RunnerTurnRequestWire[] = []
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (String(url).endsWith("/activity")) return Response.json({ canRelease: true })
     if (String(url).endsWith("/checkpoint") || String(url).endsWith("/reset")) return Response.json({ ok: true })
-    turns.push(JSON.parse(String(init?.body)) as RunnerTurnRequest)
+    turns.push(JSON.parse(String(init?.body)) as RunnerTurnRequestWire)
     return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
   })
   const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))

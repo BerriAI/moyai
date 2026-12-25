@@ -7,7 +7,7 @@ import { Readable } from "node:stream"
 import { describe, it } from "node:test"
 import { isDeepStrictEqual } from "node:util"
 import Fastify from "fastify"
-import { ALWAYS_LOAD_TOOL_META, type RunnerTurnRequest } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, type RunnerTurnRequestWire } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
@@ -662,7 +662,7 @@ describe("control plane orchestration MCP", () => {
   })
 
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     const steeredTexts: string[] = []
     let releaseChildTurn: (() => void) | undefined
 
@@ -676,7 +676,7 @@ describe("control plane orchestration MCP", () => {
     }))
     fakeRunner.post("/reset", async () => ({ ok: true }))
     fakeRunner.post("/turns", async (request, reply) => {
-      const body = request.body as RunnerTurnRequest
+      const body = request.body as RunnerTurnRequestWire
       turns.push(body)
       reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
       reply.raw.write(`${JSON.stringify({ type: "status", message: "running" })}\n`)
@@ -747,7 +747,7 @@ describe("control plane orchestration MCP", () => {
   })
 
   it("reports each turn the parent starts in a plain child back to the parent", async (t) => {
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     const release: Array<(event?: object) => void> = []
     let completed = 0
     const runners = [Fastify({ logger: false }), Fastify({ logger: false }), Fastify({ logger: false })]
@@ -756,7 +756,7 @@ describe("control plane orchestration MCP", () => {
       fakeRunner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
       fakeRunner.post("/reset", async () => ({ ok: true }))
       fakeRunner.post("/turns", async (request, reply) => {
-        const body = request.body as RunnerTurnRequest
+        const body = request.body as RunnerTurnRequestWire
         turns.push(body)
         reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
         const event = await new Promise<object | undefined>(resolve => release.push(resolve))
@@ -925,7 +925,7 @@ describe("control plane orchestration MCP", () => {
   })
 
   it("copies requested parent workspace files into the child's first message", async (t) => {
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     const reads: Array<Record<string, string>> = []
     const html = Buffer.from("<html><body>Connector catalog mock</body></html>")
     const fakeRunner = Fastify({ logger: false })
@@ -939,7 +939,7 @@ describe("control plane orchestration MCP", () => {
       return { content: html.toString("base64"), size: html.length, truncated: false, binary: false }
     })
     fakeRunner.post("/turns", async (request, reply) => {
-      turns.push(request.body as RunnerTurnRequest)
+      turns.push(request.body as RunnerTurnRequestWire)
       reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
       reply.raw.end(`${JSON.stringify({ type: "complete", text: "done" })}\n`)
       reply.hijack()
@@ -1309,13 +1309,13 @@ describe("bot child sessions", () => {
       const parent = chat.json().session
       const detail = await app.inject({ method: "GET", url: "/api/sessions/" + parent.id })
       assert.equal(detail.json().session.botPersonalTools, true)
-      const turns: RunnerTurnRequest[] = []
+      const turns: RunnerTurnRequestWire[] = []
       const pending = new Map<string, () => void>()
       t.after(() => { for (const finish of pending.values()) finish() })
       t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
         if (String(url).endsWith("/steer")) return Response.json({ outcome: "injected" })
         if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-        const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+        const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
         turns.push(turn)
         await new Promise<void>(resolve => pending.set(turn.runId, resolve))
         return new Response(JSON.stringify({ type: "complete", text: "Migration checked." }) + "\n")
@@ -1417,12 +1417,12 @@ describe("bot child sessions", () => {
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
     const detail = await app.inject({ method: "GET", url: "/api/sessions/" + thread.id })
     assert.equal(detail.json().session.botPersonalTools, false)
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     const pending = new Map<string, () => void>()
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       turns.push(turn)
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "Intel gathered." }) + "\n")
@@ -1489,7 +1489,7 @@ describe("bot child sessions", () => {
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
@@ -1532,7 +1532,7 @@ describe("bot child sessions", () => {
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       await new Promise<void>(resolve => {
         pending.set(turn.runId, resolve)
         runner.emit(turn.runId)
@@ -1609,7 +1609,7 @@ describe("session scheduling tools", () => {
       await store.appendEvent(session.id, "owner", "user_message", { userId, text: "orchestrate" })
       await activeRun(store, other.id, "other")
       const invoke = (name: string, args: Record<string, unknown>) => call("owner", undefined, name, args)
-      const turns: RunnerTurnRequest[] = []
+      const turns: RunnerTurnRequestWire[] = []
       let release!: () => void
       const hold = new Promise<void>(resolve => { release = resolve })
       t.after(() => release())
@@ -2143,7 +2143,7 @@ describe("platform tools catalog and conversational automations", () => {
     })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
     })

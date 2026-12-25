@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { secret, secretOrEmpty, type Secret } from "./secret.js"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema, PermissionModeSchema, PrepareCommands } from "./catalog.js"
@@ -56,7 +57,7 @@ export const ConversationMessageSchema = z.object({
 })
 export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
-export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
+export const McpEndpointSchema = z.object({ url: z.string().url(), token: secret(z.string().trim().min(1)) })
 
 const OnePasswordName = z.string().min(1).max(512)
 export const OnePasswordList = z.object({
@@ -110,7 +111,7 @@ export const RunnerTurnRequestSchema = z.object({
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   initiatorUserId: z.string().nullable().optional(),
-  nativeStateKey: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
+  nativeStateKey: secret(z.string().regex(/^[A-Za-z0-9_-]{43}$/)).optional(),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
   workspacePreparation: z.object({
@@ -126,11 +127,11 @@ export const RunnerTurnRequestSchema = z.object({
     signature: z.string().regex(/^[\w-]{86}$/),
   }).optional(),
   inputFiles: InputFiles.optional(),
-  uploadToken: z.string().min(1).optional(),
+  uploadToken: secret().optional(),
   publication: z.object({
-    token: z.string().min(1),
+    token: secret(),
     previewsEnabled: z.boolean(),
-    previewKey: z.string().min(1).optional(),
+    previewKey: secret().optional(),
   }).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
@@ -145,18 +146,18 @@ export const RunnerTurnRequestSchema = z.object({
   permissionMode: PermissionModeSchema.optional(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
-  gatewayApiKey: z.string(),
-  gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
+  gatewayApiKey: secretOrEmpty(),
+  gitHubRefresh: z.object({ capability: secret(), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
-  workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
+  workloadIdentity: z.object({ url: z.string().min(1), capability: secret(), expiresAt: z.number().finite() }).optional(),
   workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
-  gatewayMcpToken: z.string().optional(),
+  gatewayMcpToken: secretOrEmpty().optional(),
   gatewayMcpScope: z.string().optional(),
-  gatewayImageToken: z.string().min(1).optional(),
-  gatewayScriptToken: z.string().min(1).optional(),
-  skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
-  slackToken: z.string().min(1).optional(),
+  gatewayImageToken: secret().optional(),
+  gatewayScriptToken: secret().optional(),
+  skills: z.object({ token: secret(), selected: SkillSelection, management: secret().optional() }).optional(),
+  slackToken: secret().optional(),
   slackScope: z.enum(["wake"]).optional(),
   slackOrigin: z.boolean().optional(),
   // Also emit each completed assistant message, independently of the transcript.
@@ -167,19 +168,23 @@ export const RunnerTurnRequestSchema = z.object({
   delegation: McpEndpointSchema.optional(),
   knowledge: McpEndpointSchema.optional(),
   sessionLookup: McpEndpointSchema.optional(),
-  onePasswordGrant: z.string().min(1).optional(),
+  onePasswordGrant: secret().optional(),
   orchestration: McpEndpointSchema.optional(),
-  acpPeerToken: z.string().min(1).optional(),
+  acpPeerToken: secret().optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string(), z.string()).default({}),
   env: z.record(z.string(), z.string()).default({}),
-  personalSecrets: z.record(z.string(), z.string()).optional(),
+  personalSecrets: z.record(z.string(), secret(z.string())).optional(),
   callbackUrl: z.string().optional(),
-  computerKey: z.string().optional(),
-  steeringKey: z.string().min(1).optional(),
+  computerKey: secretOrEmpty().optional(),
+  steeringKey: secret().optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
+type Unsealed<T> = T extends Secret ? string : T extends readonly (infer Item)[] ? Unsealed<Item>[]
+  : T extends object ? { [Key in keyof T]: Unsealed<T[Key]> } : T
+/** The request as the server sends it, where each secret is still a string. */
+export type RunnerTurnRequestWire = Unsealed<RunnerTurnRequest>
 
 export const WORKSPACE_PREPARATION_TTL_MS = 5 * 60_000
 

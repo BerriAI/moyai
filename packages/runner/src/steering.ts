@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto"
-import { RunnerSteerRequestSchema, type RunnerTurnRequest, type SteeringOutcome } from "@moyai/shared"
+import { RunnerSteerRequestSchema, reveal, type RunnerTurnRequest, type SteeringOutcome } from "@moyai/shared"
 import type { InputImage, PrepareInputs } from "./attachments.js"
 import type { FastifyInstance } from "fastify"
 
@@ -78,7 +78,7 @@ export function registerSteering(app: FastifyInstance, current: () => TurnSteeri
   app.post("/turns/:runId/steer", async (request, reply) => {
     const { runId } = request.params as { runId: string }
     const steering = current()
-    const key = steering?.turn.steeringKey
+    const key = steering?.turn.steeringKey && reveal(steering.turn.steeringKey)
     const credential = request.headers["x-moyai-steering"]
     if (!steering || steering.turn.runId !== runId || !key || typeof credential !== "string"
       || Buffer.byteLength(key) !== Buffer.byteLength(credential)
