@@ -246,22 +246,24 @@ export class GoalManager {
   /**
    * A check that cannot call goal_update cannot report or close the goal, and the
    * watchdog would re-arm it forever. Park the goal instead of starting that turn.
-   * A goal already past its time budget expires with its wrap-up turn instead,
-   * since a parked goal is never swept. Returns undefined when the wake should run.
+   * A goal already past its time budget expires instead, since a parked goal is
+   * never swept: the caller delivers `wrapUp` in place of the check. Returns
+   * undefined when the wake should run as it is.
    */
-  async holdUnreportable(tx: Store, sessionId: string): Promise<{ parked: boolean; notify: () => void } | undefined> {
+  async holdUnreportable(tx: Store, sessionId: string): Promise<{ wrapUp?: string; notify: () => void } | undefined> {
     const goal = await tx.sessionGoal(sessionId)
     if (!goal || (goal.state !== "active" && goal.state !== "verifying" && goal.state !== "blocked")) return
     const now = this.now()
     const notify = () => this.changed(goal.userId)
     if (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt) {
-      await this.expireWithWrapUp(tx, goal, now)
-      return { parked: false, notify }
+      const expired: Goal = { ...goal, state: "expired", updatedAt: now.toISOString() }
+      await tx.saveGoal(expired)
+      return { wrapUp: wrapUpPrompt(expired), notify }
     }
     const note = goal.note.startsWith(UNREPORTABLE_NOTE) ? goal.note : [UNREPORTABLE_NOTE, goal.note].filter(Boolean).join("\n\n").slice(0, 4000)
     await tx.removeWake(sessionId, goalWakeId(sessionId))
     await tx.saveGoal({ ...goal, state: "paused", verificationRunId: undefined, note, updatedAt: now.toISOString() })
-    return { parked: true, notify }
+    return { notify }
   }
 
   /** The end-of-turn contract: the working session reports and the server schedules. */

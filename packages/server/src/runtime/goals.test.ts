@@ -614,26 +614,27 @@ it("still delivers the wrap-up of an expired goal whose checks had no goal tools
   assert.match(wrapUp?.prompt ?? "", /ran out of budget/)
 })
 
-it("expires a goal past its time budget instead of parking it, so the wrap-up still runs", async () => {
+it("expires a goal past its time budget instead of parking it, and delivers the wrap-up in place of the check", async () => {
   const store = new MemoryStore()
   const sessions = fixture(store)
   Object.assign(sessions, { dispatchTaskFollowup() {} })
+  const changes: string[] = []
   const clock = clockFrom("2026-01-01T00:00:00Z")
-  const goals = new GoalManager(store, clock)
+  const goals = new GoalManager(store, { ...clock, onChange: userId => changes.push(userId) })
   Object.assign(sessions, { goals })
   const { session, run } = await setup(store)
   await goals.create(session, run, { ...params, maxHours: 1 })
   await goals.update(session, run, { status: "continue", note: "working", nextCheckSeconds: 3600 })
   await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  changes.length = 0
   // The check comes due at the budget, before any sweep has expired the goal.
   clock.advance(60 * 60_000)
   await sessions.wakes.tick(clock.now())
   assert.equal((await store.sessionGoal(session.id))?.state, "expired")
-  assert.deepEqual((await store.listRuns(session.id)).filter(queued => queued.id !== run.id), [], "the check itself never starts")
-  const [wrapUpWake] = await store.sessionWakes({ sessionId: session.id })
-  assert.match(wrapUpWake.prompt, /ran out of budget/)
-  await sessions.wakes.tick(clock.now())
-  const wrapUp = (await store.listRuns(session.id)).find(queued => queued.status === "queued")
-  assert.match(wrapUp?.prompt ?? "", /ran out of budget/)
+  const queued = (await store.listRuns(session.id)).filter(other => other.id !== run.id)
+  assert.equal(queued.length, 1)
+  assert.match(queued[0].prompt, /ran out of budget/)
+  assert.doesNotMatch(queued[0].prompt, /Persistent goal check/)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+  assert.deepEqual(changes, [session.userId], "live session lists hear about the expiry")
 })
