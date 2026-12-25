@@ -3461,6 +3461,13 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Expected number, received string at points[0].value")) } },
       { name: "orchestration: record_metric", reason: "invalid arguments", errorClass: "mcp.invalid_arguments", detail: "points: required",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Required at points") }] } } } },
+      { name: "mcp__moyai__github_view_pr", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        detail: "repository: invalid format; prNumber: expected integer",
+        terminal: { content: content(output('Validation failed for tool "mcp__moyai__github_view_pr":\n' +
+          '  - repository: expected to match owner/repo\n  - prNumber: expected integer, got string\n\nReceived arguments:\n{"repository":"HTTP 403"}')) } },
+      { name: "mcp__moyai__github_list_prs", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        detail: "arguments: invalid JSON",
+        terminal: { content: content(output('Invalid arguments for tool "mcp__moyai__github_list_prs": Unexpected end of JSON input\n\nReceived arguments:\n{')) } },
       { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
       // A tool the turn's server never registered is not a schema rejection.
@@ -3614,8 +3621,11 @@ describe("ACP process reuse", () => {
       { name: "success", terminal: { status: "completed", rawOutput: output("HTTP 500") } },
     ]
     const req = request()
-    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, operation, browserCause, ...outcome }) => outcome)) } })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, operation, browserCause, ...outcome }) => outcome)) } },
+    root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.at(-1), { type: "complete", text: "tool-span-outcomes", blankFinal: false, usage: undefined })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
@@ -3626,6 +3636,11 @@ describe("ACP process reuse", () => {
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
       assert.equal(span.attributes["moyai.tool.error.detail"], "detail" in outcome ? outcome.detail : undefined, name)
+      if (name === "mcp__moyai__github_view_pr" || name === "mcp__moyai__github_list_prs") {
+        const result = events.find(event => event.type === "tool_result" && event.callId === "outcome-" + i)
+        assert.ok(result?.type === "tool_result" && result.isError, name)
+        assert.equal(result.details?.output, "Invalid arguments: " + outcome.detail, name)
+      }
       const mcpServer = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
       assert.equal(span.attributes["moyai.tool.mcp.server"], reason ? mcpServer : undefined, name)
       assert.equal(span.attributes["moyai.tool.action"], action, name)
