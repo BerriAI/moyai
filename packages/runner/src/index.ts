@@ -935,6 +935,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/turns", async (request, reply) => {
+    const runnerStartedAt = performance.now()
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
@@ -1027,6 +1028,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     let hasVisiblePersonalMessage = false
     let reportedLongWait = false
     let toolFirst = false
+    let setupStartedAt: number | undefined
+    let promptStartedAt: number | undefined
+    let sentDelta = false
+    let activeModelRequests = 0
+    let modelActiveSince: number | undefined
+    let modelActiveMs = 0
     let progressTimer: NodeJS.Timeout | undefined
     const reportLongWait = (message: string) => {
       if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
@@ -1065,6 +1072,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         terminal = event
         clearTimeout(progressTimer)
       } else {
+        if (event.type === "delta" && !sentDelta) {
+          sentDelta = true
+          if (setupStartedAt !== undefined && promptStartedAt !== undefined) {
+            const now = performance.now()
+            const elapsed = (at: number) => Math.round(at - runnerStartedAt)
+            const promptMs = elapsed(now) - elapsed(promptStartedAt)
+            event = { ...event, ttfr: {
+              preparationMs: elapsed(setupStartedAt),
+              setupMs: elapsed(promptStartedAt) - elapsed(setupStartedAt),
+              promptMs,
+              modelMs: modelActiveSince === undefined ? undefined
+                : Math.min(promptMs, Math.round(modelActiveMs + (activeModelRequests ? now - modelActiveSince : 0))),
+            } }
+          }
+        }
         stream.emit(event, secrets)
         if (event.type === "tool_call") reportToolProgress(event)
       }
@@ -1255,8 +1277,20 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
             onApprovalExpiry: stream.trackApprovalExpiry.bind(stream),
+            onPromptStart: () => { promptStartedAt ??= performance.now() },
+            onModelRequest: () => {
+              if (promptStartedAt === undefined || sentDelta) return
+              if (!activeModelRequests++) modelActiveSince = performance.now()
+              let finished = false
+              return () => {
+                if (finished) return
+                finished = true
+                if (!--activeModelRequests && modelActiveSince !== undefined) modelActiveMs += performance.now() - modelActiveSince
+              }
+            },
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
           if (preparingResume) await preparingResume
+          setupStartedAt = performance.now()
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),

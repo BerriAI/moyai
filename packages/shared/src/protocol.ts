@@ -283,7 +283,12 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prepared_mcp_prompt") }),
   // Null retires the adapter transcript. Continue from Moyai's redacted history.
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string().nullable() }),
-  z.object({ type: z.literal("delta"), text: z.string() }),
+  z.object({ type: z.literal("delta"), text: z.string(), ttfr: z.object({
+    preparationMs: z.number().int().nonnegative(),
+    setupMs: z.number().int().nonnegative(),
+    promptMs: z.number().int().nonnegative(),
+    modelMs: z.number().int().nonnegative().optional(),
+  }).optional() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
   z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
   z.object({ type: z.literal("plan"), entries: z.array(PlanEntrySchema).max(PLAN_LIMITS.entries) }),

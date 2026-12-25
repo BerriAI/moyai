@@ -770,6 +770,8 @@ export function gatewayMcpServers(
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
   onApprovalExpiry?: (approvalId: string, acknowledge?: () => void) => void
+  onPromptStart?: () => void
+  onModelRequest?: () => (() => void) | undefined
   steering?: TurnSteering
   inputImages?: InputImage[]
   computer?: LocalServer
@@ -1964,20 +1966,26 @@ export class AcpBridge {
     })
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
     setup.end(true)
-    await withRunnerSpan(
-      "moyai.runner.gateway_direct",
-      {
-        "moyai.session_id": req.sessionId,
-        "moyai.run_id": req.runId,
-        "moyai.harness_id": req.harness.id,
-        "gen_ai.request.model": req.modelId,
-        "url.full": `${base.origin}${base.pathname}/chat/completions`,
-      },
-      async (span) => {
-        await this.runGatewayDirect(req, signal, emit, span)
-      },
-      { kind: SpanKind.CLIENT, earlyParent: true },
-    )
+    req.onPromptStart?.()
+    const finishModelRequest = req.onModelRequest?.()
+    try {
+      await withRunnerSpan(
+        "moyai.runner.gateway_direct",
+        {
+          "moyai.session_id": req.sessionId,
+          "moyai.run_id": req.runId,
+          "moyai.harness_id": req.harness.id,
+          "gen_ai.request.model": req.modelId,
+          "url.full": `${base.origin}${base.pathname}/chat/completions`,
+        },
+        async (span) => {
+          await this.runGatewayDirect(req, signal, emit, span)
+        },
+        { kind: SpanKind.CLIENT, earlyParent: true },
+      )
+    } finally {
+      finishModelRequest?.()
+    }
   }
 
   private async runAcpStdio(
@@ -2552,7 +2560,7 @@ export class AcpBridge {
                 codexCatalog: codexGatewayCatalog,
                 ...(isAntigravity && { geminiModel: req.modelId }),
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
-              } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
+              } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout, undefined, req.onModelRequest)
               const refresh = req.gitHubRefresh
               const server = refresh && configuredServer()
               const refreshUrl = server && new URL("/api/internal/github/credential", server)
@@ -2797,6 +2805,7 @@ export class AcpBridge {
                   "gen_ai.request.model": req.modelId,
                 },
                 async (span) => {
+                  req.onPromptStart?.()
                   promptSpan = span
                   promptContext = context.active()
                   entry.relay?.setTraceHeaders(traceHeaders())

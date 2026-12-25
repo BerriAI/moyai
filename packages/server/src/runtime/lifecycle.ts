@@ -2966,12 +2966,14 @@ export class SessionOrchestrator {
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
       try {
+        const admissionStartedAt = Date.now()
         const admission = await withSpan("moyai.session.admission", {
           "moyai.session_id": sessionId, "moyai.run_id": run.id,
           "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
           "moyai.admission.mode": recovery?.submitted ? "resumed" : "fresh",
         }, admitRunner)
         if (!admission) return
+        let admissionEndedAt = Date.now()
         const { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody } = admission
         await withSpan(
           "moyai.sandbox.turn",
@@ -3026,6 +3028,7 @@ export class SessionOrchestrator {
                 }
                 hasPersonalSecrets = request.hasPersonalSecrets
                 progressDeadline = request.progressDeadline
+                admissionEndedAt = Date.now()
                 response = await postTurn(request.body)
               } else if (response.ok) {
                 resumedStream = true
@@ -3254,10 +3257,41 @@ export class SessionOrchestrator {
                   firstTokenRecorded = true
                   const elapsedMs = Date.now() - startedAt
                   if (!resumedStream) {
-                    span.setAttribute("moyai.run.first_token_ms", elapsedMs)
-                    span.addEvent("first_token")
-                    turnSpan.setAttribute("moyai.run.first_token_ms", elapsedMs)
-                    turnSpan.addEvent("first_token")
+                    const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
+                    const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
+                    const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
+                    let remaining = runnerMs
+                    const take = (ms: unknown) => {
+                      if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
+                      const attributed = Math.min(ms, remaining)
+                      remaining -= attributed
+                      return attributed
+                    }
+                    const preparationMs = take(event.ttfr?.preparationMs)
+                    const setupMs = take(event.ttfr?.setupMs)
+                    const promptMs = take(event.ttfr?.promptMs)
+                    const observedModelMs = event.ttfr?.modelMs
+                    const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
+                      ? Math.min(promptMs, observedModelMs) : undefined
+                    const attributes = {
+                      "moyai.run.first_token_ms": elapsedMs,
+                      "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
+                      "moyai.run.ttfr.admission_ms": admissionMs,
+                      "moyai.run.ttfr.runner_transport_ms": event.ttfr ? remaining : 0,
+                      "moyai.run.ttfr.runner_preparation_ms": preparationMs,
+                      "moyai.run.ttfr.harness_setup_ms": setupMs,
+                      ...(event.ttfr && modelMs === undefined ? {
+                        "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs,
+                      } : {
+                        "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
+                        "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
+                      }),
+                      "moyai.run.ttfr.runner_unresolved_ms": event.ttfr ? 0 : runnerMs,
+                    }
+                    for (const target of [span, turnSpan]) {
+                      target.setAttributes(attributes)
+                      target.addEvent("first_token")
+                    }
                   }
                   const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
                   const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
@@ -3322,7 +3356,8 @@ export class SessionOrchestrator {
                       decidedAt: null, createdAt: new Date().toISOString(),
                     })
                   }
-                  await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type, payload)
+                  await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type,
+                    event.type === "delta" ? { text: event.text } : payload)
                 }
                 if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
               })

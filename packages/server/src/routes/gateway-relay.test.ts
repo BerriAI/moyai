@@ -1437,7 +1437,7 @@ describe("gateway-relay tracing", () => {
       const httpStart = spans.find(s => s.name === "POST /api/internal/gateway/v1/messages.start")
       assert.ok(httpStart)
       assert.equal(earlyParent.parentSpanId, httpStart.spanContext().spanId)
-      for (const name of ["moyai.gateway.model_policy", "moyai.gateway.first_token"]) {
+      for (const name of ["moyai.gateway.model_policy", "moyai.gateway.first_token", "moyai.gateway.first_text"]) {
         const child = spans.find(s => s.name === name)
         assert.ok(child, name)
         assert.equal(child.parentSpanId, earlyParent.spanContext().spanId)
@@ -1475,6 +1475,9 @@ describe("gateway-relay tracing", () => {
       "gen_ai.request.model": session.modelId, "url.path": "/v1/messages", "moyai.first_token.kind": "thinking",
     })
     assert.deepEqual(firstToken.endTime, relaySpan.events.find(event => event.name === "sse.first_content")?.time)
+    const firstText = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_text")
+    assert.deepEqual(firstText?.endTime, relaySpan.events.find(event => event.name === "sse.first_text_delta")?.time)
+    assert.notDeepEqual(firstText?.endTime, firstToken.endTime)
     const modelFirst = exporter.getFinishedSpans().find(s => s.name === "moyai.run.model_first_token")
     assert.equal(modelFirst?.attributes["moyai.first_token.kind"], "thinking")
     assert.equal(modelFirst?.attributes["moyai.run_id"], run.id)
