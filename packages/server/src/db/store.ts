@@ -52,6 +52,13 @@ const unstartedTaskFollowup = sql`(starts_with(r.operation_key, ${taskFollowupPr
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null, store: Store) => Promise<string | null>
 
+export type MoyaiApiDenial = {
+  route: string
+  reason: string
+  errorClass: `orchestration.moyai_api.${string}`
+}
+const MAX_RUN_API_DENIALS = 128
+
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
 type TranscriptContext = { events: TranscriptEntry[]; truncated: boolean }
@@ -255,6 +262,9 @@ export interface Store {
   getRun(id: string): Promise<Run | null>
   githubPermissionDenials(runId: string): Promise<Record<string, string>>
   recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
+  getMoyaiApiDenial(runId: string, key: string): Promise<MoyaiApiDenial | undefined>
+  recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial): Promise<void>
+  clearMoyaiApiDenials(runId: string): Promise<void>
   claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
@@ -832,7 +842,7 @@ export class PostgresStore implements Store {
         if (!locked.rows.length) return
         const { rows } = await tx.execute<Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">>(sql`
           UPDATE runs r
-          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
+          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now(), moyai_api_denials = '{}'::jsonb
           WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
           RETURNING r.id, r.session_id AS "sessionId", r.harness_id AS "harnessId", r.model_id AS "modelId", r.trace_id AS "traceId"
         `)
@@ -1505,6 +1515,24 @@ export class PostgresStore implements Store {
       .where(eq(runsTable.id, runId))
   }
 
+  async getMoyaiApiDenial(runId: string, key: string) {
+    const [row] = await this.db.select({ denial: sql<MoyaiApiDenial | null>`${runsTable.moyaiApiDenials} -> ${key}::text` })
+      .from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denial ?? undefined
+  }
+
+  async recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial) {
+    const denials = runsTable.moyaiApiDenials
+    await this.db.update(runsTable)
+      .set({ moyaiApiDenials: sql`${denials} || jsonb_build_object(${key}::text, ${JSON.stringify(denial)}::jsonb)` })
+      .where(and(eq(runsTable.id, runId), isNull(runsTable.finishedAt),
+        sql`NOT (${denials} ? ${key}::text) AND (SELECT count(*) FROM jsonb_object_keys(${denials})) < ${MAX_RUN_API_DENIALS}`))
+  }
+
+  async clearMoyaiApiDenials(runId: string) {
+    await this.db.update(runsTable).set({ moyaiApiDenials: {} }).where(eq(runsTable.id, runId))
+  }
+
   async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
     // Rows written before the per-run visible claim hold per-surface "web" /
     // "slack" keys; either one means the run's visible reply was already sampled.
@@ -1609,7 +1637,10 @@ export class PostgresStore implements Store {
     const values: Record<string, unknown> = { ...patch }
     delete values.initiatorUserId
     delete values.initiatorSource
-    if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
+    if (patch.finishedAt) {
+      values.finishedAt = new Date(patch.finishedAt)
+      values.moyaiApiDenials = {}
+    }
     // The first attempt to execute wins; requeued attempts keep the original.
     if (patch.executingAt) values.executingAt = sql`COALESCE(${runsTable.executingAt}, ${new Date(patch.executingAt)})`
     if (patch.startedAt) delete values.startedAt
@@ -2642,6 +2673,7 @@ export class MemoryStore implements Store {
   private runs = new Map<string, Run>()
   private runTimings = new Map<string, Set<string>>()
   private runGitHubDenials = new Map<string, Record<string, string>>()
+  private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
   /** Pins on other people's sessions, by user and then session. */
   private memberPins = new Map<string, Map<string, boolean>>()
@@ -2894,6 +2926,19 @@ export class MemoryStore implements Store {
   async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
     if (this.runs.has(runId)) this.runGitHubDenials.set(runId, { ...this.runGitHubDenials.get(runId), [key]: permission })
   }
+  async getMoyaiApiDenial(runId: string, key: string) {
+    return this.runApiDenials.get(runId)?.get(key)
+  }
+  async recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial) {
+    const run = this.runs.get(runId)
+    if (!run || run.finishedAt) return
+    let denials = this.runApiDenials.get(runId)
+    if (!denials) this.runApiDenials.set(runId, denials = new Map())
+    if (denials.size < MAX_RUN_API_DENIALS && !denials.has(key)) denials.set(key, denial)
+  }
+  async clearMoyaiApiDenials(runId: string) {
+    this.runApiDenials.delete(runId)
+  }
   async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
     if (!this.runs.has(id)) return false
     let timings = this.runTimings.get(id)
@@ -2975,6 +3020,7 @@ export class MemoryStore implements Store {
       executingAt: existing.executingAt ?? patch.executingAt ?? null,
     }
     this.runs.set(id, next)
+    if (patch.finishedAt) this.runApiDenials.delete(id)
     return { ...next }
   }
 
@@ -3548,7 +3594,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
-  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, ...run } = r
+  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
   return {
     ...run,
     status: r.status as Run["status"],
