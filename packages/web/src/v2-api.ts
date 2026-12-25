@@ -1,3 +1,4 @@
+import type { SavedSecrets } from "./personalSecrets"
 import type {
   Approval,
   RoleInputBody,
@@ -201,12 +202,12 @@ export const api = {
   saveKnowledge: (method: "POST" | "PUT" | "DELETE", id?: string, input?: object, botId?: string) =>
     req<{ ok: true }>("/api/knowledge" + (id ? "/" + encodeURIComponent(id) : "") + (botId ? "?botId=" + encodeURIComponent(botId) : ""), { method, body: JSON.stringify(input) }),
   artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
-  secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
+  secrets: () => req<SavedSecrets>("/api/settings/secrets"),
   onePassword: () => req<{ vaults: string[] }>("/api/admin/onepassword"),
   changeOnePassword: (token: string | null) =>
     req<{ vaults: string[] }>("/api/admin/onepassword", { method: "PUT", body: JSON.stringify({ token }) }),
-  changeSecret: (name: string, value: string | null) =>
-    req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
+  changeSecret: (name: string, value: string | null, host?: string) =>
+    req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value, host }) }),
   authConfig: (signal?: AbortSignal) => req<AuthOptions>("/api/auth/config", { signal }),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),

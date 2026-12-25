@@ -10,7 +10,7 @@ Always read [VISION.md](VISION.md) before designing or reviewing a change. If a 
 
 # Secrets
 
-The agent can read its environment, its files, and every message the runner sends it. Never put anything there that works outside the sandbox. The exceptions are `personalSecrets` and a value read from a secret manager, because the agent has to use them.
+The agent can read its environment, its files, and every message the runner sends it. Never put anything there that works outside the sandbox. The exceptions are `personalSecrets`, which are user secrets without a host, and a value read from a secret manager, because the agent has to use them. A user secret with a host goes in `relayedSecrets`, and the agent gets a placeholder.
 
 - Declare a credential in the turn request with `secret()`. Never use `z.string()` or `env` for one. The runner then redacts it from events without further work.
 - Call `reveal()` only on the line that sends the credential.

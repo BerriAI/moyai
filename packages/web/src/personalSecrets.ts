@@ -1,6 +1,9 @@
-export function personalSecretNamesLoader(
-  load: () => Promise<{ names: string[] }>,
-  update: (names: string[]) => void,
+/** `hosts` has the secrets that Moyai sends only to one host. */
+export type SavedSecrets = { names: string[]; hosts: Record<string, string> }
+
+export function personalSecretsLoader(
+  load: () => Promise<SavedSecrets>,
+  update: (saved: SavedSecrets) => void,
   failed: () => void,
 ) {
   let revision = 0
@@ -9,8 +12,8 @@ export function personalSecretNamesLoader(
     async reload() {
       const request = ++revision
       try {
-        const { names } = await load()
-        if (request === revision) update(names)
+        const saved = await load()
+        if (request === revision) update(saved)
       } catch {
         if (request === revision) failed()
       }
@@ -19,13 +22,11 @@ export function personalSecretNamesLoader(
 }
 
 export async function savePersonalSecret(
-  changeSecret: (name: string, value: string | null) => Promise<unknown>,
-  name: string,
-  value: string | null,
+  changeSecret: () => Promise<unknown>,
   reset?: () => void,
   reload?: () => Promise<void>,
 ) {
-  await changeSecret(name, value)
+  await changeSecret()
   reset?.()
   await reload?.()
 }

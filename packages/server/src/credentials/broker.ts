@@ -39,7 +39,9 @@ export class CredentialBroker {
     gatewayMcpToken: typeof gateway.gatewayMcpToken) {
     const userId = await runPrincipal(this.store, run)
     const { env, gitRelay, gitHubApiRelay, redactions } = await this.github.workspaceEnv(session, run, repositories)
-    const personalSecrets = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
+    const secretsOf = userId && !await inheritedTaskScope(this.store, run) ? userId : undefined
+    const personalSecrets = secretsOf ? await this.personalSecrets.read(secretsOf) : {}
+    const hostedSecrets = secretsOf ? await this.personalSecrets.readHosted(secretsOf) : {}
     const { sessionSecret } = this.config
     const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32
       ? createHmac("sha256", sessionSecret)
@@ -50,6 +52,7 @@ export class CredentialBroker {
         initiatorUserId: run.initiatorSource === "automation" ? `automation:${run.id}` : userId,
         nativeStateKey: seal(nativeStateKey), gitRelay, gitHubApiRelay,
         personalSecrets: Object.fromEntries(Object.entries(personalSecrets).map(([name, value]) => [name, new Secret(value)])),
+        relayedSecrets: Object.fromEntries(Object.entries(hostedSecrets).map(([name, { host, value }]) => [name, { host, value: new Secret(value) }])),
         slackToken: seal(slack?.slackToken), slackScope: slack?.slackScope, slackOrigin: slack?.slackOrigin,
         gatewayBaseUrl: gateway.gatewayBaseUrl, gatewayApiKey: seal(gateway.gatewayApiKey),
         gatewayImageToken: seal(gateway.gatewayImageToken), gatewayScriptToken: seal(gateway.gatewayScriptToken),
@@ -58,7 +61,7 @@ export class CredentialBroker {
       },
       workspaceFiles: repositories.workspaceFiles,
       env,
-      redactions: [...Object.values(personalSecrets), ...redactions, ...(nativeStateKey ? [nativeStateKey] : [])],
+      redactions: [...Object.values(personalSecrets), ...Object.values(hostedSecrets).map(({ value }) => value), ...redactions, ...(nativeStateKey ? [nativeStateKey] : [])],
     }
   }
 }

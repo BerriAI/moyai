@@ -104,6 +104,7 @@ async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPat
     secretSources: [{ id: "onepassword", label: "1Password", levels: ["vault", "item", "field"], token: secrets["secretSources.*.token"] }],
     acpPeerToken: secrets.acpPeerToken,
     personalSecrets: { EXAMPLE: secrets["personalSecrets.*"] },
+    relayedSecrets: { STRIPE_KEY: { host: "api.example.test", value: secrets["relayedSecrets.*.value"] } },
     computerKey: secrets.computerKey, steeringKey: secrets.steeringKey,
     gitRelay: { baseUrl: `${serverUrl}/api/internal/git/`, token: secrets["gitRelay.token"] },
     gitHubApiRelay: { baseUrl: `${serverUrl}/api/internal/github/api/`, token: secrets["gitHubApiRelay.token"] },
