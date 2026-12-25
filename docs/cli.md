@@ -37,7 +37,7 @@ The first run asks for your Moyai address and opens your browser to sign in. Set
 | `moyai login [address]` | Sign in, or switch servers |
 | `moyai logout` | Forget this computer's sign-in |
 
-`--model <id>` picks the model for the messages you send and `--harness <id>` the harness for a new session. With `-p`, the reply goes to stdout and `--verbose` adds tool activity on stderr. The exit code is 1 when the turn fails.
+`--model <id>` picks the model for the messages you send and `--harness <id>` the harness for a new session. Without them, a new session uses your default from **Settings > Session preferences**, then the workspace default. With `-p`, the reply goes to stdout and `--verbose` adds tool activity on stderr. The exit code is 1 when the turn fails.
 
 It opens on a panel with your account, the server and your most recent sessions, and shows the session's title under the input and on the terminal tab, so several panes are easy to tell apart. The title follows the session as the agent or another surface renames it.
 
