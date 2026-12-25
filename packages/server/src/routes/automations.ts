@@ -7,7 +7,7 @@ import { PostgresStore, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
 import { actingUser, getRequestUser } from "../auth/auth.js"
-import { requestSessions } from "../runtime/incognito.js"
+import { hiddenBots, requestSessions } from "../runtime/incognito.js"
 import { withSpan } from "../telemetry.js"
 import { taskError, type TaskRequest } from "../runtime/tasks.js"
 import { AutomationService } from "../runtime/automation-service.js"
@@ -183,7 +183,8 @@ export function registerAutomationRoutes(
   app.get("/api/automations", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return handleService(reply, async () => service.listForUser(user.id, await requestSessions(store, user.id, Boolean(actingUser(request)))))
+    return handleService(reply, async () => service.listForUser(user.id, await requestSessions(store, user.id, Boolean(actingUser(request))),
+      actingUser(request) ? await hiddenBots(store) : undefined))
   })
 
   app.post("/api/automations", async (request, reply) => {

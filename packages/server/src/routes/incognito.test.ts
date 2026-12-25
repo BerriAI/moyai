@@ -26,6 +26,7 @@ async function fixture(t: TestContext) {
         modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: 1, traceId: null, error: null,
         initiatorUserId: session.userId, initiatorSource: "web", startedAt: new Date().toISOString(), finishedAt: null,
       })
+      await store.appendEvent(sessionId, runId, "user_message", { text: "look" })
     }
     const { token } = internalMcpAccess(config, server, {
       runId, sessionId, userId: owner, sandboxId: `sbx-${sessionId}`, writerEpoch: 1,
@@ -37,7 +38,8 @@ async function fixture(t: TestContext) {
     })
     assert.equal(response.statusCode, 200, response.body)
     const { content } = JSON.parse(response.body).result as { content: { text: string }[] }
-    return JSON.parse(content.at(-1)!.text)
+    const data = content.find(({ text }) => text.startsWith("{"))
+    return data ? JSON.parse(data.text) : { error: content[0].text }
   }
   const ids = (result: { sessions: { id: string }[] }) => result.sessions.map(session => session.id).sort()
   const found = async (sessionId: string) => ids(await call(sessionId, "session-lookup", "search_sessions"))
@@ -166,6 +168,49 @@ it("gives an agent acting as the owner no way into incognito work", async t => {
   })
   const foreign = await orchestrator.createSession({ userId: "sam", title: "Sam's" })
   assert.equal((await api("POST", "/api/sessions", { title: "Child", parentSessionId: foreign.id })).statusCode, 404)
+})
+
+it("keeps an incognito bot's automations and outcomes from other sessions, however they are named", async t => {
+  const { api, call, chat } = await fixture(t)
+  const { bot } = (await api("POST", "/api/bots", { name: "Hidden", incognito: true })).json()
+  const { automation } = (await api("POST", "/api/automations", { name: "Digest", prompt: "private prompt", cronExpression: "0 9 * * *", botId: bot.id })).json()
+  const created = await api("POST", "/api/outcomes", { statement: "Private goal", botId: bot.id })
+  assert.equal(created.statusCode, 201, created.body)
+  const { outcome } = created.json()
+  const own = (await api("POST", `/api/bots/${bot.id}/chat`)).json().session
+  const plain = await chat("Plain")
+
+  const count = (items: { id: string }[], id: string) => items.filter(item => item.id === id).length
+  for (const [session, visible] of [[plain.id, 0], [own.id, 1]] as const) {
+    assert.equal(count((await call(session, "orchestration", "list_automations")).automations, automation.id), visible)
+    assert.equal(count((await call(session, "orchestration", "list_outcomes")).outcomes, outcome.id), visible)
+  }
+  assert.match((await call(plain.id, "orchestration", "read_feed", { outcomeId: outcome.id })).error, /not found or inaccessible/i)
+  assert.match((await call(plain.id, "orchestration", "outcome_state", { outcomeId: outcome.id })).error, /outcome/i)
+  // Bots only read automations, so an unrelated chat is the one that could change or run this one.
+  for (const tool of ["update_automation", "run_automation", "delete_automation"]) {
+    assert.match((await call(plain.id, "orchestration", tool, { id: automation.id })).error, /not found/i, tool)
+  }
+
+  const requests = [
+    ["PATCH", `/api/automations/${automation.id}`, { name: "Mine" }], ["POST", `/api/automations/${automation.id}/run`, {}],
+    ["GET", `/api/outcomes/${outcome.id}`, undefined], ["PATCH", `/api/outcomes/${outcome.id}`, {}], ["POST", `/api/outcomes/${outcome.id}/run`, {}],
+    ["POST", "/api/automations", { name: "Mine", prompt: "x", cronExpression: "0 9 * * *", botId: bot.id }],
+    ["POST", "/api/sessions", { title: "Mine", botId: bot.id }], ["POST", `/api/bots/${bot.id}/chat`, undefined],
+    ["PATCH", `/api/bots/${bot.id}`, { incognito: false }],
+  ] as const
+  await injectAsUser({ id: owner, email: "", name: "", role: "admin", teamId: "team-default" }, async headers => {
+    for (const [method, url, body] of requests) assert.equal((await api(method, url, body, headers)).statusCode, 404, `${method} ${url}`)
+    assert.equal(count((await api("GET", "/api/automations", undefined, headers)).json().automations, automation.id), 0)
+    assert.equal(count((await api("GET", "/api/outcomes", undefined, headers)).json().outcomes, outcome.id), 0)
+  })
+  assert.equal((await api("GET", `/api/outcomes/${outcome.id}`)).statusCode, 200)
+
+  // Once the bot is standard again, the chat it kept is still incognito.
+  assert.equal((await api("PATCH", `/api/bots/${bot.id}`, { incognito: false })).statusCode, 200)
+  await injectAsUser({ id: owner, email: "", name: "", role: "admin", teamId: "team-default" }, async headers => {
+    assert.equal((await api("POST", `/api/bots/${bot.id}/chat`, undefined, headers)).statusCode, 404)
+  })
 })
 
 it("runs a bot's new standalone work by its current setting", async t => {

@@ -57,6 +57,7 @@ import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
+import { registerIncognitoGuard } from "./runtime/incognito.js"
 import { registerOutcomeRoutes } from "./routes/outcomes.js"
 import { OutcomeService } from "./runtime/outcomes.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
@@ -377,6 +378,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)

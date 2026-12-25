@@ -11,7 +11,7 @@ import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
 import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
-import { canStartUnder, requestSessions } from "../runtime/incognito.js"
+import { requestSessions } from "../runtime/incognito.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -159,11 +159,6 @@ export function registerBotRoutes(
     return (await directory.listUsers()).some(account =>
       account.id !== owner.id && !account.disabled && account.teamId !== owner.teamId)
   }
-  // An agent acting as the owner cannot reach an incognito bot. The bot's own sessions have the session tools.
-  app.addHook("preHandler", async (request, reply) => {
-    if (!request.routeOptions.url?.startsWith("/api/bots/:id") || !actingUser(request)) return
-    if ((await store.getBot((request.params as { id: string }).id))?.incognito) return reply.status(404).send({ error: "Bot not found" })
-  })
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -305,6 +300,8 @@ export function registerBotRoutes(
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const settings = chatSettings(bot.ownerId === user.id ? bot : sharedBot(bot))
     const session = await orchestrator.createSession({ ...settings, userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
+    // The one chat a bot keeps can still be incognito from an earlier setting.
+    if (session.incognito && actingUser(request)) return reply.status(404).send({ error: "Bot chat not found" })
     return { session }
   })
 
@@ -318,9 +315,6 @@ export function registerBotRoutes(
     const parsed = DelegationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })
     const { mentions, uploadIds: uploads, ...task } = parsed.data
-    if (!await canStartUnder(store, task.parentSessionId, user.id, Boolean(actingUser(request)))) {
-      return reply.status(404).send({ error: "Parent session not found" })
-    }
     const selection = await skills.select(user.id, task.prompt, mentions)
     const result = await orchestrator.startTask({
       ...task, ...selection, uploads, bot, userAuthored: true, delegateMcp: true, userId: user.id, teamId: user.teamId,

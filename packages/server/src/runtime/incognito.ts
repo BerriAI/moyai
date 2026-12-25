@@ -1,4 +1,6 @@
 import type { Bot, Session } from "@moyai/shared"
+import type { FastifyInstance } from "fastify"
+import { actingUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 
 /**
@@ -38,13 +40,38 @@ export async function requestSessions(store: Store, userId: string, acting: bool
   return acting ? sessions.filter(session => !session.incognito) : sessions
 }
 
-/** Starting under a session gives access to it, so a web request may only name a parent it can already reach. */
-export async function canStartUnder(store: Store, parentSessionId: string | null | undefined, userId: string, acting: boolean) {
-  const parent = parentSessionId ? await store.getSession(parentSessionId) : undefined
-  return !parent || (parent.userId === userId && !(parent.incognito && acting))
-}
-
 /** An incognito bot takes work only from its owner in the app and from its own sessions. */
 export function canReachBot(caller: Pick<Session, "botId">, bot: Bot) {
   return !bot.incognito || caller.botId === bot.id
+}
+
+/** The incognito bots a session, or an agent acting as the owner, must not see or use. */
+export async function hiddenBots(store: Store, caller?: Pick<Session, "botId">): Promise<Set<string>> {
+  return new Set((await store.listBots()).filter(bot => bot.incognito && bot.id !== caller?.botId).map(bot => bot.id))
+}
+
+/**
+ * Keeps an agent acting as the owner away from incognito bots and chats it names in a web request, whichever route
+ * it uses. Reading an incognito session itself is refused by the session routes.
+ */
+export function registerIncognitoGuard(app: FastifyInstance, store: Store) {
+  app.addHook("preHandler", async (request, reply) => {
+    if (!actingUser(request)) return
+    const url = request.routeOptions.url ?? ""
+    const { id } = (request.params ?? {}) as { id?: string }
+    const named = [request.query, request.body].map(input => (input ?? {}) as { botId?: unknown; parentSessionId?: unknown })
+    const bots = named.map(input => input.botId)
+    if (id && url.startsWith("/api/bots/:id")) bots.push(id)
+    if (id && url.startsWith("/api/automations/:id")) bots.push((await store.getAutomation(id))?.botId)
+    if (id && url.startsWith("/api/outcomes/:id")) bots.push((await store.getOutcome(id))?.botId)
+    for (const bot of bots) {
+      if (typeof bot === "string" && (await store.getBot(bot))?.incognito) return reply.status(404).send({ error: "Not found" })
+    }
+    // A session can reach the incognito session that started it, so naming one as a parent would open it.
+    for (const { parentSessionId } of named) {
+      if (typeof parentSessionId === "string" && (await store.getSession(parentSessionId))?.incognito) {
+        return reply.status(404).send({ error: "Parent session not found" })
+      }
+    }
+  })
 }

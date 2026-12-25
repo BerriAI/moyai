@@ -4,7 +4,7 @@ import { KnowledgeScope, type KnowledgeEntry, type Run, type Session } from "@mo
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
-import { actingUser, getRequestUser } from "../auth/auth.js"
+import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { automationCreator } from "../credentials/grants.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -168,7 +168,6 @@ export function registerKnowledge(app: FastifyInstance, config: AppConfig, gatew
       const data = method === "POST" ? create.parse(request.body) : undefined
       const update = method === "PUT" ? edit.parse(request.body) : undefined
       try {
-        if (botId && actingUser(request) && (await store.getBot(botId))?.incognito) return reply.code(404).send({ error: "Bot not found" })
         const knowledge = await knowledgeFor(store, gateway, user.id, botId)
         if (params) return await knowledge.search(params)
         if (data) {

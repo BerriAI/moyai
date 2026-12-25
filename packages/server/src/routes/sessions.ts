@@ -36,7 +36,6 @@ import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
-import { canStartUnder } from "../runtime/incognito.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
 import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
@@ -402,7 +401,8 @@ export function registerSessionRoutes(
     if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
       return reply.code(404).send({ error: "Bot not found" })
     }
-    if (!await canStartUnder(store, input.parentSessionId, user.id, Boolean(actingUser(request)))) {
+    const parent = input.parentSessionId ? await store.getSession(input.parentSessionId) : undefined
+    if (parent && parent.userId !== user.id) {
       return reply.code(404).send({ error: "Parent session not found" })
     }
     const uploads = input.uploadIds

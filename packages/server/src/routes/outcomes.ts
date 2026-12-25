@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from "fastify"
 import type { AppConfig } from "../config.js"
 import { actingUser, getRequestUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
-import { requestSessions } from "../runtime/incognito.js"
+import { hiddenBots, requestSessions } from "../runtime/incognito.js"
 import type { OutcomeService } from "../runtime/outcomes.js"
 
 async function handle(reply: FastifyReply, action: () => Promise<unknown>) {
@@ -19,7 +19,8 @@ export function registerOutcomeRoutes(app: FastifyInstance, config: AppConfig, s
   app.get("/api/outcomes", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { outcomes: await outcomes.list(user.id) }
+    const hidden = actingUser(request) ? await hiddenBots(store) : undefined
+    return { outcomes: (await outcomes.list(user.id)).filter(outcome => !hidden?.has(outcome.botId)) }
   })
 
   app.post("/api/outcomes", async (request, reply) => {

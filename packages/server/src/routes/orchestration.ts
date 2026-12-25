@@ -15,7 +15,7 @@ import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
-import { canReachBot, reachableSessions } from "../runtime/incognito.js"
+import { canReachBot, hiddenBots, reachableSessions } from "../runtime/incognito.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -368,13 +368,17 @@ export function registerOrchestration(
     // from the saved prompt.
     const ownerAutomationWake = ownerWake && !caller.botId && !delegated && !caller.isBotChat
       && !caller.taskKey && !caller.automationId
+    const assertBotReach = async (...ids: (string | null | undefined)[]) => {
+      const hidden = await hiddenBots(store, caller)
+      if (ids.some(id => id && hidden.has(id))) throw Object.assign(new Error("Automation or bot not found."), { statusCode: 404 })
+    }
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller))
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller))
         return {
           automations: result.automations.map((auto) => ({
             // A turn that can edit automations may read what it edits.
@@ -417,6 +421,7 @@ export function registerOrchestration(
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
         },
       }, async (args) => scheduled(async () => {
+        await assertBotReach(args.botId)
         const automation = await automations.create(caller.userId, args, {
           harnessId: caller.harnessId,
           blueprintId: caller.blueprintId,
@@ -451,6 +456,7 @@ export function registerOrchestration(
           enabled: z.boolean().optional(),
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId, patch.botId)
         const automation = await automations.update(caller.userId, id, patch)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
@@ -461,7 +467,10 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to delete."),
         },
-      }, async ({ id }) => scheduled(async () => ({ deleted: await automations.remove(caller.userId, id), id })))
+      }, async ({ id }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId)
+        return { deleted: await automations.remove(caller.userId, id), id }
+      }))
 
       registerTool("run_automation", {
         title: "Run automation now",
@@ -469,7 +478,10 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
-      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
+      }, async ({ id }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId)
+        return automations.runNow(caller.userId, id, caller.teamId)
+      }))
     }
 
     // The owner's own live turn may do anything the owner can do in the web
@@ -1133,7 +1145,7 @@ export function registerOrchestration(
       const readable = async (outcomeId?: string) => {
         if (!outcomeId) return service.forSession(caller)
         const outcome = await store.getOutcome(outcomeId)
-        return outcome?.ownerId === caller.userId ? outcome : null
+        return outcome?.ownerId === caller.userId && !(await hiddenBots(store, caller)).has(outcome.botId) ? outcome : null
       }
       const writable = async () => {
         const outcome = await service.forSession(caller)
@@ -1157,7 +1169,10 @@ export function registerOrchestration(
         title: "List outcomes",
         description: "List the owner's outcomes with their bot, state and primary metric.",
         inputSchema: {},
-      }, async () => outcomeTool(async () => ({ outcomes: await service.list(caller.userId) })))
+      }, async () => outcomeTool(async () => {
+        const hidden = await hiddenBots(store, caller)
+        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId)) }
+      }))
 
       registerTool("outcome_state", {
         title: "Read outcome state",
