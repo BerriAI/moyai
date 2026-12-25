@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto"
 import { ReadStream } from "node:fs"
-import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, stat, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -312,6 +312,21 @@ describe("@moyai/runner", () => {
       const result = await extractWorkspaceStream(workspace, stream)
       assert.equal(result.bytes, bytes.length)
       assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+    })
+
+    it("reads the first native-state member in a large zstd checkpoint", async t => {
+      try {
+        execFileSync("zstd", ["--version"], { stdio: "ignore" })
+      } catch {
+        return t.skip("zstd is unavailable")
+      }
+      const { source, path } = await fixture(t)
+      await writeFile(join(source, nativeEntry), randomBytes(64))
+      await writeFile(join(source, "large.bin"), randomBytes(3 * 1024 * 1024))
+      execFileSync("tar", ["-I", "zstd -1 -T0", "-cf", path, "-C", source, nativeEntry, "large.bin"])
+      const { size: bytes } = await stat(path)
+      assert.ok(bytes > 2 * 1024 * 1024)
+      assert.equal(await restoreNativeState({ path, bytes }, randomBytes(32).toString("base64url")), false)
     })
 
     it("rejects an empty or truncated checkpoint stream", async t => {
