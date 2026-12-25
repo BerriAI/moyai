@@ -1634,7 +1634,7 @@ export class SlackWorkspace extends AgentChatSurface {
       const id = request.managedBotId
       const bot = await this.store.getBot(id)
       const app = await this.managed.get(installation, id)
-      if (!bot?.enabled || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
+      if (!bot?.enabled || bot.incognito || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
         return slackDecision(event, "ignored", "managed_app_unavailable")
       }
       const token = app.botToken

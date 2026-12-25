@@ -107,6 +107,29 @@ it("backfills only attributable unfinished legacy turns and preserves existing i
   }
 })
 
+it("turns Dot chats and the sessions they started into incognito chats once", { skip: !databaseUrl }, async t => {
+  const { pool, connectionString } = await isolatedDatabase(t)
+  const add = (id: string, parent: string | null = null) => pool.query(
+    "INSERT INTO sessions (id, title, user_id, harness_id, blueprint_id, model_id, parent_session_id) VALUES ($1, 'Chat', 'alex', 'claude-code', 'portable-default', 'example', $2)", [id, parent])
+  await add("sess-dot-1")
+  await add("sess-child", "sess-dot-1")
+  await add("sess-grandchild", "sess-child")
+  await add("sess-other")
+  const upgrade = async () => {
+    const upgraded = new PostgresStore(new pg.Pool({ connectionString }))
+    await upgraded.init()
+    await upgraded.close()
+    const { rows } = await pool.query("SELECT id, incognito, pinned FROM sessions ORDER BY id")
+    return rows.map(row => [row.id, row.incognito, row.pinned])
+  }
+  assert.deepEqual(await upgrade(), [
+    ["sess-child", true, false], ["sess-dot-1", true, true], ["sess-grandchild", true, false], ["sess-other", false, false],
+  ])
+  // A later start leaves an unpinned chat unpinned.
+  await pool.query("UPDATE sessions SET pinned = FALSE")
+  assert.deepEqual((await upgrade()).filter(row => row[2]), [])
+})
+
 it("clears the retired memory setting without deleting other app settings", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   const gatewayOptions = { requestTagsEnabled: true }

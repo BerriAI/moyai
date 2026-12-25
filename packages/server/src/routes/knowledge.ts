@@ -4,7 +4,7 @@ import { KnowledgeScope, type KnowledgeEntry, type Run, type Session } from "@mo
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
-import { getRequestUser } from "../auth/auth.js"
+import { actingUser, getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { automationCreator } from "../credentials/grants.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -39,7 +39,7 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
   if (session.botId && !await BotPolicy.load(store, session)) return
   const account = await gateway.login.account(principal, revision, "task")
   if (account.user.teamId !== session.teamId) return
-  const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision)
+  const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision, session.incognito)
   return { knowledge, revision: account.revision }
 }
 
@@ -116,7 +116,8 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
 
 function tools(knowledge: Knowledge) {
   const server = new McpServer({ name: "knowledge", version: "1.0.0" })
-  const scope = knowledge.defaultScope
+  const defaultsTo = knowledge.defaultScope === "agent" ? "this bot, shared with its users"
+    : knowledge.personalOnly ? "personal" : "your team, or personal without one"
   const result = async (operation: Promise<unknown>) => {
     try {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
@@ -129,7 +130,7 @@ function tools(knowledge: Knowledge) {
     inputSchema: { query, ...destination },
   }, args => result(knowledge.search({ ...args, page_size: 10 })))
   server.registerTool("save_knowledge", {
-    description: "Save a fact. Defaults to " + (scope === "agent" ? "this bot, shared with its users" : "your team, or personal without one") +
+    description: (knowledge.personalOnly ? "Save a fact, only when asked: other sessions can read it. Defaults to " : "Save a fact. Defaults to ") + defaultsTo +
       ". Set personal or org only when asked. If several match, use scope_id from search_knowledge.",
     inputSchema: { content, ...destination },
   }, args => result(knowledge.save(args.content, args.scope, args.scope_id)))
@@ -167,6 +168,7 @@ export function registerKnowledge(app: FastifyInstance, config: AppConfig, gatew
       const data = method === "POST" ? create.parse(request.body) : undefined
       const update = method === "PUT" ? edit.parse(request.body) : undefined
       try {
+        if (botId && actingUser(request) && (await store.getBot(botId))?.incognito) return reply.code(404).send({ error: "Bot not found" })
         const knowledge = await knowledgeFor(store, gateway, user.id, botId)
         if (params) return await knowledge.search(params)
         if (data) {

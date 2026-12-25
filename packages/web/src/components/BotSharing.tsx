@@ -2,6 +2,7 @@ import React from "react"
 import type { Bot, BotChatAccessChange } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Field, Select } from "./ManagementUI"
+import { BotPrivacy } from "./BotChoice"
 
 type Visibility = NonNullable<Bot["visibility"]>
 
@@ -9,13 +10,14 @@ export function BotSharing({ bot, canShareWithTeam, busy, update, refresh }: {
   bot: Bot
   canShareWithTeam: boolean
   busy: boolean
-  update: (change: { visibility: Visibility } | { chatAccess: BotChatAccessChange }) => Promise<boolean>
+  update: (change: { visibility: Visibility } | { incognito: boolean } | { chatAccess: BotChatAccessChange }) => Promise<boolean>
   refresh: () => void
 }) {
   const [email, setEmail] = React.useState("")
   const [pending, setPending] = React.useState<Visibility>()
   const visibility = bot.visibility ?? "private"
   const guests = bot.chatGuests ?? []
+  const [hiding, setHiding] = React.useState(false)
   const publishing = pending === "public"
 
   function select(next: Visibility) {
@@ -36,24 +38,37 @@ export function BotSharing({ bot, canShareWithTeam, busy, update, refresh }: {
     if (await update({ chatAccess: { addEmail: email.trim() } })) setEmail("")
   }
 
+  function setIncognito(next: boolean) {
+    if (next) setHiding(true)
+    else void update({ incognito: false })
+  }
+
   return <section className="bot-sharing" aria-label="Bot sharing">
-    <Field label="Visibility">
-      <Select value={pending ?? visibility} disabled={busy}
+    <BotPrivacy incognito={bot.incognito || hiding} disabled={busy} onChange={setIncognito} />
+    {hiding && !bot.incognito && <>
+      <p role="status">{guests.length > 0 && `${guests.length === 1 ? guests[0].email : `${guests.length} people`} will lose chat access. `}The bot leaves Slack, and its past sessions are hidden from your other sessions and bots.</p>
+      <div className="management-actions">
+        <Button disabled={busy} onClick={async () => { if (await update({ incognito: true })) setHiding(false) }}>Turn on incognito</Button>
+        <Button variant="ghost" disabled={busy} onClick={() => setHiding(false)}>Cancel</Button>
+      </div>
+    </>}
+    <Field label="Access">
+      <Select value={pending ?? visibility} disabled={busy || bot.incognito || hiding}
         onChange={event => select(event.target.value as Visibility)}>
-        <option value="private">Private</option>
+        <option value="private">Personal</option>
         {(canShareWithTeam || visibility === "team") && <option value="team" hidden={!canShareWithTeam}>My team · Chat only</option>}
-        <option value="organization">Everyone in this workspace · Chat only</option>
-        <option value="public">Public · Everyone can edit</option>
+        <option value="organization">Everyone · Chat only</option>
+        <option value="public">Everyone can edit</option>
       </Select>
     </Field>
-    {pending ? <>
+    {bot.incognito || hiding ? null : pending ? <>
       <p role="status">{publishing && "Everyone in this workspace will be able to see and edit this bot’s instructions, name, description and avatar. You choose when to use their edits for your own runs. "}
-        {guests.length > 0 && "Changing visibility clears individual chat grants. You can grant access again when the bot is private."}
+        {guests.length > 0 && "Changing access clears individual chat grants. You can grant them again when the bot is personal."}
         {visibility === "public" && "Workspace members will no longer be able to edit this bot. A workspace version you have not used is discarded and everyone gets your version."}</p>
       <div className="management-actions">
         <Button disabled={busy} onClick={async () => {
           if (await update({ visibility: pending })) setPending(undefined)
-        }}>{publishing ? "Make public" : "Change visibility"}</Button>
+        }}>{publishing ? "Let everyone edit" : "Change access"}</Button>
         <Button variant="ghost" disabled={busy} onClick={() => setPending(undefined)}>Cancel</Button>
       </div>
     </> : visibility === "private" ? <>

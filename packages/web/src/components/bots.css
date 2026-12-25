@@ -90,6 +90,8 @@
 .bot-sharing li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .bot-tools { display: grid; min-width: 0; gap: 10px; border: 0; padding: 0; margin: 0; }
 .bot-tools strong { font-size: 14px; font-weight: 550; }
+.management-details > .bot-tools { margin-top: 16px; }
+.bot-tools:disabled .management-filters button:not([aria-pressed=true]) { opacity: .45; }
 .bot-connectors { overflow-y: auto; max-height: min(44dvh, 420px); border: 1px solid var(--ui-border); border-radius: 12px; }
 .bot-connectors > :is(p, .management-toolbar) { padding: 14px; }
 .bot-connector + .bot-connector { border-top: 1px solid var(--ui-border); }

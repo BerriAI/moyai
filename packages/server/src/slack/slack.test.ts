@@ -5774,14 +5774,14 @@ test("a channel member opens a teammate's session but cannot change it", async t
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
 })
 
-test("a channel member cannot open an old Dot chat its owner synced", async t => {
+test("a channel member cannot open an incognito session", async t => {
   const { app, config, store, workspace, teammate, id } = await sharedWeb(t)
   t.mock.method(workspace, "participant", async () => ({}))
   const authorization = `Bearer ${signSessionToken({ ...teammate, name: "guest", email: "guest@example.test", role: "member" }, config.sessionSecret)}`
   const open = (session: string) => app.inject({ url: `/api/sessions/${session}`, headers: { authorization } })
-  const dot = await store.createSession({ ...(await store.getSession(id))!, id: "sess-dot-synced" })
+  const secret = await store.createSession({ ...(await store.getSession(id))!, id: "sess-secret", incognito: true })
   assert.equal((await open(id)).statusCode, 200)
-  assert.equal((await open(dot.id)).statusCode, 404)
+  assert.equal((await open(secret.id)).statusCode, 404)
 })
 
 test("a channel participant can read the transcript but not the owner's local handoff", async t => {

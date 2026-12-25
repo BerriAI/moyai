@@ -236,6 +236,8 @@ export interface Store {
   pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Makes a bot's past sessions for this user, and the sessions those started, incognito. */
+  hideBotSessions(botId: string, userId: string): Promise<void>
   /** Newest first, excluding non-conversation events. */
   conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
@@ -1408,6 +1410,14 @@ export class PostgresStore implements Store {
     return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
   }
 
+  async hideBotSessions(botId: string, userId: string): Promise<void> {
+    await this.db.execute(sql`WITH RECURSIVE hidden AS (
+        SELECT id FROM sessions WHERE bot_id = ${botId} AND user_id = ${userId}
+        UNION SELECT child.id FROM sessions child JOIN hidden ON child.parent_session_id = hidden.id AND child.user_id = ${userId}
+      ) UPDATE sessions SET incognito = TRUE WHERE id IN (SELECT id FROM hidden)`)
+    await this.notifyUserSessions(this.db, userId)
+  }
+
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
@@ -2013,6 +2023,7 @@ export class PostgresStore implements Store {
           visibility: b.visibility ?? "private",
           chatGuests: b.chatGuests ?? [],
           workspaceEdit: b.workspaceEdit ?? null,
+          incognito: b.incognito ?? false,
           mcpAccess: b.mcpAccess ?? "all",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
@@ -2859,6 +2870,15 @@ export class MemoryStore implements Store {
       else if (session.title.toLowerCase().includes(needle)) results.push({ session: { ...session }, match: null })
     }
     return results
+  }
+  async hideBotSessions(botId: string, userId: string): Promise<void> {
+    const owned = [...this.sessions.values()].filter(session => session.userId === userId)
+    const pending = owned.filter(session => session.botId === botId)
+    for (const session of pending) {
+      session.incognito = true
+      pending.push(...owned.filter(child => child.parentSessionId === session.id && !pending.includes(child)))
+    }
+    this.notifyUserSessions(userId)
   }
   async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
     const existing = this.sessions.get(id)

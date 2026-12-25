@@ -75,6 +75,8 @@ export const SessionSchema = z.object({
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   isBotChat: z.boolean().optional(),
+  // Only the owner can open it, and only related sessions can reach it. Never cleared.
+  incognito: z.boolean().optional(),
   botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
@@ -234,6 +236,7 @@ export const CreateSessionInputSchema = z.object({
   parentSessionId: z.string().nullable().optional(),
   botId: z.string().nullable().optional(),
   operationKey: z.string().optional(),
+  incognito: z.boolean().optional(),
   uploadIds: UploadIds,
 })
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>

@@ -1,4 +1,3 @@
-import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
@@ -112,6 +111,7 @@ interface NewSession extends HarnessSubject {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
+  incognito?: boolean
   permissionMode?: Session["permissionMode"]
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
@@ -1053,10 +1053,14 @@ export class SessionOrchestrator {
   }
 
   private async resolveNewSession(params: NewSession, store = this.store) {
-    if (params.parentSessionId && !params.permissionMode &&
-      (await store.getSession(params.parentSessionId))?.permissionMode === "ask") {
+    const parent = params.parentSessionId ? await store.getSession(params.parentSessionId) : undefined
+    if (!params.permissionMode && parent?.permissionMode === "ask") {
       // A child must not auto-approve what its asking parent would have to ask for.
       params = { ...params, permissionMode: "ask" }
+    }
+    // Nothing an incognito chat or bot starts can be less private than it is.
+    if (!params.incognito && (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito))) {
+      params = { ...params, incognito: true }
     }
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
@@ -1078,6 +1082,7 @@ export class SessionOrchestrator {
       userId: params.userId,
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
+      ...(params.incognito && { incognito: true }),
       folderId: params.folderId ?? null,
       ...(params.boardStage !== undefined && { boardStage: params.boardStage }),
       ...(params.backlogDraft && { backlogDraft: params.backlogDraft }),
@@ -2509,9 +2514,10 @@ export class SessionOrchestrator {
         repositories.promptPrefix, bot?.systemPrompt, preferences,
         knowledgeFilesPrompt(memories),
         knowledge ? "When asked to remember something, save or update it with save_knowledge, not in harness memory files such as ~/.claude/projects/*/memory, which no other session sees. " +
-          (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
+          (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : session.incognito ? "This chat is incognito and the person's other sessions can read saved knowledge, so save only when they ask you to. Saves stay personal by default."
+          : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
         // Learn style and feedback only from messages a person typed.
-        knowledge ? voicePrompt(Boolean(bot), learnsFromTurn(userId, session.taskKey, run.operationKey, agentStarted)) : undefined,
+        knowledge ? voicePrompt(Boolean(bot), (Boolean(bot) || !session.incognito) && learnsFromTurn(userId, session.taskKey, run.operationKey, agentStarted)) : undefined,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.
         session.isBotChat && policy?.isPrivateChat && userId === session.userId
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
@@ -4109,8 +4115,8 @@ export class SessionOrchestrator {
       folderId: source.folderId,
       linkedFromSessionId: source.id,
       permissionMode: source.permissionMode,
+      incognito: source.incognito,
     })
-    if (isDotSession(source)) linked.id = `${dotSessionPrefix}${randomUUID()}`
 
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
     const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
@@ -4233,7 +4239,7 @@ export class SessionOrchestrator {
     run: Run,
     before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
-    // Any chat that switched harness in place, including an old Dot chat, still has its handoff due.
+    // Any chat that switched harness in place, including one from the removed Dot feature, still has its handoff due.
     const previousBotHarness = await this.store.pendingBotChatHandoff(session.id, before)
     const source = previousBotHarness ? { id: session.id, harnessId: previousBotHarness }
       : session.linkedFromSessionId && !await this.store.hasCompletedRun(session.id)

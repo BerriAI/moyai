@@ -12,7 +12,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
 import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { getRequestUser, type AuthUser } from "../auth/auth.js"
+import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { Email } from "./auth.js"
@@ -33,6 +33,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   githubIdentity: true,
   enabled: true,
   visibility: true,
+  incognito: true,
   mcpAccess: true,
 }).partial()).extend({
   expectedUpdatedAt: z.string().optional(),
@@ -158,10 +159,15 @@ export function registerBotRoutes(
     return (await directory.listUsers()).some(account =>
       account.id !== owner.id && !account.disabled && account.teamId !== owner.teamId)
   }
+  // An agent acting as the owner cannot reach an incognito bot. The bot's own sessions have the session tools.
+  app.addHook("preHandler", async (request, reply) => {
+    if (!request.routeOptions.url?.startsWith("/api/bots/:id") || !actingUser(request)) return
+    if ((await store.getBot((request.params as { id: string }).id))?.incognito) return reply.status(404).send({ error: "Bot not found" })
+  })
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const bots = await store.listBots()
+    const bots = (await store.listBots()).filter(bot => !bot.incognito || !actingUser(request))
     if ((request.query as { scope?: string }).scope === "mine") return { bots: bots.filter(bot => bot.ownerId === user.id) }
     let account: ReturnType<typeof findDirectoryUser> | undefined
     const viewer = () => account ??= findDirectoryUser(store, user.id)
@@ -207,7 +213,8 @@ export function registerBotRoutes(
       avatarIcon: body.avatarIcon,
       avatarColor: body.avatarColor,
       ownerId: user.id,
-      visibility: "private",
+      visibility: body.incognito === true ? "private" : body.visibility ?? "private",
+      ...(body.incognito !== undefined && { incognito: body.incognito }),
       mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
@@ -221,6 +228,9 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    if (bot.visibility === "team" && !await canShareWithTeam(user)) {
+      return reply.status(400).send({ error: "My team is not an available visibility option." })
+    }
     await orchestrator.sandboxRegistry?.refreshIfStale()
     try {
       orchestrator.getBlueprint(bot.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
@@ -264,8 +274,14 @@ export function registerBotRoutes(
       if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
         throw taskError(400, "My team is not an available visibility option.")
       }
+      const incognito = patch.incognito ?? existing.incognito ?? false
+      if (incognito) {
+        if (chatAccess || (patch.visibility && patch.visibility !== "private")) throw taskError(400, "Only you can use an incognito bot. Change Privacy to Standard to share it.")
+        patch.visibility = "private"
+        if (!existing.incognito) await tx.hideBotSessions(id, existing.ownerId)
+      }
       const visibility = patch.visibility ?? existing.visibility ?? "private"
-      let chatGuests = visibility === "private" ? existing.chatGuests ?? [] : []
+      let chatGuests = visibility === "private" && !incognito ? existing.chatGuests ?? [] : []
       if (chatAccess) {
         if (visibility !== "private") throw taskError(400, "Individual chat access requires a private bot.")
         const guests = await changeChatAccess(tx, existing, chatAccess)

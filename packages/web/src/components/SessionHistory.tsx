@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Ellipsis, EyeOff, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
@@ -257,6 +257,7 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
         {prState && <span className="session-prs" data-state={prState}
           aria-label={`${prs} pull request${prs === 1 ? "" : "s"}, ${prStates[prState].label}`}>
           <PrIcon size={12} aria-hidden />{prs}</span>}
+        {session.incognito && !child && <span className="session-source"><EyeOff size={12} aria-label="Incognito" /></span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>

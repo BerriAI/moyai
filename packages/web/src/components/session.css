@@ -381,3 +381,10 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
   .goal-objective { visibility: hidden; }
   .goal-toggle, .goal-criteria summary { min-height: 44px; }
 }
+
+.home { position: relative; }
+.incognito-toggle { position: absolute; top: 12px; right: 16px; display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 0; border-radius: 8px; background: none; color: var(--ui-muted); font: inherit; font-size: 13px; cursor: pointer; }
+.incognito-toggle:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.incognito-toggle[aria-pressed="true"] { color: var(--ui-accent); background: var(--ui-selection); }
+.incognito-note { margin: 10px 6px 0; color: var(--ui-muted); font-size: 13px; }
+.session-incognito { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ui-muted); font-size: 13px; }

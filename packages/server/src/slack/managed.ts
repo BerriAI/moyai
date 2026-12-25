@@ -311,6 +311,7 @@ export class ManagedApps {
   private async context(user: Owner, botId: string, sessionId: string) {
     const session = await this.store.getSession(sessionId)
     const bot = await this.ownedBot(user, botId)
+    if (bot.incognito) throw new WorkspaceError("Incognito bots don’t use Slack.", 409)
     if (!session?.isBotChat || session.botId !== botId
       || session.userId !== user.id || session.teamId !== user.teamId) throw new WorkspaceError("Bot unavailable.", 404)
     const settings = await this.workspace.current()

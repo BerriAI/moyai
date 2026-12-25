@@ -2678,7 +2678,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
-  it("delivers a handoff an old Dot chat still had due", async t => {
+  it("delivers a handoff an earlier in-place switch left due", async t => {
     const { server, createSource, send, prompts, workspaceFor } = await harnessSwitchFixture(t)
     const id = await createSource("Start the conversation")
     await server.store.appendEvent(id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
