@@ -42,8 +42,9 @@ function updated(value: string | null): [day: string, label: string] {
     : date.toLocaleDateString([], { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" })]
 }
 
-function useLibrary(owner: string | null, search: string) {
+function useLibrary(owner: string | null, search: string, enabled: boolean) {
   return useInfiniteQuery({
+    enabled,
     queryKey: ["artifacts", owner, search],
     queryFn: ({ pageParam, signal }) => api.artifact<Library>("?" + new URLSearchParams({
       search, offset: String(pageParam), ...(owner && { owner }),
@@ -84,7 +85,10 @@ export function ArtifactLibrary({ route, navigate }: {
   const queries = useQueryClient()
   const settled = useSettled(route.q) || ""
   const { search, owner } = parseQuery(settled)
-  const library = useLibrary(owner, search)
+  // A link to one page opens it alone. The list loads only when asked for.
+  const [linked, setLinked] = React.useState(!!route.artifactId)
+  const alone = linked && !!route.artifactId
+  const library = useLibrary(owner, search, !alone)
   const rows = library.data?.rows ?? []
   const wide = useWide()
   const [covers] = React.useState<ArtifactCache>(() => new Map())
@@ -120,7 +124,7 @@ export function ArtifactLibrary({ route, navigate }: {
   const label = "Search artifacts"
   let day = ""
   return <div className="artifact-library" data-open={route.artifactId ? true : undefined} data-expanded={(expanded && !!selected) || undefined}>
-    <section className="artifact-list" aria-label="Artifacts" onKeyDown={step}>
+    {!alone && <section className="artifact-list" aria-label="Artifacts" onKeyDown={step}>
       <label className="management-search"><Search size={16} aria-hidden="true" />
         <input ref={input} type="search" autoComplete="off" aria-label={label} placeholder={label} title="from:person narrows to one creator" value={route.q}
           onChange={event => navigate({ ...route, artifactId: null, q: event.target.value }, { replace: true })} /></label>
@@ -140,11 +144,11 @@ export function ArtifactLibrary({ route, navigate }: {
           : library.hasNextPage && !library.isPlaceholderData ? <LoadMore key={settled + ":" + library.data?.pages} load={() => void library.fetchNextPage()} />
           : !rows.length && <p>{route.q ? "No matching artifacts." : "Pages you publish or can open will appear here."}</p>}
       </div>
-    </section>
-    {selected ? <ArtifactViewer key={selected} id={selected} items={rows.map(item => item.artifact_id)}
+    </section>}
+    {selected ? <ArtifactViewer key={selected} id={selected} items={alone ? undefined : rows.map(item => item.artifact_id)}
       select={artifactId => navigate({ ...route, artifactId }, { replace: true })}
-      close={() => navigate({ ...route, artifactId: null })}
-      library={{ more: library.hasNextPage, expanded, onExpand: () => setExpanded(!expanded),
+      close={() => { setLinked(false); navigate({ ...route, artifactId: null }) }}
+      library={{ more: library.hasNextPage, expanded: alone || expanded, onExpand: () => alone ? setLinked(false) : setExpanded(!expanded),
         onShared: () => void queries.invalidateQueries({ queryKey: ["artifacts"] }) }} />
       : <div className="artifact-viewer" />}
   </div>
