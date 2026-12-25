@@ -133,6 +133,8 @@ Because Moyai checkpoints `/workspace` (not the root filesystem `/usr`), package
 3. Click **Test** on the installed plugin to verify a sandbox boots and passes readiness checks.
 4. Go to **Bots → New bot** (or edit an existing bot) and select your plugin in the **Sandbox** dropdown.
 
+To pick up new commits without an admin, set `autoSync: true` in `sandbox.yaml`. Moyai then re-reads the file from its branch every five minutes, and keeps the last good version if that fails. Anyone who can push to that branch can change the machine, so protect it.
+
 ### Via REST API
 
 ```bash

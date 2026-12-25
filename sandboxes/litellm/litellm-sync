@@ -1,0 +1,39 @@
+#!/bin/bash
+# litellm-sync [--start] [commit]: check out that commit if given, and make what is installed match the files.
+# Takes seconds when no slow file changed. Run it after switching branches, and when a saved session resumes.
+# --start returns once the files are there, and builds in the background.
+set -euo pipefail
+L=/opt/litellm R=/workspace/repositories/BerriAI/litellm   # where Moyai agents look for a checkout
+. $L/env
+start=; [ "${1:-}" != --start ] || { start=yes; shift; }
+exec 9>$L/lock; flock 9
+new=; [ -d $R/.git ] || { mkdir -p ${R%/*}; cp -a $L/source $R; new=yes; }
+cd $R
+# Moyai leaves these out when it saves /workspace (hardExcludes in packages/runner/src/workspace.ts).
+git ls-files -dz -- '*.pem' '*.npmrc' ':(glob)**/.env.*' ':(glob)**/credentials/**' | xargs -0r git checkout -q --
+# Moyai runs --start again when a saved session resumes. That one stays on its own branch.
+if [ $# -gt 0 ] && [ -n "$new" -o -z "$start" ]; then git fetch -q origin "$1"; git checkout -q --detach FETCH_HEAD; fi
+if [ -n "$start" ]; then
+  exec 9>&-; setsid nohup "$0" > /tmp/litellm-sync.log 2>&1 < /dev/null &
+  exit
+fi
+
+# The files that need a rebuild. The next line says the same for the build job, which reads it from here.
+# slow: \s(uv\.lock|(.*/)?pyproject\.toml|litellm/rust/.*|\.github/packaging/.*|litellm/litellm_core_utils/tokenizers/.*|litellm/proxy/auth/public_key\.pem|litellm/anthropic_beta_headers_config\.json|model_prices_and_context_window\.json|litellm/proxy/schema\.prisma)$
+lib=litellm/rust_bridge/_rust.abi3.so
+slow=(uv.lock '*pyproject.toml' litellm/rust .github/packaging litellm/litellm_core_utils/tokenizers litellm/proxy/auth/public_key.pem
+      litellm/anthropic_beta_headers_config.json model_prices_and_context_window.json litellm/proxy/schema.prisma)
+fingerprint() { { git ls-files -s -- "${slow[@]}"; git diff -- "${slow[@]}"; git ls-files -o --exclude-standard -z -- "${slow[@]}" | xargs -0r sha256sum; } | sha256sum; }
+want=$(fingerprint)
+if [ "$(cat $L/ready 2>/dev/null)" != "$want" ]; then
+  rm -f $L/ready
+  RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' litellm/rust/rust-toolchain.toml); export RUSTUP_TOOLCHAIN
+  rustup -q toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+  [ ! -L $lib ] || rm $lib
+  uv sync -q --frozen --python 3.12 --all-groups --all-extras --reinstall-package litellm --reinstall-package litellm-proxy
+  mv $lib $L/_rust.abi3.so
+  prisma generate --schema=litellm/proxy/schema.prisma >/dev/null
+  [ "$(fingerprint)" = "$want" ] || { echo "Files changed during the build. Run litellm-sync again." >&2; exit 1; }
+  echo "$want" > $L/ready
+fi
+ln -sfn $L/_rust.abi3.so $lib

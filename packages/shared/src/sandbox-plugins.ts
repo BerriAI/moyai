@@ -104,6 +104,8 @@ export const SandboxPluginManifestSchema = z.object({
   lifecycle: SandboxLifecycleSchema.partial().optional(),
   prepareCommands: PrepareCommands.optional(),
   env: z.record(z.string()).optional(),
+  /** Re-read this file from Git every few minutes, for images that are rebuilt on a schedule. */
+  autoSync: z.boolean().optional(),
 }).superRefine((manifest, ctx) => {
   if (!manifest.image && !manifest.extends) {
     ctx.addIssue({
@@ -145,6 +147,7 @@ export const SandboxPluginSchema = z.object({
   lifecycle: SandboxLifecycleSchema.default({}),
   prepareCommands: PrepareCommands.default([]),
   env: z.record(z.string()).default({}),
+  autoSync: z.boolean().optional(),
   installedBy: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -410,6 +413,7 @@ export function resolveSandboxPluginManifest(
     lifecycle: { ...(base?.lifecycle ?? {}), ...(manifest.lifecycle ?? {}) },
     prepareCommands: manifest.prepareCommands ?? base?.prepareCommands ?? [],
     env: { ...(base?.env ?? {}), ...(manifest.env ?? {}) },
+    ...(manifest.autoSync && { autoSync: true }),
     installedBy: meta.installedBy ?? null,
     createdAt: now,
     updatedAt: now,

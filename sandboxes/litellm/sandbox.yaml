@@ -1,0 +1,24 @@
+apiVersion: moyai.ai/v1
+kind: SandboxPlugin
+id: litellm
+name: LiteLLM (ready to run)
+description: LiteLLM installed and compiled, with Postgres and Redis. Rebuilt whenever a slow file changes on main.
+version: 0.1.0
+extends: minimal
+image: ghcr.io/berriai/moyai-sandbox-litellm:set-by-the-build-job
+autoSync: true  # the build job changes the image above on the litellm-machine branch
+
+resources:
+  cpuRequest: "1"
+  cpuLimit: "4"
+  memoryLimit: 16Gi
+
+lifecycle:
+  cleanupMode: idle_timeout
+  idleTimeoutSeconds: 900
+  warmPoolMin: 0
+  warmPoolMax: 0
+
+# Get the newest main, then build in the background while the agent reads the task. A later litellm-sync waits for that build.
+prepareCommands:
+  - litellm-sync --start main

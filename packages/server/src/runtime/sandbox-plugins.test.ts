@@ -272,6 +272,30 @@ lifecycle:
     assert.equal(synced.name, "Nintendo Java Dev v2")
   })
 
+  it("syncs only the plugins that set autoSync, and keeps the last good version when a sync fails", async () => {
+    const manifest = (id: string, image: string, autoSync: boolean) =>
+      `apiVersion: moyai.ai/v1\nkind: SandboxPlugin\nid: ${id}\nname: ${id}\nimage: ghcr.io/x/${id}:${image}\nautoSync: ${autoSync}\n`
+    const hourly = makeTempGitPluginRepo(manifest("hourly", "1", true))
+    const pinned = makeTempGitPluginRepo(manifest("pinned", "1", false))
+    const registry = new SandboxRegistry(new MemoryStore(), new GitPluginLoader(), undefined, 0)
+    for (const { dir } of [hourly, pinned]) await registry.installFromGit({ repoUrl: dir, gitRef: "main" }, "admin-1")
+    const push = (dir: string, text: string) => {
+      writeFileSync(join(dir, "sandbox.yaml"), text, "utf8")
+      execFileSync("git", ["commit", "-qam", "next"], { cwd: dir })
+    }
+    const image = (id: string) => registry.getBlueprint(id, { teamId: "team-a" })?.imageRef
+
+    push(hourly.dir, manifest("hourly", "2", true))
+    push(pinned.dir, manifest("pinned", "2", false))
+    assert.deepEqual(await registry.syncAllFromGit(), [])
+    assert.equal(image("hourly"), "ghcr.io/x/hourly:2")
+    assert.equal(image("pinned"), "ghcr.io/x/pinned:1")
+
+    push(hourly.dir, "not a plugin")
+    assert.deepEqual(await registry.syncAllFromGit(), ["hourly"])
+    assert.equal(image("hourly"), "ghcr.io/x/hourly:2")
+  })
+
   it("rejects path traversal in subpath and prevents deleting built-in plugins", async () => {
     const { dir } = makeTempGitPluginRepo(`
 apiVersion: moyai.ai/v1

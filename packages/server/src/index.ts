@@ -377,6 +377,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  const syncSandboxes = () => {
+    void sandboxRegistry.syncAllFromGit()
+      .then(failed => { if (failed.length) app.log.warn({ sandboxes: failed }, "Sandbox plugin sync failed. Will retry.") })
+      .catch(() => app.log.warn("Sandbox plugin sync failed. Will retry."))
+  }
+  let sandboxTimer: NodeJS.Timeout | undefined
+  app.addHook("onReady", async () => { sandboxTimer = setInterval(syncSandboxes, 5 * 60_000).unref() })
+  app.addHook("onClose", async () => clearInterval(sandboxTimer))
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)

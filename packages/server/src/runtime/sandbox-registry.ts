@@ -264,6 +264,17 @@ export class SandboxRegistry {
     return saved
   }
 
+  /** Re-reads every enabled Git-installed plugin, so a branch that moves (a new image tag) is picked up without an admin. */
+  async syncAllFromGit(): Promise<string[]> {
+    await this.load()
+    const failed: string[] = []
+    for (const plugin of [...this.custom.values()]) {
+      if (!plugin.autoSync || !plugin.enabled || !plugin.repoUrl) continue
+      await this.syncFromGit(plugin.id, plugin.installedBy ?? "system").catch(() => failed.push(plugin.id))
+    }
+    return failed
+  }
+
   async syncFromGit(id: string, actorId: string): Promise<SandboxPlugin> {
     await this.load()
     const existing = this.custom.get(id)

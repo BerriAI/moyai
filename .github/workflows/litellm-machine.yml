@@ -1,0 +1,68 @@
+# When Rust, packages, prices or the database schema change on LiteLLM's main: build a machine from it, check it,
+# publish it, and point Moyai at it. Looks every 10 minutes.
+# If any step fails, Moyai keeps using the last good image.
+name: LiteLLM machine
+on:
+  schedule: [{cron: "*/10 * * * *"}]
+  workflow_dispatch:
+  pull_request:  # builds and checks, publishes nothing
+    paths: [sandboxes/litellm/**, .github/workflows/litellm-machine.yml]
+concurrency:
+  group: litellm-machine-${{ github.ref }}
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions: {contents: write, packages: write}
+    env:
+      IMAGE: ghcr.io/berriai/moyai-sandbox-litellm
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Pick the commit
+        id: pick
+        run: |
+          git clone -q --bare --depth 1 --filter=blob:none https://github.com/BerriAI/litellm.git /tmp/litellm.git
+          commit=$(git -C /tmp/litellm.git rev-parse HEAD)
+          # The same files litellm-sync looks at. The last build's answer is in the machine's sandbox.yaml.
+          slow=$(git -C /tmp/litellm.git ls-tree -r HEAD | grep -E "$(sed -n 's/^# slow: //p' sandboxes/litellm/litellm-sync)" | sha256sum | cut -c1-16)
+          last=$(git fetch -q origin litellm-machine 2>/dev/null && git show FETCH_HEAD:sandbox.yaml | sed -n 's/^# built from: //p' || true)
+          [ "$slow" = "$last" ] && [ "$GITHUB_EVENT_NAME" != pull_request ] && echo "Nothing slow changed since the last build." || echo "build=yes" >> "$GITHUB_OUTPUT"
+          echo "slow=$slow" >> "$GITHUB_OUTPUT"
+          image=$(git show FETCH_HEAD:sandbox.yaml 2>/dev/null | sed -n 's/^image: //p' || true)
+          case "$image" in *":$(date -u +%Y%m%d)-"*) echo "start=$image" ;; *) echo "start=clean" ;; esac >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "tag=$(date -u +%Y%m%d-%H%M)-${commit::12}" >> "$GITHUB_OUTPUT"
+      - name: Prepare Docker
+        if: steps.pick.outputs.build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          # This image store can keep zstd layers, which a node unpacks about three times faster than gzip.
+          echo '{"features": {"containerd-snapshotter": true}}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+      - name: Build
+        if: steps.pick.outputs.build
+        run: |
+          # Start from the last machine, so only what changed is compiled. The first build of each day starts clean.
+          docker buildx build --pull --build-arg "START=${{ steps.pick.outputs.start }}" --build-arg "COMMIT=${{ steps.pick.outputs.commit }}" \
+            --output "type=image,name=$IMAGE:${{ steps.pick.outputs.tag }},compression=zstd,oci-mediatypes=true" sandboxes/litellm
+      - name: Check
+        if: steps.pick.outputs.build
+        run: |
+          df -h /
+          sandboxes/litellm/test.sh "$IMAGE:${{ steps.pick.outputs.tag }}"
+      - name: Publish
+        if: steps.pick.outputs.build && github.event_name != 'pull_request'
+        run: |
+          docker login ghcr.io -u "${{ github.actor }}" --password-stdin <<< "$GH_TOKEN"
+          docker push -q "$IMAGE:${{ steps.pick.outputs.tag }}"
+      - name: Point Moyai at it
+        if: steps.pick.outputs.build && github.event_name != 'pull_request'
+        run: |
+          # The branch `litellm-machine` holds one file, sandbox.yaml, with the image to use now. Moyai re-reads it every 5 minutes.
+          sed "s|^image:.*|image: $IMAGE:${{ steps.pick.outputs.tag }}|" sandboxes/litellm/sandbox.yaml > /tmp/sandbox.yaml
+          echo "# built from: ${{ steps.pick.outputs.slow }}" >> /tmp/sandbox.yaml
+          git switch -q --orphan litellm-machine && git reset -q --hard && cp /tmp/sandbox.yaml . && git add sandbox.yaml
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "LiteLLM at ${{ steps.pick.outputs.commit }}"
+          git push -qf origin litellm-machine
