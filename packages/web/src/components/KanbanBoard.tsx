@@ -39,6 +39,7 @@ import { SlackSessions } from "./SlackThread"
 import { UnseenSessions } from "../desktop"
 import {
   boardTasks,
+  cardNote,
   canMoveToStage,
   defaultFolderForNewTask,
   filterBoardTasks,
@@ -47,7 +48,6 @@ import {
   isStaleNeedsInput,
   isWorkingStatus,
   liveBoardTask,
-  needsYouReason,
   resolveBoardScope,
   scopeHeading,
   summarizeBoard,
@@ -105,6 +105,7 @@ function KanbanCard({
   onAction,
   onDelete,
   onMoveStage,
+  onAcknowledge,
   onStart,
 }: {
   task: KanbanTask
@@ -118,6 +119,7 @@ function KanbanCard({
   onAction: (action: OrganizationAction) => void
   onDelete: (session: Session) => void
   onMoveStage: (session: Session, stage: ManualBoardStage) => void
+  onAcknowledge: (session: Session) => void
   onStart: (session: Session) => void
 }) {
   const { session, title, isSlack, folderName } = task
@@ -129,7 +131,7 @@ function KanbanCard({
   // Working between turns, while hand stages, approval, failure and the archive keep their own labels.
   const working = liveBoardTask(task)
   const updated = new Date(session.updatedAt)
-  const reason = needsYouReason(task)
+  const note = cardNote(task)
   const time = <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
     {formatRelativeTime(updated)}
   </time>
@@ -217,7 +219,7 @@ function KanbanCard({
         <button className="kanban-card-title" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
           <span>{title}</span><UnseenDot id={session.id} />
         </button>
-        {reason && <p className="kanban-card-reason">{reason}</p>}
+        {note && <p className="kanban-card-reason">{note}</p>}
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
           const { Icon } = prStates[pr.status as keyof typeof prStates] ?? prStates.open
@@ -230,10 +232,13 @@ function KanbanCard({
         })}</div>}
       </div>
 
-      {(reason || start) && <div className="kanban-card-footer">
+      {(task.column === "needs_input" || start) && <div className="kanban-card-footer">
         {start || <Button size="sm" variant="secondary" aria-label={`Open ${title}`} onClick={() => onOpen(session.id)}>Open</Button>}
-        {canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
-          disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}
+        {task.column === "needs_input"
+          ? <button className="kanban-card-menu" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
+            disabled={pending} onClick={() => onAcknowledge(session)}><Check size={15} aria-hidden /></button>
+          : canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
+            disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}
       </div>}
     </article>
   )
@@ -543,6 +548,10 @@ export function KanbanBoard({
     void changeTask(session, () => api.editSession(session.id, { boardStage: stage }))
   }
 
+  function acknowledge(session: Session) {
+    void changeTask(session, () => api.editSession(session.id, { needsYou: null }))
+  }
+
   function startTask(session: Session) {
     const draft = session.backlogDraft
     if (!draft) return onOpenSession(session.id)
@@ -600,7 +609,7 @@ export function KanbanBoard({
       pending={pending.has(task.session.id)} showProjectTag={resolvedScope.kind === "all"}
       dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
       onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
-      onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onStart={startTask} />
+      onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onAcknowledge={acknowledge} onStart={startTask} />
   }
 
   return (

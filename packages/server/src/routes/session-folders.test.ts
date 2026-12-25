@@ -141,6 +141,14 @@ for (const backend of ["memory", "postgres"]) {
     const placed = (await patchStage(draft.session.id, "done")).json().session
     assert.equal(placed.boardStage, "done")
     assert.equal(placed.needsYou, null)
+    // Acknowledging clears the ask and leaves the card's stage alone; only the agent can set one.
+    const patchNeedsYou = (needsYou: string | null) =>
+      app.inject({ method: "PATCH", url: `/api/sessions/${draft.session.id}`, payload: { needsYou } })
+    await patchStage(draft.session.id, "in_review")
+    await store.updateSession(draft.session.id, { needsYou: "Pick a region" })
+    assert.equal((await patchNeedsYou("Something else")).statusCode, 400)
+    const acknowledged = (await patchNeedsYou(null)).json().session
+    assert.deepEqual([acknowledged.needsYou, acknowledged.boardStage], [null, "in_review"])
     assert.equal((await patchStage(draft.session.id, null)).json().session.boardStage, null)
     assert.equal((await patchStage(draft.session.id, "backlog")).statusCode, 200)
     const start = () => app.inject({

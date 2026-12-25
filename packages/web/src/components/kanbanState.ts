@@ -1,8 +1,8 @@
 import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
-import { autoArchived, historyRows } from "./SessionHistory"
+import { autoArchived, historyRows, needsYou } from "./SessionHistory"
 
-// The board has no Backlog column: saved drafts surface in "Needs you" with a Start action.
+// The board has no Backlog column: a saved draft is placed like any other quiet session and keeps its Start action.
 export type KanbanColumnId = Exclude<BoardStage, "backlog">
 export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
 type ColumnId = KanbanColumnId | "archived"
@@ -23,7 +23,7 @@ export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
   { id: "needs_input", label: "Needs you", hint: "Stuck until you do something", tone: "warning" },
   { id: "in_progress", label: "Working", hint: "An agent is on it", tone: "active" },
   { id: "in_review", label: "Open PRs", hint: "Built, but not merged yet", tone: "ready" },
-  { id: "done", label: "Finished", hint: "Merged, answered or marked done", tone: "done" },
+  { id: "done", label: "Finished", hint: "Nothing running or waiting on you", tone: "done" },
 ]
 
 export const ARCHIVED_COLUMN: KanbanColumnSpec = {
@@ -64,9 +64,7 @@ export function isWorkingStatus(status: Session["status"]): boolean {
 
 export function canMoveToStage(session: Session, stage: ManualBoardStage): boolean {
   const { status, pullRequests } = session
-  if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval") return false
-  // A failure can be acknowledged, but there is nothing to review.
-  if (status === "failed") return stage === "done"
+  if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval" || status === "failed") return false
   if (stage === "in_review" && pullRequests?.length &&
     (pullRequests.every(pr => pr.status === "merged") || pullRequests.every(pr => pr.status === "closed"))) return false
   return true
@@ -81,17 +79,17 @@ function allClosed({ pullRequests }: Session): boolean {
   return Boolean(pullRequests?.length && pullRequests.every(pr => pr.status === "closed"))
 }
 
-/** Why a card sits in Needs you, in the order columnForSession decides it. */
-export function needsYouReason({ column, session }: Pick<KanbanTask, "column" | "session">): string | null {
-  if (column !== "needs_input") return null
+/** What a card says about its state: the agent's own words in Needs you, otherwise anything its column alone would hide. */
+export function cardNote({ column, session }: Pick<KanbanTask, "column" | "session">): string | null {
+  if (column === "needs_input") return session.needsYou ?? null
   if (session.status === "waiting_approval") return "Waiting for your approval"
+  if (column === "archived" || session.boardStage === "done" || isWorkingStatus(session.status)) return null
   if (session.status === "failed") return "The run failed"
-  if (session.boardStage === "backlog") return "Not started yet"
-  if (session.needsYou) return session.needsYou
+  if (session.boardStage === "backlog" || neverStarted(session)) return "Not started yet"
   if (session.goal?.state === "blocked") return session.goal.note || "The goal is blocked"
   if (allClosed(session)) return "PR closed without merging"
   if (session.goal?.state === "paused") return "The goal is paused"
-  return "Not started yet"
+  return null
 }
 
 const NO_UNSEEN: ReadonlySet<string> = new Set()
@@ -100,17 +98,16 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   const { status, boardStage, pullRequests } = session
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
-  if (status === "waiting_approval") return "needs_input"
+  if (needsYou(session)) return "needs_input"
+  // A turn paused on an approval is still in progress.
+  if (status === "waiting_approval") return "in_progress"
   // A stage someone set by hand is a placement to respect: it never auto-archives out from under them.
   if (boardStage === "done") return "done"
-  if (status === "failed") return "needs_input"
-  // There is no Backlog column: a saved draft waits on the user to start it.
-  if (boardStage === "backlog" || session.needsYou) return "needs_input"
   // A goal still being worked or verified, or a running child whose result will wake this session, is the
   // agent's move between turns: such work stays live instead of archiving or following its pull requests.
   // A hand-set review stage wins over both — the user placed the card there knowing the work continues.
-  if (boardStage !== "in_review") {
-    if (session.goal?.state === "blocked") return "needs_input"
+  // A failed run is over, whatever its goal, children or timers still say.
+  if (boardStage !== "in_review" && status !== "failed") {
     if (session.goal?.state === "active" || session.goal?.state === "verifying") return "in_progress"
     if (awaitingChild) return "in_progress"
     // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
@@ -119,12 +116,10 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
   }
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
-  if (allClosed(session)) return "needs_input"
   if (boardStage === "in_review") return "in_review"
-  if (session.goal?.state === "paused" || neverStarted(session)) return "needs_input"
-  // A scheduled check-back also means the agent owns the next move. Any other idle session has
-  // answered: an agent that still needs the user says so through needsYou.
-  if (session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
+  // A scheduled check-back also means the agent owns the next move. Any other quiet session is
+  // finished: an agent that still needs the user says so through needsYou.
+  if (status !== "failed" && session.checkInAt && Date.parse(session.checkInAt) > now) return "in_progress"
   return "done"
 }
 
@@ -145,7 +140,8 @@ export function boardTasks(
       awaiting.add(session.parentSessionId)
     }
   }
-  const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
+  // A bot chat is not a task, but one whose agent needs the user shows here as it does in the sidebar.
+  const taskSessions = sessions.filter(session => (!session.isBotChat || needsYou(session)) && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
     column: columnForSession(row.session, now, unseen, awaiting.has(row.session.id)),
@@ -202,7 +198,7 @@ export function filterBoardTasks(
       task.title,
       task.session.title,
       task.preview,
-      needsYouReason(task) ?? "",
+      cardNote(task) ?? "",
       task.session.lastUserMessage?.text ?? "",
       task.session.backlogDraft?.content ?? "",
       task.folderName ?? "",
@@ -235,7 +231,7 @@ export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
     awaited child holds in Working. Placement rules (hand stages, approval, failure) exclude the rest. */
 export function liveBoardTask(task: Pick<KanbanTask, "column" | "session" | "awaitingChild">): boolean {
   if (isWorkingStatus(task.session.status)) return true
-  if (task.column !== "in_progress") return false
+  if (task.column !== "in_progress" || task.session.status === "waiting_approval") return false
   const goal = task.session.goal?.state
   return goal === "active" || goal === "verifying" || task.awaitingChild
 }

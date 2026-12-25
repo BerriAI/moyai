@@ -276,15 +276,6 @@ for (const newerFirst of [true, false]) {
     })
 }
 
-it("an older turn's late failure keeps the newer result marked done", { skip: !databaseUrl }, async t => {
-  const { store, sessions, session, olderCommand, newerCommand } = await strandedTurnFixture(t)
-  await sessions.failClosedWorkflowTurn(newerCommand, "TERMINATED")
-  await store.updateSession(session.id, { boardStage: "done" })
-  await sessions.failClosedWorkflowTurn(olderCommand, "TERMINATED")
-  assert.equal((await store.getRun(olderCommand.runId))?.status, "failed")
-  assert.equal((await store.getSession(session.id))?.boardStage, "done")
-})
-
 it("finishes a checkpoint when the last stranded turn is reconciled during upload", { skip: !databaseUrl }, async t => {
   let released = false
   const runner = createHttpServer()

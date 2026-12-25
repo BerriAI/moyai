@@ -53,6 +53,7 @@ import {
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
+  automationConditionPayload,
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
@@ -165,6 +166,8 @@ type RunFinalization = [
     blankFinal?: boolean
     /** Why a failed run failed. Classified from the failure text when the caller does not know better. */
     failureReason?: TerminalFailureReason
+    /** The automation's condition script exited non-zero, so the harness never ran. */
+    conditionNotMet?: boolean
     inAttempt?: boolean
   },
 ]
@@ -2348,9 +2351,20 @@ export class SessionOrchestrator {
     const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
+    // The automation's owner-authored condition gates only the admitted task
+    // turn: a later wake or follow-up must not re-run it.
+    let conditionScript: string | undefined
+    if (automation && session.automationId && session.taskKey === run.operationKey) {
+      const current = await this.store.getAutomation(session.automationId)
+      // Deleted while its task waited for a sandbox: its condition is gone, so
+      // the run must not start ungated.
+      if (!current) throw new Error("Automation is unavailable")
+      conditionScript = current.conditionScript ?? undefined
+    }
     let admissionScope = admission.scope
     let workspacePreparation
-    if (commands.length) {
+    let condition
+    if (commands.length || conditionScript) {
       const recordSkipped = async (message: string) => {
         await this.writeRun(run, recovery, async store => {
           const events = await store.listEvents(sessionId)
@@ -2360,17 +2374,29 @@ export class SessionOrchestrator {
         })
       }
       if (!this.preparationKey) {
-        await recordSkipped("Setup skipped: workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+        if (commands.length) await recordSkipped("Setup skipped: workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+        if (conditionScript) await recordSkipped("Condition skipped: condition scripts require MOYAI_RUNNER_BIND_PRIVATE_KEY.")
       } else {
         let activity = admission.activity
         if (!activity) ({ activity, restoreUrl } = await admission.probe())
         admissionScope ??= activity.turnAdmissionScope
-        if (activity.supportsWorkspacePreparation === true && admissionScope) {
-          const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
-          const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
-          workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
-        } else {
-          await recordSkipped("Setup skipped: runner does not support workspace setup.")
+        if (commands.length) {
+          if (activity.supportsWorkspacePreparation === true && admissionScope) {
+            const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+            const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
+            workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+          } else {
+            await recordSkipped("Setup skipped: runner does not support workspace setup.")
+          }
+        }
+        if (conditionScript) {
+          if (activity.supportsConditionScripts === true && admissionScope) {
+            const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+            const payload = automationConditionPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, conditionScript, expiresAt)
+            condition = { script: conditionScript, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+          } else {
+            await recordSkipped("Condition skipped: runner does not support condition scripts.")
+          }
         }
       }
     }
@@ -2474,6 +2500,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
+      condition,
       delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
@@ -2590,7 +2617,7 @@ export class SessionOrchestrator {
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
-    preserveSessionStatus, usage, submitted, segments, blankFinal, failureReason, inAttempt,
+    preserveSessionStatus, usage, submitted, segments, blankFinal, failureReason, conditionNotMet, inAttempt,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
@@ -2619,14 +2646,9 @@ export class SessionOrchestrator {
     const workspaceRestartNotice = failed && submitted && !superseded
       ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
       : undefined
-    // A session marked done before this turn ended was cleared for an earlier outcome, so this one is news again.
-    // A failure landing after a newer turn already finished leaves the mark alone: it belongs to that newer outcome.
-    const reopen = (failed || !preserveSessionStatus) && (await store.getSession(sessionId))?.boardStage === "done"
-      && !(await store.listRuns(sessionId)).some(other => other.id !== run.id && other.finishedAt && other.startedAt > run.startedAt)
-    if (!preserveSessionStatus || workspaceRestartNotice || reopen) {
+    if (!preserveSessionStatus || workspaceRestartNotice) {
       await store.updateSession(sessionId, {
         ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),
-        ...(reopen && { boardStage: null }),
         ...(workspaceRestartNotice && { workspaceRestartNotice }),
       })
     }
@@ -2636,7 +2658,7 @@ export class SessionOrchestrator {
       const reason = text || (status === "interrupted" ? "Run interrupted" : "Run failed")
       await store.recordAutomationOutcome(task.automationId, {
         expectedSessionId: task.id,
-        lastRunStatus: completed ? "succeeded" : "failed",
+        lastRunStatus: completed ? (conditionNotMet ? "condition_not_met" : "succeeded") : "failed",
         lastRunError: completed ? null : reason.slice(0, 500),
       })
     }
@@ -2742,7 +2764,7 @@ export class SessionOrchestrator {
         status: "completed" | "interrupted" | "failed", text: string,
         completion?: {
           usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean; retireScopeMismatch?: boolean
-          failureReason?: TerminalFailureReason
+          failureReason?: TerminalFailureReason; conditionNotMet?: boolean
         },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
@@ -2971,12 +2993,14 @@ export class SessionOrchestrator {
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
       try {
+        const admissionStartedAt = Date.now()
         const admission = await withSpan("moyai.session.admission", {
           "moyai.session_id": sessionId, "moyai.run_id": run.id,
           "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
           "moyai.admission.mode": recovery?.submitted ? "resumed" : "fresh",
         }, admitRunner)
         if (!admission) return
+        let admissionEndedAt = Date.now()
         const { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody } = admission
         await withSpan(
           "moyai.sandbox.turn",
@@ -3031,6 +3055,7 @@ export class SessionOrchestrator {
                 }
                 hasPersonalSecrets = request.hasPersonalSecrets
                 progressDeadline = request.progressDeadline
+                admissionEndedAt = Date.now()
                 response = await postTurn(request.body)
               } else if (response.ok) {
                 resumedStream = true
@@ -3228,7 +3253,7 @@ export class SessionOrchestrator {
                     text = joinTextSegments(filtered)
                   }
                 }
-                await finish("completed", text, { usage: event.usage, segments, blankFinal })
+                await finish("completed", text, { usage: event.usage, segments, blankFinal, conditionNotMet: event.conditionNotMet })
                 return
               }
               if (event.type === "interrupted") {
@@ -3259,10 +3284,41 @@ export class SessionOrchestrator {
                   firstTokenRecorded = true
                   const elapsedMs = Date.now() - startedAt
                   if (!resumedStream) {
-                    span.setAttribute("moyai.run.first_token_ms", elapsedMs)
-                    span.addEvent("first_token")
-                    turnSpan.setAttribute("moyai.run.first_token_ms", elapsedMs)
-                    turnSpan.addEvent("first_token")
+                    const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
+                    const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
+                    const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
+                    let remaining = runnerMs
+                    const take = (ms: unknown) => {
+                      if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
+                      const attributed = Math.min(ms, remaining)
+                      remaining -= attributed
+                      return attributed
+                    }
+                    const preparationMs = take(event.ttfr?.preparationMs)
+                    const setupMs = take(event.ttfr?.setupMs)
+                    const promptMs = take(event.ttfr?.promptMs)
+                    const observedModelMs = event.ttfr?.modelMs
+                    const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
+                      ? Math.min(promptMs, observedModelMs) : undefined
+                    const attributes = {
+                      "moyai.run.first_token_ms": elapsedMs,
+                      "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
+                      "moyai.run.ttfr.admission_ms": admissionMs,
+                      "moyai.run.ttfr.runner_transport_ms": event.ttfr ? remaining : 0,
+                      "moyai.run.ttfr.runner_preparation_ms": preparationMs,
+                      "moyai.run.ttfr.harness_setup_ms": setupMs,
+                      ...(event.ttfr && modelMs === undefined ? {
+                        "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs,
+                      } : {
+                        "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
+                        "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
+                      }),
+                      "moyai.run.ttfr.runner_unresolved_ms": event.ttfr ? 0 : runnerMs,
+                    }
+                    for (const target of [span, turnSpan]) {
+                      target.setAttributes(attributes)
+                      target.addEvent("first_token")
+                    }
                   }
                   const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
                   const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
@@ -3327,7 +3383,8 @@ export class SessionOrchestrator {
                       decidedAt: null, createdAt: new Date().toISOString(),
                     })
                   }
-                  await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type, payload)
+                  await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type,
+                    event.type === "delta" ? { text: event.text } : payload)
                 }
                 if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
               })

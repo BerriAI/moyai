@@ -71,6 +71,7 @@ export const runsTable = pgTable(
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
     githubPermissionDenials: jsonb("github_permission_denials").$type<Record<string, string>>().notNull().default({}),
+    moyaiApiDenials: jsonb("moyai_api_denials").notNull().default({}),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
 )
@@ -138,6 +139,7 @@ export const automationsTable = pgTable("automations", {
   triggerFilter: jsonb("trigger_filter").$type<Record<string, unknown> | null>(),
   webhookToken: text("webhook_token"),
   prompt: text("prompt").notNull(),
+  conditionScript: text("condition_script"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
@@ -454,6 +456,7 @@ $$`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS moyai_api_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
@@ -628,6 +631,7 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

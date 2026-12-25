@@ -67,6 +67,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
   const [editing, setEditing] = React.useState<Automation | undefined>()
   const [name, setName] = React.useState("")
   const [prompt, setPrompt] = React.useState("")
+  const [condition, setCondition] = React.useState("")
   const [trigger, setTrigger] = React.useState<Trigger>("schedule")
   const [frequency, setFrequency] = React.useState<Frequency>("weekdays")
   const [time, setTime] = React.useState("09:00")
@@ -150,6 +151,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     setEditing(auto)
     setName(auto?.name ?? "")
     setPrompt(auto?.prompt ?? "")
+    setCondition(auto?.conditionScript ?? "")
     setTrigger(auto?.triggerType !== "webhook" ? "schedule" : auto.webhookProvider === "github" ? "github" : "webhook")
     setRepository(auto?.triggerFilter?.repository ?? "")
     setEvents(auto?.triggerFilter?.eventType ?? "")
@@ -183,7 +185,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     }
     setFormError("")
     saveMutation.mutate({
-      name: name.trim(), prompt: prompt.trim(), botId: scopedBot.id,
+      name: name.trim(), prompt: prompt.trim(), conditionScript: condition.trim() || null, botId: scopedBot.id,
       triggerType: trigger === "schedule" ? "cron" : "webhook",
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
@@ -290,6 +292,10 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
         </div>}
         <Field label="What should run?"><textarea required rows={4} placeholder="What should run?"
           value={prompt} onChange={event => setPrompt(event.target.value)} /></Field>
+        <Field label="Only run when (optional)"><textarea rows={2} maxLength={8192} spellCheck={false}
+          placeholder={"Bash script. Exit 0 runs the agent; any other exit skips the run.\ne.g. test $(curl -sf https://internal/queue-depth) -gt 100"}
+          value={condition} onChange={event => setCondition(event.target.value)} /></Field>
+        {condition.trim() !== "" && <small>The script runs in the sandbox before the agent starts. A skipped run costs no model usage.</small>}
         {formIssue && <div ref={errorRef}><ErrorNotice>{formIssue}</ErrorNotice></div>}
         {editing && !editing.enabled && <small>Saving keeps this trigger paused.</small>}
       </form>

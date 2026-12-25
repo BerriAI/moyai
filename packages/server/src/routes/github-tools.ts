@@ -538,7 +538,7 @@ export function registerGitHubTools(
     description: "Inspect a pull request, including CI checks and up to 50 review threads with GraphQL IDs. Failed optional lookups return null and are listed in unavailable. When reviewThreadsPageInfo.hasNextPage is true, pass its endCursor as threadsAfter for the next page.",
     inputSchema: {
       repository: GitHubRepoName,
-      prNumber: z.number().int().positive(),
+      prNumber: z.number().int().positive().describe("Pull request number (positive integer)"),
       includeChecks: z.boolean().optional().default(true),
       includeThreads: z.boolean().optional().default(true),
       threadsAfter: z.string().min(1).optional(),

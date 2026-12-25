@@ -886,14 +886,13 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
-        onMarkSessionsDone={async (done) => {
-          const ids = new Set(done.map(session => session.id))
-          const before = new Map(done.map(session => [session.id, session.boardStage]))
+        onAcknowledgeSessions={async asking => {
+          const reasons = new Map(asking.map(session => [session.id, session.needsYou]))
           // Optimistic, like pinning: the rows leave Needs you at once.
-          setSessions(prev => prev.map(s => ids.has(s.id) ? { ...s, boardStage: "done" } : s))
-          const results = await Promise.allSettled(done.map(session => api.editSession(session.id, { boardStage: "done" })))
-          const failed = new Set(done.filter((_, index) => results[index].status === "rejected").map(session => session.id))
-          if (failed.size) setSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, boardStage: before.get(s.id) } : s))
+          setSessions(prev => prev.map(s => reasons.has(s.id) ? { ...s, needsYou: null } : s))
+          const results = await Promise.allSettled(asking.map(session => api.editSession(session.id, { needsYou: null })))
+          const failed = new Set(asking.filter((_, index) => results[index].status === "rejected").map(session => session.id))
+          if (failed.size) setSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, needsYou: reasons.get(s.id) } : s))
           const error = results.find(result => result.status === "rejected")?.reason
           setSessionError(error ? error instanceof Error ? error.message : "Could not update this session." : "")
           await refreshSessions().catch(() => {})

@@ -21,9 +21,9 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 ## Clearing Needs you
 
-- A row held in Needs you by a failed run or a blocked goal has a "Mark done" checkmark beside the pin, hover-revealed the same way. It sets `boardStage: "done"`, so the board moves the card to Finished too.
-- On a family head it clears every blocked session in the family. A family waiting on an approval, or on someone else's shared session, has no checkmark.
-- A cleared session keeps its muted "Failed" or "Goal blocked" label and follows the normal Recent and Archive rules. Its next turn clears the mark, so a new failure returns to Needs you.
+- Every session in Needs you has an "Acknowledge" checkmark: beside the pin in the sidebar, hover-revealed the same way, and on its board card. It clears the agent's ask without marking the session done, so the session returns to Working, Open PRs, Finished, its pin, its project or Recent.
+- On a family head it clears every session in the family that needs the user.
+- The next time the agent asks, the session returns to Needs you.
 
 ## Search
 
