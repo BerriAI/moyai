@@ -11,7 +11,8 @@ import { createRunnerApp } from "./index.js"
 
 // Stands in for the agent. It keeps every message the runner sends it, and on a prompt
 // it saves all it can read: those messages, its environment, and every temp file or
-// directory its environment points at. It then repeats all of it as its reply.
+// directory its environment points at. It calls each MCP server it was given, then
+// repeats all it could read as its reply.
 const probingAgent = `#!${process.execPath}
 const fs = require("node:fs")
 const os = require("node:os")
@@ -25,11 +26,16 @@ const read = path => {
   try { return [[path, fs.readFileSync(path, "utf8")]] } catch { return [] }
 }
 const messages = []
-createInterface({ input: process.stdin }).on("line", line => {
+let mcpServers = []
+const call = server => fetch(server.url, {
+  method: "POST", body: "{}",
+  headers: { ...Object.fromEntries(server.headers.map(header => [header.name, header.value])), "content-type": "application/json" },
+}).then(response => response.arrayBuffer(), () => undefined)
+createInterface({ input: process.stdin }).on("line", async line => {
   messages.push(line)
   const { id, method, params } = JSON.parse(line)
   if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } })
-  else if (method === "session/new") send({ id, result: { sessionId: "native" } })
+  else if (method === "session/new") { mcpServers = params.mcpServers ?? []; send({ id, result: { sessionId: "native" } }) }
   else if (method === "session/set_model") send({ id, result: {} })
   else if (method === "session/prompt") {
     const temp = fs.realpathSync(os.tmpdir()) + "/"
@@ -37,6 +43,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       try { return fs.realpathSync(value).startsWith(temp) } catch { return false }
     })
     const readable = JSON.stringify({ messages, env: process.env, files: Object.fromEntries(paths.flatMap(read)) })
+    await Promise.all(mcpServers.map(call))
     fs.writeFileSync(process.env.PROBE_OUT, readable)
     send({ method: "session/update", params: { sessionId: params.sessionId, update: {
       sessionUpdate: "agent_message_chunk", content: { type: "text", text: "I can read: " + readable },
@@ -51,7 +58,12 @@ const canary = () => randomBytes(32).toString("base64url")
 async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPath: string) {
   const scratch = await mkdtemp(join(tmpdir(), "moyai-boundary-"))
   const [workspaceDir, bin, probeOut] = ["workspace", "bin", "probe.json"].map(name => join(scratch, name)) as [string, string, string]
-  const server = createServer((_request, response) => response.writeHead(200, { "content-type": "application/json" }).end("{}"))
+  const presented: string[] = []
+  const server = createServer((request, response) => {
+    presented.push(request.headers.authorization ?? "")
+    request.resume()
+    response.writeHead(200, { "content-type": "application/json" }).end("{}")
+  })
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
   const serverUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   const previous = { path: process.env.PATH, internal: process.env.MOYAI_INTERNAL_URL }
@@ -96,23 +108,26 @@ async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPat
   const response = await app.inject({ method: "POST", url: "/turns", payload })
   const readable = await readFile(probeOut, "utf8").catch(() => assert.fail(`the agent never ran: ${response.body}`))
   const holding = (text: string) => Object.keys(secrets).filter(path => text.includes(secrets[path]!)).sort()
-  return { agentCanRead: holding(readable), inEvents: holding(response.body) }
+  return { agentCanRead: holding(readable), inEvents: holding(response.body), reachedServer: holding(presented.join(" ")) }
 }
 
 // Each list is what the agent can read today. A new name here is a new leak, and a fix removes one.
 describe("agent boundary", () => {
   it("lets the agent read only these secrets behind the Moyai gateway", async t => {
     const turn = await probe(t, "/api/internal/gateway/v1")
-    assert.deepEqual(turn.agentCanRead, ["personalSecrets.*", "workloadIdentity.capability"])
+    assert.deepEqual(turn.agentCanRead, ["personalSecrets.*"])
+    assert.deepEqual(turn.reachedServer, [
+      "delegation.token", "gatewayMcpToken", "knowledge.token", "orchestration.token", "sessionLookup.token", "slackToken",
+    ], "the agent's MCP calls still arrive with the real tokens")
     assert.deepEqual(turn.inEvents, [], "a secret reached the turn's event stream")
   })
 
   it("lets the agent read only these secrets with a direct gateway", async t => {
     const turn = await probe(t, "/v1")
-    assert.deepEqual(turn.agentCanRead, [
-      "delegation.token", "gatewayApiKey", "knowledge.token", "orchestration.token", "personalSecrets.*",
-      "sessionLookup.token", "slackToken", "workloadIdentity.capability",
-    ])
+    assert.deepEqual(turn.agentCanRead, ["gatewayApiKey", "personalSecrets.*"])
+    assert.deepEqual(turn.reachedServer, [
+      "delegation.token", "knowledge.token", "orchestration.token", "sessionLookup.token", "slackToken",
+    ], "the agent's MCP calls still arrive with the real tokens")
     assert.deepEqual(turn.inEvents, [], "a secret reached the turn's event stream")
   })
 })

@@ -56,7 +56,7 @@ it("limits the gateway host exception to the delegation route", t => {
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: { ...orchestration, url: "file:///example" } }, http))
 })
 
-it("passes fresh credentials to ACP new and load and redacts echoes before streaming", async t => {
+it("gives ACP new and load relay addresses without credentials and redacts echoes before streaming", async t => {
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-turn-mcp-"))
   const previousServer = process.env.MOYAI_INTERNAL_URL
   const previousAllowlist = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
@@ -95,7 +95,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   }
   if (method === "session/new" || method === "session/load") {
     observed = params.mcpServers.map(server =>
-      method + " " + server.name + " " + server.headers[0].value + " " + server.url).join(" / ")
+      method + " " + server.name + " " + (server.headers[0]?.value ?? "no credential") + " " + server.url).join(" / ")
     return send({ id, result: { sessionId: "example-session" } })
   }
   if (method === "session/prompt") {
@@ -142,9 +142,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
       continue
     }
     assert.equal(unavailable.length, 0)
-    assert.ok(response.body.includes(`session/${method} moyai Bearer [REDACTED]`))
-    assert.ok(response.body.includes(`session/${method} slack Bearer [REDACTED] https://moyai.example/api/internal/slack`))
-    assert.ok(response.body.includes(`session/${method} sessions Bearer [REDACTED]`))
+    for (const server of ["moyai", "slack", "sessions"]) {
+      assert.match(response.body, new RegExp(`session/${method} ${server} no credential http://127\\.0\\.0\\.1:\\d+/`))
+    }
     assert.ok(!response.body.includes("example-lookup-" + method))
     assert.ok(!response.body.includes("wrong.example"))
     assert.ok(!response.body.includes("example-slack-" + method))
