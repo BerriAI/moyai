@@ -4,7 +4,7 @@ An automation's run acts as the person who created it. It can do what that perso
 
 ## The rule
 
-When an automation starts, Moyai checks one thing: is the stored creator still valid? Valid means the creator still owns the automation, is not disabled, and is in the same team as the run. If so, the run holds the creator's credentials. If not, the run holds none.
+When an automation starts, Moyai checks one thing: is the stored creator still valid? Valid means the creator still owns the automation, is not disabled, and is in the same team as the run. With token exchange, the team comes from the saved login of the account that made the automation, so switching teams changes nothing, and a login that ended counts as not valid. If so, the run holds the creator's credentials. If not, the run holds none.
 
 There is no list of tools that automations may use. A tool that works in the creator's chat works in their automation.
 

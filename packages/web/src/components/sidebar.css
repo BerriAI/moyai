@@ -21,6 +21,7 @@
 .account-menu .initials { background: var(--ui-selection); color: var(--ui-foreground); }
 .account-actions { min-width: 184px; max-width: min(280px, calc(100vw - 24px)); }
 .account-name { padding: 10px; font-weight: 540; overflow-wrap: anywhere; }
+.account-error { padding: 0 10px 8px; font-size: 12px; color: var(--ui-danger); }
 .sidebar-pane {
   flex: none; min-width: 0; width: clamp(218px, 18vw, 272px);
   padding: 12px 8px; gap: 4px; background: var(--ui-subtle);

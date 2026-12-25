@@ -128,12 +128,12 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
     & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
-    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
+    await act(() => root.render(React.createElement(AccountQueries, null, React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
       onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
       onMoveSessionToFolder: async () => {}, ...props,
-    }))))
+    })))))
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
@@ -200,6 +200,80 @@ test("the avatar menu opens Settings through the sidebar navigation", async t =>
   assert.equal(settings.textContent, "Settings")
   await act(() => settings.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["settings"]])
+})
+
+/** The account menu of someone with two teams. `respond` answers each API request it sends. */
+async function teamMenu(t: TestContext, respond: () => Response | Promise<Response>, search = "") {
+  const { window, renderSidebar } = await sessionView(t)
+  window.history.replaceState(null, "", `/${search}`)
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "location")
+  Object.defineProperty(globalThis, "location", { configurable: true, value: window.location })
+  t.after(() => previous ? Object.defineProperty(globalThis, "location", previous) : Reflect.deleteProperty(globalThis, "location"))
+  const requests: unknown[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    requests.push([init.method, path, init.body])
+    return respond()
+  })
+  await renderSidebar({ activeTab: "sessions", onSelectTab() {}, account: {
+    id: "alex", name: "Alex", email: "alex@example.test", role: "member", signIn: "sso", mode: "accounts", canSignOut: true,
+    teamId: "team-a", teams: [{ id: "team-a", alias: null }, { id: "team-b", alias: "Beta" }],
+  } })
+  const { document } = window
+  const press = (selector: string, key: string) => act(async () =>
+    document.querySelector(selector)!.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })))
+  const items = (filter = "") => [...document.querySelectorAll<HTMLElement>(`[role="menu"] [role^="menuitem"]${filter}`)]
+  const labels = (filter: string) => items(filter).map(item => item.textContent)
+  return {
+    requests, location: window.location,
+    open: () => press('button[aria-label="Account, Alex"]', "Enter"),
+    close: () => press('[role="menu"]', "Escape"),
+    choose: (label: string) => act(async () => items().find(item => item.textContent === label)!.click()),
+    isOpen: () => items().length > 0,
+    checked: () => labels('[aria-checked="true"]'),
+    disabled: () => labels('[aria-disabled="true"]'),
+    alerts: () => [...document.querySelectorAll('[role="alert"]')].map(alert => alert.textContent),
+  }
+}
+
+test("choosing another team sends one request, then goes to the sign-in it returns", async t => {
+  let answer = (_: Response) => {}
+  const menu = await teamMenu(t, () => new Promise(resolve => { answer = resolve }))
+  await menu.open()
+  assert.deepEqual(menu.checked(), ["team-a"])
+  await menu.choose("Beta")
+  assert.deepEqual(menu.disabled(), ["team-a", "Beta", "Sign out"])
+  await menu.choose("Beta")
+  assert.deepEqual(menu.requests, [["POST", "/api/auth/oidc/start", '{"teamId":"team-b"}']])
+  await act(async () => answer(Response.json({ url: "http://localhost/#sign-in" })))
+  assert.equal(menu.location.hash, "#sign-in")
+})
+
+test("choosing the current team closes the account menu without a request", async t => {
+  const menu = await teamMenu(t, () => Response.json({}))
+  await menu.open()
+  await menu.choose("team-a")
+  assert.deepEqual([menu.requests, menu.isOpen()], [[], false])
+})
+
+for (const [label, message] of [
+  ["Beta", "Couldn’t switch teams. Try again."],
+  ["Sign out", "Couldn’t sign out. Try again."],
+] as const) test(`a failed "${label}" is explained in the account menu until it closes`, async t => {
+  const menu = await teamMenu(t, () => new Response(null, { status: 503 }))
+  await menu.open()
+  await menu.choose(label)
+  assert.deepEqual([menu.alerts(), menu.disabled()], [[message], []])
+  await menu.close()
+  await menu.open()
+  assert.deepEqual(menu.alerts(), [])
+})
+
+test("a team switch refused at sign-in opens the account menu with the reason", async t => {
+  const menu = await teamMenu(t, () => Response.json({}), "?signin=failed")
+  assert.deepEqual([menu.isOpen(), menu.alerts()], [true, ["Couldn’t switch teams. Try again."]])
+  await menu.close()
+  await menu.open()
+  assert.deepEqual(menu.alerts(), [])
 })
 
 test("the same rail logo collapses and expands the session pane without navigating", async t => {

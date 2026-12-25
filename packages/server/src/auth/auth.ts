@@ -16,6 +16,8 @@ export interface AuthUser {
   permissions?: Permission[]
   /** Stable key for the person across teams; the directory stores one row per person. Defaults to `id`. */
   subject?: string
+  /** The teams LiteLLM accepts, when the login has several groups and at least one of them is a team. */
+  teams?: string[]
   /** Whether the identity provider vouches for `email`: the ID token's `email_verified` claim is not `false`. */
   emailVerified?: boolean
 }
