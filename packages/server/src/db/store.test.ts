@@ -11,6 +11,37 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`shares Moyai API denials across store readers and clears them when the run ends (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const reader = pool ? new PostgresStore(pool) : store
+    const id = randomUUID()
+    t.after(async () => {
+      try { await pool?.query("DELETE FROM runs WHERE id = $1", [id]) } finally { await store.close() }
+    })
+    await store.init()
+    await store.createRun(RunSchema.parse({
+      id, sessionId: randomUUID(), operationKey: randomUUID(), status: "running", prompt: "work",
+      harnessId: "codex", modelId: "m", writerEpoch: 1, startedAt: new Date().toISOString(),
+    }))
+
+    const denial = { route: "/api/bots", reason: "Permission denied.", errorClass: "orchestration.moyai_api.post.bots.403" } as const
+    assert.equal(await reader.getMoyaiApiDenial(id, "request"), undefined)
+    await store.recordMoyaiApiDenial(id, "request", denial)
+    assert.deepEqual(await reader.getMoyaiApiDenial(id, "request"), denial)
+    await reader.recordMoyaiApiDenial(id, "request", { ...denial, reason: "Different denial." })
+    assert.deepEqual(await store.getMoyaiApiDenial(id, "request"), denial)
+    assert.ok(!Object.hasOwn((await reader.getRun(id))!, "moyaiApiDenials"))
+
+    await reader.clearMoyaiApiDenials(id)
+    assert.equal(await store.getMoyaiApiDenial(id, "request"), undefined)
+    await store.recordMoyaiApiDenial(id, "request", denial)
+
+    await reader.updateRun(id, { status: "completed", finishedAt: new Date().toISOString() })
+    await store.recordMoyaiApiDenial(id, "request", denial)
+    assert.equal(await reader.getMoyaiApiDenial(id, "request"), undefined)
+  })
+
   it(`serializes concurrent updates to an unset setting (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
