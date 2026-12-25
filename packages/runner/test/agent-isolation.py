@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.Tempor
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { access, rm, writeFile } from "node:fs/promises"
+import { access, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { pathToFileURL } from "node:url"
@@ -111,13 +111,10 @@ const copilotSession = "/home/moyai-agent/.copilot/session-state/conversation/st
 const copilotConfig = "/home/moyai-agent/.copilot/config.json"
 const alice = randomBytes(32).toString("base64url")
 const bob = randomBytes(32).toString("base64url")
-await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
-await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
 await writeFile(join(workspace, "shared.txt"), "shared work")
 await writeFile(join(workspace, "large.bin"), randomBytes(3 * 1024 * 1024))
-await resetAgent({ preserveHome: true })
-await agent("/usr/bin/test", "-f", sessionFile)
-await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
+const restored = process.argv[2]
+const verifyBundle = async bundle => {
   assert.ok(bundle.bytes > 2 * 1024 * 1024)
   const { stdout } = await exec("tar", ["-tf", bundle.path])
   assert.doesNotMatch(stdout, /conversation.jsonl|auth.json|state.json|config.json/)
@@ -130,7 +127,6 @@ await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
   await agent("/usr/bin/test", "-f", copilotSession)
   await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
   await assert.rejects(agent("/usr/bin/test", "-e", copilotConfig))
-  const restored = process.argv[2]
   await extractWorkspaceBundle(restored, bundle, true)
   await access(join(restored, "shared.txt"))
   await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
@@ -143,7 +139,26 @@ await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
   await agent("/usr/bin/test", "-f", sessionFile)
   await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
   await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
-}, undefined, alice)
+}
+for (const format of ["gzip", "zstd"]) {
+  if (format === "gzip") delete process.env.MOYAI_CHECKPOINT_COMPRESSION
+  else process.env.MOYAI_CHECKPOINT_COMPRESSION = "zstd"
+  await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
+  await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
+  await resetAgent({ preserveHome: true })
+  await agent("/usr/bin/test", "-f", sessionFile)
+  await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
+    const magic = format === "gzip" ? "1f8b" : "28b52ffd"
+    assert.equal((await readFile(bundle.path)).subarray(0, magic.length / 2).toString("hex"), magic)
+    if (format === "gzip") {
+      await exec("tar", ["-xzf", bundle.path, "-C", restored, "./shared.txt"])
+      assert.equal(await readFile(join(restored, "shared.txt"), "utf8"), "shared work")
+    }
+    await rm(join(restored, "shared.txt"), { force: true })
+    delete process.env.MOYAI_CHECKPOINT_COMPRESSION
+    await verifyBundle(bundle)
+  }, undefined, alice)
+}
 await resetAgent()
 """, workspace, restored)
 print("Checkpoint restores encrypted native state only for its original principal")

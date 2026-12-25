@@ -262,17 +262,41 @@ describe("@moyai/runner", () => {
       return { source, workspace, path, archive: (...names: string[]) => execFileSync("tar", ["-czf", path, "-C", source, "work.txt", ...names]) }
     }
 
+    const setCompression = (t: Cleanup, value: string | undefined) => {
+      const previous = process.env.MOYAI_CHECKPOINT_COMPRESSION
+      t.after(() => {
+        if (previous === undefined) delete process.env.MOYAI_CHECKPOINT_COMPRESSION
+        else process.env.MOYAI_CHECKPOINT_COMPRESSION = previous
+      })
+      if (value === undefined) delete process.env.MOYAI_CHECKPOINT_COMPRESSION
+      else process.env.MOYAI_CHECKPOINT_COMPRESSION = value
+    }
+
+    for (const value of [undefined, "ZSTD"]) {
+      it(`writes an old-runner-compatible gzip checkpoint when compression is ${value ?? "unset"}`, async t => {
+        setCompression(t, value)
+        const { source, workspace } = await fixture(t)
+        await createWorkspaceBundle(source, [], async bundle => {
+          assert.equal((await readFile(bundle.path)).subarray(0, 2).toString("hex"), "1f8b")
+          execFileSync("tar", ["-xzf", bundle.path, "-C", workspace])
+          assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+        })
+      })
+    }
+
     it("round-trips a zstd checkpoint with magic bytes split across stream chunks", async t => {
       try {
         execFileSync("zstd", ["--version"], { stdio: "ignore" })
       } catch {
         return t.skip("zstd is unavailable")
       }
+      setCompression(t, "zstd")
       const { source, workspace } = await fixture(t)
       const key = randomBytes(32).toString("base64url")
       await createWorkspaceBundle(source, [], async bundle => {
         const bytes = await readFile(bundle.path)
         assert.equal(bytes.subarray(0, 4).toString("hex"), "28b52ffd")
+        delete process.env.MOYAI_CHECKPOINT_COMPRESSION
         const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1, 3), bytes.subarray(3)])
         const result = await extractWorkspaceStream(workspace, input, key)
         assert.equal(result.bytes, bundle.bytes)

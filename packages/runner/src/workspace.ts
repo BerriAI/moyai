@@ -222,6 +222,7 @@ const zstdMagic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 let zstdAvailable: boolean | undefined
 
 function archiveArgs() {
+  if (process.env.MOYAI_CHECKPOINT_COMPRESSION !== "zstd") return ["-czf"]
   if (zstdAvailable === undefined) {
     try {
       execFileSync("zstd", ["--version"], { stdio: "ignore" })
