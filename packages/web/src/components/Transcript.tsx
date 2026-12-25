@@ -16,7 +16,7 @@ import { hasOtherSpeakers, transcriptRows, type TranscriptRow, type WorkRow } fr
 import { ErrorNotice } from "./ManagementUI"
 import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
-import { tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
+import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 
 function CopyResponse({ text }: { text: string }) {
@@ -159,6 +159,16 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     if (follow.current || sent) jump()
   }, [items, lastUserMessageId, approvals, running])
 
+  // Modified clicks keep the browser's own behavior, such as opening a new tab.
+  function followArtifact(event: React.MouseEvent<HTMLElement>) {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    const href = (event.target as Element).closest("a")?.getAttribute("href")
+    const id = href && linkedArtifact(href, location.origin)
+    if (!id) return
+    event.preventDefault()
+    onOpenArtifact(id)
+  }
+
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
     if (item.kind === "byline") return <MoyaiByline key={`byline-${item.id}`} />
     if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item}>{item.items.map(renderRow)}</TurnWork>
@@ -245,7 +255,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
         setShowJump(!follow.current)
       }}>
-      <div className={shared ? "transcript-body shared-transcript" : "transcript-body"} onLoadCapture={event => {
+      <div className={shared ? "transcript-body shared-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
         {rows.map(renderRow)}
