@@ -29,7 +29,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, readBrowserFailure, readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -472,7 +472,7 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
 }, permissionDenial?: string): {
-  reason: string; type?: string; httpStatus?: number; detail?: string; browser?: ReturnType<typeof readBrowserFailure>
+  reason: string; type?: string; httpStatus?: number; detail?: string; output?: string; browser?: ReturnType<typeof readBrowserFailure>
 } {
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
@@ -544,6 +544,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     // reports it with the same -32602 code as a schema rejection.
     if (mcpCall && TOOL_UNAVAILABLE.test(text)) return { reason: "tool unavailable in this turn", type: TOOL_UNAVAILABLE_ERROR_CLASS }
     const head = mcpCall ? nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1) : ""
+    const pi = mcpCall ? readPiInvalidArguments(head) : undefined
+    if (pi) return { reason: "invalid arguments", type: "mcp.invalid_arguments", ...pi,
+      output: pi.detail ? "Invalid arguments: " + pi.detail : "Invalid arguments" }
     const prefixStatus = MCP_FAILURE_STATUS_PREFIX.exec(head)?.[1]
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
     if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
@@ -2417,6 +2420,7 @@ export class AcpBridge {
                 update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
+              let validationOutput: string | undefined
               if (tool) {
                 if (tool.progressTimer) {
                   clearTimeout(tool.progressTimer)
@@ -2425,7 +2429,8 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 let deferSpanEnd = false
                 if (isError) {
-                  const { reason, type, httpStatus, detail, browser } = toolCallFailure(update, tool, denial)
+                  const { reason, type, httpStatus, detail, output, browser } = toolCallFailure(update, tool, denial)
+                  validationOutput = output
                   if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   if (detail) tool.span.setAttribute("moyai.tool.error.detail", detail)
@@ -2448,7 +2453,8 @@ export class AcpBridge {
                 if (!deferSpanEnd) tool.span.end()
               }
               const failureOutput = denial ?? (isError && tool && !tool.computer ? pullRequestFailureOutput(update, tool.name) : undefined)
-              const details = failureOutput && !tool?.details?.output ? { ...tool?.details, output: failureOutput } : tool?.details
+              const output = validationOutput ?? (!tool?.details?.output ? failureOutput : undefined)
+              const details = output ? { ...tool?.details, output } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
