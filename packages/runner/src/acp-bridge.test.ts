@@ -3757,6 +3757,46 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
   })
 
+  it("classifies Grafana MCP transport and structured failures without exposing details", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const privateDetail = randomUUID()
+    const error = { code: "upstream_error", status: 503, message: privateDetail }
+    const textResult = (text: string) => ({ result: { isError: true, content: [{ type: "text", text }] } })
+    const cases = [
+      ["query_tempo_metrics", textResult('Error POSTing to endpoint: {"error":"LiteLLM could not complete this MCP request. (HTTP 503: upstream_error)"}'), "upstream_error", 503],
+      ["query_prometheus", textResult("MCP error -32000: Connection closed"), "upstream_connection_error"],
+      ["search_tempo_traces", textResult('MCP server "litellm" is not connected'), "upstream_connection_error"],
+      ["query_tempo_metrics", textResult("Failed to reconnect to litellm"), "upstream_connection_error"],
+      ["query_prometheus", textResult("Streamable HTTP error: Error POSTing to endpoint"), "upstream_connection_error"],
+      ["search_tempo_traces", { result: { isError: true, structuredContent: { error } } }, "upstream_error", 503, "completed"],
+      ["query_tempo_metrics", { isError: true, structuredContent: { error } }, "upstream_error", 503, "completed"],
+      ["query_prometheus", { result: { isError: true, structuredContent: {} } }, "tool_failed"],
+      ["search_tempo_traces", textResult("Query result contains the words not connected"), "tool_failed"],
+      ["query_tempo_metrics", textResult("MCP error -32000: query rejected"), "tool_failed"],
+    ] as const
+    const outcomes = cases.map(([tool, rawOutput, , , status = "failed"]) => ({
+      name: "mcp__litellm__grafana-" + tool,
+      terminal: { status, rawOutput },
+    }))
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(outcomes) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    assert.deepEqual(cases.map((_, i) => {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
+      assert.ok(span)
+      return [span.attributes["moyai.tool.error.type"], span.attributes["http.response.status_code"]]
+    }), cases.map(([, , code, status]) => ["mcp." + code, status]))
+    assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
+  })
+
   it("records desktop acquisition failures without exposing display details", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
