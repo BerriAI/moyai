@@ -550,6 +550,11 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const prefixStatus = MCP_FAILURE_STATUS_PREFIX.exec(head)?.[1]
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
     if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
+    // The MCP transport could not deliver the request, and the harness withheld
+    // the reply body, so no status is left to classify. The tool never ran.
+    if (mcpCall && /^(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(head.trimStart())) {
+      return failure("MCP endpoint request failed", "upstream_connection_error")
+    }
     if (mcpCall && /^(?:Error:\s*)?query parse error\b/i.test(head.trimStart())) return failure("invalid arguments", "invalid_arguments")
     // The connector answered, but its reply was over the size it will relay.
     // The caller has to narrow the request; retrying the same call cannot work.

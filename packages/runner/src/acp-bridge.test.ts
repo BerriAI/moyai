@@ -3721,6 +3721,9 @@ describe("ACP process reuse", () => {
       ["Search", "Search failed\n".repeat(400) + laterStatusLine, "tool_failed", "tool call failed"],
       ["Search", "Permission denied by tool policy", "permission_denied", "permission denied"],
       ["Search", "fetch failed", "upstream_connection_error", "network error"],
+      // The harness strips the reply body from a failed MCP transport POST, so no status survives.
+      ["Search", "Streamable HTTP error: Error POSTing to endpoint: ", "upstream_connection_error", "MCP endpoint request failed"],
+      ["Search", "Error POSTing to endpoint (HTTP 503): ", "upstream_error", "HTTP 503: upstream_error", 503],
       ["Search", "MCP error -32601", "not_found", "not found"],
       // Only a whole first line names an unavailable tool; a mention inside another failure does not.
       ["Search", "MCP error -32602: Tool Search not found", "tool_unavailable", "tool unavailable in this turn"],
