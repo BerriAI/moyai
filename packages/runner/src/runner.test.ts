@@ -297,6 +297,23 @@ describe("@moyai/runner", () => {
       assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
     })
 
+    it("reads a checkpoint from a web stream that preserves plain Uint8Array chunks", async t => {
+      const { workspace, path, archive } = await fixture(t)
+      archive()
+      const checkpoint = await readFile(path)
+      const bytes = new Uint8Array(checkpoint.buffer, checkpoint.byteOffset, checkpoint.byteLength)
+      const stream = Readable.fromWeb(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, 2))
+          controller.enqueue(bytes.subarray(2))
+          controller.close()
+        },
+      }), { objectMode: true })
+      const result = await extractWorkspaceStream(workspace, stream)
+      assert.equal(result.bytes, bytes.length)
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+    })
+
     it("rejects an empty or truncated checkpoint stream", async t => {
       const { workspace } = await fixture(t)
       await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))

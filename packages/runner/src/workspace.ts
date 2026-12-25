@@ -396,14 +396,17 @@ async function extractTar(destination: string, source: Readable, args: string[],
   let bytes = 0
   await pipeline(source, async chunks => {
     const iterator = chunks[Symbol.asyncIterator]()
-    const first: Buffer[] = []
+    const first: Uint8Array[] = []
     const prefix = Buffer.alloc(zstdMagic.length)
     let length = 0
     while (length < prefix.length) {
       const chunk = await iterator.next()
       if (chunk.done) break
-      first.push(chunk.value)
-      length += chunk.value.copy(prefix, length)
+      const bytes: Uint8Array = chunk.value
+      first.push(bytes)
+      const signature = bytes.subarray(0, prefix.length - length)
+      prefix.set(signature, length)
+      length += signature.length
     }
     const tar = isolatedHarness("tar", [...extractArgs(prefix.subarray(0, length)), "-", "-C", destination, ...args])
     const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
