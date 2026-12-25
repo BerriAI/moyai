@@ -801,6 +801,9 @@ describe("ACP process reuse", () => {
       const response = await app.inject({ method: "POST", url: "/turns", payload: { ...req, runId: prompt, prompt } })
       assert.equal(response.statusCode, 200)
       const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+      const delta = events.find(event => event.type === "delta")
+      assert.ok(delta?.ttfr)
+      assert.equal(delta.ttfr.modelMs, undefined)
       const statuses = events.filter(event => event.type === "status")
       assert.equal(statuses.length, prompt === "compact silently" ? 1 : 0)
       if (statuses.length) {
@@ -3461,6 +3464,13 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Expected number, received string at points[0].value")) } },
       { name: "orchestration: record_metric", reason: "invalid arguments", errorClass: "mcp.invalid_arguments", detail: "points: required",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Required at points") }] } } } },
+      { name: "mcp__moyai__github_view_pr", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        detail: "repository: invalid format; prNumber: expected integer",
+        terminal: { content: content(output('Validation failed for tool "mcp__moyai__github_view_pr":\n' +
+          '  - repository: expected to match owner/repo\n  - prNumber: expected integer, got string\n\nReceived arguments:\n{"repository":"HTTP 403"}')) } },
+      { name: "mcp__moyai__github_list_prs", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        detail: "arguments: invalid JSON",
+        terminal: { content: content(output('Invalid arguments for tool "mcp__moyai__github_list_prs": Unexpected end of JSON input\n\nReceived arguments:\n{')) } },
       { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
       // A tool the turn's server never registered is not a schema rejection.
@@ -3478,6 +3488,11 @@ describe("ACP process reuse", () => {
         terminal: { content: [...content(output('{"error":"Session not found."}')), ...content("Moyai tool error: orchestration.not_found_or_inaccessible\n")] } },
       { name: "mcp__orchestration__moyai_api", reason: "orchestration.moyai_api.get.sessions_id.502", errorClass: "orchestration.moyai_api.get.sessions_id.502",
         terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.get.sessions_id.502\nGET /api/sessions/:id returned HTTP 502.")) } },
+      { name: "mcp__orchestration__moyai_api", reason: "orchestration.moyai_api.post.bots_id_slack_channels.slack_channel_not_allowed.403",
+        errorClass: "orchestration.moyai_api.post.bots_id_slack_channels.slack_channel_not_allowed.403", httpStatus: 403,
+        terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.post.bots_id_slack_channels.slack_channel_not_allowed.403\nAllow this channel before joining.")) } },
+      { name: "mcp__orchestration__read_feed", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
+        terminal: { content: content(output("Moyai tool error: orchestration.not_found_or_inaccessible\nOutcome not found or inaccessible.")) } },
       { name: "orchestration: moyai_api", reason: "orchestration.moyai_api.post.bots.failed", errorClass: "orchestration.moyai_api.post.bots.failed",
         terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.post.bots.failed\nPOST /api/bots failed without an HTTP response: socket hang up")) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
@@ -3525,11 +3540,11 @@ describe("ACP process reuse", () => {
           { type: "text", text: "Could not verify the outcome due to a network error. Check gateway state before retrying." },
         ] } } } },
       { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
-        action: "navigate", route: "grafana.example",
+        action: "navigate", route: "grafana.example", operation: "page.goto", browserCause: "HTTP 504",
         start: { rawInput: { action: "navigate" } },
         terminal: { status: "completed", rawInput: { action: "navigate", url: "https://grafana.example/d/abc?auth=" + secrets[0] },
           rawOutput: { result: { isError: true, content: [
-            { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
+            { type: "text", text: output("Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504).\nBrowser failure: page.goto (HTTP 504)") },
           ] } } } },
       { name: "Computer · browser", reason: "computer.browser_timeout", errorClass: "computer.browser_timeout",
         action: "click",
@@ -3537,6 +3552,15 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { isError: true, content: [
           { type: "text", text: "Moyai tool error: computer.browser_timeout\nBrowser operation timed out." },
         ] } } } },
+      { name: "Computer · browser", reason: "computer.browser_navigation_network_error", errorClass: "computer.browser_navigation_network_error",
+        operation: "page.goto", browserCause: "net::ERR_CONNECTION_REFUSED",
+        terminal: { content: content("```\nMoyai tool error: computer.browser_navigation_network_error\nBrowser operation failed.\nBrowser failure: page.goto (net::ERR_CONNECTION_REFUSED)\n```") } },
+      { name: "Computer · browser", reason: "computer.browser_action_failed", errorClass: "computer.browser_action_failed",
+        terminal: { content: content("Moyai tool error: computer.browser_action_failed\nBrowser operation failed.\nBrowser failure: page.goto (" + sensitive[0] + ")") } },
+      { name: "Computer · browser", reason: "computer.browser_action_failed", errorClass: "computer.browser_action_failed",
+        terminal: { content: content("Moyai tool error: computer.browser_action_failed\nBrowser operation failed.\nBrowser failure: locator." + secrets[0] + " (TimeoutError)") } },
+      { name: "Computer · browser",
+        terminal: { status: "completed", content: content("Request a private sign-in.") } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
@@ -3605,22 +3629,32 @@ describe("ACP process reuse", () => {
       { name: "success", terminal: { status: "completed", rawOutput: output("HTTP 500") } },
     ]
     const req = request()
-    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, ...outcome }) => outcome)) } })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, httpStatus, operation, browserCause, ...outcome }) => outcome)) } },
+    root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.at(-1), { type: "complete", text: "tool-span-outcomes", blankFinal: false, usage: undefined })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
     for (const [i, outcome] of cases.entries()) {
-      const { name, reason, errorClass, nonExecutionKind, decisionReasonType, action, route } = outcome
+      const { name, reason, errorClass, nonExecutionKind, decisionReasonType, action, route, operation, browserCause } = outcome
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
       assert.equal(span.attributes["moyai.tool.error.detail"], "detail" in outcome ? outcome.detail : undefined, name)
+      if (name === "mcp__moyai__github_view_pr" || name === "mcp__moyai__github_list_prs") {
+        const result = events.find(event => event.type === "tool_result" && event.callId === "outcome-" + i)
+        assert.ok(result?.type === "tool_result" && result.isError, name)
+        assert.equal(result.details?.output, "Invalid arguments: " + outcome.detail, name)
+      }
       const mcpServer = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
       assert.equal(span.attributes["moyai.tool.mcp.server"], reason ? mcpServer : undefined, name)
       assert.equal(span.attributes["moyai.tool.action"], action, name)
       assert.equal(span.attributes["moyai.tool.route"], route, name)
+      assert.equal(span.attributes["moyai.tool.error.operation"], operation, name)
+      assert.equal(span.attributes["moyai.tool.error.reason"], browserCause, name)
       if (errorClass?.startsWith("mcp.") && reason?.startsWith("HTTP ")) {
         assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)), name)
       }
@@ -3687,6 +3721,11 @@ describe("ACP process reuse", () => {
       ["Search", "Search failed\n".repeat(400) + laterStatusLine, "tool_failed", "tool call failed"],
       ["Search", "Permission denied by tool policy", "permission_denied", "permission denied"],
       ["Search", "fetch failed", "upstream_connection_error", "network error"],
+      // The harness strips the reply body from a failed MCP transport POST, so no status survives.
+      ["Search", "Streamable HTTP error: Error POSTing to endpoint: ", "upstream_connection_error", "MCP endpoint request failed"],
+      ["Search", "Error POSTing to endpoint (HTTP 503): ", "upstream_error", "HTTP 503: upstream_error", 503],
+      ["Search", "Error POSTing to endpoint: request timed out", "upstream_timeout", "request timed out"],
+      ["Search", "Error POSTing to endpoint: " + "x".repeat(20_000), "upstream_connection_error", "MCP endpoint request failed"],
       ["Search", "MCP error -32601", "not_found", "not found"],
       // Only a whole first line names an unavailable tool; a mention inside another failure does not.
       ["Search", "MCP error -32602: Tool Search not found", "tool_unavailable", "tool unavailable in this turn"],

@@ -5745,7 +5745,7 @@ async function sharedWeb(t: import("node:test").TestContext) {
     for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10))
     assert.ok(check())
   }
-  return { ...ctx, app, id, posts, slack, until, owner: as(user), guest: as(teammate),
+  return { ...ctx, app, config, id, posts, slack, until, owner: as(user), guest: as(teammate),
     stranger: as({ id: "stranger", subject: "stranger", teamId: user.teamId }) }
 }
 
@@ -5772,6 +5772,16 @@ test("a channel member opens a teammate's session but cannot change it", async t
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
+})
+
+test("a channel member cannot open an incognito session", async t => {
+  const { app, config, store, workspace, teammate, id } = await sharedWeb(t)
+  t.mock.method(workspace, "participant", async () => ({}))
+  const authorization = `Bearer ${signSessionToken({ ...teammate, name: "guest", email: "guest@example.test", role: "member" }, config.sessionSecret)}`
+  const open = (session: string) => app.inject({ url: `/api/sessions/${session}`, headers: { authorization } })
+  const secret = await store.createSession({ ...(await store.getSession(id))!, id: "sess-secret", incognito: true })
+  assert.equal((await open(id)).statusCode, 200)
+  assert.equal((await open(secret.id)).statusCode, 404)
 })
 
 test("a channel participant can read the transcript but not the owner's local handoff", async t => {

@@ -1,5 +1,5 @@
 import React from "react"
-import { isDotSession, type Page } from "@moyai/shared"
+import type { Page } from "@moyai/shared"
 import type { AppRoute } from "./appRoute"
 
 const STORAGE_KEY = "moyai-pages-today"
@@ -7,7 +7,7 @@ type Visits = { day: string; pages: string[] }
 
 export function pageForRoute(route: AppRoute): Page {
   switch (route.tab) {
-    case "sessions": return !route.sessionId ? "home" : isDotSession({ id: route.sessionId }) ? "dot" : "session"
+    case "sessions": return route.sessionId ? "session" : "home"
     case "customizations": return route.section
     default: return route.tab
   }

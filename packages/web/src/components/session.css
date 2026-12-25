@@ -382,10 +382,9 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
   .goal-toggle, .goal-criteria summary { min-height: 44px; }
 }
 
-.dot-guide {
-  margin: 0 20px 12px; padding: 10px 14px; border-radius: 12px;
-  background: var(--ui-subtle); font-size: 13px; line-height: 1.5;
-  max-height: 35%; overflow: auto; flex: none;
-}
-.dot-guide summary { cursor: pointer; font-weight: 500; }
-.dot-guide p { margin: 6px 0 0; color: var(--ui-muted); }
+.home { position: relative; }
+.incognito-toggle { position: absolute; top: 12px; right: 16px; display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 0; border-radius: 8px; background: none; color: var(--ui-muted); font: inherit; font-size: 13px; cursor: pointer; }
+.incognito-toggle:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.incognito-toggle[aria-pressed="true"] { color: var(--ui-accent); background: var(--ui-selection); }
+.incognito-note { margin: 10px 6px 0; color: var(--ui-muted); font-size: 13px; }
+.session-incognito { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ui-muted); font-size: 13px; }

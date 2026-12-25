@@ -86,12 +86,10 @@ function App({ account, onAccountChange }: {
   const activeTab = route.tab
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
-  const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
   const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
   const lastSkillQuery = React.useRef(route.tab === "customizations" && route.section === "skills" ? route.q : "")
   if (route.tab === "board") {
     lastBoardScope.current = route.scope
-    lastBoardLayout.current = route.layout
   }
   if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
   if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
@@ -104,6 +102,7 @@ function App({ account, onAccountChange }: {
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
   const [homeProject, setHomeProject] = React.useState<string | null>()
   const defaultProject = folders.find(folder => folder.isDefault)?.id
+  const [incognito, setIncognito] = React.useState(false)
   const homeFolderId = homeProject === null ? null
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
@@ -332,7 +331,7 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", harnessId: null })
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", harnessId: null })
     else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
@@ -797,6 +796,7 @@ function App({ account, onAccountChange }: {
         ...options,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
+        ...(incognito && { incognito: true }),
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
@@ -811,6 +811,7 @@ function App({ account, onAccountChange }: {
         setAppliedProfile(current => current === appliedProfile
           ? profileAfterDraftCreation(current, accountId, profiles, detail.session) : current)
         setHomeProject(undefined)
+        setIncognito(false)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       }, creationGeneration)
@@ -888,6 +889,17 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
+        onAcknowledgeSessions={async asking => {
+          const reasons = new Map(asking.map(session => [session.id, session.needsYou]))
+          // Optimistic, like pinning: the rows leave Needs you at once.
+          setSessions(prev => prev.map(s => reasons.has(s.id) ? { ...s, needsYou: null } : s))
+          const results = await Promise.allSettled(asking.map(session => api.editSession(session.id, { acknowledge: session.needsYou! })))
+          const failed = new Set(asking.filter((_, index) => results[index].status === "rejected").map(session => session.id))
+          if (failed.size) setSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, needsYou: reasons.get(s.id) } : s))
+          const error = results.find(result => result.status === "rejected")?.reason
+          setSessionError(error ? error instanceof Error ? error.message : "Could not update this session." : "")
+          await refreshSessions().catch(() => {})
+        }}
         onMoveSessionToFolder={async (sessionId, folderId) => {
           try {
             await api.editSession(sessionId, { folderId })
@@ -938,7 +950,6 @@ function App({ account, onAccountChange }: {
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
-            accountName={account?.name}
             key={activeSessionId}
             slackChannelName={channelName}
             slackDestination={slackDestination}
@@ -996,6 +1007,8 @@ function App({ account, onAccountChange }: {
             homeFolders={folders}
             homeFolderId={homeFolderId ?? null}
             onChangeHomeFolder={setHomeProject}
+            incognito={incognito}
+            onChangeIncognito={setIncognito}
             onSubmitPrompt={handleSubmitPrompt}
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
@@ -1070,8 +1083,6 @@ function App({ account, onAccountChange }: {
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}
-            layout={route.layout}
-            onLayoutChange={layout => navigate({ ...route, layout })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onHarnessFilterChange={harnessId => navigate({ ...route, harnessId })}
             onClearFilters={() => navigate({ ...route, q: "", harnessId: null }, { replace: !route.harnessId })}
