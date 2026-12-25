@@ -837,7 +837,7 @@ function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
 
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
-  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
+  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, relayed: boolean, ask = false,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
@@ -856,7 +856,7 @@ function spawnEnvironment(
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
-    ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
+    ...(harness.command === "hermes" && relayed ? { CUSTOM_BASE_URL: gateway } : {}),
     // OpenCode runs on one gateway provider with exactly the selected model;
     // a caller-supplied config still takes precedence.
     // Asking for approval still applies to a caller's config.
@@ -867,7 +867,7 @@ function spawnEnvironment(
     ...(harness.command === "copilot"
       ? { COPILOT_PROVIDER_BASE_URL: gateway, COPILOT_PROVIDER_BEARER_TOKEN: gatewayKey, COPILOT_MODEL: model } : {}),
   }
-  if (harness.command === "codex-acp" && moyaiGateway) {
+  if (harness.command === "codex-acp" && relayed) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
   }
   return harness.command === "pi-acp" ? piEnvironment(spawnEnv, model, gateway, overrides) : spawnEnv
@@ -2077,8 +2077,7 @@ export class AcpBridge {
         const scriptToken = req.gatewayScriptToken && gatewayBase === configuredRelay() ? reveal(req.gatewayScriptToken) : undefined
         const gatewayApiKey = req.gatewayApiKey ? reveal(req.gatewayApiKey) : ""
         const isHermes = req.harness.command === "hermes"
-        const useGatewayRelay = isAntigravity || Boolean(scriptToken || req.gatewayModelMetadata) || taggedDirectGateway ||
-          (moyaiGateway && (!turnScoped || isHermes))
+        const useGatewayRelay = isAntigravity || moyaiGateway || Boolean(req.gatewayModelMetadata) || taggedDirectGateway
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -2112,7 +2111,7 @@ export class AcpBridge {
             ...(useGatewayRelay
               ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
+                req.gatewayBaseUrl, gatewayApiKey, anthropicBaseUrl, anthropicApiKey, false, asksPermission(req))),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),

@@ -117,6 +117,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     hasPersonalSecret: Boolean(process.env.MOYAI_SECRET_EXAMPLE), userSecret: process.env.MOYAI_SECRET_EXAMPLE,
     promptText: method === "session/prompt" ? params.prompt.map(block => block.text).join("\\n") : undefined,
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
+    providerAuthorization: method === "providers/set" ? params.headers?.Authorization : undefined,
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -753,7 +754,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; userSecret?: string; promptText?: string; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; userSecret?: string; promptText?: string; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; providerAuthorization?: string; result?: unknown })
   }
 
   async function permissionAnswer(mark: number) {
@@ -2806,6 +2807,7 @@ describe("ACP process reuse", () => {
     const active = (await messages()).slice(before + idle.length)
     assert.deepEqual(active.map(line => line.method),
       ["moyai/health", "providers/set", "session/set_model", "session/prompt"])
+    assert.equal(active[1].providerAuthorization, "Bearer <RUNNER_RELAY>", "Codex gets a placeholder, not the grant")
     assert.ok(active.every(line => line.pid === preparedCodex[0].pid))
     await waitForExit(preparedClaude[0].pid)
     assert.deepEqual(requests, [{

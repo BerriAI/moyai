@@ -11,7 +11,7 @@ import { createRunnerApp } from "./index.js"
 
 // Stands in for the agent. It keeps every message the runner sends it, and on a prompt
 // it saves all it can read: those messages, its environment, and every temp file or
-// directory its environment points at. It calls each MCP server it was given, then
+// directory its environment points at. It calls the model and each MCP server it was given, then
 // repeats all it could read as its reply. It also says the secrets in PROBE_SAYS, which
 // arrive hex-encoded, to stand in for a secret it learned some other way.
 const probingAgent = `#!${process.execPath}
@@ -32,6 +32,9 @@ const call = server => fetch(server.url, {
   method: "POST", body: "{}",
   headers: { ...Object.fromEntries(server.headers.map(header => [header.name, header.value])), "content-type": "application/json" },
 }).then(response => response.arrayBuffer(), () => undefined)
+const callModel = () => fetch(process.env.OPENAI_BASE_URL + "/chat/completions", {
+  method: "POST", body: "{}", headers: { authorization: "Bearer " + process.env.OPENAI_API_KEY, "content-type": "application/json" },
+}).then(response => response.arrayBuffer(), () => undefined)
 createInterface({ input: process.stdin }).on("line", async line => {
   messages.push(line)
   const { id, method, params } = JSON.parse(line)
@@ -44,7 +47,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       try { return fs.realpathSync(value).startsWith(temp) } catch { return false }
     })
     const readable = JSON.stringify({ messages, env: process.env, files: Object.fromEntries(paths.flatMap(read)) })
-    await Promise.all(mcpServers.map(call))
+    await Promise.all([callModel(), ...mcpServers.map(call)])
     fs.writeFileSync(process.env.PROBE_OUT, readable)
     send({ method: "session/update", params: { sessionId: params.sessionId, update: {
       sessionUpdate: "agent_message_chunk", content: { type: "text", text: "I can read: " + readable },
@@ -59,7 +62,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
 
 const canary = () => randomBytes(32).toString("base64url")
 
-async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPath: string) {
+async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPath: string, scriptToken = true) {
   const scratch = await mkdtemp(join(tmpdir(), "moyai-boundary-"))
   const [workspaceDir, bin, probeOut] = ["workspace", "bin", "probe.json"].map(name => join(scratch, name)) as [string, string, string]
   const presented: string[] = []
@@ -86,6 +89,8 @@ async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPat
   })
 
   const secrets = Object.fromEntries(secretPaths(RunnerTurnRequestSchema).map(path => [path, canary()]))
+  // The runner can only redact a secret it was sent.
+  const says = Object.keys(secrets).filter(path => scriptToken || path !== "gatewayScriptToken").map(path => secrets[path])
   const endpoint = (name: string, path: string) => ({ url: `${serverUrl}/api/internal/${name}/run`, token: secrets[path] })
   const payload = {
     sessionId: "session", runId: "run", writerEpoch: 1, prompt: "probe", modelId: "model",
@@ -108,14 +113,14 @@ async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPat
     computerKey: secrets.computerKey, steeringKey: secrets.steeringKey,
     gitRelay: { baseUrl: `${serverUrl}/api/internal/git/`, token: secrets["gitRelay.token"] },
     gitHubApiRelay: { baseUrl: `${serverUrl}/api/internal/github/api/`, token: secrets["gitHubApiRelay.token"] },
-    env: { PROBE_OUT: probeOut, PROBE_SAYS: Buffer.from(Object.values(secrets).join(" ")).toString("hex") },
+    env: { PROBE_OUT: probeOut, PROBE_SAYS: Buffer.from(says.join(" ")).toString("hex") },
     attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
   }
   const sent = JSON.stringify(payload)
   assert.deepEqual(Object.keys(secrets).filter(path => !sent.includes(secrets[path]!)), [],
     "add every new secret() field to the payload above, so this test can look for it")
 
-  const response = await app.inject({ method: "POST", url: "/turns", payload })
+  const response = await app.inject({ method: "POST", url: "/turns", payload: { ...payload, gatewayScriptToken: scriptToken ? payload.gatewayScriptToken : undefined } })
   const readable = await readFile(probeOut, "utf8").catch(() => assert.fail(`the agent never ran: ${response.body}`))
   assert.match(response.body, /Someone told me: [\s\S]*\(end\)/, "the reply that repeats every secret arrived")
   const holding = (text: string) => Object.keys(secrets).filter(path => text.includes(secrets[path]!)).sort()
@@ -129,8 +134,15 @@ describe("agent boundary", () => {
     const turn = await probe(t, "/api/internal/gateway/v1")
     assert.deepEqual(turn.agentCanRead, ["personalSecrets.*"])
     assert.deepEqual(turn.reachedServer, [
-      "delegation.token", "gatewayMcpToken", "knowledge.token", "orchestration.token", "sessionLookup.token", "slackToken",
-    ], "the agent's MCP calls still arrive with the real tokens")
+      "delegation.token", "gatewayApiKey", "gatewayMcpToken", "knowledge.token", "orchestration.token", "sessionLookup.token", "slackToken",
+    ], "the agent's model and MCP calls still arrive with the real tokens")
+    assert.deepEqual(turn.inEvents, [], "a secret reached the turn's event stream")
+  })
+
+  it("lets the agent read no more in a turn that may not call other models, such as an automation", async t => {
+    const turn = await probe(t, "/api/internal/gateway/v1", false)
+    assert.deepEqual(turn.agentCanRead, ["personalSecrets.*"])
+    assert.ok(turn.reachedServer.includes("gatewayApiKey"), "the agent's model call still arrives with the real grant")
     assert.deepEqual(turn.inEvents, [], "a secret reached the turn's event stream")
   })
 
@@ -138,8 +150,8 @@ describe("agent boundary", () => {
     const turn = await probe(t, "/v1")
     assert.deepEqual(turn.agentCanRead, ["gatewayApiKey", "personalSecrets.*"])
     assert.deepEqual(turn.reachedServer, [
-      "delegation.token", "knowledge.token", "orchestration.token", "sessionLookup.token", "slackToken",
-    ], "the agent's MCP calls still arrive with the real tokens")
+      "delegation.token", "gatewayApiKey", "knowledge.token", "orchestration.token", "sessionLookup.token", "slackToken",
+    ], "the agent's model and MCP calls still arrive with the real tokens")
     assert.deepEqual(turn.inEvents, [], "a secret reached the turn's event stream")
   })
 })
