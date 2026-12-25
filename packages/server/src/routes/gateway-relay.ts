@@ -784,14 +784,26 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             response = await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive, sendModel)
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
-          const mcpErrorCode = mcpToolCallId !== undefined ? mcpHttpErrorCode(response.status) : undefined
-          if (mcpErrorCode) {
+          const mcpErrorCode = mcp ? mcpHttpErrorCode(response.status) : undefined
+          if (mcpToolCallId !== undefined && mcpErrorCode) {
             void response.body?.cancel().catch(() => {})
             return mcpToolFailure(mcpErrorCode, response.status)
           }
           if (!response.ok || (!mcp && !script && !response.body)) {
             stopKeepAlive()
             endFirstToken(SpanStatusCode.ERROR)
+            if (mcp) {
+              void response.body?.cancel().catch(() => {})
+              const status = response.status
+              const cause = mcpErrorCode ? `HTTP ${status}: ${mcpErrorCode}` : `HTTP ${status}`
+              relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
+              endSpan()
+              return reply.code(status).header("cache-control", "no-store").send({
+                error: `LiteLLM could not complete this MCP request. (${cause})`,
+                code: mcpErrorCode,
+                status,
+              })
+            }
             const timer = streamingModel ? armIdleTimeout() : undefined
             let rawError: string
             try {
@@ -801,20 +813,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               clearTimeout(timer)
             }
             if (response.ok) await response.body?.cancel()
-            const kind = mcp ? "MCP" : "model"
             const status = response.ok ? 502 : response.status
             const parsed = sanitizeGatewayError(rawError)
-            const fallback = `LiteLLM could not complete this ${kind} request.`
+            const fallback = "LiteLLM could not complete this model request."
             const safeMessage = parsed.message || fallback
             console.error(
-              `[moyai-gateway] ${kind} request failed (HTTP ${status}) run=${run.id} model=${direct ? "none" : modelId} path=${path}: ${safeMessage}`,
+              `[moyai-gateway] model request failed (HTTP ${status}) run=${run.id} model=${direct ? "none" : modelId} path=${path}: ${safeMessage}`,
             )
             relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}: ${safeMessage}` })
             endSpan()
             if (reply.raw.headersSent) return streamError(safeMessage)
-            if (mcp) {
-              return reply.code(status).header("cache-control", "no-store").send({ error: fallback })
-            }
             if (path.startsWith("/v1/messages")) {
               return reply.code(status).send({
                 type: "error",

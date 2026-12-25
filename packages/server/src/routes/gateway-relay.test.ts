@@ -707,6 +707,25 @@ async function mcpRelay(t: TestContext) {
   return { send: await caller(runId), runId, caller, login, relayLogin, store, user, app, authorize }
 }
 
+it("preserves the status and safe cause of an MCP initialize failure", async t => {
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    assert.equal(url, issuer + "/mcp")
+    assert.equal(JSON.parse(String(init?.body)).method, "initialize")
+    return new Response("<html>503</html>", { status: 503, headers: { "content-type": "text/html" } })
+  })
+  const { send } = await mcpRelay(t)
+  const response = await send({ jsonrpc: "2.0", id: 1, method: "initialize" })
+  assert.equal(response.statusCode, 503)
+  assert.doesNotMatch(response.body, /<html>/)
+  assert.deepEqual(response.json(), {
+    error: "LiteLLM could not complete this MCP request. (HTTP 503: upstream_error)",
+    code: "upstream_error",
+    status: 503,
+  })
+})
+
 it("classifies relayed Notion MCP failures with the upstream status on runner tool spans", { timeout: 10_000 }, async t => {
   const sentinel = "private upstream detail " + randomUUID()
   const tool = "notion-search"
@@ -918,7 +937,11 @@ it("keeps paginated discovery and MCP sessions independent across runs", async t
   assert.ok(sessionOnly.headers["mcp-session-id"])
   const failed = await send({ jsonrpc: "2.0", id: 25, method: "tools/list" })
   assert.equal(failed.statusCode, 500, failed.body)
-  assert.deepEqual(failed.json(), { error: "LiteLLM could not complete this MCP request." })
+  assert.deepEqual(failed.json(), {
+    error: "LiteLLM could not complete this MCP request. (HTTP 500: upstream_error)",
+    code: "upstream_error",
+    status: 500,
+  })
   assert.equal((await send({ jsonrpc: "2.0", id: 28, method: "tools/list" })).statusCode, 200)
   assert.deepEqual(discovered, [21, 22, 27, 23, 24, 25, 28])
 })
