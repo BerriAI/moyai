@@ -53,6 +53,7 @@ import {
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
+  automationConditionPayload,
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
@@ -165,6 +166,8 @@ type RunFinalization = [
     blankFinal?: boolean
     /** Why a failed run failed. Classified from the failure text when the caller does not know better. */
     failureReason?: TerminalFailureReason
+    /** The automation's condition script exited non-zero, so the harness never ran. */
+    conditionNotMet?: boolean
     inAttempt?: boolean
   },
 ]
@@ -2348,9 +2351,15 @@ export class SessionOrchestrator {
     const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
+    // The automation's owner-authored condition gates only the admitted task
+    // turn: a later wake or follow-up must not re-run it.
+    const conditionScript = automation && session.automationId && session.taskKey === run.operationKey
+      ? (await this.store.getAutomation(session.automationId))?.conditionScript ?? undefined
+      : undefined
     let admissionScope = admission.scope
     let workspacePreparation
-    if (commands.length) {
+    let condition
+    if (commands.length || conditionScript) {
       const recordSkipped = async (message: string) => {
         await this.writeRun(run, recovery, async store => {
           const events = await store.listEvents(sessionId)
@@ -2360,17 +2369,29 @@ export class SessionOrchestrator {
         })
       }
       if (!this.preparationKey) {
-        await recordSkipped("Setup skipped: workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+        if (commands.length) await recordSkipped("Setup skipped: workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+        if (conditionScript) await recordSkipped("Condition skipped: condition scripts require MOYAI_RUNNER_BIND_PRIVATE_KEY.")
       } else {
         let activity = admission.activity
         if (!activity) ({ activity, restoreUrl } = await admission.probe())
         admissionScope ??= activity.turnAdmissionScope
-        if (activity.supportsWorkspacePreparation === true && admissionScope) {
-          const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
-          const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
-          workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
-        } else {
-          await recordSkipped("Setup skipped: runner does not support workspace setup.")
+        if (commands.length) {
+          if (activity.supportsWorkspacePreparation === true && admissionScope) {
+            const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+            const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
+            workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+          } else {
+            await recordSkipped("Setup skipped: runner does not support workspace setup.")
+          }
+        }
+        if (conditionScript) {
+          if (activity.supportsConditionScripts === true && admissionScope) {
+            const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+            const payload = automationConditionPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, conditionScript, expiresAt)
+            condition = { script: conditionScript, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+          } else {
+            await recordSkipped("Condition skipped: runner does not support condition scripts.")
+          }
         }
       }
     }
@@ -2474,6 +2495,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
+      condition,
       delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
@@ -2590,7 +2612,7 @@ export class SessionOrchestrator {
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
-    preserveSessionStatus, usage, submitted, segments, blankFinal, failureReason, inAttempt,
+    preserveSessionStatus, usage, submitted, segments, blankFinal, failureReason, conditionNotMet, inAttempt,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
@@ -2631,7 +2653,7 @@ export class SessionOrchestrator {
       const reason = text || (status === "interrupted" ? "Run interrupted" : "Run failed")
       await store.recordAutomationOutcome(task.automationId, {
         expectedSessionId: task.id,
-        lastRunStatus: completed ? "succeeded" : "failed",
+        lastRunStatus: completed ? (conditionNotMet ? "condition_not_met" : "succeeded") : "failed",
         lastRunError: completed ? null : reason.slice(0, 500),
       })
     }
@@ -2737,7 +2759,7 @@ export class SessionOrchestrator {
         status: "completed" | "interrupted" | "failed", text: string,
         completion?: {
           usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean; retireScopeMismatch?: boolean
-          failureReason?: TerminalFailureReason
+          failureReason?: TerminalFailureReason; conditionNotMet?: boolean
         },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
@@ -3223,7 +3245,7 @@ export class SessionOrchestrator {
                     text = joinTextSegments(filtered)
                   }
                 }
-                await finish("completed", text, { usage: event.usage, segments, blankFinal })
+                await finish("completed", text, { usage: event.usage, segments, blankFinal, conditionNotMet: event.conditionNotMet })
                 return
               }
               if (event.type === "interrupted") {

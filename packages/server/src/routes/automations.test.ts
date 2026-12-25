@@ -224,6 +224,30 @@ describe("automation management", () => {
     assert.equal(context.calls[0].operationKey, "tick")
   })
 
+  it("stores, edits and clears a condition script, normalizing blanks to null", async () => {
+    const context = setup()
+    try {
+      const created = await context.app.inject({ method: "POST", url: "/api/automations", payload: {
+        name: "Gated", prompt: "Review CI", cronExpression: "0 9 * * *", conditionScript: "exit 1",
+      } })
+      assert.equal(created.statusCode, 201)
+      const id = created.json().automation.id
+      assert.equal(created.json().automation.conditionScript, "exit 1")
+      // An edit that doesn't mention the condition keeps it.
+      const renamed = await context.app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload: { name: "Gated check" } })
+      assert.equal(renamed.json().automation.conditionScript, "exit 1")
+      // A blank condition clears it.
+      const blanked = await context.app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload: { conditionScript: "  " } })
+      assert.equal(blanked.json().automation.conditionScript, null)
+      assert.equal((await context.store.getAutomation(id))?.conditionScript, null)
+      // Blank at creation stays null too.
+      const plain = await context.app.inject({ method: "POST", url: "/api/automations", payload: {
+        name: "Plain", prompt: "Review CI", cronExpression: "0 9 * * *", conditionScript: "",
+      } })
+      assert.equal(plain.json().automation.conditionScript, null)
+    } finally { await context.close() }
+  })
+
   it("rejects an invalid schedule before storing it", async () => {
     const context = setup()
     try {

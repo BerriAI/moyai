@@ -29,6 +29,7 @@ import {
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
+  automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
   toolFirstProgressMessage,
@@ -54,7 +55,7 @@ import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { harnessSettingsWrites } from "./harness-settings.js"
-import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
+import { prepareWorkspace, runAutomationCondition, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
 import { startOomGuard } from "./oom-guard.js"
@@ -357,7 +358,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
-      ...(publicKey && { supportsWorkspacePreparation: true }),
+      ...(publicKey && { supportsWorkspacePreparation: true, supportsConditionScripts: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
@@ -968,6 +969,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         return reply.code(401).send({ error: "Invalid workspace preparation authorization" })
       }
     }
+    const condition = parsed.condition
+    if (condition) {
+      const now = Date.now()
+      if (!publicKey || !scoped || typeof scope !== "string" ||
+          condition.expiresAt <= now || condition.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
+          !verify(null, automationConditionPayload(parsed, scope, condition.script, condition.expiresAt),
+            publicKey, Buffer.from(condition.signature, "base64url"))) {
+        return reply.code(401).send({ error: "Invalid automation condition authorization" })
+      }
+    }
     const admission = admissions.get(parsed.runId)
     if (admission === "interrupted") {
       return reply.header(RUNNER_TURN_INTERRUPTED_HEADER, "true").status(409).send({ error: "Turn interrupted before admission" })
@@ -1190,6 +1201,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          controller.signal.throwIfAborted()
+          const conditionOutcome = await runAutomationCondition(parsed, wsRoot, controller.signal, options.preparationTimeoutMs)
+          if (conditionOutcome?.notMet) {
+            const detail = redactRunnerText(conditionOutcome.detail, secrets)
+            emit({
+              type: "complete", conditionNotMet: true,
+              text: `Condition not met (${detail.split("\n", 1)[0] || "non-zero exit"}); skipped this run without starting the agent.`
+                + (detail.includes("\n") ? `\n\nCondition output:\n${detail.slice(detail.indexOf("\n") + 1)}` : ""),
+            })
+            return
+          }
           controller.signal.throwIfAborted()
           // After preparation so the settings land in the directory the
           // harness will actually start in (a lone repository checkout once

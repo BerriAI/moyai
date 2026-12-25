@@ -15,6 +15,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   webhookProvider: true,
   triggerFilter: true,
   prompt: true,
+  conditionScript: true,
   harnessId: true,
   blueprintId: true,
   maxConcurrency: true,
@@ -24,6 +25,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
 export type CreateAutomationInput = {
   name: string
   prompt: string
+  conditionScript?: string | null
   botId?: string | null
   triggerType?: "cron" | "webhook"
   cronExpression?: string | null
@@ -41,6 +43,10 @@ const GITHUB_BOT_REQUIRED = "GitHub event triggers need a bot whose GitHub ident
 
 function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode })
+}
+
+function normalizedCondition(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -170,6 +176,7 @@ export class AutomationService {
       triggerFilter: body.triggerFilter ?? null,
       webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
+      conditionScript: normalizedCondition(body.conditionScript),
       harnessId: body.harnessId ?? fallbackHarness,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
@@ -207,7 +214,11 @@ export class AutomationService {
       : parsed.data.triggerFilter === null || replaceFilter
         ? parsed.data.triggerFilter
         : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
-    const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
+    const merged: Automation = {
+      ...current, ...parsed.data, triggerFilter, updatedAt: revision,
+      conditionScript: parsed.data.conditionScript === undefined
+        ? current.conditionScript : normalizedCondition(parsed.data.conditionScript),
+    }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
     const auto: Automation = pauseOnly ? merged : {
