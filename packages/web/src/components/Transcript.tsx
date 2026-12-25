@@ -35,7 +35,7 @@ function CopyResponse({ text }: { text: string }) {
   </button>
 }
 
-/** When a message was sent. Drawn in the gap below it on hover, so it never moves the text. */
+/** When a message was sent, shown on hover. Its space is always reserved, so it never moves the text. */
 function MessageTime({ at }: { at: string }) {
   const date = new Date(at)
   if (Number.isNaN(date.valueOf())) return null
@@ -239,11 +239,12 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       return <article key={id} className="message assistant-message" aria-label={name}>
         {agentId !== session.harnessId && <small>{name}</small>}
         <ResponseText sessionId={session.id} media={media} text={text} />
-        {text && <CopyResponse text={text} />}
         {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
           {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
         </span>}
-        {kind !== "assistant_delta" && <MessageTime at={event.createdAt} />}
+        {kind === "assistant_message" && text && <div className="response-actions">
+          <CopyResponse text={text} /><MessageTime at={event.createdAt} />
+        </div>}
       </article>
     }
     if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>

@@ -57,13 +57,11 @@
   background: var(--ui-background); box-shadow: var(--ui-shadow);
 }
 .jump-to-latest:hover { background: var(--ui-secondary); }
-.message { position: relative; font-size: 14px; line-height: 1.65; min-width: 0; }
-.message-time {
-  position: absolute; inset-block-start: calc(100% + 1px); inset-inline-start: 0;
-  font-size: 12px; line-height: 15px; color: var(--ui-muted); white-space: nowrap; opacity: 0; pointer-events: none;
-}
-.user-message > .message-time { inset-inline: auto 4px; }
-.message:is(:hover, :focus-within) > .message-time { opacity: 1; }
+.message { font-size: 14px; line-height: 1.65; min-width: 0; }
+.message-time { font-size: 12px; line-height: 15px; color: var(--ui-muted); white-space: nowrap; opacity: 0; }
+.message:is(:hover, :focus-within) .message-time { opacity: 1; }
+/* A prompt has no footer, so its time sits in the gap below. */
+.user-message > .message-time { position: absolute; inset-block-start: calc(100% + 1px); inset-inline-end: 4px; pointer-events: none; }
 .slack-message > a { display: flex; align-items: center; gap: 6px; width: fit-content; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
 .slack-message > a:hover { color: var(--ui-accent); }
 .slack-message > a strong { font-weight: 550; }
@@ -115,13 +113,9 @@ button.task-notice:hover { color: var(--ui-foreground); }
   margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
 }
 .copy-response:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
-@media (hover: hover) {
-  .assistant-message:not(:hover) > .copy-response:not(:focus-visible) { opacity: 0; }
-}
-
-.assistant-message { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-.assistant-message > small, .response-reasoning { grid-column: 1 / -1; }
-.assistant-message > .copy-response { margin: -3px 0 -3px 4px; justify-content: center; }
+.assistant-message > small, .response-reasoning { display: block; }
+.response-actions { display: flex; align-items: center; gap: 4px; margin: 4px 0 -6px -8px; }
+.response-actions > .copy-response { margin: 0; justify-content: center; }
 .response-reasoning { font-size: 12px; color: var(--ui-muted); }
 .session-activity, .working { min-width: 0; color: var(--ui-muted); font-size: 13px; line-height: 1.55; }
 .transcript-body > .session-activity { margin-block: -5px; }
@@ -334,6 +328,8 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
   .header-controls > button { padding-inline: 8px; }
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary, .tool-file { min-height: 44px; min-width: 44px; }
+  /* Keep the icon in line with the text inside its larger target. */
+  .response-actions { margin-left: -14px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
 }
