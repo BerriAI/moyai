@@ -23,6 +23,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - Every session in Needs you has an "Acknowledge" checkmark: beside the pin in the sidebar, hover-revealed the same way, and on its board card. It clears the agent's ask without marking the session done, so the session returns to Working, Open PRs, Finished, its pin, its project or Recent.
 - On a family head it clears every session in the family that needs the user.
+- It clears only the ask on screen, so one the agent has since replaced stays in Needs you.
 - The next time the agent asks, the session returns to Needs you.
 
 ## Search

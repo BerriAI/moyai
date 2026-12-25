@@ -259,7 +259,7 @@ test("the board says why a session needs you, opens or acknowledges it from the 
   await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Open Task asked"]')!.click())
   assert.deepEqual(onOpenSession.mock.calls.map(call => call.arguments), [["asked"]])
   await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Acknowledge: Task asked"]')!.click())
-  assert.deepEqual(patches, [{ needsYou: null }])
+  assert.deepEqual(patches, [{ acknowledge: "Pick a region" }])
 
   assert.equal(columns[3].querySelectorAll(".kanban-card").length, 6)
   await clickButton(container, "Show 2 more")

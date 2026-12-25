@@ -890,7 +890,7 @@ function App({ account, onAccountChange }: {
           const reasons = new Map(asking.map(session => [session.id, session.needsYou]))
           // Optimistic, like pinning: the rows leave Needs you at once.
           setSessions(prev => prev.map(s => reasons.has(s.id) ? { ...s, needsYou: null } : s))
-          const results = await Promise.allSettled(asking.map(session => api.editSession(session.id, { needsYou: null })))
+          const results = await Promise.allSettled(asking.map(session => api.editSession(session.id, { acknowledge: session.needsYou! })))
           const failed = new Set(asking.filter((_, index) => results[index].status === "rejected").map(session => session.id))
           if (failed.size) setSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, needsYou: reasons.get(s.id) } : s))
           const error = results.find(result => result.status === "rejected")?.reason

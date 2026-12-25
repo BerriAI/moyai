@@ -239,6 +239,8 @@ export interface Store {
   /** Newest first, excluding non-conversation events. */
   conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
+  /** Clears what the agent asked for, unless it has since asked for something else. */
+  acknowledgeAsk(id: string, ask: string): Promise<void>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
 
@@ -1425,6 +1427,12 @@ export class PostgresStore implements Store {
       if (!archive.rows.length) throw new CheckpointArchiveGone(key)
       return update(tx)
     })
+  }
+
+  async acknowledgeAsk(id: string, ask: string): Promise<void> {
+    const [row] = await this.db.update(sessionsTable).set({ needsYou: null, updatedAt: new Date() })
+      .where(and(eq(sessionsTable.id, id), eq(sessionsTable.needsYou, ask))).returning({ userId: sessionsTable.userId })
+    if (row) await this.notifyUserSessions(this.db, row.userId)
   }
 
   async deleteSession(id: string): Promise<boolean> {
@@ -2859,6 +2867,9 @@ export class MemoryStore implements Store {
     this.sessions.set(id, next)
     this.notifyUserSessions(next.userId)
     return { ...next }
+  }
+  async acknowledgeAsk(id: string, ask: string): Promise<void> {
+    if (this.sessions.get(id)?.needsYou === ask) await this.updateSession(id, { needsYou: null })
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)

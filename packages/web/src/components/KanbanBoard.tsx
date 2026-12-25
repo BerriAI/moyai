@@ -549,7 +549,7 @@ export function KanbanBoard({
   }
 
   function acknowledge(session: Session) {
-    void changeTask(session, () => api.editSession(session.id, { needsYou: null }))
+    void changeTask(session, () => api.editSession(session.id, { acknowledge: session.needsYou! }))
   }
 
   function startTask(session: Session) {
