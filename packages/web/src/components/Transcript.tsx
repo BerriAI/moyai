@@ -35,6 +35,18 @@ function CopyResponse({ text }: { text: string }) {
   </button>
 }
 
+/** When a message was sent. Drawn in the gap below it on hover, so it never moves the text. */
+function MessageTime({ at }: { at: string }) {
+  const date = new Date(at)
+  if (Number.isNaN(date.valueOf())) return null
+  const now = new Date()
+  const day: Intl.DateTimeFormatOptions = date.toDateString() === now.toDateString() ? {}
+    : { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" }
+  return <time className="message-time" dateTime={date.toISOString()}>
+    {date.toLocaleString([], { ...day, hour: "numeric", minute: "2-digit" })}
+  </time>
+}
+
 // Avoid parsing the entire Markdown history on every streaming update.
 const ResponseText = React.memo(function ResponseText({ text, sessionId, media }: {
   text: string; sessionId: string; media?: ComputerMedia[]
@@ -218,6 +230,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             aria-label="Send now"
           >Send now</button>}
         </span>}
+        {queuePos < 0 && <MessageTime at={event.createdAt} />}
       </article>
     }
     if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {
@@ -230,6 +243,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
           {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
         </span>}
+        {kind !== "assistant_delta" && <MessageTime at={event.createdAt} />}
       </article>
     }
     if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
