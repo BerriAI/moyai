@@ -3,10 +3,11 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto"
 import { ReadStream } from "node:fs"
-import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, stat, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
+import { Readable } from "node:stream"
 import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 import { trace } from "@opentelemetry/api"
@@ -19,7 +20,7 @@ import {
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, streamBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
@@ -260,6 +261,111 @@ describe("@moyai/runner", () => {
       await writeFile(join(source, "work.txt"), "restored work")
       return { source, workspace, path, archive: (...names: string[]) => execFileSync("tar", ["-czf", path, "-C", source, "work.txt", ...names]) }
     }
+
+    const setCompression = (t: Cleanup, value: string | undefined) => {
+      const previous = process.env.MOYAI_CHECKPOINT_COMPRESSION
+      t.after(() => {
+        if (previous === undefined) delete process.env.MOYAI_CHECKPOINT_COMPRESSION
+        else process.env.MOYAI_CHECKPOINT_COMPRESSION = previous
+      })
+      if (value === undefined) delete process.env.MOYAI_CHECKPOINT_COMPRESSION
+      else process.env.MOYAI_CHECKPOINT_COMPRESSION = value
+    }
+
+    for (const value of [undefined, "ZSTD"]) {
+      it(`writes an old-runner-compatible gzip checkpoint when compression is ${value ?? "unset"}`, async t => {
+        setCompression(t, value)
+        const { source, workspace } = await fixture(t)
+        await createWorkspaceBundle(source, [], async bundle => {
+          assert.equal((await readFile(bundle.path)).subarray(0, 2).toString("hex"), "1f8b")
+          execFileSync("tar", ["-xzf", bundle.path, "-C", workspace])
+          assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+        })
+      })
+    }
+
+    it("round-trips a zstd checkpoint with magic bytes split across stream chunks", async t => {
+      try {
+        execFileSync("zstd", ["--version"], { stdio: "ignore" })
+      } catch {
+        return t.skip("zstd is unavailable")
+      }
+      setCompression(t, "zstd")
+      const { source, workspace } = await fixture(t)
+      const key = randomBytes(32).toString("base64url")
+      await createWorkspaceBundle(source, [], async bundle => {
+        const bytes = await readFile(bundle.path)
+        assert.equal(bytes.subarray(0, 4).toString("hex"), "28b52ffd")
+        delete process.env.MOYAI_CHECKPOINT_COMPRESSION
+        const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1, 3), bytes.subarray(3)])
+        const result = await extractWorkspaceStream(workspace, input, key)
+        assert.equal(result.bytes, bundle.bytes)
+        assert.equal(result.nativeRestored, false)
+        assert.equal(await restoreNativeState(bundle, key), false)
+        assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+        await clearWorkspace(workspace)
+        await extractWorkspaceBundle(workspace, bundle)
+        assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+      })
+    })
+
+    it("reads legacy gzip checkpoints from a stream and from a file", async t => {
+      const { workspace, path, archive } = await fixture(t)
+      archive()
+      const bytes = await readFile(path)
+      const result = await extractWorkspaceStream(workspace, Readable.from([bytes.subarray(0, 2), bytes.subarray(2)]))
+      assert.equal(result.bytes, bytes.length)
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+      await clearWorkspace(workspace)
+      await extractWorkspaceBundle(workspace, { path, bytes: bytes.length })
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+    })
+
+    it("reads a checkpoint from a web stream that preserves plain Uint8Array chunks", async t => {
+      const { workspace, path, archive } = await fixture(t)
+      archive()
+      const checkpoint = await readFile(path)
+      const bytes = new Uint8Array(checkpoint.buffer, checkpoint.byteOffset, checkpoint.byteLength)
+      const stream = Readable.fromWeb(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, 2))
+          controller.enqueue(bytes.subarray(2))
+          controller.close()
+        },
+      }), { objectMode: true })
+      const result = await extractWorkspaceStream(workspace, stream)
+      assert.equal(result.bytes, bytes.length)
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+    })
+
+    it("reads the first native-state member in a large zstd checkpoint", async t => {
+      try {
+        execFileSync("zstd", ["--version"], { stdio: "ignore" })
+      } catch {
+        return t.skip("zstd is unavailable")
+      }
+      const { source, path } = await fixture(t)
+      await writeFile(join(source, nativeEntry), randomBytes(64))
+      await writeFile(join(source, "large.bin"), randomBytes(3 * 1024 * 1024))
+      execFileSync("tar", ["-I", "zstd -1 -T0", "-cf", path, "-C", source, nativeEntry, "large.bin"])
+      const { size: bytes } = await stat(path)
+      assert.ok(bytes > 2 * 1024 * 1024)
+      assert.equal(await restoreNativeState({ path, bytes }, randomBytes(32).toString("base64url")), false)
+    })
+
+    it("rejects an empty or truncated checkpoint stream", async t => {
+      const { workspace } = await fixture(t)
+      await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))
+      await assert.rejects(extractWorkspaceStream(workspace, Readable.from([Buffer.from([0x28, 0xb5])])))
+    })
+
+    it("aborts while waiting for the archive signature", { timeout: 5_000 }, async t => {
+      const { workspace } = await fixture(t)
+      const controller = new AbortController()
+      const input = new Readable({ read() { this.push(Buffer.from([0x28])); controller.abort() } })
+      await assert.rejects(extractWorkspaceStream(workspace, input, undefined, controller.signal), { name: "AbortError" })
+      assert.equal(input.destroyed, true)
+    })
 
     it("starts extraction before an HTTP download finishes and counts bytes without exposing native state", async t => {
       const { source, workspace, path, archive } = await fixture(t)
@@ -668,11 +774,13 @@ createInterface({ input: process.stdin }).on("line", line => {
   const changedWhileReadTar = (failedAttempts: number | "every", exitCode = 1) => [
     "#!/bin/sh",
     'bin=$(dirname "$0")',
-    'if [ "$1" = -czf ]; then',
+    'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
+    '  out=$2',
+    '  if [ "$1" = -I ]; then out=$4; fi',
     '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
     '  echo "$count" > "$bin/attempts"',
     failedAttempts === "every" ? '  if true; then' : `  if [ "$count" -le ${failedAttempts} ]; then`,
-    '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+    '    echo "unfaithful snapshot, not an archive" > "$out"',
     '    if [ "${LC_ALL:-}" = C ]; then',
     '      echo "tar: ./qa-archive-probe/volatile: file changed as we read it" >&2',
     "    else",
@@ -876,11 +984,13 @@ createInterface({ input: process.stdin }).on("line", line => {
     const mixedTar = [
       "#!/bin/sh",
       'bin=$(dirname "$0")',
-      'if [ "$1" = -czf ]; then',
+      'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
+      '  out=$2',
+      '  if [ "$1" = -I ]; then out=$4; fi',
       '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
       '  echo "$count" > "$bin/attempts"',
       '  if [ "$count" -le 2 ]; then',
-      '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+      '    echo "unfaithful snapshot, not an archive" > "$out"',
       ...hermesTraceStderr.map(line => `    echo "${line}" >&2`),
       "    exit 1",
       "  fi",
@@ -901,7 +1011,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const unrelatedTar = [
       "#!/bin/sh",
       'bin=$(dirname "$0")',
-      'if [ "$1" = -czf ]; then',
+      'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
       '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
       '  echo "$count" > "$bin/attempts"',
       ...hermesTraceStderr.slice(0, 2).map(line => `  echo "${line}" >&2`),
@@ -940,7 +1050,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const fatalTar = [
       "#!/bin/sh",
       'bin=$(dirname "$0")',
-      'if [ "$1" = -czf ]; then',
+      'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
       '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
       '  echo "$count" > "$bin/attempts"',
       '  echo "tar: ./volatile: Cannot open: Permission denied" >&2',
