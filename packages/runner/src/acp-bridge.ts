@@ -573,6 +573,13 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text) ||
         (mcpCall && /\bECONN[A-Z]+\b/.test(text))) return failure("network error", "upstream_connection_error")
   }
+  // The MCP transport could not deliver the request, and the harness withheld
+  // the reply body, so no status is left to classify. The tool never ran.
+  // Checked last so a cause that did survive in the text keeps its own class.
+  // Read from the unbounded signal: a bounded one starts with its tail.
+  if (mcpCall && nonemptySignals.some(signal => /^\s*(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(signal))) {
+    return failure("MCP endpoint request failed", "upstream_connection_error")
+  }
   return failure("tool call failed", "tool_failed")
 }
 
