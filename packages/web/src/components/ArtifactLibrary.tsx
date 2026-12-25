@@ -87,6 +87,8 @@ export function ArtifactLibrary({ route, navigate }: {
   const { search, owner } = parseQuery(settled)
   // A link to one page opens it alone. The list loads only when asked for.
   const [linked, setLinked] = React.useState(!!route.artifactId)
+  // Reaching the list any way, including browser Back, ends that.
+  if (linked && !route.artifactId) setLinked(false)
   const alone = linked && !!route.artifactId
   const library = useLibrary(owner, search, !alone)
   const rows = library.data?.rows ?? []
@@ -147,7 +149,7 @@ export function ArtifactLibrary({ route, navigate }: {
     </section>}
     {selected ? <ArtifactViewer key={selected} id={selected} items={alone ? undefined : rows.map(item => item.artifact_id)}
       select={artifactId => navigate({ ...route, artifactId }, { replace: true })}
-      close={() => { setLinked(false); navigate({ ...route, artifactId: null }) }}
+      close={() => navigate({ ...route, artifactId: null })}
       library={{ more: library.hasNextPage, expanded: alone || expanded, onExpand: () => alone ? setLinked(false) : setExpanded(!expanded),
         onShared: () => void queries.invalidateQueries({ queryKey: ["artifacts"] }) }} />
       : <div className="artifact-viewer" />}

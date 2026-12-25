@@ -156,3 +156,18 @@ for (const wide of [true, false]) test(`a link to one page opens it without the 
   await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body a")
   assert.equal(rows().length, 2, "a page picked from the list keeps the list")
 })
+
+test("going back to the list after reloading a page keeps the list for the next pick", async t => {
+  const { window, container, settle, rows } = await mountLibrary(t, { path: "/artifacts/b", list: () => ({
+    artifacts: [item("a", "ana"), item("b", "ana")], next_offset: null,
+  }) })
+  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body b")
+  await act(async () => {
+    window.history.replaceState(null, "", "/artifacts")
+    window.dispatchEvent(new window.PopStateEvent("popstate"))
+  })
+  await settle(() => rows().length === 2)
+  await act(async () => rows()[1].click())
+  await settle(() => window.location.pathname === "/artifacts/b")
+  assert.equal(rows().length, 2)
+})
