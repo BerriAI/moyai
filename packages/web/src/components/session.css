@@ -119,6 +119,11 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .assistant-message > small, .response-reasoning { display: block; }
 .response-actions { display: flex; align-items: center; gap: 4px; margin: 4px 0 -6px -8px; }
 .response-actions > .copy-response { margin: 0; justify-content: center; }
+/* Only the latest answer keeps its actions in view. Earlier ones hold the space and show them on hover. */
+@media (hover: hover) {
+  .response-actions { transition: opacity 120ms ease; }
+  .assistant-message:has(~ .assistant-message > .response-actions):not(:hover, :focus-within) > .response-actions { opacity: 0; }
+}
 .response-reasoning { font-size: 12px; color: var(--ui-muted); }
 .session-activity, .working { min-width: 0; color: var(--ui-muted); font-size: 13px; line-height: 1.55; }
 .transcript-body > .session-activity { margin-block: -5px; }
