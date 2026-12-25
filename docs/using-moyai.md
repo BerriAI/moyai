@@ -27,6 +27,7 @@ Open **Bots → Chat** to resume your private conversation with a bot. Moyai kee
 - **Run in background** starts a separate session with its own workspace. Give it the context it needs. ACP adapters that advertise HTTP MCP can also call `delegate_task` during a bot chat. The runner must be able to reach `MOYAI_PUBLIC_URL`.
 - The chat receives the task link and its first turn’s result. Open a task to continue working in its session.
 - Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped.
+- An automation can set a **condition script**: a bash script that runs in the run’s sandbox before the agent starts. Exit 0 starts the agent; any other exit (or a script that cannot run) ends the run as *condition not met* without a model call. The script runs in the workspace with the sandbox’s non-secret environment, so it can poll HTTP endpoints or inspect checked-out files, but turn credentials are withheld. It needs `MOYAI_RUNNER_BIND_PRIVATE_KEY`, like workspace preparation.
 
 With Temporal enabled, Moyai reconciles cron automations into Temporal Schedules on startup and after edits. Grant the worker permission to manage schedules. Use the same timezone, task queue and signing secret across replicas. Replace all process-local schedulers together during an upgrade to avoid duplicate runs. Single-process mode uses Croner locally.
 
