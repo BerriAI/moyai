@@ -59,15 +59,23 @@ export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
 export const McpEndpointSchema = z.object({ url: z.string().url(), token: secret(z.string().trim().min(1)) })
 
-const OnePasswordName = z.string().min(1).max(512)
-export const OnePasswordList = z.object({
-  vault: OnePasswordName.optional(),
-  item: OnePasswordName.optional(),
+const SecretSourceId = z.string().min(1).max(64)
+const SecretPath = z.array(z.string().min(1).max(512)).max(16)
+export const SecretList = z.object({
+  source: SecretSourceId,
+  path: SecretPath,
   query: z.string().max(256).optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
 }).strict()
-export const OnePasswordField = z.object({ vault: OnePasswordName, item: OnePasswordName, field: OnePasswordName }).strict()
-export const OnePasswordRequest = z.union([OnePasswordList, OnePasswordField])
+export const SecretRead = z.object({ source: SecretSourceId, path: SecretPath.min(1) }).strict()
+export const SecretRequest = z.discriminatedUnion("action", [
+  SecretList.extend({ action: z.literal("list") }), SecretRead.extend({ action: z.literal("read") }),
+])
+export type SecretRequest = z.infer<typeof SecretRequest>
+
+/** Lets one run look things up in one connected secret manager. `levels` names the parts of a path. */
+const SecretSourceGrant = z.object({ id: SecretSourceId, label: z.string().min(1), levels: z.array(z.string().min(1)), token: secret() })
+export type SecretSourceGrant = z.infer<typeof SecretSourceGrant>
 
 // Only these public explanations may cross from the image relay to the agent.
 export const imageFailureReasons = {
@@ -174,6 +182,9 @@ export const RunnerTurnRequestSchema = z.object({
   delegation: McpEndpointSchema.optional(),
   knowledge: McpEndpointSchema.optional(),
   sessionLookup: McpEndpointSchema.optional(),
+  secretSources: z.array(SecretSourceGrant).optional(),
+  // TODO: Delete this and /api/internal/onepassword once no sandbox from before `secretSources` can
+  // still be running. A session's sandbox can outlive several server upgrades.
   onePasswordGrant: secret().optional(),
   orchestration: McpEndpointSchema.optional(),
   acpPeerToken: secret().optional(),

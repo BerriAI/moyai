@@ -49,11 +49,11 @@ import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
+import { registerSecretSources } from "./secret-sources.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { publicationsPath, registerPublications } from "./publications.js"
 import { registerRunnerPreview } from "./preview.js"
-import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
@@ -142,7 +142,7 @@ function collectTurnSecrets(req: RunnerTurnRequest): string[] {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/secrets/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -221,7 +221,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
-  const onePassword = registerOnePassword(app)
+  const secretSources = registerSecretSources(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
@@ -1203,8 +1203,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
             : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
-          if (parsed.onePasswordGrant) {
-            const local = onePassword.begin(reveal(parsed.onePasswordGrant), controller.signal, AsyncLocalStorage.bind((value: string) => {
+          if (parsed.secretSources) {
+            const local = secretSources.begin(parsed.secretSources, controller.signal, AsyncLocalStorage.bind((value: string) => {
               // A command can print the field into the adapter's private transcript
               // before stream redaction. Retire it before exposing the file path.
               allowedNativeSessionId = null
@@ -1214,8 +1214,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               secrets.push(value)
               addRedactedSecret(value)
             }))
-            if (local) additionalServers.onepassword = local
-            delete parsed.onePasswordGrant
+            if (local) additionalServers.secrets = local
+            delete parsed.secretSources
           }
           const prepared = await skills.begin(parsed, controller.signal,
             message => stream.emit({ type: "status", message }, secrets))
@@ -1285,7 +1285,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       })
       .finally(() => images.end())
       .finally(() => publications.end())
-      .finally(() => onePassword.end())
+      .finally(() => secretSources.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {

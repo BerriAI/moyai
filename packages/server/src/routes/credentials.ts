@@ -1,6 +1,6 @@
 import { Readable } from "node:stream"
 import { trace } from "@opentelemetry/api"
-import { OnePasswordRequest } from "@moyai/shared"
+import { reveal, SecretRequest } from "@moyai/shared"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser, usesDirectory } from "../auth/auth.js"
@@ -13,6 +13,15 @@ const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
 // Git hosts serve a repository with or without the .git suffix, so accept both.
 const GitRepository = z.string().max(520).regex(/^(?:[a-z\d-]+\/[\w.-]+|[a-z\d-]+(?:\.[a-z\d-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
   .transform(path => path.replace(/\.git$/i, ""))
+
+const OnePasswordName = z.string().min(1).max(512).optional()
+// What a runner from before `secretSources` sends. Delete it with `onePasswordGrant`.
+const OlderOnePasswordRequest = z.object({
+  vault: OnePasswordName, item: OnePasswordName, field: OnePasswordName, query: z.string().optional(), offset: z.number().int().min(0).optional(),
+}).strict().transform(({ vault, item, field, ...paging }): SecretRequest => {
+  const path = [vault, item, field].filter(name => name !== undefined)
+  return field === undefined ? { action: "list", source: "onepassword", path, ...paging } : { action: "read", source: "onepassword", path }
+})
 
 function drainOversizedPush(request: FastifyRequest["raw"]) {
   return new Promise<void>(resolve => {
@@ -45,36 +54,42 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
         reply.header("cache-control", "no-store")
         if (getRequestUser(request, config)?.role !== "admin") return reply.code(403).send()
       })
-      const connection = "/api/admin/onepassword"
-      routes.get(connection, () => broker.onePassword.status())
-      routes.put(connection, { bodyLimit: 16_384 }, async (request, reply) => {
-        const body = z.object({ token: z.string().trim().startsWith("ops_").max(12_000).nullable() }).strict().safeParse(request.body)
-        if (!body.success) return reply.code(400).send({ error: "Enter a 1Password service account token." })
-        try {
-          const status = await broker.onePassword.change(body.data.token)
-          if (!status) return reply.code(400).send({ error: "Give the service account read access to at least one vault." })
-          return status
-        } catch (error) {
-          if (error instanceof WorkspaceError) return reply.code(error.statusCode).send({ error: error.message })
-          return reply.code(502).send({ error: "Could not update 1Password. Check the service account token and vault access." })
-        }
-      })
-    })
-    app.post("/api/internal/onepassword", { bodyLimit: 8192 }, async (request, reply) => {
-      reply.header("cache-control", "no-store")
-      const auth = request.headers.authorization
-      if (!auth?.startsWith("Bearer ")) return reply.code(401).send()
-      const parsed = OnePasswordRequest.safeParse(request.body)
-      if (!parsed.success) return reply.code(400).send()
-      try {
-        const result = await broker.onePassword.request(auth.slice(7), parsed.data)
-        if (!result) return reply.code(403).send()
-        if ("missing" in result) return reply.code(404).send()
-        return result
-      } catch {
-        return reply.code(502).send()
+      for (const connection of broker.secretSources.all) {
+        const { id, credential, messages } = connection.source
+        const path = `/api/admin/${id}`
+        const Change = z.object({ token: credential.nullable() }).strict()
+        routes.get(path, () => connection.status())
+        routes.put(path, { bodyLimit: 16_384 }, async (request, reply) => {
+          const body = Change.safeParse(request.body)
+          if (!body.success) return reply.code(400).send({ error: messages.credential })
+          try {
+            const status = await connection.change(body.data.token)
+            if (!status) return reply.code(400).send({ error: messages.empty })
+            return status
+          } catch (error) {
+            if (error instanceof WorkspaceError) return reply.code(error.statusCode).send({ error: error.message })
+            return reply.code(502).send({ error: messages.failed })
+          }
+        })
       }
     })
+    for (const [path, Lookup] of [["/api/internal/secrets", SecretRequest], ["/api/internal/onepassword", OlderOnePasswordRequest]] as const) {
+      app.post(path, { bodyLimit: 16_384 }, async (request, reply) => {
+        reply.header("cache-control", "no-store")
+        const auth = request.headers.authorization
+        if (!auth?.startsWith("Bearer ")) return reply.code(401).send()
+        const parsed = Lookup.safeParse(request.body)
+        if (!parsed.success) return reply.code(400).send()
+        try {
+          const result = await broker.secretSources.request(auth.slice(7), parsed.data)
+          if (!result) return reply.code(403).send()
+          if ("missing" in result) return reply.code(404).send()
+          return "value" in result ? { value: reveal(result.value) } : result
+        } catch {
+          return reply.code(502).send()
+        }
+      })
+    }
   }
 
   const path = "/api/settings/secrets"

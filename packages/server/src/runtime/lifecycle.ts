@@ -2464,8 +2464,7 @@ export class SessionOrchestrator {
     }) : undefined)
     if (delegation) secrets.push(delegation.token)
     const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
-    const onePasswordGrant = allowTools ? await this.credentials.onePassword.forTurn(session, run) : undefined
-    if (onePasswordGrant) secrets.push(onePasswordGrant)
+    const secretSources = allowTools ? await this.credentials.secretSources.forTurn(session, run) : []
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     if (sessionLookup) secrets.push(sessionLookup.token)
@@ -2518,7 +2517,7 @@ export class SessionOrchestrator {
       workspacePreparation,
       condition,
       delegation: endpoint(delegation), sessionLookup: endpoint(sessionLookup), knowledge: endpoint(knowledge),
-      onePasswordGrant: seal(onePasswordGrant), orchestration: endpoint(orchestration), acpPeerToken: seal(peerAcp),
+      secretSources, onePasswordGrant: secretSources.find(source => source.id === "onepassword")?.token, orchestration: endpoint(orchestration), acpPeerToken: seal(peerAcp),
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? seal(this.computerKey(session)) : undefined,
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
         ? workspaceInstructions + "\n" + localHandoffInstructions : workspaceInstructions,

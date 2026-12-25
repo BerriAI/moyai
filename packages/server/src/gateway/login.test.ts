@@ -652,6 +652,24 @@ describe("delegated LiteLLM sign-in", () => {
     }
   })
 
+  it("gives a member's turn each connected secret manager, readable by newer and older runners, and a bot's turn none", async t => {
+    const { orchestrator, automate, bot } = await taskMcpFixture(t)
+    const connection = orchestrator.credentials.secretSources.get("onepassword")
+    assert.ok(connection)
+    assert.equal((await automate()).secretSources?.length, 0)
+    t.mock.method(connection.source, "connect", async () => ({
+      list: async () => [{ id: "vault", title: "Vault" }], read: async () => undefined,
+    }))
+    await connection.change("fixture")
+    const turn = await automate()
+    assert.ok(turn.onePasswordGrant)
+    assert.deepEqual(turn.secretSources, [
+      { id: "onepassword", label: "1Password", levels: ["vault", "item", "field"], token: turn.onePasswordGrant },
+    ])
+    const botTurn = await automate(bot.id)
+    assert.deepEqual([botTurn.secretSources, botTurn.onePasswordGrant], [[], undefined])
+  })
+
   it("withholds automation MCP when its creator is removed or disabled", async t => {
     const { store, orchestrator, creator, automate, call, task } = await taskMcpFixture(t)
     const before = await automate()

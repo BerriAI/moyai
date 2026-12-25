@@ -518,13 +518,13 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
     if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
-    if (errorClass === "onepassword.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
-    if (errorClass.startsWith("onepassword.")) {
+    if (errorClass === "secrets.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
+    if (errorClass.startsWith("secrets.")) {
       const header = TOOL_ERROR_CLASS_PREFIX + errorClass + "\n"
       for (const text of boundedSignals) {
         const start = text.startsWith("```\n") ? 4 : 0
         if (!text.startsWith(header, start)) continue
-        const match = /^1Password [^\r\n]* \(HTTP (\d{3})\)\.$/m.exec(text.slice(start + header.length).split("\n", 1)[0])
+        const match = /^[^\r\n]* \(HTTP (\d{3})\)\.$/m.exec(text.slice(start + header.length).split("\n", 1)[0])
         if (match) return { reason: errorClass, type: errorClass, httpStatus: Number(match[1]) }
       }
     }

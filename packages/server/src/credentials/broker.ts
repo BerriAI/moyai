@@ -9,8 +9,9 @@ import { GatewayCredentials } from "./gateway.js"
 import type { GitProviderRegistry } from "../git-providers/registry.js"
 import { GitHubCredentials } from "./github.js"
 import { inheritedTaskScope, runPrincipal } from "./grants.js"
-import { OnePasswordSecrets } from "./onepassword.js"
+import { onePasswordSource } from "./onepassword.js"
 import { PersonalSecrets } from "./personal-secrets.js"
+import { SecretSources } from "./secret-sources.js"
 import { SlackCredentials, type WorkspaceTools } from "./slack.js"
 
 const fallbackRelaySecret = randomBytes(32).toString("base64url")
@@ -20,7 +21,7 @@ export class CredentialBroker {
   readonly gateway: GatewayCredentials
   readonly slack: SlackCredentials
   readonly personalSecrets: PersonalSecrets
-  readonly onePassword: OnePasswordSecrets
+  readonly secretSources: SecretSources
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
     workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry) {
@@ -30,7 +31,7 @@ export class CredentialBroker {
     this.gateway = new GatewayCredentials(store, gateway)
     this.slack = new SlackCredentials(workspaceTools)
     this.personalSecrets = new PersonalSecrets(config, store, box)
-    this.onePassword = new OnePasswordSecrets(config, store, box)
+    this.secretSources = new SecretSources(config, store, box, [onePasswordSource()])
   }
 
   async turnBundle(session: Session, run: Run, harnessId: string, repositories: RepositoryWorkspaceContext,
