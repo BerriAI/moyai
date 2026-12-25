@@ -886,6 +886,17 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
+        onAcknowledgeSessions={async asking => {
+          const reasons = new Map(asking.map(session => [session.id, session.needsYou]))
+          // Optimistic, like pinning: the rows leave Needs you at once.
+          setSessions(prev => prev.map(s => reasons.has(s.id) ? { ...s, needsYou: null } : s))
+          const results = await Promise.allSettled(asking.map(session => api.editSession(session.id, { acknowledge: session.needsYou! })))
+          const failed = new Set(asking.filter((_, index) => results[index].status === "rejected").map(session => session.id))
+          if (failed.size) setSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, needsYou: reasons.get(s.id) } : s))
+          const error = results.find(result => result.status === "rejected")?.reason
+          setSessionError(error ? error instanceof Error ? error.message : "Could not update this session." : "")
+          await refreshSessions().catch(() => {})
+        }}
         onMoveSessionToFolder={async (sessionId, folderId) => {
           try {
             await api.editSession(sessionId, { folderId })

@@ -131,7 +131,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
-      onDeleteSession: async () => {}, onTogglePinSession: async () => {},
+      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
       onMoveSessionToFolder: async () => {}, ...props,
     }))))
   }
@@ -235,7 +235,7 @@ test("the mobile drawer's logo includes its visible brand in the accessible name
   assert.equal(logo.getAttribute("aria-expanded"), "true")
 })
 
-test("the board says why a session needs you, opens or finishes it from the card, and folds long finished work", async t => {
+test("the board says why a session needs you, opens or acknowledges it from the card, and folds long finished work", async t => {
   const patches: object[] = []
   t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
     if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)))
@@ -258,8 +258,8 @@ test("the board says why a session needs you, opens or finishes it from the card
   assert.match(columns[0].querySelector(".kanban-pr")!.textContent!, /example\/web#7 merged/)
   await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Open Task asked"]')!.click())
   assert.deepEqual(onOpenSession.mock.calls.map(call => call.arguments), [["asked"]])
-  await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Mark done: Task asked"]')!.click())
-  assert.deepEqual(patches, [{ boardStage: "done" }])
+  await act(async () => columns[0].querySelector<HTMLButtonElement>('[aria-label="Acknowledge: Task asked"]')!.click())
+  assert.deepEqual(patches, [{ acknowledge: "Pick a region" }])
 
   assert.equal(columns[3].querySelectorAll(".kanban-card").length, 6)
   await clickButton(container, "Show 2 more")

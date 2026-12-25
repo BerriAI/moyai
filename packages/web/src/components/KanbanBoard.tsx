@@ -105,6 +105,7 @@ function KanbanCard({
   onAction,
   onDelete,
   onMoveStage,
+  onAcknowledge,
   onStart,
 }: {
   task: KanbanTask
@@ -118,6 +119,7 @@ function KanbanCard({
   onAction: (action: OrganizationAction) => void
   onDelete: (session: Session) => void
   onMoveStage: (session: Session, stage: ManualBoardStage) => void
+  onAcknowledge: (session: Session) => void
   onStart: (session: Session) => void
 }) {
   const { session, title, isSlack, folderName } = task
@@ -232,8 +234,11 @@ function KanbanCard({
 
       {(task.column === "needs_input" || start) && <div className="kanban-card-footer">
         {start || <Button size="sm" variant="secondary" aria-label={`Open ${title}`} onClick={() => onOpen(session.id)}>Open</Button>}
-        {canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
-          disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}
+        {task.column === "needs_input"
+          ? <button className="kanban-card-menu" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
+            disabled={pending} onClick={() => onAcknowledge(session)}><Check size={15} aria-hidden /></button>
+          : canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
+            disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}
       </div>}
     </article>
   )
@@ -543,6 +548,10 @@ export function KanbanBoard({
     void changeTask(session, () => api.editSession(session.id, { boardStage: stage }))
   }
 
+  function acknowledge(session: Session) {
+    void changeTask(session, () => api.editSession(session.id, { acknowledge: session.needsYou! }))
+  }
+
   function startTask(session: Session) {
     const draft = session.backlogDraft
     if (!draft) return onOpenSession(session.id)
@@ -600,7 +609,7 @@ export function KanbanBoard({
       pending={pending.has(task.session.id)} showProjectTag={resolvedScope.kind === "all"}
       dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
       onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
-      onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onStart={startTask} />
+      onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onAcknowledge={acknowledge} onStart={startTask} />
   }
 
   return (

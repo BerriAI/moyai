@@ -192,6 +192,8 @@ type Actions = {
   onOpen(id: string): void
   onDelete(session: Session): void
   onTogglePin(session: Session): void
+  /** Clears the agent's ask, so each session goes back to wherever it otherwise belongs. */
+  onAcknowledge(sessions: Session[]): void
   onAction(action: OrganizationAction): void
 }
 
@@ -225,9 +227,13 @@ function pullRequestState(pullRequests: Session["pullRequests"]) {
   return pullRequests.some(pr => pr.status === "merged") ? "merged" : "closed"
 }
 
-function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
+function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTogglePin, onAcknowledge, onAction }: Actions & {
   row: Row; child?: boolean
+  /** Sessions grouped under this row, which can hold it in Needs you. */
+  nested?: Row[]
 }) {
+  const { session, title, preview, isSlack, sent, day, clock } = row
+  const asking = [row, ...nested].map(member => member.session).filter(needsYou)
   const showSlackSource = isSlack && !child
   // The shared clock is the row's only time source, so a held clock keeps labels still through unrelated rerenders.
   const now = useMinuteClock()
@@ -255,6 +261,8 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
+    {asking.length > 0 && <button className="sidebar-session-ack" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
+      onClick={() => onAcknowledge(asking)}><Check size={15} aria-hidden /></button>}
     <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {/* A filled pin marks the pinned state; the slashed icon read as "not pinned". The label still says Unpin. */}
@@ -543,7 +551,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   const list = (items: Row[]) => items.map(row => {
     const nested = descendants(row.session.id)
     return <React.Fragment key={row.session.id}>
-      <SessionRow row={row} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
+      <SessionRow row={row} nested={nested} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
       {nested.length > 0 && <ChildGroup parent={row} rows={nested} openChoices={openChoices}
         kind={nested.every(item => related.has(item.session.id)) ? "related" : "child"} {...rowProps} />}
     </React.Fragment>
