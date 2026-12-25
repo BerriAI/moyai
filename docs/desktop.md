@@ -39,4 +39,6 @@ npm ci
 npm run package -- --mac
 ```
 
-Builds go to `packages/desktop/release`. To sign and notarize, set electron-builder's `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. The app checks the `desktop-latest` GitHub release for updates, which macOS installs only for signed builds. Upload the zip, dmg and `latest-mac.yml` there to publish one.
+Builds go to `packages/desktop/release`. A build without a certificate is only for testing on your own Mac. To share the app, sign and notarize it, or macOS blocks it on other Macs.
+
+To sign and notarize, set electron-builder's `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. The app checks the `desktop-latest` GitHub release for updates, which macOS installs only for signed builds. Upload the zip, dmg and `latest-mac.yml` there to publish one.
