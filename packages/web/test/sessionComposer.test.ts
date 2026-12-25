@@ -2706,7 +2706,7 @@ test("the owner's choice between versions names the workspace version shown, and
   await act(async () => { select.value = "private"; select.dispatchEvent(new window.Event("change", { bubbles: true })) })
   assert.equal(patches.length, 0)
   assert.match(document.querySelector('[role="dialog"]')!.textContent, /Member text.*A workspace version you have not used is discarded/s)
-  for (const label of ["Keep my version for everyone", "Use the workspace version", "Change visibility"]) await clickButton(document, label)
+  for (const label of ["Keep my version for everyone", "Use the workspace version", "Change access"]) await clickButton(document, label)
   assert.deepEqual(patches.map(patch => [patch.expectedUpdatedAt, patch.expectedWorkspaceEdit, patch.workspaceEdit, patch.systemPrompt, patch.visibility]), [
     [bot.updatedAt, member.updatedAt, null, undefined, undefined],
     [bot.updatedAt, member.updatedAt, undefined, "Member text", undefined],
