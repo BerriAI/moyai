@@ -45,8 +45,11 @@ function serviceError(statusCode: number, message: string): Error & { statusCode
   return Object.assign(new Error(message), { statusCode })
 }
 
-function normalizedCondition(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null
+// Blank or absent means no condition. Any other non-string is left for the
+// schema to reject, so a malformed condition never silently stores no gate.
+function normalizedCondition(value: unknown): unknown {
+  if (value === undefined || value === null) return null
+  return typeof value === "string" && !value.trim() ? null : value
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -217,7 +220,7 @@ export class AutomationService {
     const merged: Automation = {
       ...current, ...parsed.data, triggerFilter, updatedAt: revision,
       conditionScript: parsed.data.conditionScript === undefined
-        ? current.conditionScript : normalizedCondition(parsed.data.conditionScript),
+        ? current.conditionScript : parsed.data.conditionScript?.trim() ? parsed.data.conditionScript : null,
     }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"

@@ -70,10 +70,10 @@ function capture(stream: NodeJS.ReadableStream) {
   }
 }
 
-function runScript(script: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, timeoutMs: number) {
+function runScript(script: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, timeoutMs: number, strict = true) {
   return new Promise<{ failure?: string; output: string }>(resolve => {
     signal.throwIfAborted()
-    const shell = isolatedHarness("/bin/bash", ["-e", "-o", "pipefail", script])
+    const shell = isolatedHarness("/bin/bash", strict ? ["-e", "-o", "pipefail", script] : [script])
     const child = spawn(shell.executable, shell.args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] })
     const stdout = capture(child.stdout)
     const stderr = capture(child.stderr)
@@ -126,7 +126,9 @@ export async function runAutomationCondition(
       await writeFile(file, script + "\n", { mode: agentFileMode })
       const env = preparationEnvironment(turn.env)
       delete env.MOYAI_GIT_READ_RELAY
-      outcome = await withRedactedSecrets(proxyCredentials(env), () => runScript(file, directory, env, signal, timeoutMs))
+      // Plain Bash semantics, unlike setup commands: a condition often tests a
+      // failing command (`grep -q`, `$?`) and decides with its own exit code.
+      outcome = await withRedactedSecrets(proxyCredentials(env), () => runScript(file, directory, env, signal, timeoutMs, false))
     } finally {
       await rm(scratch, { recursive: true, force: true })
     }

@@ -2353,9 +2353,14 @@ export class SessionOrchestrator {
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     // The automation's owner-authored condition gates only the admitted task
     // turn: a later wake or follow-up must not re-run it.
-    const conditionScript = automation && session.automationId && session.taskKey === run.operationKey
-      ? (await this.store.getAutomation(session.automationId))?.conditionScript ?? undefined
-      : undefined
+    let conditionScript: string | undefined
+    if (automation && session.automationId && session.taskKey === run.operationKey) {
+      const current = await this.store.getAutomation(session.automationId)
+      // Deleted while its task waited for a sandbox: its condition is gone, so
+      // the run must not start ungated.
+      if (!current) throw new Error("Automation is unavailable")
+      conditionScript = current.conditionScript ?? undefined
+    }
     let admissionScope = admission.scope
     let workspacePreparation
     let condition

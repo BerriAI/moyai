@@ -64,8 +64,14 @@ it("gates the agent on a signed automation condition", async t => {
   assert.match(terminal.type === "complete" ? terminal.text : "", /queue empty/)
   assert.equal(mock.mock.callCount(), 1)
 
+  // A failing intermediate command does not end the script: the condition
+  // decides with its own exit code.
+  assert.deepEqual(events((await submit('grep -q ERROR /dev/null\nfound=$?\nfalse | true\n[ "$found" -ne 0 ]')).body),
+    [{ type: "complete", text: "Agent ran." }])
+  assert.equal(mock.mock.callCount(), 2)
+
   // A script that cannot run also skips instead of spending an agent turn.
   const broken = events((await submit("missing-binary-for-condition")).body).at(-1)
   assert.ok(broken?.type === "complete" && broken.conditionNotMet === true)
-  assert.equal(mock.mock.callCount(), 1)
+  assert.equal(mock.mock.callCount(), 2)
 })

@@ -245,6 +245,11 @@ describe("automation management", () => {
         name: "Plain", prompt: "Review CI", cronExpression: "0 9 * * *", conditionScript: "",
       } })
       assert.equal(plain.json().automation.conditionScript, null)
+      // A malformed condition is rejected instead of storing no gate.
+      const malformed = await context.app.inject({ method: "POST", url: "/api/automations", payload: {
+        name: "Malformed", prompt: "Review CI", cronExpression: "0 9 * * *", conditionScript: ["exit 1"],
+      } })
+      assert.equal(malformed.statusCode, 400)
     } finally { await context.close() }
   })
 
