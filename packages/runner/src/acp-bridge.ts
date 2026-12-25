@@ -550,11 +550,6 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const prefixStatus = MCP_FAILURE_STATUS_PREFIX.exec(head)?.[1]
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
     if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
-    // The MCP transport could not deliver the request, and the harness withheld
-    // the reply body, so no status is left to classify. The tool never ran.
-    if (mcpCall && /^(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(head.trimStart())) {
-      return failure("MCP endpoint request failed", "upstream_connection_error")
-    }
     if (mcpCall && /^(?:Error:\s*)?query parse error\b/i.test(head.trimStart())) return failure("invalid arguments", "invalid_arguments")
     // The connector answered, but its reply was over the size it will relay.
     // The caller has to narrow the request; retrying the same call cannot work.
@@ -577,6 +572,12 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return failure("rate or quota limit exceeded", "rate_limited")
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text) ||
         (mcpCall && /\bECONN[A-Z]+\b/.test(text))) return failure("network error", "upstream_connection_error")
+  }
+  // The MCP transport could not deliver the request, and the harness withheld
+  // the reply body, so no status is left to classify. The tool never ran.
+  // Checked last so a cause that did survive in the text keeps its own class.
+  if (mcpCall && boundedSignals.some(text => /^(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(text.trimStart()))) {
+    return failure("MCP endpoint request failed", "upstream_connection_error")
   }
   return failure("tool call failed", "tool_failed")
 }
