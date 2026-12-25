@@ -375,7 +375,23 @@ const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 // only the identifier-like code and HTTP status; the free-text message can carry user data.
 const MAX_STRUCTURED_ERROR_LENGTH = 65_536
 
-function structuredMcpFailure(signals: (string | undefined)[]) {
+function structuredMcpError(body: unknown) {
+  const error = field(body, "error")
+  const code = textField(error, "code")
+  if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) return
+  const status = integerField(error, "status")
+  const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+  return {
+    reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
+    type: "mcp." + code,
+    ...(httpStatus !== undefined && { httpStatus }),
+  }
+}
+
+function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
+  const structured = structuredMcpError(field(field(raw, "result"), "structuredContent")) ??
+    structuredMcpError(field(raw, "structuredContent"))
+  if (structured) return structured
   for (const text of signals) {
     if (!text || text.length > MAX_STRUCTURED_ERROR_LENGTH) continue
     let body = text.trim()
@@ -384,16 +400,8 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
     if (!body.startsWith("{")) continue
     let parsed: unknown
     try { parsed = JSON.parse(body) } catch { continue }
-    const error = field(parsed, "error")
-    const code = textField(error, "code")
-    if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) continue
-    const status = integerField(error, "status")
-    const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
-    return {
-      reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
-      type: "mcp." + code,
-      ...(httpStatus !== undefined && { httpStatus }),
-    }
+    const failure = structuredMcpError(parsed)
+    if (failure) return failure
   }
 }
 
@@ -412,6 +420,7 @@ const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2}
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
 const MCP_FAILURE_STATUS_LABEL = /\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PHRASE = /\b(?:400 Bad Request|401 Unauthorized|403 Forbidden|404 Not Found|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i
+const MCP_TRANSPORT_FAILURE = /^(?:Error: )?(?:MCP error -32000: )?(?:MCP server [^\r\n]{1,128} is not connected|failed to reconnect|streamable HTTP error|error POSTing to endpoint)\b/i
 
 function plainMcpFailureStatus(text: string) {
   const line = text.trimStart().split(/\r?\n/, 1)[0]
@@ -535,7 +544,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   }
   const mcpCall = !tool.shell && isMcpToolCall(update, tool.name)
   if (mcpCall) {
-    const structured = structuredMcpFailure(signals)
+    const structured = structuredMcpFailure(raw, signals)
     if (structured) return structured
   }
   const failure = (reason: string, code: string) => ({ reason, ...(mcpCall && { type: "mcp." + code }) })
@@ -579,6 +588,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   // Read from the unbounded signal: a bounded one starts with its tail.
   if (mcpCall && nonemptySignals.some(signal => /^\s*(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(signal))) {
     return failure("MCP endpoint request failed", "upstream_connection_error")
+  }
+  if (mcpCall && nonemptySignals.some(text => MCP_TRANSPORT_FAILURE.test(text.slice(0, FAILURE_SIGNAL_WINDOW).trimStart()))) {
+    return failure("network error", "upstream_connection_error")
   }
   return failure("tool call failed", "tool_failed")
 }
@@ -2432,7 +2444,8 @@ export class AcpBridge {
               }
               const isError = update.status === "failed" || (!!tool &&
                 (tool.skillsManagement || isBrowserCall(tool.name) || (!tool.shell && isMcpToolCall(update, tool.name))) &&
-                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
+                update.status === "completed" && (field(field(update.rawOutput, "result"), "isError") === true ||
+                  field(update.rawOutput, "isError") === true))
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
               let validationOutput: string | undefined
