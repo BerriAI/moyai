@@ -1,4 +1,4 @@
-import { alwaysLoadTools, isDotSession } from "@moyai/shared"
+import { alwaysLoadTools } from "@moyai/shared"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { createHash, randomUUID } from "node:crypto"
 import { buffer } from "node:stream/consumers"
@@ -15,6 +15,7 @@ import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
+import { canReachBot, hiddenBots, reachableSessions } from "../runtime/incognito.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -367,13 +368,17 @@ export function registerOrchestration(
     // from the saved prompt.
     const ownerAutomationWake = ownerWake && !caller.botId && !delegated && !caller.isBotChat
       && !caller.taskKey && !caller.automationId
+    const assertBotReach = async (...ids: (string | null | undefined)[]) => {
+      const hidden = await hiddenBots(store, caller)
+      if (ids.some(id => id && hidden.has(id))) throw Object.assign(new Error("Automation or bot not found."), { statusCode: 404 })
+    }
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId)
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller))
         return {
           automations: result.automations.map((auto) => ({
             // A turn that can edit automations may read what it edits.
@@ -416,6 +421,7 @@ export function registerOrchestration(
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
         },
       }, async (args) => scheduled(async () => {
+        await assertBotReach(args.botId)
         const automation = await automations.create(caller.userId, args, {
           harnessId: caller.harnessId,
           blueprintId: caller.blueprintId,
@@ -450,6 +456,7 @@ export function registerOrchestration(
           enabled: z.boolean().optional(),
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId, patch.botId)
         const automation = await automations.update(caller.userId, id, patch)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
@@ -460,7 +467,10 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to delete."),
         },
-      }, async ({ id }) => scheduled(async () => ({ deleted: await automations.remove(caller.userId, id), id })))
+      }, async ({ id }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId)
+        return { deleted: await automations.remove(caller.userId, id), id }
+      }))
 
       registerTool("run_automation", {
         title: "Run automation now",
@@ -468,7 +478,10 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
-      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
+      }, async ({ id }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId)
+        return automations.runNow(caller.userId, id, caller.teamId)
+      }))
     }
 
     // The owner's own live turn may do anything the owner can do in the web
@@ -753,7 +766,7 @@ export function registerOrchestration(
         limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional().describe("Max sessions to return (default 20)."),
       },
     }, async ({ scope = "children", query, limit = DEFAULT_LIST_LIMIT }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const descendants = collectDescendantIds(caller.id, owned)
       const effectiveScope = restricted && scope === "all" ? "descendants" : scope
       const needle = query?.toLowerCase()
@@ -812,7 +825,7 @@ export function registerOrchestration(
         sessionId: z.string().trim().min(1).describe("Target session id."),
       },
     }, async ({ sessionId }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({
@@ -854,7 +867,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -921,7 +934,7 @@ export function registerOrchestration(
         beforeSeq: z.number().int().positive().optional().describe("Return messages strictly before this sequence number."),
       },
     }, async ({ sessionId, limit = DEFAULT_MESSAGE_LIMIT, beforeSeq }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return terminalSessionLookup()
@@ -964,7 +977,7 @@ export function registerOrchestration(
         offset: z.number().int().nonnegative().optional().describe("Byte offset to read from; pass the previous nextOffset."),
       },
     }, async ({ sessionId, fileId, offset = 0 }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({
@@ -1019,7 +1032,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot interrupt the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -1038,7 +1051,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot delete the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -1069,7 +1082,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled && bot.ownerId === caller.userId)
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot))
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -1091,7 +1104,7 @@ export function registerOrchestration(
       },
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
-      if (!bot?.enabled || bot.ownerId !== caller.userId) {
+      if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
         return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
       }
       try {
@@ -1132,7 +1145,7 @@ export function registerOrchestration(
       const readable = async (outcomeId?: string) => {
         if (!outcomeId) return service.forSession(caller)
         const outcome = await store.getOutcome(outcomeId)
-        return outcome?.ownerId === caller.userId ? outcome : null
+        return outcome?.ownerId === caller.userId && !(await hiddenBots(store, caller)).has(outcome.botId) ? outcome : null
       }
       const writable = async () => {
         const outcome = await service.forSession(caller)
@@ -1156,7 +1169,10 @@ export function registerOrchestration(
         title: "List outcomes",
         description: "List the owner's outcomes with their bot, state and primary metric.",
         inputSchema: {},
-      }, async () => outcomeTool(async () => ({ outcomes: await service.list(caller.userId) })))
+      }, async () => outcomeTool(async () => {
+        const hidden = await hiddenBots(store, caller)
+        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId)) }
+      }))
 
       registerTool("outcome_state", {
         title: "Read outcome state",

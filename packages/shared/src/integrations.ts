@@ -146,6 +146,8 @@ export const BotSchema = z.object({
   // own version. A member's save never changes the bot's own fields, so nothing
   // that runs as the owner reads a member's text or loses to a member's save.
   workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
+  // Only the owner can use it, and every session it starts is incognito.
+  incognito: z.boolean().optional(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),

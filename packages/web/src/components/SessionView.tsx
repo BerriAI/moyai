@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, EyeOff, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -65,6 +65,8 @@ interface SessionViewProps {
   homeFolders?: SessionFolder[]
   homeFolderId?: string | null
   onChangeHomeFolder?: (id: string | null) => void
+  incognito?: boolean
+  onChangeIncognito?: (incognito: boolean) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -121,6 +123,8 @@ export function SessionView({
   onSaveProfile,
   homeFolders = [],
   homeFolderId,
+  incognito,
+  onChangeIncognito,
   onChangeHomeFolder,
   queued = false,
   activeRunId = null,
@@ -449,10 +453,14 @@ export function SessionView({
     ? session.backlogDraft : undefined
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
+      {onChangeIncognito && <button type="button" className="incognito-toggle" aria-pressed={incognito ?? false}
+        title="Keep this chat from your other sessions and bots" onClick={() => onChangeIncognito(!incognito)}>
+        <EyeOff size={16} aria-hidden />Incognito</button>}
       <div className="home-content">
         <h1>What are we building?</h1>
         <div className="home-prompt">{composer}</div>
         <div>
+          {incognito && <p className="incognito-note" role="status">Only you can open this chat. Your other sessions and bots can’t find or read it.</p>}
           <div className="session-access">
             <GitHubSessionAccess onManage={onManageRepositories} />
             <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
@@ -506,6 +514,7 @@ export function SessionView({
             {isSlack && <Slack size={15} aria-label="Slack" />}
             {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
           </h1>
+          {(session.incognito || botChat.bot?.incognito) && <span className="session-incognito" title="Only you can open this. Your other sessions and bots can’t find or read it."><EyeOff size={14} aria-hidden />Incognito</span>}
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}

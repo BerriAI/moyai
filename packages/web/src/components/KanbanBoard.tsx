@@ -9,6 +9,7 @@ import {
   CircleDot,
   Clock3,
   Ellipsis,
+  EyeOff,
   Folder,
   FolderInput,
   FolderPlus,
@@ -125,7 +126,7 @@ function KanbanCard({
   const { session, title, isSlack, folderName } = task
   const isChild = Boolean(session.parentSessionId)
   const isBotTask = Boolean(session.botId && !session.isBotChat)
-  const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : MessageSquare
+  const SourceIcon = isChild ? GitBranch : session.incognito ? EyeOff : isSlack ? Slack : isBotTask ? Bot : MessageSquare
   const agentName = harnessDisplayName(session.harnessId, harnesses)
   // A card reads as live exactly when its placement says so: a goal or an awaited child holds it in
   // Working between turns, while hand stages, approval, failure and the archive keep their own labels.

@@ -174,7 +174,7 @@ export class ManagedApps {
     const app = await this.get(installation, id)
     if (!app?.botToken || app.botUserId !== source.botUserId) return
     const bot = await this.store.getBot(id)
-    if (!bot?.enabled || !await this.admit(settings, app, bot.ownerId, session.userId, source.senderId)) return
+    if (!bot?.enabled || bot.incognito || !await this.admit(settings, app, bot.ownerId, session.userId, source.senderId)) return
     const sender = await this.workspace.messages.linkedSender(installation, session, source.senderId)
     if (!sender || sender.linkId !== source.linkId || !await this.workspace.messages.ownsConversation(
       installation, source.senderId, managedConversation(id, source.channel, source.threadTs), session,
@@ -311,6 +311,7 @@ export class ManagedApps {
   private async context(user: Owner, botId: string, sessionId: string) {
     const session = await this.store.getSession(sessionId)
     const bot = await this.ownedBot(user, botId)
+    if (bot.incognito) throw new WorkspaceError("Incognito bots don’t use Slack.", 409)
     if (!session?.isBotChat || session.botId !== botId
       || session.userId !== user.id || session.teamId !== user.teamId) throw new WorkspaceError("Bot unavailable.", 404)
     const settings = await this.workspace.current()
