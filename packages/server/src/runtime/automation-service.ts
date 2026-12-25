@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
+import { AutomationSchema, type Automation, type LiveSessionWake, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -122,16 +122,15 @@ export class AutomationService {
     return `${this.config.publicUrl.replace(/\/+$/, "")}/hooks/automations/${auto.id}`
   }
 
-  async listForUser(ownerId: string): Promise<{
+  async listForUser(ownerId: string, sessions: Pick<Session, "id" | "title">[]): Promise<{
     automations: Automation[]
     schedulerTimezone: string
     nextRuns: Record<string, string | null>
     sessionWakes: LiveSessionWake[]
   }> {
-    const [all, wakes, sessions] = await Promise.all([
+    const [all, wakes] = await Promise.all([
       this.store.listAutomations(),
       this.store.sessionWakes({ userId: ownerId }),
-      this.store.listSessions(ownerId),
     ])
     const automations = all
       .filter((auto) => auto.ownerId === ownerId)

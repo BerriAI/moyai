@@ -374,7 +374,7 @@ export function registerOrchestration(
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId)
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller))
         return {
           automations: result.automations.map((auto) => ({
             // A turn that can edit automations may read what it edits.

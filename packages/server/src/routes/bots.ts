@@ -11,6 +11,7 @@ import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
 import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
+import { canStartUnder, requestSessions } from "../runtime/incognito.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -86,8 +87,7 @@ async function workOutputs(store: Store, sessionIds: string[]) {
   return outputs
 }
 
-async function botActivity(store: Store, userId: string, botId: string, offset: number, limit: number): Promise<BotActivity> {
-  const sessions = await store.listSessions(userId)
+async function botActivity(store: Store, sessions: Session[], botId: string, offset: number, limit: number): Promise<BotActivity> {
   const children = new Map<string, Session[]>()
   // Roots include externally initiated sessions (e.g. Slack threads): bot-attributed
   // sessions without a parent, but not parented sessions lacking a task key.
@@ -193,7 +193,7 @@ export function registerBotRoutes(
       limit: z.coerce.number().int().min(1).max(100).default(30),
     }).safeParse(request.query)
     if (!query.success) return reply.status(400).send({ error: "Invalid work page." })
-    return botActivity(store, user.id, request.params.id, query.data.offset, query.data.limit)
+    return botActivity(store, await requestSessions(store, user.id, Boolean(actingUser(request))), request.params.id, query.data.offset, query.data.limit)
   })
 
   app.post("/api/bots", async (request, reply) => {
@@ -318,6 +318,9 @@ export function registerBotRoutes(
     const parsed = DelegationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })
     const { mentions, uploadIds: uploads, ...task } = parsed.data
+    if (!await canStartUnder(store, task.parentSessionId, user.id, Boolean(actingUser(request)))) {
+      return reply.status(404).send({ error: "Parent session not found" })
+    }
     const selection = await skills.select(user.id, task.prompt, mentions)
     const result = await orchestrator.startTask({
       ...task, ...selection, uploads, bot, userAuthored: true, delegateMcp: true, userId: user.id, teamId: user.teamId,

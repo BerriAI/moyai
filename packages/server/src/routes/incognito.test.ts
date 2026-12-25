@@ -142,6 +142,49 @@ it("lets an incognito bot reach all of its own sessions and nothing else reach t
   assert.ok((await found(secretChat.id)).includes(task!.session.id))
 })
 
+it("gives an agent acting as the owner no way into incognito work", async t => {
+  const { store, orchestrator, chat, api } = await fixture(t)
+  const secret = await chat("Secret", { incognito: true })
+  const make = async (name: string, incognito?: boolean) => (await api("POST", "/api/bots", { name, incognito })).json().bot
+  const [hidden, plain] = [await make("Hidden", true), await make("Plain")]
+  const root = (await api("POST", `/api/bots/${hidden.id}/chat`)).json().session
+  // Work an incognito bot gave to a standard one.
+  const task = await store.createSession({ ...await chat("Task", { parentSessionId: root.id, botId: plain.id }), id: "sess-task", taskKey: "task" })
+  assert.equal(task.incognito, true)
+  await store.saveWake({ id: "wake", sessionId: secret.id, userId: owner, prompt: "private wake", dueAt: new Date(Date.now() + 60_000).toISOString() } as never)
+
+  const seen = async (headers?: Record<string, string>) => ({
+    work: (await api("GET", `/api/bots/${plain.id}/activity`, undefined, headers)).json().workCount,
+    wakes: (await api("GET", "/api/automations", undefined, headers)).json().sessionWakes.length,
+    child: (await api("POST", "/api/sessions", { title: "Child", parentSessionId: secret.id }, headers)).statusCode,
+  })
+  assert.deepEqual(await seen(), { work: 1, wakes: 1, child: 201 })
+  await injectAsUser({ id: owner, email: "", name: "", role: "admin", teamId: "team-default" }, async headers => {
+    assert.deepEqual(await seen(headers), { work: 0, wakes: 0, child: 404 })
+    const delegated = await api("POST", `/api/bots/${plain.id}/delegate`, { prompt: "Read it", parentSessionId: secret.id }, headers)
+    assert.equal(delegated.statusCode, 404)
+  })
+  const foreign = await orchestrator.createSession({ userId: "sam", title: "Sam's" })
+  assert.equal((await api("POST", "/api/sessions", { title: "Child", parentSessionId: foreign.id })).statusCode, 404)
+})
+
+it("runs a bot's new standalone work by its current setting", async t => {
+  const { store, orchestrator, api, call } = await fixture(t)
+  const { bot } = (await api("POST", "/api/bots", { name: "Notes", incognito: true })).json()
+  const start = async () => {
+    const task = await orchestrator.startTask({ userId: owner, teamId: "team-default", bot: (await store.getBot(bot.id))!, prompt: "Report" })
+    return (await store.getSession(task!.session.id))!
+  }
+  const before = await start()
+  assert.equal(before.incognito, true)
+  assert.equal((await api("PATCH", `/api/bots/${bot.id}`, { incognito: false })).statusCode, 200)
+  const after = await start()
+  assert.equal(after.incognito ?? false, false)
+  // Its result still goes to the older incognito chat, which it cannot read.
+  assert.equal(after.parentSessionId, before.parentSessionId)
+  assert.equal((await call(after.id, "orchestration", "read_session", { sessionId: after.parentSessionId! })).code, "not_found_or_inaccessible")
+})
+
 it("makes a bot personal and hides its past sessions when incognito is turned on", async t => {
   const { store, chat, api } = await fixture(t)
   const { bot } = (await api("POST", "/api/bots", { name: "Notes", visibility: "organization" })).json()

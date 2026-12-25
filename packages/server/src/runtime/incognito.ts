@@ -24,10 +24,24 @@ export async function reachableSessions(store: Store, caller: Session, userId = 
   }
   const callerLineage = lineage(caller)
   return sessions.filter(session => {
-    if (!session.incognito || callerLineage.has(session.id)) return true
+    if (!session.incognito) return true
+    // A standard bot's new task can sit under a chat from when the bot was incognito. It must not open that chat.
+    if (caller.incognito && callerLineage.has(session.id)) return true
     const origins = lineage(session)
     return origins.has(caller.id) || (ownBot && [...origins].some(id => byId.get(id)?.botId === ownBot))
   })
+}
+
+/** The sessions a web request may list. An agent acting as the owner sees no incognito ones: no session asked. */
+export async function requestSessions(store: Store, userId: string, acting: boolean): Promise<Session[]> {
+  const sessions = await store.listSessions(userId)
+  return acting ? sessions.filter(session => !session.incognito) : sessions
+}
+
+/** Starting under a session gives access to it, so a web request may only name a parent it can already reach. */
+export async function canStartUnder(store: Store, parentSessionId: string | null | undefined, userId: string, acting: boolean) {
+  const parent = parentSessionId ? await store.getSession(parentSessionId) : undefined
+  return !parent || (parent.userId === userId && !(parent.incognito && acting))
 }
 
 /** An incognito bot takes work only from its owner in the app and from its own sessions. */

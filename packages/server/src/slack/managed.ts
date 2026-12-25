@@ -174,7 +174,7 @@ export class ManagedApps {
     const app = await this.get(installation, id)
     if (!app?.botToken || app.botUserId !== source.botUserId) return
     const bot = await this.store.getBot(id)
-    if (!bot?.enabled || !await this.admit(settings, app, bot.ownerId, session.userId, source.senderId)) return
+    if (!bot?.enabled || bot.incognito || !await this.admit(settings, app, bot.ownerId, session.userId, source.senderId)) return
     const sender = await this.workspace.messages.linkedSender(installation, session, source.senderId)
     if (!sender || sender.linkId !== source.linkId || !await this.workspace.messages.ownsConversation(
       installation, source.senderId, managedConversation(id, source.channel, source.threadTs), session,

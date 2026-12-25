@@ -1058,8 +1058,8 @@ export class SessionOrchestrator {
       // A child must not auto-approve what its asking parent would have to ask for.
       params = { ...params, permissionMode: "ask" }
     }
-    // Nothing an incognito chat or bot starts can be less private than it is.
-    if (!params.incognito && (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito))) {
+    // Whatever an incognito chat or bot starts is incognito too, unless the caller already settled it.
+    if (params.incognito === undefined && (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito))) {
       params = { ...params, incognito: true }
     }
     const { harnessId, modelId } = params
@@ -1201,6 +1201,8 @@ export class SessionOrchestrator {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
           title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+          // Standalone work follows the bot's setting now, not the chat its result goes to.
+          ...(!input.parentSessionId && bot && { incognito: bot.incognito ?? false }),
           harnessId: bot?.harnessId ?? automation?.harnessId,
           blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
           ...input.child,

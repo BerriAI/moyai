@@ -382,7 +382,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
   registerOrchestration(app, config, store, orchestrator, automationService, outcomeService)
-  registerOutcomeRoutes(app, config, outcomeService)
+  registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
