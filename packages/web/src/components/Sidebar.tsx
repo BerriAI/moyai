@@ -1,9 +1,7 @@
-import { dotTitle } from "./dotTitle"
-import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  CircleDot, Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -219,18 +217,6 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
-  // One Dot per user and team: label the rail with the Dot this account's team opens.
-  const dot = sessions.find(s => isDotSession(s) && (s.teamId ?? null) === (account?.teamId ?? null))
-  const [openingDot, setOpeningDot] = React.useState(false)
-  const [dotError, setDotError] = React.useState(false)
-  async function openDot() {
-    if (openingDot) return
-    setOpeningDot(true)
-    setDotError(false)
-    try { open((await api.openDot()).id) }
-    catch { setDotError(true) }
-    finally { setOpeningDot(false) }
-  }
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
   const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
@@ -275,8 +261,6 @@ export function Sidebar({
   const canTogglePane = activeTab === "sessions" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
-  const dotLabel = dot ? dotTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
-  const dotActive = activeTab === "sessions" && !!activeSessionId?.startsWith(dotSessionPrefix)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
@@ -286,11 +270,8 @@ export function Sidebar({
             : <MoyaiBrand compact onClick={() => open(null)} />}
         </div>
         <nav aria-label="Main navigation">
-          <RailButton label="Sessions" active={activeTab === "sessions" && !botChat && !dotActive} onClick={() => open(null)}>
+          <RailButton label="Sessions" active={activeTab === "sessions" && !botChat} onClick={() => open(null)}>
             <House size={18} />
-          </RailButton>
-          <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
-            <CircleDot size={18} />
           </RailButton>
           {destinations.map(([id, label, Icon]) =>
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
@@ -307,7 +288,6 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
     {/* Full screen has no side pane: the board's own project select and filters cover scoping, so the width goes to cards. */}
     {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
       <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />

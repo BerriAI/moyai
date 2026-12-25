@@ -1231,7 +1231,7 @@ describe("gateway-relay tracing", () => {
     })
   }
 
-  for (const dot of [false, true]) it(`applies logging policy and records only effort and source for ${dot ? "Dot" : "ordinary"} sessions`, async t => {
+  it("records only effort and source", async t => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { store } = server
@@ -1257,9 +1257,7 @@ describe("gateway-relay tracing", () => {
     const { url, flow } = await login.begin()
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
-    const session = await server.orchestrator.createSession({
-      userId: user.id, conversation: dot ? { key: "dot:relay-test" } : undefined,
-    })
+    const session = await server.orchestrator.createSession({ userId: user.id })
     modelId = session.modelId
     const sandboxId = "effort-sandbox"
     await store.updateSession(session.id, { sandboxId })
@@ -1295,10 +1293,9 @@ describe("gateway-relay tracing", () => {
       const res = await app.inject({
         method: "POST", url: `/api/internal/gateway/v1/${path}`,
         headers: { authorization: `Bearer ${access.gatewayApiKey}` },
-        payload: dot && path === "responses" ? { ...input, "no-log": false } : input,
+        payload: input,
       })
       assert.equal(res.statusCode, 200)
-      assert.equal(forwarded["no-log"], dot ? true : undefined)
       for (const [field, value] of Object.entries(output)) assert.deepEqual(forwarded[field], value)
       const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
       assert.ok(span)

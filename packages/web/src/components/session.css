@@ -381,11 +381,3 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
   .goal-objective { visibility: hidden; }
   .goal-toggle, .goal-criteria summary { min-height: 44px; }
 }
-
-.dot-guide {
-  margin: 0 20px 12px; padding: 10px 14px; border-radius: 12px;
-  background: var(--ui-subtle); font-size: 13px; line-height: 1.5;
-  max-height: 35%; overflow: auto; flex: none;
-}
-.dot-guide summary { cursor: pointer; font-weight: 500; }
-.dot-guide p { margin: 6px 0 0; color: var(--ui-muted); }

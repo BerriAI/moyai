@@ -1,4 +1,3 @@
-import { isDotSession } from "@moyai/shared"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
@@ -62,12 +61,10 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ query, limit = 20 }) => {
       try {
-        // Drop Dots before applying the limit so they never take a result slot.
-        const all = await store.listSessions(principal)
         const matches = query
-          ? await store.searchSessions(principal, query, limit + all.filter(isDotSession).length)
-          : all.map(session => ({ session, match: null }))
-        const sessions = matches.filter(({ session }) => !isDotSession(session)).slice(0, limit).map(({ session, match }) => ({
+          ? await store.searchSessions(principal, query, limit)
+          : (await store.listSessions(principal)).slice(0, limit).map(session => ({ session, match: null }))
+        const sessions = matches.map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
         }))
@@ -87,7 +84,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     }, async ({ sessionId, limit = 40, beforeSeq }) => {
       try {
         const target = await store.getSession(sessionId)
-        if (!target || isDotSession(target) || target.userId !== principal) {
+        if (!target || target.userId !== principal) {
           return terminalSessionLookup()
         }
         // One extra row and character tell us if there is another page or a truncated message.
