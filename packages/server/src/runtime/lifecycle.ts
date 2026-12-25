@@ -1072,7 +1072,7 @@ export class SessionOrchestrator {
     const blueprint = this.getBlueprint(params.blueprintId)
     const now = new Date().toISOString()
     return {
-      id: `${params.conversation?.key.startsWith("dot:") ? dotSessionPrefix : "sess-"}${randomUUID()}`,
+      id: `sess-${randomUUID()}`,
       title: params.title?.trim() || "New session",
       ...(params.titleEdited && params.title?.trim() && { titleEdited: true }),
       userId: params.userId,
@@ -4099,8 +4099,8 @@ export class SessionOrchestrator {
       harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
     })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
-    if (isDotSession(source) || (params.preserveBotChat && source.isBotChat && source.botId)) {
-      return this.switchPersistentChat(source, params, blueprint)
+    if (params.preserveBotChat && source.isBotChat && source.botId) {
+      return this.switchBotChat(source, params, blueprint)
     }
     const linked = this.newSession({
       ...resolved,
@@ -4110,6 +4110,7 @@ export class SessionOrchestrator {
       linkedFromSessionId: source.id,
       permissionMode: source.permissionMode,
     })
+    if (isDotSession(source)) linked.id = `${dotSessionPrefix}${randomUUID()}`
 
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
     const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
@@ -4163,13 +4164,12 @@ export class SessionOrchestrator {
     return (await this.store.getSession(linked.id))!
   }
 
-  private async switchPersistentChat(source: Session, params: {
+  private async switchBotChat(source: Session, params: {
     userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
   }, blueprint: Blueprint) {
-    const dot = isDotSession(source)
     const harness = this.getHarness(params.harnessId)
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
-    const botChatModelOverride = !dot && (params.modelId !== undefined || source.botChatModelOverride === true)
+    const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
     const patchFor = (bot: { harnessId: string; modelId: string }) => {
       const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
@@ -4180,11 +4180,6 @@ export class SessionOrchestrator {
       }
     }
     const authorize = async (store: Store, current: Session) => {
-      if (dot) {
-        if (current.userId !== params.userId) throw taskError(404, "Session not found")
-        await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
-        return current
-      }
       const bot = await store.getBot(source.botId!)
       if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
         throw taskError(404, "Bot not found")
@@ -4238,9 +4233,8 @@ export class SessionOrchestrator {
     run: Run,
     before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
-    const previousBotHarness = session.isBotChat || isDotSession(session)
-      ? await this.store.pendingBotChatHandoff(session.id, before)
-      : undefined
+    // Any chat that switched harness in place, including an old Dot chat, still has its handoff due.
+    const previousBotHarness = await this.store.pendingBotChatHandoff(session.id, before)
     const source = previousBotHarness ? { id: session.id, harnessId: previousBotHarness }
       : session.linkedFromSessionId && !await this.store.hasCompletedRun(session.id)
         ? await this.store.getSession(session.linkedFromSessionId) : undefined

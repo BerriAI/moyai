@@ -52,28 +52,11 @@ function toolCaller(app: { inject: (opts: object) => Promise<{ statusCode: numbe
 }
 
 describe("session lookup MCP", () => {
-  it("opens one Dot across concurrent clicks and renames", async t => {
-    const { app, store, close } = await fixture()
+  it("keeps an old Dot chat away from sessions acting as its owner, also after a harness switch", async t => {
+    const { app, store, orchestrator, close } = await fixture()
     t.after(close)
-    async function open() {
-      const response = await app.inject({ method: "POST", url: "/api/dot" })
-      assert.equal(response.statusCode, 200, response.body)
-      return response.json().id
-    }
-    const [id, again] = await Promise.all([open(), open()])
-    assert.match(id, /^sess-dot-/)
-    assert.equal(again, id)
-    const switched = await app.inject({
-      method: "POST", url: `/api/sessions/${id}/switch-harness`, payload: { harnessId: "codex" },
-    })
-    assert.equal(switched.statusCode, 200, switched.body)
-    assert.equal(switched.json().session.id, id)
-    assert.equal((await store.listSessions()).length, 1)
-    await store.updateSession(id, { title: "Atlas" })
-    assert.equal(await open(), id)
-    assert.equal((await store.getSession(id))?.title, "Atlas")
-    // Another session acting as the owner cannot list the Dot's approvals.
-    const dot = (await store.getSession(id))!
+    const id = "sess-dot-old"
+    const dot = await store.createSession({ ...await orchestrator.createSession({ userId: "user-dev", teamId: "team-default", harnessId: "claude-code" }), id })
     const run = await store.createRun({
       id: "run-dot", sessionId: id, operationKey: "op-run-dot", status: "running", prompt: "edit", harnessId: dot.harnessId,
       modelId: dot.modelId, sandboxId: null, writerEpoch: 0, traceId: null, error: null,
@@ -83,10 +66,22 @@ describe("session lookup MCP", () => {
       id: "ap-dot", sessionId: id, runId: run.id, toolName: "write_file", summary: "private", input: {},
       status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
     })
-    const list = (headers: Record<string, string> = {}) => app.inject({ method: "GET", url: "/api/approvals", headers })
-    assert.deepEqual((await list()).json().approvals.map((a: { id: string }) => a.id), ["ap-dot"])
-    const acting = await injectAsUser({ id: dot.userId, email: "", name: "", role: "admin", teamId: dot.teamId ?? null }, list)
-    assert.deepEqual(acting.json().approvals, [])
+    const seen = async (headers: Record<string, string> = {}) => {
+      const get = (url: string) => app.inject({ method: "GET", url, headers })
+      return [
+        (await get("/api/approvals")).json().approvals.length,
+        (await get(`/api/sessions/${id}`)).statusCode,
+        (await get("/api/sessions")).json().sessions.some((session: Session) => session.id === id),
+      ]
+    }
+    assert.deepEqual(await seen(), [1, 200, true])
+    const acting = { id: dot.userId, email: "", name: "", role: "admin" as const, teamId: dot.teamId ?? null }
+    assert.deepEqual(await injectAsUser(acting, seen), [0, 404, false])
+    await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+    await store.updateSession(id, { status: "idle" })
+    const switched = await app.inject({ method: "POST", url: `/api/sessions/${id}/switch-harness`, payload: { harnessId: "codex" } })
+    assert.equal(switched.statusCode, 201, switched.body)
+    assert.match(switched.json().session.id, /^sess-dot-/)
   })
 
   it("requires the active run credential without a browser session in proxy mode", async t => {
@@ -106,7 +101,7 @@ describe("session lookup MCP", () => {
     const call = toolCaller(app, config, store)
 
     const mine = await orchestrator.createSession({ userId: "alex", title: "Fix kubernetes deploy" })
-    const dot = await orchestrator.createSession({ userId: "alex", conversation: { key: "dot:alex" }, title: "private" })
+    const dot = await store.createSession({ ...mine, id: "sess-dot-old", title: "private" })
     const other = await orchestrator.createSession({ userId: "alex", title: "Investigate flaky tests" })
     const foreign = await orchestrator.createSession({ userId: "sam", title: "Secret kubernetes work" })
     await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky" })

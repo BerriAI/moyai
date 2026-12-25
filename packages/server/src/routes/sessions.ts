@@ -392,19 +392,6 @@ export function registerSessionRoutes(
     return reply
   })
 
-  app.post("/api/dot", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    if (actingUser(request)) return reply.code(403).send({ error: "Open your Dot in the web app" })
-    const first = user.name.trim().split(/[\s@]+/)[0]?.toLowerCase()
-    const session = await orchestrator.createSession({
-      conversation: { key: `dot:${JSON.stringify([user.id, user.teamId])}` },
-      userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
-      title: first ? `${first}-dot` : "My Dot", titleEdited: true,
-    })
-    return { id: session.id }
-  })
-
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -885,7 +872,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    // Other sessions acting as the owner must not read a Dot's approvals.
+    // Other sessions acting as the owner must not read an old Dot chat's approvals.
     const acting = actingUser(request)
     const owned = new Set((await store.listSessions(user.id))
       .filter((session) => !acting || !isDotSession(session)).map((session) => session.id))

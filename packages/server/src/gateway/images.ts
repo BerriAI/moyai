@@ -216,7 +216,7 @@ function rasterFormat(bytes: Buffer) {
 
 export async function generateImage(
   login: DelegatedGatewayLogin, access: LoginRef, chat: string, input: z.infer<typeof ImageRequestSchema>,
-  headers: Headers, signal: AbortSignal, noLog = false,
+  headers: Headers, signal: AbortSignal,
 ) {
   const request: Request = (path, init) => login.request(access.userId, path, {
     ...init, headers, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
@@ -245,7 +245,6 @@ export async function generateImage(
       }
       form.set("prompt", prompt)
       if (quality) form.set("quality", quality)
-      if (noLog) form.set("no-log", "true")
       const multiple = references.length > 1
       for (const [index, reference] of references.entries()) {
         const file = new Blob([reference.bytes], { type: "image/" + reference.format })
@@ -270,7 +269,7 @@ export async function generateImage(
     }
     headers.set("content-type", "application/json")
     const response = await request(direct ? "/v1/images/generations" : "/v1/responses", {
-      method: "POST", body: JSON.stringify(noLog ? { ...body, "no-log": true } : body),
+      method: "POST", body: JSON.stringify(body),
     })
     return await readImage(response, Boolean(direct))
   } catch (error) {
