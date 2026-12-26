@@ -327,7 +327,7 @@ export class LocalSessions {
       upstream = await this.send(sandboxId, method, path, headers, body)
     } catch (error) {
       // Nothing was sent when the computer could not be found. After that, the runner may have the prompt.
-      if (error instanceof ComputerUnavailable) throw error
+      if (error instanceof ComputerUnavailable && (method === "POST" || !error.retry)) throw error
     }
     for (;;) {
       if (closed) return void upstream?.destroy()
