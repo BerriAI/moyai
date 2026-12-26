@@ -442,9 +442,14 @@ function mcpHttpFailure(httpStatus: number) {
 // validation detail that survives the shared sanitizer. Free-text bodies can
 // carry user data; only a schema-rejection field list or a single clean line
 // is exported.
-function mcpClientRejectionDetail(text: string) {
+function mcpClientRejectionDetail(httpStatus: number, text: string) {
   const fields = invalidArgumentFields(text)
   if (fields) return fields
+  // The status can be matched anywhere in the signal. Only a first line that
+  // carries this status itself describes the rejection.
+  const line = text.trimStart().split(/\r?\n/, 1)[0]
+  const lineStatus = MCP_FAILURE_STATUS_PREFIX.exec(line)?.[1] ?? HTTP_FAILURE_STATUS.exec(line)?.[1] ?? plainMcpFailureStatus(line)
+  if (Number(lineStatus) !== httpStatus) return
   const stripped = text.trimStart().replace(/^Error:\s*/i, "").replace(/^[45]\d{2}(?::\s*|\s+)/, "")
   const detail = safeManagementErrorDetail(stripped)
   // A bare status phrase adds nothing beyond the status itself.
@@ -455,7 +460,7 @@ function mcpClientRejectionDetail(text: string) {
 function mcpClientRejectionFailure(httpStatus: number, text: string) {
   const failure = mcpHttpFailure(httpStatus)
   if (httpStatus !== 400 && httpStatus !== 422) return failure
-  const detail = mcpClientRejectionDetail(text)
+  const detail = mcpClientRejectionDetail(httpStatus, text)
   return {
     ...failure,
     ...(detail && { detail }),

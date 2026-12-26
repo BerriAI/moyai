@@ -29,7 +29,7 @@ function publishFailure(status: number | "network"): { errorClass: PublicationEr
 }
 
 export type ShareMediaFailureReason =
-  | "unreadable" | "unsupported_type" | "too_large" | "invalid_metadata" | "delivery_unconfirmed" | "transfer_failed"
+  | "unreadable" | "unsupported_type" | "too_large" | "invalid_metadata" | "delivery_unconfirmed" | "transfer_failed" | "auth_failed"
 export type ShareMediaResult = { ok: true; kind: SharedMediaKind } | { ok: false; message: string; reason?: ShareMediaFailureReason }
 export type ShareMedia = (path: string, requestKey: string, text: string | undefined, signal: AbortSignal) => Promise<ShareMediaResult>
 
@@ -82,6 +82,7 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
         if (response.ok) return { ok: true, kind }
         if (response.status === 413) return { ok: false, message: `This file is too large to show inline: ${mediaFormats}.`, reason: "too_large" }
         if (response.status === 415) return { ok: false, message: `Only images and videos show inline: ${mediaFormats}.`, reason: "unsupported_type" }
+        if (response.status === 401 || response.status === 403) return { ok: false, message: publishFailure(response.status).message, reason: "auth_failed" }
         if (response.status < 500 && response.status !== 409) return { ok: false, message: "Moyai did not accept this file. No file was shown.", reason: "transfer_failed" }
         return { ok: false, message: "Moyai did not accept this file. Check the chat before retrying.", reason: "delivery_unconfirmed" }
       } finally { await body.return(undefined).catch(() => {}) }

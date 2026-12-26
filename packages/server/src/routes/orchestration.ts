@@ -688,8 +688,9 @@ export function registerOrchestration(
           if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
             // Name the capability that is missing so the caller can pick the
             // allowed path instead of retrying the same denied call.
+            // A follow-up turn stays denied whatever the child session limit is.
             const cause = !bot?.enabled || bot.ownerId !== caller.userId ? "bot_unavailable"
-              : !bot.maxChildSessions ? "bot_child_sessions_disabled" : "followup_turn"
+              : run.operationKey.startsWith(taskFollowupPrefix) ? "followup_turn" : "bot_child_sessions_disabled"
             const allowed = cause === "bot_child_sessions_disabled"
               ? "Ask the owner to raise the bot's child session limit, or do the work inline in this turn."
               : cause === "followup_turn" ? "An automatic follow-up turn cannot start new background tasks. Do the work inline in this turn."
