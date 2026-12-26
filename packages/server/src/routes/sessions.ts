@@ -421,7 +421,12 @@ export function registerSessionRoutes(
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     if (input.unpersonalized && !input.incognito) return reply.code(400).send({ error: "Only an incognito chat can be unpersonalized." })
-    if (input.unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
+    // A bot brings its own memory, and a personalized parent would open the past sessions this setting leaves out.
+    if (input.unpersonalized && (input.botId || (parent && !parent.unpersonalized))) {
+      return reply.code(400).send({ error: "An unpersonalized chat can't use a bot or start from a personalized chat." })
+    }
+    const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
+    if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({

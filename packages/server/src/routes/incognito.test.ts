@@ -101,6 +101,17 @@ it("limits an unpersonalized chat to its own sessions and passes the setting on"
   for (const id of [session.id, child.id]) {
     assert.equal((await call(id, "orchestration", "read_session", { sessionId: plain.id })).code, "not_found_or_inaccessible")
   }
+  // A child takes the setting from its parent, so its mentions are refused as well, also as a saved draft.
+  for (const boardStage of [undefined, "backlog"]) {
+    const response = await start({ prompt: "@Files read", mentions, parentSessionId: session.id, boardStage })
+    assert.equal(response.statusCode, 400)
+    assert.match(response.json().error, /unpersonalized/)
+  }
+  // Starting under a personalized chat would put past sessions within reach.
+  const unpersonalized = { title: "Clean", incognito: true, unpersonalized: true }
+  assert.equal((await start({ ...unpersonalized, parentSessionId: plain.id })).statusCode, 400)
+  assert.equal((await start({ ...unpersonalized, parentSessionId: session.id })).statusCode, 201)
+
   // The web API would hand over the same memory and sessions.
   const list = { method: "GET", path: "/api/sessions" }
   assert.match((await call(session.id, "orchestration", "moyai_api", list)).error, /tool_unavailable/)
@@ -111,6 +122,7 @@ it("limits an unpersonalized chat to its own sessions and passes the setting on"
   const { bot } = (await api("POST", "/api/bots", { name: "Notes" })).json()
   const task = await chat("Task", { botId: bot.id, parentSessionId: session.id })
   assert.deepEqual([task.incognito, task.unpersonalized ?? false], [true, false])
+  assert.equal((await start({ ...unpersonalized, botId: bot.id })).statusCode, 400)
 
   const idle = await chat("Idle", { incognito: true, unpersonalized: true, harnessId: "claude-code" })
   const linked = (await api("POST", `/api/sessions/${idle.id}/switch-harness`, { harnessId: "codex" })).json().session
