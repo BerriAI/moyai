@@ -1327,6 +1327,24 @@ describe("@moyai/server end-to-end lifecycle", () => {
     })
   })
 
+  it("records whether the session was failed when its checkpoint started", async t => {
+    let sessionId = ""
+    const seen: unknown[] = []
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      const { status, checkpointAfterFailure } = (await server.store.getSession(sessionId))!
+      seen.push([status, checkpointAfterFailure])
+      throw new Error("Checkpoint upload rejected")
+    })
+    t.mock.method(console, "warn", () => {})
+    sessionId = await createSource("Start work")
+    for (const status of ["failed", "idle"] as const) {
+      await server.store.updateSession(sessionId, { status, lastActiveAt: new Date(0).toISOString(), idleCheckpointRetry: null })
+      await server.orchestrator.reapIdleSessions()
+      assert.equal((await server.store.getSession(sessionId))?.status, status)
+    }
+    assert.deepEqual(seen, [["checkpointing", true], ["checkpointing", false]])
+  })
+
   it("keeps the idle checkpoint backoff across replicas and restarts, past half a lease", async t => {
     let attempts = 0
     const { server, createSource } = await harnessSwitchFixture(t, async () => {
