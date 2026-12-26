@@ -26,6 +26,11 @@ export function isAccessLogin(url: string): boolean {
   try { return new URL(url).pathname.startsWith("/cdn-cgi/access/login") } catch { return false }
 }
 
+/** Connecting an MCP server needs the browser's identity provider session, and Google refuses to sign in inside an app. */
+export function isConnectorSignIn(url: string): boolean {
+  try { return /^\/api\/integrations\/connectors\/[^/]+\/oauth\/start$/.test(new URL(url).pathname) } catch { return false }
+}
+
 export function opensInBrowser(url: string): boolean {
   try { return ["https:", "http:", "mailto:"].includes(new URL(url).protocol) } catch { return false }
 }
