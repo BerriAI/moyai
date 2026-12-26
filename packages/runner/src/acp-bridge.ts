@@ -51,7 +51,8 @@ const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
 const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
-const DEFAULT_MAX_PROMPT_DURATION_MS = 4 * 60 * 60_000
+// Stay under the server's 24 hour turn limit, which releases the sandbox when it fires.
+const DEFAULT_MAX_PROMPT_DURATION_MS = 23 * 60 * 60_000
 const THOUGHT_FLUSH_INTERVAL_MS = 250
 // Claude Code records a blank reply in its history as this text, so on later
 // turns the model can repeat it as an answer. It always means "nothing to say".

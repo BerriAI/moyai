@@ -4291,6 +4291,25 @@ describe("ACP process reuse", () => {
     )
   })
 
+  it("lets an active prompt run for most of a day by default", { timeout: 30_000 }, async t => {
+    const clock = install({ toFake: ["setTimeout", "clearTimeout"] })
+    t.after(() => clock.uninstall())
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const stepMs = 20 * 60_000
+    let elapsedMs = 0
+    await assert.rejects(
+      bridge.runTurn({ ...request(), runId: "long-task", prompt: "runaway-progress" }, root, t.signal, event => {
+        if (event.type !== "delta") return
+        elapsedMs += stepMs
+        clock.tick(stepMs)
+      }),
+      /timed out during prompt \(exceeded max duration\)/,
+    )
+    assert.ok(elapsedMs >= 23 * 60 * 60_000, `stopped after ${elapsedMs / 3_600_000} hours`)
+    assert.ok(elapsedMs < 24 * 60 * 60_000, "the runner must stop before the server's turn limit")
+  })
+
   it("isolates users and sessions, evicts at capacity, and shuts down all remaining processes", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
     t.after(() => bridge.close())
