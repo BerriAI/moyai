@@ -202,10 +202,14 @@ export class LocalRunners {
     }
   }
 
+  async stopAll() {
+    await Promise.all([...this.runners.keys()].map(id => this.stop(id)))
+  }
+
   async close() {
     this.closed = true
     clearInterval(this.sweep)
-    await Promise.all([...this.runners.keys()].map(id => this.stop(id)))
+    await this.stopAll()
     // macOS starts the part that has the permissions by itself, so it would outlive the app.
     if (process.platform === "darwin") {
       const program = join(this.options.runtime, "node_modules/open-computer-use/dist").replace(/[^\w/ -]/g, "\\$&")

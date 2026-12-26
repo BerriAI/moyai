@@ -32,6 +32,7 @@ const ACTIVITY_TIMEOUT_MS = 30_000
 /** The runner keeps at most this much of a turn, so no single event is larger. */
 const MAX_EVENT_BYTES = 32 * 1024 * 1024
 const MAX_ACTIVITY_BYTES = 1024 * 1024
+const MAX_WRITE_BYTES = 256 * 1024
 /** Runner requests that carry callback addresses. Everything else, such as a preview upload, passes through untouched. */
 const CALLBACK_REQUESTS = new Set(["/turns", "/git/push", "/git/rebase", "/acp/prepared-mcp-attach"])
 const TERMINAL = new Set(["complete", "error", "interrupted"])
@@ -259,7 +260,9 @@ export class LocalSessions {
         },
       }, resolve)
       request.once("error", reject)
-      request.end(payload)
+      // Each write becomes one message to another replica, which accepts no large ones.
+      for (let start = 0; start < payload.length; start += MAX_WRITE_BYTES) request.write(payload.subarray(start, start + MAX_WRITE_BYTES))
+      request.end()
     })
   }
 
