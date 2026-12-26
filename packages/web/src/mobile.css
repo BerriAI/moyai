@@ -1,0 +1,253 @@
+/* Phone layout, 720px and below. Everything sits in one media query, so wider windows never see it.
+   Shapes and colors come from the shared theme; type and spacing are sized for a hand instead of a mouse.
+   The html parent keeps these ahead of component styles that load later. */
+@media (max-width: 720px) {
+  html {
+    /* Shell: one 60px row per page, menu button first, then the page's own title and main action. */
+    .main { position: relative; }
+    .mobile-menu { position: absolute; z-index: 30; top: 8px; left: 8px; padding: 0; }
+    .mobile-menu button { position: relative; display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--ui-radius); }
+    .mobile-menu button:active { background: var(--ui-hover); }
+    .mobile-menu-dot { position: absolute; top: 9px; right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-warning); }
+
+    .app-alerts, .action-toast { inset: 64px 12px auto; }
+    .app-alerts { align-items: stretch; }
+    .action-toast button { flex: none; }
+    .app-alerts > .action-toast, .action-toast { max-width: none; justify-content: space-between; border-radius: var(--ui-radius); font-size: 15px; }
+
+    /* Menu: search, places, then the session list. */
+    .mobile-sidebar {
+      display: flex; flex-direction: column; overflow: hidden; width: min(340px, 88vw); padding: 0;
+      background: var(--ui-subtle); border-right: 1px solid var(--ui-border); animation: menu-in 160ms ease-out;
+    }
+    .mobile-sidebar-head { flex: none; padding: 8px 16px 0; }
+    .mobile-sidebar-head .moyai-brand { font-size: 18px; }
+    .mobile-sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 12px 24px; outline: 0; }
+    .mobile-sidebar .recent-sessions { width: 100%; padding: 0; background: none; animation: none; }
+    .mobile-sidebar .bot-sidebar { display: flex; flex-direction: column; gap: 4px; }
+    .mobile-sidebar :is(.bot-sidebar-list, .session-list) { overflow: visible; margin: 0; }
+    .mobile-sidebar .sidebar-search-row { background: var(--ui-secondary); border-radius: 10px; }
+    .mobile-sidebar .sidebar-search { min-height: 44px; padding: 0 12px; background: none; }
+    .mobile-sidebar .session-filter-label { font-size: 13px; }
+    .mobile-places { display: grid; margin: 12px 0 8px; }
+    .mobile-places button { display: flex; align-items: center; gap: 14px; min-height: 48px; padding: 0 12px; border-radius: var(--ui-radius); font-size: 16px; text-align: left; }
+    .mobile-places svg { color: var(--ui-muted); }
+    .mobile-places [aria-current] { background: var(--ui-selection); }
+    :is(.mobile-places, .mobile-sidebar-foot) button:active, .mobile-sidebar .sidebar-session:active { background: var(--ui-hover); }
+    .mobile-sidebar-foot .account-menu { width: 44px; height: 44px; flex: none; }
+    .mobile-sidebar-foot .account-menu .initials { display: grid; flex: none; width: 32px; }
+    .mobile-sidebar-foot { display: flex; align-items: center; flex: none; padding: 8px 16px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--ui-border); }
+    .mobile-sidebar-foot > button:last-child { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; min-height: 48px; padding: 0 8px; border-radius: var(--ui-radius); font-size: 16px; text-align: left; }
+    .mobile-sidebar-foot > button > span { display: block; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mobile-sidebar-foot > button > svg { color: var(--ui-muted); }
+
+    /* One line per session. The group heading names the state, so the row needs only a dot, a word or a time. */
+    .mobile-sidebar .session-day + .session-day { margin-top: 20px; }
+    .mobile-sidebar .session-day summary { min-height: 40px; padding: 0 12px; font-size: 13px; }
+    .mobile-sidebar .session-day summary small { font-size: 13px; }
+    .mobile-sidebar .sidebar-session + .sidebar-session { margin-top: 0; }
+    .mobile-sidebar .sidebar-session-link { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px; font-size: 16px; line-height: 22px; -webkit-touch-callout: none; user-select: none; }
+    .mobile-sidebar .sidebar-session-heading { flex: 1; min-width: 0; }
+    .mobile-sidebar .sidebar-session .session-title { font-weight: 450; color: var(--ui-foreground); }
+    .mobile-sidebar .session-byline { flex: none; max-width: 40%; }
+    .mobile-sidebar .session-byline > :not(.session-state) { display: none; }
+    .mobile-sidebar .session-state { font-size: 13px; }
+    .mobile-sidebar .session-state[data-tone="quiet"] { font-size: 0; }
+    .mobile-sidebar .session-state[data-tone="quiet"]::after { content: attr(data-short); font-size: 13px; }
+    .mobile-sidebar .session-state:is([data-tone="working"], [data-tone="waiting"], [data-tone="attention"]) { width: 8px; height: 8px; border-radius: 50%; background: currentColor; font-size: 0; }
+    .mobile-sidebar .session-children { margin-left: 20px; }
+    .mobile-sidebar .session-children-toggle { padding-inline: 12px; font-size: 14px; }
+    .mobile-sidebar .folder-link { min-height: 48px; padding-inline: 12px; font-size: 16px; }
+    /* The open session keeps its actions in view. On any other row they show on hover or keyboard focus, and holding or right-clicking it opens the same menu. */
+    .mobile-sidebar .sidebar-session:has(.sidebar-session-link:not([aria-current])):not(:has(:focus-visible)) .session-actions { position: absolute; right: 0; width: 1px; opacity: 0; pointer-events: none; }
+    @media (hover: hover) { .mobile-sidebar .sidebar-session:has(.sidebar-session-link:not([aria-current])):hover .session-actions { position: static; width: 44px; opacity: 1; pointer-events: auto; } }
+    .mobile-sidebar .sidebar-session { position: relative; }
+
+    /* Home: what needs you up top, a full-size message box at the bottom. */
+    .home { padding: 0 16px max(16px, env(safe-area-inset-bottom)); overflow: auto; }
+    .home .home-content { display: flex; flex-direction: column; flex: 1 0 auto; margin: 0 auto; }
+    .home-content h1 { align-self: start; margin: clamp(68px, 13dvh, 108px) 8px 24px; font-size: 30px; }
+    .home-prompt { margin-top: auto; }
+    .home .home-content > :last-child { order: 1; margin: 0 8px 8px; }
+    .home-prompt { order: 2; position: sticky; bottom: 0; z-index: 1; }
+    @media (max-height: 700px) { .home-content h1 { margin: 60px 8px 16px; font-size: 26px; } }
+    .home-activity { display: grid; margin: 0 -4px 24px; }
+    .home-activity h2 { margin: 0 12px 4px; color: var(--ui-muted); font-size: 13px; line-height: 18px; font-weight: 500; letter-spacing: 0; }
+    .home-activity button { padding: 10px 12px; border-radius: var(--ui-radius); text-align: left; }
+    .home-activity button:active { background: var(--ui-hover); }
+    .home-ask > span { display: flex; align-items: baseline; gap: 14px; }
+    .home-ask strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 22px; font-weight: 500; }
+    .home-ask time { color: var(--ui-muted); font-size: 13px; }
+    .home-ask small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
+    .home-activity .home-more { display: flex; align-items: center; gap: 10px; min-height: 48px; padding-block: 0; color: var(--ui-muted); font-size: 15px; }
+    .home-more svg { margin-left: auto; }
+    .home-more[data-tone="working"]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-accent); }
+    .incognito-controls { top: 8px; }
+    .home .incognito-intro { align-self: center; margin: auto 8px; padding: 60px 0 24px; }
+    .home .incognito-intro h1 { margin: 0 0 12px; }
+    .incognito-intro p { font-size: 15px; }
+    .incognito-intro ~ .home-prompt { margin-top: 0; }
+    .incognito-footnote { margin-top: 12px; }
+    .home .session-access { margin-left: -9px; }
+    .session-access button { font-size: 14px; }
+
+    /* Composer. On Home it is always open; in a session it rests on one line until tapped. */
+    .composer, .home .composer { --input-size: 16px; --inset: 8px; border-radius: 16px; }
+    .home .composer { --input-min: clamp(56px, calc(40dvh - 200px), 120px); }
+    .composer .skill-editor, .composer textarea, .composer .skill-editor-placeholder { padding: 8px 10px; line-height: 24px; }
+    .composer .composer-actions { flex-wrap: nowrap; margin-top: 4px; gap: 0; }
+    .home .composer-actions { margin-block-start: 4px; }
+    .composer .composer-selects { order: 0; width: auto; flex: 1; justify-content: space-between; }
+    .composer .composer-selects .search-select { flex: 0 1 auto; max-width: none; font-size: 14px; }
+    .composer .composer-selects .search-select:not(.setup-trigger) { flex: 0 2 auto; min-width: 44px; color: var(--ui-muted); }
+    .composer .composer-selects .setup-trigger { margin-left: auto; }
+    .composer .composer-tools { margin-right: 0; }
+    .composer .composer-tools button { min-width: 44px; justify-content: center; padding: 0; }
+    .composer .setup-effort, .home .composer .search-select > .lucide-chevron-down { display: none; }
+    .composer :is(.composer-send, .composer-stop) { position: relative; width: 34px; height: 34px; min-width: 34px; min-height: 34px; margin: 5px 5px 5px 7px; }
+    .composer :is(.composer-send, .composer-stop)::after { content: ""; position: absolute; inset: -5px; }
+    .composer[data-rest] { display: flex; align-items: center; padding: 4px; }
+    .composer[data-rest] > .composer-actions { display: contents; }
+    .composer[data-rest] .composer-tools { order: -1; }
+    .composer[data-rest] > :is(.editor-input, textarea) { flex: 1; min-width: 0; min-height: 0; padding-left: 0; }
+    .composer[data-rest] :is(.skill-editor, textarea) { min-height: 40px; }
+    .composer[data-rest] :is(.skill-editor, textarea, .skill-editor-placeholder) { padding: 8px 4px; white-space: nowrap; overflow: hidden; }
+    .composer[data-rest] .composer-selects, .composer[data-rest] .composer-send { display: none; }
+    .composer[data-rest]:not(:has(.composer-tools button)) { padding-inline: 12px; }
+    .chat .composer-wrap { width: calc(100% - 32px); padding: 8px 0 max(16px, env(safe-area-inset-bottom)); }
+    .composer-hint { font-size: 14px; }
+    .session-goal { font-size: 14px; }
+
+    /* Session: the title keeps the row, and every panel opens from the details card. */
+    .conversation .topbar { flex-wrap: nowrap; min-height: 60px; padding: 8px 12px 8px 60px; }
+    .session-heading { flex-wrap: wrap; gap: 0 8px; }
+    .session-heading h1 { flex: 1 0 100%; font-size: 16px; line-height: 22px; }
+    .session-heading > :not(h1) { order: 1; font-size: 13px; line-height: 18px; }
+    .session-heading > .crumb-separator { display: none; }
+    .parent-crumb, .session-channel { max-width: 60%; margin: 0; }
+    .session-heading > .bot-owner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .header-controls { flex: none; flex-wrap: nowrap; }
+    .bot-chat-controls { flex-wrap: nowrap; gap: 0; }
+    .session-opening .topbar { padding-left: 60px; }
+    .transcript { padding: 12px 24px 20px; }
+    .transcript-body { gap: 24px; }
+    .message { font-size: 16px; line-height: 1.6; }
+    .user-message { max-width: 85%; padding: 11px 16px; line-height: 1.5; }
+    .session-activity, .turn-work, .working, .task-notice { font-size: 14px; }
+    .approval-request { gap: 14px; padding: 16px; font-size: 15px; }
+    /* The top bar already says it needs approval. */
+    .approval-status { display: none; }
+    .approval-header h2 { font-size: 16px; }
+    .approval-summary { font-size: 15px; line-height: 22px; }
+    .approval-actions kbd { display: none; }
+    .approval-actions { gap: 8px; }
+    .approval-actions > * { flex: 1; }
+    .approval-allow > :first-child { flex: 1; }
+    .approval-allow > :last-child:not(:only-child) { width: 44px; }
+    .workspace.details-open { display: grid; }
+    .workspace.details-open .session-details {
+      position: absolute; z-index: 21; top: 0; right: 16px; left: 16px; width: auto; max-width: none; max-height: min(70dvh, 100%); margin: 0; font-size: 15px;
+    }
+    .details-shade { position: absolute; z-index: 20; inset: 0; }
+    .session-details section { padding: 8px; }
+    .details-row { min-height: 48px; padding: 0 12px; gap: 14px; }
+    .details-row > svg:first-child { width: 20px; height: 20px; }
+    .details-value { font-size: 14px; }
+    .session-details h3 { padding: 0 12px; font-size: 13px; }
+
+    /* Pages: the title shares the first row with the menu button. */
+    .management-panel { padding: 8px 24px 48px; }
+    .panel-content { gap: 24px; }
+    .panel-content > .management-heading:first-child { gap: 12px; min-height: 44px; }
+    .panel-content > .management-heading:first-child > div:first-child { flex: 1 1 auto; }
+    .panel-content > .management-heading:first-child h1 { padding-left: 36px; font-size: 20px; line-height: 26px; font-weight: 570; letter-spacing: -.03em; }
+    .panel-content > .management-heading:first-child h1:only-child { padding-block: 9px; }
+    .panel-content > .management-heading:first-child h1:not(:only-child) { padding-top: 9px; }
+    .management-heading p { font-size: 15px; line-height: 22px; }
+    .management-heading-actions:has(.management-search) { display: contents; }
+    .management-heading-actions .management-search { order: 1; flex: 1 0 100%; }
+    .automations-page .management-heading-actions { flex: none; width: auto; }
+    .panel-content > :is(.automation-back, .skill-back, .outcome-back):first-child, .panel-content > div:first-child:has(> [data-slot="button"]:only-child) { align-self: flex-start; min-height: 44px; margin-left: 36px; }
+    .panel-content h2 { font-size: 17px; }
+    .management-row-copy :is(strong, h2, button), .bot-row strong { font-size: 16px; }
+    .management-row-copy p { font-size: 14px; line-height: 20px; }
+    .management-search { width: 100%; }
+    .management-field, .management-check, .management-empty p { font-size: 16px; }
+    .management-field :is(input:not([type="checkbox"], [type="hidden"]), textarea), .management-input { min-height: 48px; }
+    .management-filters button { font-size: 15px; }
+    .management-empty { padding: 56px 12px; }
+    .management-empty h3 { font-size: 16px; }
+
+    /* Customizations and Settings already name the page in their first row. */
+    .customizations-nav { flex: none; gap: 4px; padding: 8px 14px 4px; border-bottom: 0; background: none; }
+    .customizations-nav header { min-height: 44px; padding-left: 46px; }
+    .customizations-nav h2 { font-size: 20px; letter-spacing: -.03em; }
+    .customizations-nav .sidebar-link { padding: 0 12px; font-size: 15px; }
+    .customizations-nav .sidebar-link svg { display: none; }
+    .settings-mobile-header { padding: 8px 16px 8px 52px; border: 0; }
+    .settings-mobile-header label { display: block; }
+    .settings-mobile-header label > span:first-child { position: absolute; clip-path: inset(50%); }
+    .settings-mobile-header .management-select { width: fit-content; max-width: 100%; }
+    .settings-mobile-header select { min-height: 44px; padding: 0 34px 0 8px; background: none; font-size: 20px; font-weight: 570; letter-spacing: -.03em; font-family: inherit; field-sizing: content; }
+    .settings-mobile-header .management-select > svg { right: 8px; }
+    :is(.customizations-layout, .settings-layout) .panel-content > .management-heading:first-child h1 { padding: 0; }
+    .customizations-layout .panel-content > .management-heading:first-child h1:not(:only-child) { display: none; }
+    .settings-content { gap: 28px; }
+    :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child) h1 { position: absolute; clip-path: inset(50%); }
+    :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child):not(:has(p, .management-heading-actions)) { display: contents; }
+
+    .management-check:has(code) { display: block; line-height: 24px; }
+    .management-check:has(code) input { margin-right: 9px; vertical-align: -2px; }
+    /* Artifacts and Board put their controls beside the menu button too. */
+    .artifact-list > :first-child { margin-left: 48px; }
+    .kanban-panel, .kanban-header, .kanban-toolbar, .kanban-board-scroll { background: var(--ui-canvas); }
+    .kanban-header { flex-wrap: nowrap; min-height: 60px; padding: 8px 12px 8px 56px; gap: 4px; }
+    .kanban-heading { flex: 1; gap: 0; }
+    .kanban-heading > [data-slot="button"], .kanban-heading > [aria-label="New project"], .kanban-working-pill, .kanban-header-actions > [data-slot="button"]:not(:last-child) { display: none; }
+    .kanban-scope-select { flex: 0 1 auto; min-width: 0; max-width: none; height: 44px; padding: 0 4px; border: 0; background: none; font-size: 17px; font-weight: 570; letter-spacing: -.02em; }
+    .kanban-tabs { display: flex; flex: none; gap: 2px; overflow-x: auto; scrollbar-width: none; padding: 0 12px; }
+    .kanban-tabs button { position: relative; isolation: isolate; flex: none; min-height: 44px; padding: 0 9px; color: var(--ui-muted); font-size: 14px; font-weight: 500; }
+    .kanban-tabs [aria-pressed="true"] { color: var(--ui-foreground); }
+    .kanban-tabs [aria-pressed="true"]::before { content: ""; position: absolute; z-index: -1; inset: 6px 0; border-radius: 6px; background: var(--ui-selection); }
+    .kanban-tabs small { display: inline; margin-left: 5px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .kanban-board-scroll { padding: 0; overflow: auto hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
+    .kanban-columns { grid-auto-flow: column; grid-auto-columns: 100%; gap: 0; height: 100%; }
+    .kanban-column { scroll-snap-align: start; }
+    .kanban-column-header { display: none; }
+    .kanban-column-body { overflow-y: auto; gap: 4px; padding: 8px 12px 32px; }
+    /* A tap opens the card, so its Open button goes. */
+    .kanban-card { gap: 4px; padding: 10px 52px 10px 12px; border: 0; background: none; box-shadow: none; transform: none; }
+    .kanban-card-meta { order: 1; }
+    .kanban-card .kanban-card-menu { position: absolute; top: 4px; right: 4px; width: 44px; height: 44px; background: none; }
+    .kanban-card-footer .kanban-card-menu { top: auto; bottom: 0; }
+    .kanban-card:has(.kanban-card-footer .kanban-card-menu) { min-height: 92px; }
+    .kanban-card-footer { min-height: 0; padding: 0; border: 0; }
+    .kanban-card-footer > [aria-label^="Open "] { display: none; }
+    .kanban-card:active { background: var(--ui-hover); }
+    .kanban-card-title { font-size: 16px; line-height: 22px; }
+    .kanban-card-reason { font-size: 14px; line-height: 20px; }
+    .kanban-card-meta, .kanban-status-tag, .kanban-pr { font-size: 13px; }
+    .kanban-column-empty { padding: 48px 12px; font-size: 16px; text-align: center; }
+
+    /* Dialogs and pickers rise from the bottom edge, within reach of a thumb. */
+    .management-dialog, .management-dialog-wide {
+      --inset: 20px; top: auto; bottom: max(8px, env(safe-area-inset-bottom)); left: 8px; right: 8px; width: auto; transform: none;
+      border-radius: 14px; background: var(--ui-background); animation: sheet-in 180ms ease-out;
+    }
+    .management-dialog-header h2 { font-size: 18px; }
+    .management-dialog-footer > [data-slot="button"] { flex: 1; min-height: 48px; font-size: 16px; }
+    [data-radix-popper-content-wrapper]:has(> :is(.setup-menu, .select-menu, .phone-sheet)) {
+      inset: auto 8px max(8px, env(safe-area-inset-bottom)) !important; width: auto !important; min-width: 0 !important; transform: none !important;
+    }
+    :is(.setup-menu, .select-menu, .phone-sheet) { width: 100%; max-height: 72dvh; padding: 8px; border-radius: 14px; font-size: 16px; box-shadow: 0 0 0 100vmax var(--ui-overlay); animation: sheet-in 180ms ease-out; }
+    .menu :is([role=menuitem], [role=menuitemradio], [role=option]) { min-height: 48px; padding-inline: 12px; gap: 14px; font-size: 16px; }
+    .composer-menu { overflow-y: auto; }
+    .composer-menu svg { color: var(--ui-muted); }
+    .composer-menu-label { padding: 16px 12px 6px; color: var(--ui-muted); font-size: 13px; font-weight: 500; }
+    .composer-menu p { padding: 8px 12px; color: var(--ui-danger); font-size: 14px; }
+    .setup-panes { flex: 0 1 380px; margin-inline: -8px; }
+    .setup-harnesses button { font-size: 15px; }
+  }
+}
+@keyframes menu-in { from { transform: translateX(-100%); } }
+@keyframes sheet-in { from { opacity: 0; transform: translateY(24px); } }
