@@ -182,9 +182,13 @@ export class LocalRunners {
     }
   }
 
+  async stopAll() {
+    await Promise.all([...this.runners.keys()].map(id => this.stop(id)))
+  }
+
   async close() {
     this.closed = true
     clearInterval(this.sweep)
-    await Promise.all([...this.runners.keys()].map(id => this.stop(id)))
+    await this.stopAll()
   }
 }
