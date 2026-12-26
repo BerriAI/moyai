@@ -3,7 +3,7 @@ import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { request as httpRequest } from "node:http"
 import { describe, it, type TestContext } from "node:test"
 import { zipSync, strToU8 } from "fflate"
-import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, type RunnerTurnRequestWire } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -496,11 +496,11 @@ describe("delegated LiteLLM sign-in", () => {
     t.after(() => server.close())
     const { orchestrator, store } = server
     const login = new GatewayLogin(config, store)
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       assert.equal(url, "https://runner.example.test/turns")
-      const request = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const request = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       turns.push(request)
       return new Response(JSON.stringify({ type: "complete", text: request.gatewayMcpToken ?? "done", usage: { thoughtTokens: 18 } }) + "\n")
     })
@@ -509,7 +509,7 @@ describe("delegated LiteLLM sign-in", () => {
     const { id: userId } = await login.identify(cookie)
     for (const options of [{ interactive: true }, { interactive: true, botId: "bot" }, {}]) {
       const session = await orchestrator.createSession({ userId, botId: options.botId })
-      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test", writerEpoch: 1 })
       const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: options.interactive,
         initiator: options.interactive ? { source: "web", userId } : undefined })
       for (let retry = 0; retry < 100 && (await store.getRun(run.id))?.status !== "completed"; retry++) {
@@ -543,7 +543,7 @@ describe("delegated LiteLLM sign-in", () => {
     const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
     const { app, store, orchestrator, scheduler, close } = await createServer({ config, sandboxes })
     const login = new GatewayLogin(config, store)
-    const turns = new Map<string, RunnerTurnRequest & { finish: () => void }>()
+    const turns = new Map<string, RunnerTurnRequestWire & { finish: () => void }>()
     t.after(async () => {
       for (const turn of turns.values()) turn.finish()
       await close()
@@ -552,7 +552,7 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/mcp`) return Response.json({ result: { content: [] } })
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-      const turn: RunnerTurnRequest = JSON.parse(String(init.body))
+      const turn: RunnerTurnRequestWire = JSON.parse(String(init.body))
       await new Promise<void>(finish => turns.set(turn.sessionId, { ...turn, finish }))
       turns.delete(turn.sessionId)
       return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
@@ -587,7 +587,7 @@ describe("delegated LiteLLM sign-in", () => {
       const { automation } = await post("/api/automations", { botId, name: "Daily review", prompt: "Read", cronExpression: "0 9 * * *" })
       return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId, !botId)
     }
-    const call = (turn: RunnerTurnRequest, name: string) => app.inject({
+    const call = (turn: RunnerTurnRequestWire, name: string) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
       headers: { authorization: `Bearer ${turn.gatewayMcpToken}` },
       payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name } },
@@ -841,7 +841,7 @@ describe("delegated LiteLLM sign-in", () => {
       const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
       const { store, orchestrator, close } = await createServer({ config, sandboxes })
       const login = new GatewayLogin(config, store)
-      const turns: Array<RunnerTurnRequest & { finish: () => void }> = []
+      const turns: Array<RunnerTurnRequestWire & { finish: () => void }> = []
       t.after(async () => {
         for (const turn of turns) turn.finish()
         await close()
@@ -849,7 +849,7 @@ describe("delegated LiteLLM sign-in", () => {
       t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
         if (url === `${issuer}/token`) return Response.json(token)
         if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-        const turn: RunnerTurnRequest = JSON.parse(String(init.body))
+        const turn: RunnerTurnRequestWire = JSON.parse(String(init.body))
         await new Promise<void>(finish => turns.push({ ...turn, finish }))
         return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
       })
@@ -1987,20 +1987,20 @@ describe("delegated LiteLLM Skills Hub", () => {
     const { app, store } = server
     const login = new GatewayLogin(config, store)
     const flow = await login.begin()
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     let lookups = 0
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === issuer + "/token") return Response.json(token)
       if (url === root + "/ops-handoff") { lookups++; return Response.json(skill) }
       assert.equal(url, "https://runner.example/turns")
-      const request = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const request = JSON.parse(String(init.body)) as RunnerTurnRequestWire
       turns.push(request)
       return new Response(JSON.stringify({ type: "complete", text: request.skills?.token ?? "done" }) + "\n")
     })
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const { id: userId } = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId })
-    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
+    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example", writerEpoch: 1 })
     const send = (content: string, mentions?: object[]) => app.inject({
       method: "POST", url: `/api/sessions/${session.id}/messages`, cookies: { [login.sessionCookie]: cookie },
       payload: { content, mentions },

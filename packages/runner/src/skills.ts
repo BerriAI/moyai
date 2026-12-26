@@ -7,7 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { addManagement } from "./management.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { alwaysLoadTools, GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
+import { alwaysLoadTools, GATEWAY_REQUEST_BYTES, reveal, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { failedTool, type SkillsErrorClass } from "./tool-errors.js"
@@ -296,12 +296,12 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
         throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
       }
       if (!remote && !req.orchestration) return
-      const turn = new TurnSkills(remote ? relay + "/skills" : undefined, remote?.token, signal)
+      const turn = new TurnSkills(remote ? relay + "/skills" : undefined, remote && reveal(remote.token), signal)
       current = turn
       const endpoint = mcp.begin(signal, async (active, _reply, body) => {
         const server = skillsMcp(turn)
         if (remote?.management) {
-          await addManagement(server, body, relay + "/management", remote.management, active, (name, bytes) => turn.save(name, bytes))
+          await addManagement(server, body, relay + "/management", reveal(remote.management), active, (name, bytes) => turn.save(name, bytes))
         }
         return server
       })

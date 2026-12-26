@@ -11,7 +11,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { SpanStatusCode, context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { errors } from "playwright-core"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, reveal, RunnerTurnRequestSchema, Secret, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
 import { Capture, RecordingError } from "./computer/capture.js"
@@ -103,7 +103,7 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   const turn = { ...req, computer: local }
   assert.deepEqual(turnMcpServers(turn), [])
   assert.deepEqual(turnMcpServers(turn, { mcpCapabilities: { http: true } }).map(s => s.name), ["computer"])
-  assert.ok(!("computer" in RunnerTurnRequestSchema.parse(turn)), "a wire request cannot supply a local endpoint")
+  assert.ok(!("computer" in RunnerTurnRequestSchema.parse({ ...RunnerTurnRequestSchema.encode(req), computer: local })), "a wire request cannot supply a local endpoint")
   const headers = { authorization: "Bearer " + local.token }
   const client = new Client({ name: "test-client", version: "1" })
   await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
@@ -114,7 +114,7 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.match(tools.find(t => t.name === "request_handoff")?.description ?? "", /only the user can perform/)
   await client.close()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers })).statusCode, 403)
-  const owner = { "x-moyai-computer": req.computerKey! }
+  const owner = { "x-moyai-computer": reveal(req.computerKey!) }
   const state = await app.inject({ method: "GET", url: "/computer", headers: owner })
   assert.equal(state.json().running, false)
   const probe = () => app.inject({ method: "POST", url: "/computer/mcp", headers, payload: {} })
@@ -125,7 +125,7 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.ok(next.token !== local.token)
   assert.equal((await probe()).statusCode, 403)
   await computer.end()
-  assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
+  assert.throws(() => computer.begin({ ...req, computerKey: new Secret(randomUUID()) }, first.signal), /binding changed/)
   await computer.reset()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)
 })
@@ -879,7 +879,7 @@ it("only a turn with computer access can attach a published desktop capture", as
     return { data, path }
   })
   const first = desktop.begin(req, new AbortController().signal)!
-  const capture = await app.inject({ method: "POST", url: "/computer", headers: { "x-moyai-computer": req.computerKey! },
+  const capture = await app.inject({ method: "POST", url: "/computer", headers: { "x-moyai-computer": reveal(req.computerKey!) },
     payload: { action: "screenshot" } })
   assert.equal(capture.statusCode, 200)
   await desktop.end()

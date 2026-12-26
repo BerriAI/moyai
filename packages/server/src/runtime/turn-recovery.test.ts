@@ -111,7 +111,10 @@ async function fixture(
       login: undefined,
       runnerAccess,
       directModelMetadata: async () => undefined,
-      buildAttributionHeaders: () => ({}),
+      buildAttributionHeaders: (params: { userId: string; sessionId: string; runId: string; harnessId: string }) => ({
+        "x-moyai-user-id": params.userId, "x-moyai-session-id": params.sessionId,
+        "x-moyai-run-id": params.runId, "x-moyai-harness-id": params.harnessId,
+      }),
     } as never,
     {
       workspaceContext: async () => ({ env: {}, workspaceFiles: {}, scopedSecrets: [] }),

@@ -18,7 +18,7 @@ import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { Agent, setGlobalDispatcher } from "undici"
-import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, reveal, RunnerTurnRequestSchema, Secret, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, registerBackgroundWait } from "./background-wait.js"
@@ -926,7 +926,7 @@ describe("ACP process reuse", () => {
     const req = request()
     const gateway = createServer((request, response) => {
       calls.push({
-        url: request.url, authorized: request.headers.authorization === "Bearer " + req.gatewayApiKey,
+        url: request.url, authorized: request.headers.authorization === "Bearer " + reveal(req.gatewayApiKey!),
         clientKey: "x-goog-api-key" in request.headers,
       })
       request.resume()
@@ -1008,7 +1008,7 @@ describe("ACP process reuse", () => {
     const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
     const setup = lines.find(line => line.method === "session/new")
     assert.deepEqual(setup.copilotProvider, {
-      base: req.gatewayBaseUrl, token: req.gatewayApiKey, model: "openai/gpt-5.1", autoUpdate: "false", args: ["--acp"],
+      base: req.gatewayBaseUrl, token: reveal(req.gatewayApiKey!), model: "openai/gpt-5.1", autoUpdate: "false", args: ["--acp"],
     })
     assert.equal(lines.filter(line => line.method === "session/prompt").length, 1)
   })
@@ -1040,7 +1040,7 @@ describe("ACP process reuse", () => {
     assert.ok(events.find(event => event.type === "complete")?.text.includes(BACKGROUND_WAIT_INSTRUCTIONS))
     assert.ok(!events.some(event => event.type === "status" && event.code === "reply_unavailable"))
     assert.deepEqual(setup.providerKeys, [])
-    assert.equal(setup.piKey, req.gatewayApiKey)
+    assert.equal(setup.piKey, reveal(req.gatewayApiKey!))
     assert.equal(setup.piOffline, "1")
     assert.deepEqual(setup.piConfig["models.json"], { providers: { moyai: {
       name: "Moyai", baseUrl: req.gatewayBaseUrl, api: "openai-completions", apiKey: "$MOYAI_PI_API_KEY",
@@ -1176,7 +1176,7 @@ describe("ACP process reuse", () => {
       const req = request()
       const tags = `moyai,moyai-harness:${id},env:qa`
       await turn(bridge, RunnerTurnRequestSchema.parse({
-        ...req, harness, gatewayBaseUrl, prompt: "request-attribution",
+        ...RunnerTurnRequestSchema.encode(req), harness, gatewayBaseUrl, prompt: "request-attribution",
         env: { ...req.env, ...(id === "codex" && { ACP_TEST_PROVIDERS: "1" }) },
         attribution: { ...req.attribution, "x-moyai-harness-id": id, "x-litellm-tags": tags, "user-agent": "Moyai" },
       }))
@@ -1365,7 +1365,7 @@ describe("ACP process reuse", () => {
       await turn(bridge, {
         ...request(), harness: hermes, modelId,
         gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
-        ...(mode === "new MCP session" && { gatewayMcpToken: "<MCP_TOKEN>" }),
+        ...(mode === "new MCP session" && { gatewayMcpToken: new Secret("<MCP_TOKEN>") }),
       })
       const active = (await messages()).slice(before + idle.length)
       if (mode === "route mismatch retry") {
@@ -1475,7 +1475,7 @@ describe("ACP process reuse", () => {
     assert.equal(await bridge.prewarm(workspace, false, AbortSignal.timeout(3000)), true)
     const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      gatewayBaseUrl: origin + "/api/internal/gateway/v1", gatewayMcpToken: randomUUID(),
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1", gatewayMcpToken: new Secret(randomUUID()),
       additionalServers: { slack_files: { url: origin + "/slack/files", token: randomUUID() } } }
     const events: RunnerStreamEvent[] = []
     await bridge.runTurn(req, workspace, AbortSignal.timeout(5000), event => events.push(event))
@@ -2125,7 +2125,7 @@ describe("ACP process reuse", () => {
     assert.ok(prepared)
     assert.deepEqual(prepared.mcpNames, [])
     await turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
-      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1", gatewayMcpToken: "<MCP_TOKEN>" })
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1", gatewayMcpToken: new Secret("<MCP_TOKEN>") })
     const active = (await messages()).slice(start + idle.length)
     const setup = active.find(line => line.method === "session/new")
     assert.ok(setup, "Hermes needs a new session to receive MCP servers")
@@ -2298,7 +2298,7 @@ describe("ACP process reuse", () => {
     ])
     for (const change of [
       { modelId: "other" },
-      { gatewayApiKey: "<ROTATED_API_KEY>" },
+      { gatewayApiKey: new Secret("<ROTATED_API_KEY>") },
       { harness: codex, nativeSessionId: null },
     ]) {
       const priorPid = (await messages()).at(-1)!.pid
@@ -2768,7 +2768,7 @@ describe("ACP process reuse", () => {
         else process.env[key] = value
       }
     })
-    const req = { ...request(), env, harness: codex, modelId: "codex-model", gatewayBaseUrl, gatewayApiKey: randomUUID() }
+    const req = { ...request(), env, harness: codex, modelId: "codex-model", gatewayBaseUrl, gatewayApiKey: new Secret(randomUUID()) }
     const before = (await messages()).length
     assert.equal(await bridge.prewarm(root, false, t.signal), true)
     assert.deepEqual(requests, [])
@@ -2786,7 +2786,7 @@ describe("ACP process reuse", () => {
     await waitForExit(preparedClaude[0].pid)
     assert.deepEqual(requests, [{
       url: "/api/internal/gateway/v1/models",
-      authorization: `Bearer ${req.gatewayApiKey}`,
+      authorization: `Bearer ${reveal(req.gatewayApiKey)}`,
     }])
   })
 
@@ -2845,7 +2845,7 @@ describe("ACP process reuse", () => {
         else process.env[key] = value
       }
     })
-    const req = { ...request(), env, harness: codex, modelId, gatewayBaseUrl, gatewayApiKey: randomUUID() }
+    const req = { ...request(), env, harness: codex, modelId, gatewayBaseUrl, gatewayApiKey: new Secret(randomUUID()) }
     const before = (await messages()).length
     assert.equal(await bridge.prewarm(root, false, t.signal), true)
     assert.deepEqual(requests, [])
@@ -2860,7 +2860,7 @@ describe("ACP process reuse", () => {
     ])
     assert.ok(active.every(line => line.pid === prepared.pid))
     assert.deepEqual(requests, [{
-      url: "/api/internal/gateway/v1/models", authorization: `Bearer ${req.gatewayApiKey}`,
+      url: "/api/internal/gateway/v1/models", authorization: `Bearer ${reveal(req.gatewayApiKey)}`,
     }])
   })
 
@@ -3459,7 +3459,7 @@ describe("ACP process reuse", () => {
       exporter.reset()
       const events: RunnerStreamEvent[] = []
       await bridge.runTurn({ ...request(), prompt: "artifact-outcome:" + current.name,
-        gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1`, gatewayMcpToken: randomUUID(),
+        gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1`, gatewayMcpToken: new Secret(randomUUID()),
       }, root, AbortSignal.timeout(5000), event => events.push(event))
 
       const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
@@ -4538,7 +4538,7 @@ describe("ACP process reuse", () => {
       const gatewayApiKey = `<GATEWAY_${n}>`
       const gatewayMcpToken = `<MCP_${n}>`
       const git = `<GIT_${n}>`
-      await bridge.runTurn({ ...req, nativeSessionId, runId: `run-${n}`, gatewayApiKey, gatewayMcpToken,
+      await bridge.runTurn({ ...req, nativeSessionId, runId: `run-${n}`, gatewayApiKey: new Secret(gatewayApiKey), gatewayMcpToken: new Secret(gatewayMcpToken),
         env: { ...req.env, GH_TOKEN: git }, attribution: { ...req.attribution, traceparent },
       }, root, new AbortController().signal, event => events.push(event))
       const complete = events.find(event => event.type === "complete")
@@ -4587,7 +4587,7 @@ describe("ACP process reuse", () => {
     const close = t.mock.method(GitHubCredentialLease.prototype, "close")
     await turn(bridge, {
       ...req,
-      personalSecrets: { EXAMPLE: randomUUID() },
+      personalSecrets: { EXAMPLE: new Secret(randomUUID()) },
       env: { ...req.env, MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: "https://gateway.example/api/internal/git/", token }) },
     })
     assert.equal(verify.mock.callCount(), 1)
@@ -4610,7 +4610,7 @@ describe("ACP process reuse", () => {
     const prepared = (await messages()).filter(line => line.command === claude.command).at(-1)!
     await turn(bridge, {
       ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
-      personalSecrets: { EXAMPLE: randomUUID() },
+      personalSecrets: { EXAMPLE: new Secret(randomUUID()) },
     })
     const prompt = (await messages()).at(-1)!
     assert.equal(prompt.method, "session/prompt")
@@ -6021,7 +6021,7 @@ describe("Codex workspace-write sandbox network access", () => {
     await runner.listen({ host: "localhost", port: 0 })
 
     const req = { ...codexRequest("image-errors"), gatewayBaseUrl: serverUrl + "/api/internal/gateway/v1",
-      gatewayImageToken: randomUUID() }
+      gatewayImageToken: new Secret(randomUUID()) }
     const imagesEndpoint = images.begin(req, new AbortController().signal, () => {})
     assert.ok(imagesEndpoint)
     await runCodexTurn({ ...req, additionalServers: { images: imagesEndpoint } })

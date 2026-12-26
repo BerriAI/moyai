@@ -15,7 +15,7 @@ import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
   DEFAULT_HARNESSES, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
-  RunnerTurnRequestSchema, type RunnerStreamEvent,
+  RunnerTurnRequestSchema, Secret, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
@@ -484,7 +484,7 @@ createInterface({ input: process.stdin }).on("line", line => {
 
   it("offers the delegated relay only to HTTP-capable ACP adapters", () => {
     const gatewayBaseUrl = "https://moyai.example.test/prefix/api/internal/gateway/v1/"
-    const request = { gatewayBaseUrl, gatewayMcpToken: "mcp-credential" }
+    const request = { gatewayBaseUrl, gatewayMcpToken: new Secret("mcp-credential") }
     const http = { mcpCapabilities: { http: true } }
     assert.deepEqual(gatewayMcpServers({ gatewayBaseUrl }, http), [])
     assert.deepEqual(gatewayMcpServers(request), [])
@@ -503,14 +503,14 @@ createInterface({ input: process.stdin }).on("line", line => {
       const http = { mcpCapabilities: { http: true } }
       const servers = turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
-        delegation: { url: "https://moyai.example.test/api/internal/delegation/run-1", token: "del-tok" },
+        delegation: { url: "https://moyai.example.test/api/internal/delegation/run-1", token: new Secret("del-tok") },
       }, http)
       assert.deepEqual(servers, [
         { type: "http", name: "moyai", url: "https://moyai.example.test/api/internal/delegation/run-1", headers: [{ name: "Authorization", value: "Bearer del-tok" }] },
       ])
       assert.throws(() => turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
-        delegation: { url: "http://169.254.169.254/api/internal/delegation/run-1", token: "del-tok" },
+        delegation: { url: "http://169.254.169.254/api/internal/delegation/run-1", token: new Secret("del-tok") },
       }, http), /Disallowed gateway host/)
     } finally {
       if (previous === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS

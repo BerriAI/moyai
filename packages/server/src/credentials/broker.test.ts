@@ -12,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
-import { RunSchema, SessionSchema } from "@moyai/shared"
+import { reveal, RunSchema, SessionSchema } from "@moyai/shared"
 import { pushWorkspaceBranch } from "../../../runner/src/session-git.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -78,15 +78,15 @@ test("a turn bundle uses the run principal, not the session owner", async () => 
   const a = await bundle(alice)
   const b = await bundle(bob)
   assert.equal(b.credentials.initiatorUserId, "bob")
-  assert.deepEqual(b.credentials.personalSecrets, { EXAMPLE: bobSecret })
+  assert.equal(reveal(b.credentials.personalSecrets.EXAMPLE!), bobSecret)
   assert.equal(b.workspaceFiles, repositories.workspaceFiles)
   const relay = JSON.parse(b.env.MOYAI_GIT_READ_RELAY!)
   assert.ok(b.redactions.includes(relay.token))
   assert.ok(b.redactions.includes(bobSecret))
   assert.ok(!b.redactions.includes(aliceSecret))
   assert.ok(a.credentials.nativeStateKey && b.credentials.nativeStateKey)
-  assert.notEqual(a.credentials.nativeStateKey, b.credentials.nativeStateKey)
-  assert.equal((await bundle(bob)).credentials.nativeStateKey, b.credentials.nativeStateKey)
+  assert.notEqual(reveal(a.credentials.nativeStateKey), reveal(b.credentials.nativeStateKey))
+  assert.equal(reveal((await bundle(bob)).credentials.nativeStateKey!), reveal(b.credentials.nativeStateKey))
 
   for (const run of [system, { ...alice, initiatorSource: "automation" as const }]) {
     const { credentials, env, redactions } = await bundle(run)

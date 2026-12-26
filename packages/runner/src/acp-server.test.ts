@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
-import { ALWAYS_LOAD_TOOL_META, DEFAULT_HARNESSES, type RunnerTurnRequest } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, DEFAULT_HARNESSES, Secret, type RunnerTurnRequest } from "@moyai/shared"
 import { ActivityTracker } from "./activity.js"
 import { registerAcpServer } from "./acp-server.js"
 import { ORCHESTRATION_SKILL_NAME } from "./orchestration-skill.js"
@@ -45,7 +45,7 @@ describe("sandbox peer ACP adapter", () => {
       runId: "run-1",
       sessionId: "sess-1",
       writerEpoch: 2,
-      steeringKey: randomBytes(16).toString("hex"),
+      steeringKey: new Secret(randomBytes(16).toString("hex")),
     })
     steering.connect(async (text) => {
       steered.push(text)

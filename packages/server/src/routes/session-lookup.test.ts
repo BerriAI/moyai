@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
-import type { RunnerTurnRequest, Session } from "@moyai/shared"
+import type { RunnerTurnRequestWire, Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
@@ -153,11 +153,11 @@ describe("session lookup MCP", () => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     const call = toolCaller(app, config, store)
-    const turns: RunnerTurnRequest[] = []
+    const turns: RunnerTurnRequestWire[] = []
     const lookups: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (!String(url).endsWith("/turns")) return new Response("{}", { status: 500 })
-      const turn = JSON.parse(String(init?.body)) as RunnerTurnRequest
+      const turn = JSON.parse(String(init?.body)) as RunnerTurnRequestWire
       turns.push(turn)
       if (turn.sessionLookup) {
         const searched = await call(turn.runId, turn.sessionLookup.token, "search_sessions", { query: "design" })
@@ -171,7 +171,7 @@ describe("session lookup MCP", () => {
 
     const reference = await orchestrator.createSession({ userId: "alex", title: "Checkpoint design notes" })
     const session = await orchestrator.createSession({ userId: "alex", title: "Current work" })
-    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test", writerEpoch: 1 })
     const { run } = await orchestrator.startTurn({ interactive: true, userId: "alex", sessionId: session.id, prompt: "Find my checkpoint session",
       initiator: { source: "web", userId: "alex" } })
     for (let attempt = 0; attempt < 200 && !(await store.getRun(run.id))?.finishedAt; attempt++) {

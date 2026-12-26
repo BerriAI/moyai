@@ -11,7 +11,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection } from "./auth/auth.js"
 import { Accounts } from "./auth/accounts.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequest } from "@moyai/shared"
+import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequestWire } from "@moyai/shared"
 import { writeOrganizationInstructions, writeResponsePreference, writeTeamInstructions } from "./response-preferences.js"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
@@ -912,10 +912,10 @@ describe("organization GitHub App access", () => {
       blueprintPrepareCommands: { "portable-default": commands },
     }
     const scope = "fixture-admission-scope"
-    const fetched: RunnerTurnRequest[] = []
+    const fetched: RunnerTurnRequestWire[] = []
     let legacyRunner = false
     t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
-      const body = JSON.parse(init.body as string) as RunnerTurnRequest
+      const body = JSON.parse(init.body as string) as RunnerTurnRequestWire
       fetched.push(body)
       assert.equal((await store.getSession(body.sessionId))?.sandboxId, "bound-sandbox")
       if (body.workspacePreparation || legacyRunner) {
@@ -1021,10 +1021,10 @@ describe("organization GitHub App access", () => {
         contextReady()
         return result
       })
-      let request: RunnerTurnRequest | undefined
+      let request: RunnerTurnRequestWire | undefined
       t.mock.method(globalThis, "fetch", async (input: unknown, init?: RequestInit) => {
         assert.equal(String(input), "http://fixture-runner/turns")
-        request = JSON.parse(String(init?.body)) as RunnerTurnRequest
+        request = JSON.parse(String(init?.body)) as RunnerTurnRequestWire
         const token = JSON.parse(request.env.MOYAI_GIT_READ_RELAY!).token
         return new Response(`${JSON.stringify({ type: "complete", text: `echoed ${token}` })}\n`)
       })
@@ -1306,7 +1306,7 @@ describe("organization GitHub App access", () => {
         return new Response(null, { status: 404 })
       }
       assert.equal(input, endpoint + "/turns")
-      assert.equal((JSON.parse(init.body as string) as RunnerTurnRequest).workspacePreparation, undefined)
+      assert.equal((JSON.parse(init.body as string) as RunnerTurnRequestWire).workspacePreparation, undefined)
       if (calls.length === 1) {
         controller.abort(crashed)
         throw crashed
@@ -1326,11 +1326,11 @@ describe("organization GitHub App access", () => {
     const options = { clock: now }
     const { github } = githubFixture(options)
     const store = new MemoryStore()
-    const requests: RunnerTurnRequest[] = []
+    const requests: RunnerTurnRequestWire[] = []
     let allocations = 0
     t.mock.method(globalThis, "fetch", async (input: unknown, init?: RequestInit) => {
       assert.equal(String(input), "http://fixture-runner/turns")
-      const body = JSON.parse(init!.body as string) as RunnerTurnRequest
+      const body = JSON.parse(init!.body as string) as RunnerTurnRequestWire
       requests.push(body)
       const { token } = JSON.parse(body.env.MOYAI_GIT_READ_RELAY!)
       if (requests.length === 3) return new Response(`accidental echo: ${token}`, { status: 500 })

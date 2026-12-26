@@ -8,7 +8,7 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { Secret, type RunnerTurnRequest } from "@moyai/shared"
 import { registerPublications } from "./publications.js"
 
 const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(256 * 1024, 7)])
@@ -27,6 +27,11 @@ test("send_file streams workspace images and videos to the run's chat, and leave
     uploads.push({ metadata: JSON.parse(body.subarray(0, length).toString()), bytes: body.subarray(length), headers: request.headers })
     return reply.code(status).send({ name: "x.png", kind: "image" })
   })
+  const published: { authorization?: string; kind: string }[] = []
+  api.post("/api/internal/publications/:runId", async (request, reply) => {
+    published.push({ authorization: request.headers.authorization, kind: (request.body as { kind: string }).kind })
+    return reply.code(request.headers.authorization === "Bearer grant" ? 201 : 401).send()
+  })
   const url = await api.listen({ port: 0, host: "localhost" })
   const previous = process.env.MOYAI_INTERNAL_URL
   process.env.MOYAI_INTERNAL_URL = url
@@ -42,7 +47,7 @@ test("send_file streams workspace images and videos to the run's chat, and leave
   await writeFile(join(workspace, "notes.md"), "# notes")
   await writeFile(join(workspace, "fake.png"), "<svg onload=alert(1)>")
 
-  const turn = { runId: "run-1", writerEpoch: 3, publication: { token: "grant", previewsEnabled: false } } as RunnerTurnRequest
+  const turn = { runId: "run-1", writerEpoch: 3, publication: { token: new Secret("grant"), previewsEnabled: true, previewKey: new Secret("preview") } } as RunnerTurnRequest
   const connect = async (options?: { slackFiles?: boolean }) => {
     const abort = new AbortController()
     const local = publications.begin(turn, abort.signal, options)!
@@ -54,13 +59,18 @@ test("send_file streams workspace images and videos to the run's chat, and leave
 
   const slack = await connect({ slackFiles: true })
   // In a Slack-linked turn, Slack's send_file shows media in both places.
-  assert.deepEqual((await slack.client.listTools()).tools.map(tool => tool.name), ["attach_file"])
+  assert.deepEqual((await slack.client.listTools()).tools.map(tool => tool.name), ["attach_file", "publish_preview"])
   await slack.client.close()
   await publications.end()
 
   const { client } = await connect()
   t.after(() => client.close())
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["attach_file", "send_file"])
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["attach_file", "send_file", "publish_preview"])
+  const attached = await client.callTool({ name: "attach_file", arguments: { path: "notes.md" } })
+  assert.equal(attached.isError, false, JSON.stringify(attached))
+  const preview = await client.callTool({ name: "publish_preview", arguments: { name: "App", port: 3000 } })
+  assert.equal(preview.isError, false, JSON.stringify(preview))
+  assert.deepEqual(published, [{ authorization: "Bearer grant", kind: "artifact" }, { authorization: "Bearer grant", kind: "preview" }])
   const call = (args: object) => client.callTool({ name: "send_file", arguments: { ...args } })
   const shown = await call({ path: "chart.png", text: "Weekly signups" })
   assert.equal(shown.isError, false, JSON.stringify(shown))

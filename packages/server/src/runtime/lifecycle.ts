@@ -1,3 +1,4 @@
+import { RunnerTurnRequestSchema, seal, Secret, type RunnerTurnRequest } from "@moyai/shared"
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
@@ -2489,7 +2490,7 @@ export class SessionOrchestrator {
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
     secrets.push(...bundle.redactions)
     let workloadIdentity
-    let workloadIdentityDenial: WorkloadIdentityDenial | undefined
+    let workloadIdentityDenial: RunnerTurnRequest["workloadIdentityDenial"]
     let cloudAccessHint: string | undefined
     if (userId && !inheritedMcp && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
       // Directory deployments resolve the owner's current team so announced
@@ -2509,13 +2510,15 @@ export class SessionOrchestrator {
       }
       cloudAccessHint = workloadAccessPrompt(targets, workloadIdentityDenial)
     }
-    const body = JSON.stringify({
+    const endpoint = (access: { url: string; token: string } | undefined) => access && { url: access.url, token: new Secret(access.token) }
+    const turnRequest: RunnerTurnRequest = {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
       condition,
-      delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
-      computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
+      delegation: endpoint(delegation), sessionLookup: endpoint(sessionLookup), knowledge: endpoint(knowledge),
+      onePasswordGrant: seal(onePasswordGrant), orchestration: endpoint(orchestration), acpPeerToken: seal(peerAcp),
+      computerKey: allowTools && harness.capabilities.supportsComputerUse ? seal(this.computerKey(session)) : undefined,
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
         ? workspaceInstructions + "\n" + localHandoffInstructions : workspaceInstructions,
       prompt: [
@@ -2538,16 +2541,16 @@ export class SessionOrchestrator {
       modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       // Governance can turn YOLO off for everyone; the session's own choice applies only when it is allowed.
       permissionMode: await readYoloAllowed(this.store) ? session.permissionMode ?? harnessDefaults(harness.id).permissionMode : "ask",
-      steeringKey, uploadToken: fileToken,
+      steeringKey: seal(steeringKey), uploadToken: seal(fileToken || undefined),
       publication: {
-        token: publicationToken(this.config, run.id, session.writerEpoch),
+        token: new Secret(publicationToken(this.config, run.id, session.writerEpoch)),
         previewsEnabled: Boolean(this.config.previewDomain),
-        previewKey: this.previewKey(session),
+        previewKey: seal(this.previewKey(session)),
       },
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       progressDeadline,
-      workloadIdentity, workloadIdentityDenial,
+      workloadIdentity: workloadIdentity && { ...workloadIdentity, capability: new Secret(workloadIdentity.capability) }, workloadIdentityDenial,
       gatewayModelMetadata,
       gatewayMcpScope, attribution, restoreUrl,
       workspaceFiles: { ...memories.files, ...handoff.workspaceFiles, ...bundle.workspaceFiles },
@@ -2557,7 +2560,8 @@ export class SessionOrchestrator {
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
         ...testServices,
       },
-    })
+    }
+    const body = JSON.stringify(RunnerTurnRequestSchema.encode(turnRequest))
     return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
   }
 

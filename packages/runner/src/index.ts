@@ -35,6 +35,8 @@ import {
   toolFirstProgressMessage,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
+  reveal,
+  Secret,
   type RunnerStreamEvent,
   type RunnerTurnRequest,
 } from "@moyai/shared"
@@ -122,58 +124,35 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
-function collectTurnSecrets(req: {
-  nativeStateKey?: string
-  gatewayApiKey?: string
-  gatewayMcpToken?: string
-  gatewayImageToken?: string
-  gatewayScriptToken?: string
-  skills?: { token: string; management?: string }
-  computerKey?: string
-  steeringKey?: string
-  slackToken?: string
-  delegation?: { token?: string }
-  uploadToken?: string
-  publication?: { token: string; previewKey?: string }
-  knowledge?: { token?: string }
-  sessionLookup?: { token?: string }
-  onePasswordGrant?: string
-  orchestration?: { token?: string }
-  acpPeerToken?: string
-  env?: Record<string, string>
-  personalSecrets?: Record<string, string>
-  gitHubRefresh?: { capability: string }
-  workloadIdentity?: { capability: string }
-}): string[] {
+function collectTurnSecrets(req: RunnerTurnRequest): string[] {
   const secrets: string[] = []
-  if (req.nativeStateKey) secrets.push(req.nativeStateKey)
-  secrets.push(...Object.values(req.personalSecrets ?? {}))
+  const add = (secret?: Secret) => { if (secret) secrets.push(reveal(secret)) }
+  add(req.nativeStateKey)
+  secrets.push(...Object.values(req.personalSecrets ?? {}).map(reveal))
   if (req.env?.MOYAI_GIT_READ_RELAY) {
     const grant = JSON.parse(req.env.MOYAI_GIT_READ_RELAY) as { token?: string }
     if (grant.token) secrets.push(grant.token)
   }
-  if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
-  if (req.gitHubRefresh) secrets.push(req.gitHubRefresh.capability)
-  if (req.workloadIdentity) secrets.push(req.workloadIdentity.capability)
-  if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
-  if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
-  if (req.gatewayScriptToken) secrets.push(req.gatewayScriptToken)
-  if (req.skills) secrets.push(req.skills.token)
-  if (req.skills?.management) secrets.push(req.skills.management)
-  if (req.computerKey) secrets.push(req.computerKey)
-  if (req.steeringKey) secrets.push(req.steeringKey)
-  if (req.slackToken) secrets.push(req.slackToken)
-  if (req.delegation?.token) secrets.push(req.delegation.token)
-  if (req.uploadToken) secrets.push(req.uploadToken)
-  if (req.publication) {
-    secrets.push(req.publication.token)
-    if (req.publication.previewKey) secrets.push(req.publication.previewKey)
-  }
-  if (req.knowledge?.token) secrets.push(req.knowledge.token)
-  if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
-  if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
-  if (req.orchestration?.token) secrets.push(req.orchestration.token)
-  if (req.acpPeerToken) secrets.push(req.acpPeerToken)
+  add(req.gatewayApiKey)
+  add(req.gitHubRefresh?.capability)
+  add(req.workloadIdentity?.capability)
+  add(req.gatewayMcpToken)
+  add(req.gatewayImageToken)
+  add(req.gatewayScriptToken)
+  add(req.skills?.token)
+  add(req.skills?.management)
+  add(req.computerKey)
+  add(req.steeringKey)
+  add(req.slackToken)
+  add(req.delegation?.token)
+  add(req.uploadToken)
+  add(req.publication?.token)
+  add(req.publication?.previewKey)
+  add(req.knowledge?.token)
+  add(req.sessionLookup?.token)
+  add(req.onePasswordGrant)
+  add(req.orchestration?.token)
+  add(req.acpPeerToken)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
   }
@@ -441,7 +420,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       attached: bridge.earlyAttachPreparedMcp({
         ...binding,
         gatewayBaseUrl: body.gatewayBaseUrl,
-        gatewayMcpToken,
+        gatewayMcpToken: gatewayMcpToken ? new Secret(gatewayMcpToken) : undefined,
         slack, slackFiles: files,
       }),
       expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
@@ -1009,9 +988,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
+    const slackToken = parsed.slackToken && reveal(parsed.slackToken)
     const principalChanged = previousPrincipal !== undefined && previousPrincipal !== (parsed.initiatorUserId ?? null)
     const reuseFiles = Boolean(!principalChanged && pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
-      !pending.cancel.signal.aborted && pending.slackToken === parsed.slackToken && !parsed.restoreUrl &&
+      !pending.cancel.signal.aborted && pending.slackToken === slackToken && !parsed.restoreUrl &&
       parsed.harness.id === "claude-code" && !parsed.nativeSessionId)
     if (reuseFiles && pending) {
       clearTimeout(pending.expiry)
@@ -1019,8 +999,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
-    const slack = slackServer(parsed.slackToken)
-    const readInput = parsed.uploadToken ? uploadReader(parsed.uploadToken) : slack && slackInputs(slack)
+    const slack = slackServer(slackToken)
+    const readInput = parsed.uploadToken ? uploadReader(reveal(parsed.uploadToken)) : slack && slackInputs(slack)
     const prepare = prepareInputs(wsRoot, controller.signal, readInput)
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
@@ -1125,7 +1105,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             if (agentIsolation && !parsed.restoreUrl) parsed.nativeSessionId = null
           }
           previousPrincipal = parsed.initiatorUserId ?? null
-          nativeStateKey = parsed.nativeStateKey
+          nativeStateKey = parsed.nativeStateKey && reveal(parsed.nativeStateKey)
           if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
           if (parsed.restoreUrl) {
             if (!principalChanged) await resetAgent()
@@ -1180,7 +1160,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             acpPeer.bind({
               sessionId: parsed.sessionId,
               writerEpoch: parsed.writerEpoch,
-              token: parsed.acpPeerToken,
+              token: reveal(parsed.acpPeerToken),
               harnessId: parsed.harness.id,
               nativeSessionId: parsed.nativeSessionId ?? null,
               activeRunId: parsed.runId,
@@ -1249,7 +1229,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
           if (parsed.onePasswordGrant) {
-            const local = onePassword.begin(parsed.onePasswordGrant, controller.signal, AsyncLocalStorage.bind((value: string) => {
+            const local = onePassword.begin(reveal(parsed.onePasswordGrant), controller.signal, AsyncLocalStorage.bind((value: string) => {
               // A command can print the field into the adapter's private transcript
               // before stream redaction. Retire it before exposing the file path.
               allowedNativeSessionId = null
@@ -1282,13 +1262,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             }
           }
           controller.signal.throwIfAborted()
-          workloadIdentity.begin(parsed.workloadIdentity, parsed.workloadIdentityDenial ?? "unavailable_for_turn")
+          workloadIdentity.begin(parsed.workloadIdentity && { ...parsed.workloadIdentity, capability: reveal(parsed.workloadIdentity.capability) },
+            parsed.workloadIdentityDenial ?? "unavailable_for_turn")
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
           const publicationServer = publications.begin(parsed, controller.signal, { slackFiles: Boolean(additionalServers.slack_files) })
           if (publicationServer) additionalServers.publications = publicationServer
-          preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
+          preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey && reveal(parsed.publication.previewKey))
           delete parsed.publication
           const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
