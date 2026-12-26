@@ -131,7 +131,7 @@ async function incidentFixture(t: TestContext, durable = false, warmEndpoints = 
     if (url.pathname === "/turns" && init?.method === "POST") {
       if (pod.eventLookups) assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), pod.activity.turnAdmissionScope)
       const { prompt } = JSON.parse(String(init.body)) as { prompt: string }
-      pod.turns.push(prompt)
+      pod.turns.push(prompt.replace("User request:\n", ""))
       if (!pod.complete) {
         return Response.json({ error: "Sandbox bound to another session", code: "STALE_WRITER" }, { status: 409 })
       }
