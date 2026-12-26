@@ -11,6 +11,15 @@ type Client = {
   }
 }
 
+/** An admin adds this field to an item to keep all of its values from the agent. */
+const HOST_FIELD = "moyai_host"
+
+/** An item with two of these fields has no valid host. */
+function itemHost(fields: Item["fields"]) {
+  const hosts = fields.filter(field => field.title.trim().toLowerCase() === HOST_FIELD)
+  if (hosts.length) return hosts.length === 1 ? hosts[0]!.value : ""
+}
+
 async function open(auth: string): Promise<Client> {
   const { createClient } = await import("@1password/sdk")
   return createClient({ auth, integrationName: "Moyai", integrationVersion: "v2.0.0" })
@@ -36,7 +45,9 @@ function reader(client: Client): SecretReader {
     async read(path) {
       if (path.length !== 3) return
       const [vaultName, itemName, fieldName] = path
-      return seal(select(await fields(vaultName, itemName) ?? [], fieldName)?.value)
+      const found = await fields(vaultName, itemName) ?? []
+      const value = seal(select(found, fieldName)?.value)
+      return value && { value, host: itemHost(found) }
     },
   }
 }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { Secret, reveal, type Run, type SecretRequest, type SecretSourceGrant, type Session } from "@moyai/shared"
+import { Secret, SecretHost, reveal, type RelayedSecret, type Run, type SecretRequest, type SecretSourceGrant, type Session } from "@moyai/shared"
 import type { z } from "zod"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
@@ -10,11 +10,13 @@ import { assertWorkspaceEncryptionSecret, type SecretBox } from "../workspace/me
 import { activeCredentialGrant, runPrincipal, type CredentialGrant } from "./grants.js"
 
 export type SecretEntry = { id: string; title: string }
+/** With a `host`, the runner keeps the value and sends it only there. Pass on what the manager holds, even if it is no valid host. */
+export type FoundSecret = { value: Secret; host?: string }
 
 /** A connected secret manager. Each part of a path is a title or an ID. `undefined` means no unique match. */
 export interface SecretReader {
   list(path: string[]): Promise<SecretEntry[] | undefined>
-  read(path: string[]): Promise<Secret | undefined>
+  read(path: string[]): Promise<FoundSecret | undefined>
 }
 
 /** What is different about one secret manager. Storage, grants, checks, and delivery are shared. */
@@ -54,13 +56,18 @@ function page(entries: SecretEntry[], request: { query?: string; offset?: number
   }
 }
 
-async function lookup(reader: SecretReader, request: SecretRequest) {
+type LookupResult = { entries: SecretEntry[]; nextOffset?: number } | { value: Secret } | { relayed: RelayedSecret } | { invalidHost: true }
+
+async function lookup(reader: SecretReader, request: SecretRequest): Promise<LookupResult | undefined> {
   if (request.action === "list") {
     const entries = await reader.list(request.path)
     return entries && page(entries, request)
   }
-  const value = await reader.read(request.path)
-  return value && { value }
+  const found = await reader.read(request.path)
+  if (found?.host === undefined) return found && { value: found.value }
+  const host = SecretHost.safeParse(found.host)
+  // A runner from before hosts expects `value`, so it fails here instead of giving the agent the real one.
+  return host.success ? { relayed: { host: host.data, value: found.value } } : { invalidHost: true }
 }
 
 class SecretConnection {

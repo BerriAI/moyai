@@ -76,8 +76,8 @@ export type SecretRequest = z.infer<typeof SecretRequest>
 /** `api.example.com`, or with a port other than 443. */
 export const SecretHost = z.string().trim().toLowerCase().max(260)
   .refine(host => URL.canParse(`https://${host}`) && new URL(`https://${host}`).host === host)
-/** A person's secret that the runner sends only to its host. The agent gets a placeholder. */
-const RelayedSecret = z.object({ host: SecretHost, value: secret() })
+/** A secret that the runner sends only to its host. The agent gets a placeholder. */
+export const RelayedSecret = z.object({ host: SecretHost, value: secret() })
 export type RelayedSecret = z.infer<typeof RelayedSecret>
 
 /** Lets one run look things up in one connected secret manager. `levels` names the parts of a path. */

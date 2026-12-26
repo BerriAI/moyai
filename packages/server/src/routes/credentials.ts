@@ -84,6 +84,8 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           const result = await broker.secretSources.request(auth.slice(7), parsed.data)
           if (!result) return reply.code(403).send()
           if ("missing" in result) return reply.code(404).send()
+          if ("invalidHost" in result) return reply.code(422).send()
+          if ("relayed" in result) return { relayed: { ...result.relayed, value: reveal(result.relayed.value) } }
           return "value" in result ? { value: reveal(result.value) } : result
         } catch {
           return reply.code(502).send()

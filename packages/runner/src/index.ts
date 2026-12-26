@@ -223,7 +223,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const userSecrets = new UserSecretRelay()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
-  const secretSources = registerSecretSources(app)
+  const secretSources = registerSecretSources(app, userSecrets)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
@@ -1207,15 +1207,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
           if (parsed.secretSources) {
-            const local = secretSources.begin(parsed.secretSources, controller.signal, AsyncLocalStorage.bind((value: string) => {
+            const local = secretSources.begin(parsed.secretSources, controller.signal, AsyncLocalStorage.bind((value: string, exposed: boolean) => {
+              secrets.push(value)
+              addRedactedSecret(value)
+              if (!exposed) return
               // A command can print the field into the adapter's private transcript
               // before stream redaction. Retire it before exposing the file path.
               allowedNativeSessionId = null
               nativeStateKey = undefined
               stream.emit({ type: "native_session", nativeSessionId: null }, secrets)
               hasPersonalSecrets = true
-              secrets.push(value)
-              addRedactedSecret(value)
             }))
             if (local) additionalServers.secrets = local
             delete parsed.secretSources
