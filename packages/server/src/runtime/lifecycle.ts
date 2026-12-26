@@ -2885,6 +2885,8 @@ export class SessionOrchestrator {
             restoreUrl = restore && session.latestCheckpointKey
               ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
               : null
+            // Nothing replaces the runner of a session on a computer. If that is asleep, its event stream waits for it.
+            if (submitted && session.computerId) break
             if (openSandbox || checkAdmission || session.sandboxBootId || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
               const probe = () => this.sandboxes.checkActivity(target.endpoint, target.headers)
               activity = await withPreSubmitSpan("activity_probe", () =>
