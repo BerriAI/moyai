@@ -2751,7 +2751,9 @@ export class SessionOrchestrator {
       const startedAt = Date.now()
       let firstTokenRecorded = false
       const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
-      const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
+      const recoveredSecrets = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
+      const recoveredHosted = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.readHosted(recoveredPrincipal)) : []
+      const secrets: string[] = [...recoveredSecrets, ...recoveredHosted.map(({ value }) => value)]
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
       let progressDeadline: number | undefined
@@ -3007,7 +3009,7 @@ export class SessionOrchestrator {
           // they stay runner-only (checked where the fallback is armed).
           // hasPersonalSecrets stays false: the runner journal already
           // dropped secret-bearing deltas, so replayed ones are recorded.
-          resumedWithSecrets = secrets.length > 0
+          resumedWithSecrets = recoveredSecrets.length > 0
           const prompt = await this.store.turnStart(sessionId, run.id)
           progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
         }

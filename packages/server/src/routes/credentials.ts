@@ -1,6 +1,6 @@
 import { Readable } from "node:stream"
 import { trace } from "@opentelemetry/api"
-import { reveal, SecretRequest } from "@moyai/shared"
+import { reveal, SecretHost, SecretRequest } from "@moyai/shared"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser, usesDirectory } from "../auth/auth.js"
@@ -97,15 +97,22 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send()
     reply.header("cache-control", "no-store")
-    return { names: Object.keys(await broker.personalSecrets.read(user.id)).sort() }
+    return broker.personalSecrets.list(user.id)
   })
   app.put(path, { bodyLimit: 32_768 }, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send()
-    const parsed = z.object({ name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable() })
-      .strict().safeParse(request.body)
-    if (!parsed.success) return reply.code(400).send({ error: "Invalid secret name or value." })
-    await broker.personalSecrets.change(user.id, parsed.data.name, parsed.data.value)
+    const parsed = z.object({
+      name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable(), host: SecretHost.optional(),
+    }).strict().safeParse(request.body)
+    if (!parsed.success) {
+      const error = parsed.error.issues.some(issue => issue.path[0] === "host")
+        ? "Enter a host such as api.example.com, without https:// or a path." : "Invalid secret name or value."
+      return reply.code(400).send({ error })
+    }
+    const { name, value, host } = parsed.data
+    if (host && value && !/^[\x20-\x7e]+$/.test(value)) return reply.code(400).send({ error: "A secret with a host is sent in a header, so it has to be one line of plain text." })
+    await broker.personalSecrets.change(user.id, name, value, host)
     return { ok: true }
   })
 

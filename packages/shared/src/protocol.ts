@@ -73,6 +73,13 @@ export const SecretRequest = z.discriminatedUnion("action", [
 ])
 export type SecretRequest = z.infer<typeof SecretRequest>
 
+/** `api.example.com`, or with a port other than 443. */
+export const SecretHost = z.string().trim().toLowerCase().max(260)
+  .refine(host => URL.canParse(`https://${host}`) && new URL(`https://${host}`).host === host)
+/** A person's secret that the runner sends only to its host. The agent gets a placeholder. */
+const RelayedSecret = z.object({ host: SecretHost, value: secret() })
+export type RelayedSecret = z.infer<typeof RelayedSecret>
+
 /** Lets one run look things up in one connected secret manager. `levels` names the parts of a path. */
 const SecretSourceGrant = z.object({ id: SecretSourceId, label: z.string().min(1), levels: z.array(z.string().min(1)), token: secret() })
 export type SecretSourceGrant = z.infer<typeof SecretSourceGrant>
@@ -194,6 +201,8 @@ export const RunnerTurnRequestSchema = z.object({
   // The agent reads all of it. A credential goes in its own secret() field instead.
   env: z.record(z.string(), z.string()).default({}),
   personalSecrets: z.record(z.string(), secret(z.string())).optional(),
+  // A runner from before this field ignores it, so the agent goes without these instead of getting the real values.
+  relayedSecrets: z.record(z.string(), RelayedSecret).optional(),
   callbackUrl: z.string().optional(),
   computerKey: secretOrEmpty().optional(),
   steeringKey: secret().optional(),

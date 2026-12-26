@@ -796,6 +796,8 @@ type AcpTurn = RunnerTurnRequest & {
   computer?: LocalServer
   skillServer?: LocalServer & { instructions: string }
   additionalServers?: Record<string, LocalServer>
+  /** Placeholders for the secrets that have a host, and how to use them. */
+  userSecrets?: { env: Record<string, string>; instructions: string }
 }
 type RestoredTurn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "modelId">
 
@@ -1235,8 +1237,13 @@ type LiveProcess = {
   redactStderr?: (text: string) => string
 }
 
+/** Their variables are fixed when a harness starts, so a process that is already running cannot take them. */
+function hasUserSecrets(req: AcpTurn): boolean {
+  return Boolean(req.userSecrets) || Object.keys(req.personalSecrets ?? {}).length > 0
+}
+
 function canUsePrewarm(req: AcpTurn): boolean {
-  return !Object.keys(req.personalSecrets ?? {}).length
+  return !hasUserSecrets(req)
     && (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.harness.command === "hermes")
 }
 
@@ -1743,7 +1750,7 @@ export class AcpBridge {
       const prepared = this.prepared.get(req.harness.id)
       if (prepared && (!prepared.claim || prepared.claim === req)) {
         const { entry } = prepared
-        if (Object.keys(req.personalSecrets ?? {}).length) {
+        if (hasUserSecrets(req)) {
           reportPrewarmRejection("relay_ineligible")
           await this.dispose(entry)
           continue
@@ -2049,9 +2056,11 @@ export class AcpBridge {
         "moyai.model_id": req.modelId,
       },
       async (span) => {
-        const personalEnv = Object.fromEntries(Object.entries(req.personalSecrets ?? {})
-          .map(([name, value]) => [`MOYAI_SECRET_${name}`, reveal(value)]))
-        const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || Object.keys(personalEnv).length > 0
+        const personalEnv = {
+          ...Object.fromEntries(Object.entries(req.personalSecrets ?? {}).map(([name, value]) => [`MOYAI_SECRET_${name}`, reveal(value)])),
+          ...req.userSecrets?.env,
+        }
+        const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || hasUserSecrets(req)
         let cacheOutcome: CacheOutcome | undefined = turnScoped ? "turn_scoped" : undefined
         const reportCache = (outcome: CacheOutcome) => {
           if (cacheOutcome && outcome === "miss") return
@@ -2856,6 +2865,7 @@ export class AcpBridge {
                   const prompt = [
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
+                    req.userSecrets?.instructions,
                     req.skillServer && receivesHttpMcp(entry) ? req.skillServer.instructions : null,
                     req.additionalServers?.wait && receivesHttpMcp(entry)
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,

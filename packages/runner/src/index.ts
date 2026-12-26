@@ -65,6 +65,7 @@ import { startMemoryMonitor } from "./memory-monitor.js"
 import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
+import { UserSecretRelay } from "./user-secret-relay.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, exportLocalHandoff, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { sendFile } from "./file-response.js"
@@ -219,6 +220,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   // the moyai-oidc CLI on PATH for every shell in the sandbox.
   const workloadIdentity = new WorkloadIdentityLease()
   workloadIdentity.install(process.env)
+  const userSecrets = new UserSecretRelay()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const secretSources = registerSecretSources(app)
@@ -278,6 +280,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
     workloadIdentity.close()
+    userSecrets.close()
   })
 
   app.setErrorHandler((err, _req, reply) => {
@@ -1238,6 +1241,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           }
           controller.signal.throwIfAborted()
           await workloadIdentity.begin(parsed.workloadIdentity, parsed.workloadIdentityDenial ?? "unavailable_for_turn")
+          const relayedSecrets = await userSecrets.begin(parsed.relayedSecrets)
+          delete parsed.relayedSecrets
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
@@ -1252,7 +1257,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           secrets.push(...tokens)
           if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
-          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
+          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, userSecrets: relayedSecrets, steering: input,
             onApprovalExpiry: stream.trackApprovalExpiry.bind(stream),
             onPromptStart: () => { promptStartedAt ??= performance.now() },
             onModelRequest: () => {
@@ -1287,6 +1292,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => publications.end())
       .finally(() => secretSources.end())
       .finally(() => workloadIdentity.end())
+      .finally(() => userSecrets.end())
       .finally(() => waits.end())
       .finally(async () => {
         const nativeId = stream.nativeSessionId()

@@ -25,7 +25,7 @@ There is no list of tools that automations may use. A tool that works in the cre
 
 With a valid creator and no bot:
 
-- The creator's personal secrets, as `MOYAI_SECRET_<NAME>`
+- The creator's personal secrets, as `MOYAI_SECRET_<NAME>`. A secret saved with a host is a placeholder that works only for that host
 - GitHub: repository checkout, the `github_*` tools and `open_pull_request`, limited to repositories the creator can reach
 - Slack tools, when the creator has linked their Slack profile
 - Skills Hub skills, image generation and calls to other models

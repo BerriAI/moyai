@@ -21,7 +21,9 @@ import { GitLabProvider } from "../git-providers/gitlab.js"
 import { GitProviderRegistry } from "../git-providers/registry.js"
 import type { GitHubAccess } from "../github.js"
 import { registerCredentialRoutes } from "../routes/credentials.js"
+import { registerProxyApiAuthentication } from "../auth/auth.js"
 import { registerHttpTelemetry } from "../telemetry.js"
+import { SecretBox } from "../workspace/messages.js"
 import { CredentialBroker } from "./broker.js"
 import { allowedGitPush } from "./github.js"
 import { activeCredentialGrant } from "./grants.js"
@@ -95,6 +97,57 @@ test("a turn bundle uses the run principal, not the session owner", async () => 
     assert.deepEqual(env, {})
     assert.deepEqual(redactions, [])
   }
+})
+
+test("a secret has a real value or a host, never both", async () => {
+  const { broker, config, store, session, turn } = await fixture()
+  const run = await turn("run", "alice")
+  const bundle = async () => {
+    const { credentials, redactions } = await broker.turnBundle(session, run, "codex",
+      { promptPrefix: "", workspaceFiles: {}, env: {}, repositories: [] }, { gatewayApiKey: "", gatewayBaseUrl: "https://gateway.example" }, undefined, undefined)
+    return {
+      plain: Object.entries(credentials.personalSecrets).map(([name, value]) => [name, reveal(value)]),
+      relayed: Object.entries(credentials.relayedSecrets).map(([name, { host, value }]) => [name, host, reveal(value)]),
+      redactions: redactions.filter(value => value.startsWith("value-")),
+    }
+  }
+  const { personalSecrets } = broker
+  await personalSecrets.change("alice", "KEY", "value-1")
+  assert.deepEqual(await bundle(), { plain: [["KEY", "value-1"]], relayed: [], redactions: ["value-1"] })
+  await personalSecrets.change("alice", "KEY", "value-2", "api.example.com")
+  assert.deepEqual(await bundle(), { plain: [], relayed: [["KEY", "api.example.com", "value-2"]], redactions: ["value-2"] })
+  await personalSecrets.change("alice", "OTHER", "value-3")
+  assert.deepEqual(await personalSecrets.list("alice"), { names: ["KEY", "OTHER"], hosts: { KEY: "api.example.com" } })
+  assert.deepEqual(await personalSecrets.list("bob"), { names: [], hosts: {} })
+  const saved = await store.getGatewayGrant("user-secrets:alice")
+  assert.deepEqual(new SecretBox(config.sessionSecret).open("user-secrets:alice", saved),
+    { OTHER: "value-3" }, "a server from before hosts sees only the secrets it can handle")
+  await personalSecrets.change("alice", "KEY", "value-4")
+  assert.deepEqual((await bundle()).relayed, [])
+  await personalSecrets.change("alice", "KEY", "value-5", "api.example.com")
+  for (const name of ["KEY", "OTHER"]) await personalSecrets.change("alice", name, null)
+  assert.deepEqual(await bundle(), { plain: [], relayed: [], redactions: [] })
+})
+
+test("a person saves a secret with a host, and sees the host but not the value", async () => {
+  const { broker, config } = await fixture()
+  const app = Fastify()
+  registerProxyApiAuthentication(app, config, async () => ({ id: "alice", email: "alice@example.test", name: "Alice", role: "member", teamId: "team" }))
+  registerCredentialRoutes(app, config, broker)
+  const url = "/api/settings/secrets"
+  const put = async (payload: object) => (await app.inject({ method: "PUT", url, payload })).statusCode
+  assert.equal(await put({ name: "KEY", value: "real", host: " API.Example.com " }), 200)
+  assert.equal(await put({ name: "PORT", value: "real", host: "api.example.com:8443" }), 200)
+  const saved = async () => (await app.inject(url)).json()
+  const hosts = { KEY: "api.example.com", PORT: "api.example.com:8443" }
+  assert.deepEqual(await saved(), { names: ["KEY", "PORT"], hosts })
+  for (const host of ["", "https://api.example.com", "api.example.com/v1", "me@api.example.com", "api.example.com:443", "a b", "api.example.com?x"]) {
+    assert.equal(await put({ name: "KEY", value: "other", host }), 400, host)
+  }
+  assert.equal(await put({ name: "KEY", value: "two\nlines", host: "api.example.com" }), 400)
+  assert.equal(await put({ name: "PEM", value: "two\nlines" }), 200, "a secret without a host can be anything")
+  assert.equal(await put({ name: "KEY", host: "evil.example" }), 400, "a host cannot change without the value")
+  assert.deepEqual(await saved(), { names: ["KEY", "PEM", "PORT"], hosts })
 })
 
 test("the Git upload-pack relay only sends credentials for repositories in its run grant", async t => {

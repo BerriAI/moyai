@@ -114,7 +114,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       : undefined,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
     hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
-    hasPersonalSecret: Boolean(process.env.MOYAI_SECRET_EXAMPLE),
+    hasPersonalSecret: Boolean(process.env.MOYAI_SECRET_EXAMPLE), userSecret: process.env.MOYAI_SECRET_EXAMPLE,
+    promptText: method === "session/prompt" ? params.prompt.map(block => block.text).join("\\n") : undefined,
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
@@ -752,7 +753,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; userSecret?: string; promptText?: string; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
   }
 
   async function permissionAnswer(mark: number) {
@@ -873,6 +874,29 @@ describe("ACP process reuse", () => {
     assert.ok(!events.some(event => event.type === "delta"))
     assert.ok(!events.some(event => event.type === "status" && event.code === "long_wait"))
     assert.equal(events.at(-1)?.type, "complete")
+  })
+
+  it("streams a turn whose only secrets have a host, and gives each turn its own placeholder", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const real = randomUUID()
+    const placeholders: string[] = []
+    const base = request()
+    for (const runId of ["first", "second"]) {
+      const response = await app.inject({ method: "POST", url: "/turns", payload: {
+        ...base, runId, prompt: "segmented", streamMessages: false,
+        relayedSecrets: { EXAMPLE: { host: "api.example.test", value: real } },
+      } })
+      assert.equal(response.statusCode, 200, response.body)
+      const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+      assert.equal(events.at(-1)?.type, "complete")
+      assert.ok(events.some(event => event.type === "delta"), "the agent has no real value, so its text can stream")
+      const { userSecret, promptText } = (await messages()).filter(line => line.method === "session/prompt").at(-1)!
+      assert.ok(userSecret && userSecret !== real)
+      assert.match(promptText!, /MOYAI_SECRET_EXAMPLE.*api\.example\.test/)
+      placeholders.push(userSecret)
+    }
+    assert.notEqual(placeholders[0], placeholders[1])
   })
 
   it("leaves long-wait visibility to the workspace when streaming individual messages", async t => {
@@ -4596,7 +4620,10 @@ describe("ACP process reuse", () => {
     await waitForExit((await messages()).at(-1)!.pid)
   })
 
-  it("starts a fresh adapter with personal secrets even when a prepared adapter matches", async t => {
+  for (const [kind, secrets] of Object.entries({
+    "real values": { personalSecrets: { EXAMPLE: new Secret(randomUUID()) } },
+    "placeholders": { userSecrets: { env: { MOYAI_SECRET_EXAMPLE: "placeholder" }, instructions: "" } },
+  })) it(`starts a fresh adapter for user secrets as ${kind} even when a prepared adapter matches`, async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
     t.after(() => bridge.close())
     const previous = process.env.ACP_TEST_LOG
@@ -4610,7 +4637,7 @@ describe("ACP process reuse", () => {
     const prepared = (await messages()).filter(line => line.command === claude.command).at(-1)!
     await turn(bridge, {
       ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
-      personalSecrets: { EXAMPLE: new Secret(randomUUID()) },
+      ...secrets,
     })
     const prompt = (await messages()).at(-1)!
     assert.equal(prompt.method, "session/prompt")

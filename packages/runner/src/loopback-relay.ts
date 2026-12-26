@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { createServer, request as httpRequest, type IncomingMessage } from "node:http"
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http"
 import { request as httpsRequest } from "node:https"
 import type { Server } from "node:net"
 import { pipeline } from "node:stream"
@@ -37,6 +37,20 @@ export async function readRequestBody(request: IncomingMessage, limit: number): 
   return Buffer.concat(chunks)
 }
 
+/** Sends a request on to `upstream`, with these headers and that host, and its reply back. */
+export function forward(incoming: IncomingMessage, outgoing: ServerResponse, upstream: URL, path: string, headers: IncomingHttpHeaders): void {
+  const send = upstream.protocol === "https:" ? httpsRequest : httpRequest
+  const forwarded = send(upstream, { path, method: incoming.method, headers: { ...headers, host: upstream.host } }, response => {
+    outgoing.writeHead(response.statusCode ?? 502, response.headers)
+    pipeline(response, outgoing, () => {})
+  })
+  forwarded.on("error", () => {
+    if (!outgoing.headersSent) outgoing.writeHead(502)
+    outgoing.end()
+  })
+  incoming.pipe(forwarded)
+}
+
 /** A path that means the same thing to this relay and to the server behind it. */
 function plainPath(url: string): boolean {
   const path = url.split("?", 1)[0]
@@ -60,20 +74,8 @@ export class LoopbackRelay {
       return
     }
     const { upstream } = grant
-    const send = upstream.protocol === "https:" ? httpsRequest : httpRequest
-    const forwarded = send(upstream, {
-      path: upstream.pathname + url.slice(1),
-      method: incoming.method,
-      headers: { ...incoming.headers, host: upstream.host, authorization: `Bearer ${reveal(grant.secret)}` },
-    }, response => {
-      outgoing.writeHead(response.statusCode ?? 502, response.headers)
-      pipeline(response, outgoing, () => {})
-    })
-    forwarded.on("error", () => {
-      if (!outgoing.headersSent) outgoing.writeHead(502)
-      outgoing.end()
-    })
-    incoming.pipe(forwarded)
+    forward(incoming, outgoing, upstream, upstream.pathname + url.slice(1),
+      { ...incoming.headers, authorization: `Bearer ${reveal(grant.secret)}` })
   })
 
   /** Resolves once bind() can be called. */
