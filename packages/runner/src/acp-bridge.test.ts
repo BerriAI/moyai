@@ -4229,7 +4229,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual(forwarded, [true])
   })
 
-  it("keeps active prompts alive past promptTimeoutMs, pauses during approval, and enforces maxPromptDurationMs", { timeout: 30_000 }, async t => {
+  it("keeps active prompts alive past promptTimeoutMs and pauses during approval", { timeout: 30_000 }, async t => {
     // Node 22's mock Timeout.refresh() is a no-op. Use a clock that reschedules
     // the inactivity deadline while leaving child processes and I/O on real time.
     const clock = install({ toFake: ["setTimeout", "clearTimeout"] })
@@ -4279,15 +4279,24 @@ describe("ACP process reuse", () => {
     const relayComplete = relayEvents.find(event => event.type === "complete")
     assert.equal(relayComplete?.type, "complete")
     assert.equal(relayComplete.text.trim(), "chunk-1 chunk-2 chunk-3 chunk-4")
+  })
 
-    // A runaway active prompt is still bounded by maxPromptDurationMs.
-    const capped = new AcpBridge({ promptTimeoutMs: 250, maxPromptDurationMs: 450 })
-    t.after(() => capped.close())
+  it("never stops an active prompt for running long", { timeout: 30_000 }, async t => {
+    const clock = install({ toFake: ["setTimeout", "clearTimeout"] })
+    t.after(() => clock.uninstall())
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const stop = new AbortController()
+    const stepMs = 20 * 60_000
+    let elapsedMs = 0
     await assert.rejects(
-      capped.runTurn({ ...req, runId: "runaway", prompt: "runaway-progress" }, root, t.signal, event => {
-        if (event.type === "delta") clock.tick(80)
+      bridge.runTurn({ ...request(), runId: "long-task", prompt: "runaway-progress" }, root, stop.signal, event => {
+        if (event.type !== "delta" || stop.signal.aborted) return
+        elapsedMs += stepMs
+        clock.tick(stepMs)
+        if (elapsedMs >= 30 * 60 * 60_000) stop.abort(new Error("stopped by the user"))
       }),
-      /timed out during prompt \(exceeded max duration\)/,
+      /stopped by the user/,
     )
   })
 

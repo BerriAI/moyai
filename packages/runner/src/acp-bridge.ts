@@ -51,7 +51,6 @@ const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
 const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
-const DEFAULT_MAX_PROMPT_DURATION_MS = 4 * 60 * 60_000
 const THOUGHT_FLUSH_INTERVAL_MS = 250
 // Claude Code records a blank reply in its history as this text, so on later
 // turns the model can repeat it as an answer. It always means "nothing to say".
@@ -1387,7 +1386,6 @@ export class AcpBridge {
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
   private readonly earlyAttachTurnWaitMs: number
-  private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
   /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
@@ -1407,7 +1405,6 @@ export class AcpBridge {
     preparedIdleMs?: number
     setupTimeoutMs?: number
     promptTimeoutMs?: number
-    maxPromptDurationMs?: number
     toolUpdateIntervalMs?: number
     earlyAttachTurnWaitMs?: number
   } = {}) {
@@ -1418,11 +1415,6 @@ export class AcpBridge {
     this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
-    const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
-    this.maxPromptDurationMs = positiveInteger(
-      options.maxPromptDurationMs ?? process.env.MOYAI_ACP_PROMPT_MAX_DURATION_MS,
-      defaultMaxDuration,
-    )
     this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
     this.earlyAttachTurnWaitMs = positiveInteger(
       options.earlyAttachTurnWaitMs ?? process.env.MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS,
@@ -2263,20 +2255,13 @@ export class AcpBridge {
           }
           const expire = () => void this.dispose(entry)
           let timedOut: "setup" | "prompt" | undefined
-          let timedOutReason: "inactivity" | "max_duration" | undefined
           let promptActive = false
-          const timeout = (
-            phase: "setup" | "prompt",
-            ms: number,
-            reason?: "inactivity" | "max_duration",
-          ) => setTimeout(() => {
+          const timeout = (phase: "setup" | "prompt", ms: number) => setTimeout(() => {
             timedOut = phase
-            timedOutReason = reason
             expire()
           }, ms)
           let requestTimer: NodeJS.Timeout | undefined = timeout("setup", entry.capabilities || entry.initialized
             ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
-          let promptDurationTimer: NodeJS.Timeout | undefined
           const pausePromptTimeout = () => {
             if (!promptActive) return
             clearTimeout(requestTimer)
@@ -2285,7 +2270,7 @@ export class AcpBridge {
           const resetPromptTimeout = () => {
             if (!promptActive || !streamingPrompt || timedOut || signal.aborted || pending.size > 0) return
             if (requestTimer) requestTimer.refresh()
-            else requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
+            else requestTimer = timeout("prompt", this.promptTimeoutMs)
           }
           entry.handlers = withRedactedSecrets(relaySecrets, () => ({
             update: AsyncLocalStorage.bind((params: SessionNotification) => {
@@ -2573,8 +2558,6 @@ export class AcpBridge {
             streamingPrompt = false
             clearTimeout(requestTimer)
             requestTimer = undefined
-            clearTimeout(promptDurationTimer)
-            promptDurationTimer = undefined
             if (!isPlaceholder()) flushHeldText()
             flushThought(true)
             cancelPermissions()
@@ -2818,8 +2801,7 @@ export class AcpBridge {
               }
               clearTimeout(requestTimer)
               promptActive = true
-              requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
-              promptDurationTimer = timeout("prompt", this.maxPromptDurationMs, "max_duration")
+              requestTimer = timeout("prompt", this.promptTimeoutMs)
               signal.throwIfAborted()
               entry.connection.signal.throwIfAborted()
               if (!recoveringNativeSession && sessionId && nativeSessionId !== sessionId) {
@@ -2936,11 +2918,7 @@ export class AcpBridge {
                 // A prompt may have already executed tools, so only retry setup.
                 if (!promptSent && attempt === 0 && !this.closed) return false
                 if (timedOut) {
-                  const detail = timedOutReason === "max_duration"
-                    ? " (exceeded max duration)"
-                    : timedOutReason === "inactivity"
-                      ? " (no activity)"
-                      : ""
+                  const detail = timedOut === "prompt" ? " (no activity)" : ""
                   throw new Error(`ACP adapter '${req.harness.command}' timed out during ${timedOut}${detail}`)
                 }
                 if (gatewayError) throw formatAcpError(error, req.modelId, gatewayError)
@@ -2967,14 +2945,12 @@ export class AcpBridge {
                     signal.removeEventListener("abort", onAbort)
                     clearTimeout(requestTimer)
                     requestTimer = undefined
-                    clearTimeout(promptDurationTimer)
-                    promptDurationTimer = undefined
                     clearTimeout(cancelTimer)
                     entry.handlers = undefined
                     cancelPermissions()
                     for (const { span: toolSpan, progressTimer } of activeTools.values()) {
                       if (progressTimer) clearTimeout(progressTimer)
-                      if (timedOutReason) {
+                      if (timedOut === "prompt") {
                         toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "ACP prompt timed out with tool pending" })
                       }
                       toolSpan.end()
