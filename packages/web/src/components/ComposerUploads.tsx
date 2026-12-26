@@ -145,12 +145,11 @@ export function useComposerUploads(submitting: boolean) {
   return {
     paste: onPaste, dropZone, error, pending: zone.isProcessing, hasFiles: drafts.length > 0, prepare,
     clear() { set(() => emptyDraft) },
-    button: <>
-      <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
-        <Plus size={19} />
-      </button>
-      <input {...zone.getInputProps()} aria-label="Choose files" />
-    </>,
+    open: zone.open,
+    input: <input {...zone.getInputProps()} aria-label="Choose files" />,
+    button: <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
+      <Plus size={19} />
+    </button>,
     previews: drafts.length > 0 && <div className="draft-files">
       {drafts.map(draft => <DraftFile key={draft.key} draft={draft} submitting={submitting} remove={() => remove(draft)} />)}
     </div>,
