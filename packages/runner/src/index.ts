@@ -205,6 +205,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   // A person's computer is not a sandbox: other programs on it can reach this port.
   if (projectDir && !options.accessKey) throw new Error("A runner on a person's computer needs an access key.")
   const workspaceDir = configuredWorkspace ?? "/workspace"
+  const startedIn = projectDir && realpathSync(workspaceDir)
   /** What the Files and Git panels show. */
   const filesRoot = projectDir ?? resolve(workspaceDir)
   const localCheckouts = projectDir ? { catalogRoot: resolve(workspaceDir) } : undefined
@@ -799,7 +800,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       admissions.clear()
       decisions.clear()
       // The agent could have swapped the workspace for a link to the project since the last check.
-      if (projectDir) resolveProject(projectDir, workspaceDir)
+      if (projectDir) resolveProject(projectDir, workspaceDir, startedIn)
       await mkdir(workspaceDir, { recursive: true })
       const entries = await readdir(workspaceDir)
       await Promise.all(
@@ -1004,7 +1005,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const condition = parsed.condition
     if (condition) {
       const now = Date.now()
-      if (!publicKey || !scoped || typeof scope !== "string" ||
+      // Automations never run on a person's computer.
+      if (projectDir || !publicKey || !scoped || typeof scope !== "string" ||
           condition.expiresAt <= now || condition.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
           !verify(null, automationConditionPayload(parsed, scope, condition.script, condition.expiresAt),
             publicKey, Buffer.from(condition.signature, "base64url"))) {
@@ -1252,7 +1254,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
           }
-          if (projectDir) resolveProject(projectDir, workspaceDir)
+          if (projectDir) resolveProject(projectDir, workspaceDir, startedIn)
           if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           // Setup commands and admin harness settings are for sandboxes. Both would change the person's own files.

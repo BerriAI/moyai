@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto"
-import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
@@ -77,13 +77,21 @@ describe("a runner on a person's own computer", () => {
     await reset("bind", "session")
     // A copied marker makes the person's folder look like the runner's own.
     await writeFile(join(project, "src", WORKSPACE_MARKER), "")
-    await rm(workspace, { recursive: true })
-    await symlink(join(project, "src"), workspace)
+    await mkdir(join(project, "session"))
+    await writeFile(join(project, "session", WORKSPACE_MARKER), "")
+    await writeFile(join(project, "session", "mine.txt"), "mine")
     const before = await snapshot(project)
-    for (const session of ["session", "other"]) assert.notEqual((await reset(session === "session" ? "release" : "bind", session)).statusCode, 200)
-    const response = await app.inject({ method: "POST", url: "/turns", headers, payload: turn() })
-    assert.doesNotMatch(response.body, /"type":"complete"/)
-    assert.deepEqual(await snapshot(project), before)
+    // The folder itself, then the one above it. The workspace's own name leads into the project either way.
+    for (const [path, target] of [[workspace, join(project, "src")], [dirname(workspace), project]] as const) {
+      await rename(path, path + "-moved")
+      await symlink(target, path)
+      for (const action of ["release", "bind"] as const) assert.notEqual((await reset(action, "session")).statusCode, 200, path)
+      const response = await app.inject({ method: "POST", url: "/turns", headers, payload: turn() })
+      assert.doesNotMatch(response.body, /"type":"complete"/)
+      assert.deepEqual(await snapshot(project), before, path)
+      await rm(path)
+      await rename(path + "-moved", path)
+    }
   })
 
   it("refuses to upload or restore anything", async t => {
@@ -227,7 +235,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     await symlink(used, join(root, "alias"))
     assert.throws(() => resolveProject(used, used), /cannot be the runner's workspace/)
     assert.throws(() => resolveProject(join(used, "project"), used), /cannot be the runner's workspace/)
-    assert.throws(() => resolveProject(join(used, "project"), join(root, "alias")), /cannot be the runner's workspace/)
+    assert.throws(() => resolveProject(join(used, "project"), join(root, "alias")), /not a link/)
     assert.throws(() => resolveProject(join(root, "alias", "project"), used), /cannot be the runner's workspace/)
     // An existing folder that Moyai did not create is never adopted as a workspace.
     await mkdir(join(root, "other"))
