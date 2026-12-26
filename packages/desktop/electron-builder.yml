@@ -23,6 +23,9 @@ electronFuses:
   enableNodeOptionsEnvironmentVariable: false
   enableNodeCliInspectArguments: false
   onlyLoadAppFromAsar: true
+  enableEmbeddedAsarIntegrityValidation: true
+  # Changing fuses breaks Electron's own signature, and Apple Silicon won't launch the app without one.
+  resetAdHocDarwinSignature: true
 mac:
   category: public.app-category.developer-tools
   icon: build/icon.png

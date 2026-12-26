@@ -1,20 +1,21 @@
-import { alwaysLoadTools, isDotSession } from "@moyai/shared"
+import { alwaysLoadTools } from "@moyai/shared"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePointSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
-  type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
+  type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
-import type { Store } from "../db/store.js"
+import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
+import { canReachBot, hiddenBots, reachableSessions } from "../runtime/incognito.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -56,10 +57,10 @@ const NEEDS_YOU_INSTRUCTIONS = "Before you end a turn that leaves the user somet
 
 const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
-function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass | `orchestration.moyai_api.${string}`, message = "") {
+function textResult(data: unknown, failure?: OrchestrationToolErrorClass | `orchestration.moyai_api.${string}`, message = "") {
   return {
     content: [
-      ...(typeof failure === "string" ? [toolErrorContent(failure, message)] : []),
+      ...(failure ? [toolErrorContent(failure, message)] : []),
       { type: "text" as const, text: JSON.stringify(data, null, 2) },
     ],
     ...(failure ? { isError: true } : {}),
@@ -120,6 +121,52 @@ function messageText(event: SessionEvent): string {
 
 const MAX_API_RESPONSE_CHARS = 24000
 
+// Route errors can reflect request or upstream data. Only relay known public denial and not-found text.
+const apiDenialClasses = new Map<string, MoyaiApiDenialClass>([
+  ["Allow this channel before joining.", "slack_channel_not_allowed"],
+  ["Choose a public channel in this workspace.", "slack_public_channel_only"],
+  ["Your role does not include configuring workload identity.", "role_permission_missing"],
+  ["Your role does not include configuring GitHub.", "role_permission_missing"],
+  ["Your role does not include managing gateway options.", "role_permission_missing"],
+  ["Your role does not include managing teams.", "role_permission_missing"],
+  ["Your role does not include managing the Slack workspace.", "role_permission_missing"],
+  ["Your role does not include this permission.", "role_permission_missing"],
+  ["Only admins can manage PostHog feedback.", "role_permission_missing"],
+  ["Only admins can manage runtime settings.", "role_permission_missing"],
+  ["Only admins can manage sandbox plugins.", "role_permission_missing"],
+  ["Only admins can manage the Microsoft Teams bot.", "role_permission_missing"],
+  ["Only a gateway admin can set up this connector.", "role_permission_missing"],
+])
+
+const apiNotFoundClasses = new Map<string, MoyaiApiNotFoundClass>([
+  ["Session not found", "session_not_found"],
+  ["This folder does not exist in the workspace.", "folder_not_found"],
+  ["This file does not exist in the workspace.", "file_not_found"],
+  ["Bot not found", "bot_not_found"],
+  ["Parent session not found", "parent_session_not_found"],
+  ["Project not found", "project_not_found"],
+])
+
+function knownApiReason<Cause>(body: string, classes: ReadonlyMap<string, Cause>) {
+  if (body.length > MAX_API_RESPONSE_CHARS) return
+  try {
+    const data: unknown = JSON.parse(body)
+    if (!data || typeof data !== "object") return
+    for (const reason of [Reflect.get(data, "error"), Reflect.get(data, "message")]) {
+      if (typeof reason !== "string") continue
+      const cause = classes.get(reason)
+      if (cause) return { cause, reason }
+    }
+  } catch { /* not JSON */ }
+}
+
+function apiDenialKey(runId: string, method: string, url: string, body?: Record<string, unknown>) {
+  const request = JSON.stringify([runId, method, url, body], (_key, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, Reflect.get(value, key)])) : value)
+  return createHash("sha256").update(request).digest("hex")
+}
+
 /**
  * Routes the agent may not call through moyai_api: platform internals,
  * sign-in, browser OAuth redirects, live streams, entering secrets,
@@ -136,6 +183,8 @@ const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
   // the acting identity doesn't carry, so they stay in the web app.
   { pattern: /^\/api\/settings\/gateway-key$/ },
   { pattern: /^\/api\/management$/ },
+  // Counts pages people open, so agents must not add to it.
+  { pattern: /^\/api\/usage\/page$/ },
   { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/decide$/ },
   { method: "GET", pattern: /^\/api\/sessions\/stream$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/events$/ },
@@ -160,11 +209,16 @@ export function apiTarget(method: string, path: string): { url: string } | { err
  * raw IDs normalized to :id, and an error class carrying method + route slug
  * plus the HTTP status, or "failed" when no HTTP response exists.
  */
-export function moyaiApiFailure(method: string, routePattern: string | undefined, outcome: number | "failed") {
+export function moyaiApiFailure(method: string, routePattern: string | undefined, outcome: number | "failed", cause?: MoyaiApiDenialClass | MoyaiApiNotFoundClass) {
   const route = routePattern?.startsWith("/api/") ? routePattern.replace(/:[^/]+|\*/g, ":id") : "/api/unknown"
   const slug = route.slice("/api/".length).toLowerCase().replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "").slice(0, MOYAI_API_ROUTE_SLUG_LIMIT) || "unknown"
-  return { route, errorClass: `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${outcome}` as const }
+  return { route, errorClass: `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${(outcome === 403 || outcome === 404) && cause ? `${cause}.` : ""}${outcome}` as const }
+}
+
+function apiDenialResult(method: string, { route, reason, errorClass }: MoyaiApiDenial, actingRole: AuthUser["role"], cached = false) {
+  const message = `${method} ${route} returned HTTP 403. ${reason} Acting role: ${actingRole}. Do not retry this request unchanged unless access has been fixed.`
+  return textResult({ error: message, route, status: 403, reason, actingRole, ...(cached && { cached }) }, errorClass, message)
 }
 
 function apiRoutes(app: FastifyInstance) {
@@ -325,13 +379,17 @@ export function registerOrchestration(
     // from the saved prompt.
     const ownerAutomationWake = ownerWake && !caller.botId && !delegated && !caller.isBotChat
       && !caller.taskKey && !caller.automationId
+    const assertBotReach = async (...ids: (string | null | undefined)[]) => {
+      const hidden = await hiddenBots(store, caller)
+      if (ids.some(id => id && hidden.has(id))) throw Object.assign(new Error("Automation or bot not found."), { statusCode: 404 })
+    }
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId)
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller))
         return {
           automations: result.automations.map((auto) => ({
             // A turn that can edit automations may read what it edits.
@@ -358,6 +416,7 @@ export function registerOrchestration(
         inputSchema: {
           name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
           prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
+          conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Optional bash script run in the sandbox before the agent starts. Exit 0 runs the agent; any other exit skips the run without an LLM call."),
           triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
           timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
@@ -373,6 +432,7 @@ export function registerOrchestration(
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
         },
       }, async (args) => scheduled(async () => {
+        await assertBotReach(args.botId)
         const automation = await automations.create(caller.userId, args, {
           harnessId: caller.harnessId,
           blueprintId: caller.blueprintId,
@@ -391,6 +451,7 @@ export function registerOrchestration(
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
           prompt: z.string().trim().min(1).optional(),
+          conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Bash script run in the sandbox before the agent starts; exit 0 runs the agent, any other exit skips the run. Null removes it."),
           triggerType: z.enum(["cron", "webhook"]).optional(),
           cronExpression: z.string().trim().min(1).nullable().optional(),
           timezone: z.string().trim().min(1).optional(),
@@ -406,6 +467,7 @@ export function registerOrchestration(
           enabled: z.boolean().optional(),
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId, patch.botId)
         const automation = await automations.update(caller.userId, id, patch)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
@@ -416,7 +478,10 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to delete."),
         },
-      }, async ({ id }) => scheduled(async () => ({ deleted: await automations.remove(caller.userId, id), id })))
+      }, async ({ id }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId)
+        return { deleted: await automations.remove(caller.userId, id), id }
+      }))
 
       registerTool("run_automation", {
         title: "Run automation now",
@@ -424,7 +489,10 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
-      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
+      }, async ({ id }) => scheduled(async () => {
+        await assertBotReach((await store.getAutomation(id))?.botId)
+        return automations.runNow(caller.userId, id, caller.teamId)
+      }))
     }
 
     // The owner's own live turn may do anything the owner can do in the web
@@ -449,31 +517,45 @@ export function registerOrchestration(
         const target = apiTarget(method, path)
         if ("error" in target) return textResult({ error: target.error }, "orchestration.scope_denied")
         const matched: { pattern?: string } = {}
-        let response
         try {
           const user = await actingAs(store, config, caller)
           if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
-          response = await apiRoute.run(matched, () => injectAsUser(user, headers => app.inject({
+          const denialKey = apiDenialKey(runId, method, target.url, body)
+          const denied = await store.getMoyaiApiDenial(runId, denialKey)
+          if (denied) return apiDenialResult(method, denied, user.role, true)
+          const response = await apiRoute.run(matched, () => injectAsUser(user, headers => app.inject({
             method, url: target.url, headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
             ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
           })))
-        } catch (error) {
+          if (response.statusCode === 403) {
+            const detail = knownApiReason(response.body, apiDenialClasses)
+            const { route, errorClass } = moyaiApiFailure(method, matched.pattern, 403, detail?.cause)
+            const reason = detail?.reason ?? "The route did not report a specific access requirement."
+            const denial = { route, reason, errorClass }
+            await store.recordMoyaiApiDenial(runId, denialKey, denial).catch(() => {})
+            return apiDenialResult(method, denial, user.role)
+          }
+          if (response.statusCode >= 400) {
+            const status = response.statusCode
+            const unmatched = status === 404 && !matched.pattern?.startsWith("/api/")
+            const detail = status === 404 && !unmatched ? knownApiReason(response.body, apiNotFoundClasses) : undefined
+            const { route, errorClass } = moyaiApiFailure(method, matched.pattern, status, unmatched ? "route_not_found" : detail?.cause)
+            const explanation = unmatched ? "There is no Moyai API route for this method and path. Call moyai_api_routes to list the routes."
+              : status === 404 ? detail?.reason ?? "The route exists, but what it looked up was not found." : ""
+            const message = `${method} ${route} returned HTTP ${status}.${explanation && ` ${explanation}`}`
+            return textResult({ error: message, route, status, ...(detail && { reason: detail.reason }) }, errorClass, message)
+          }
+          if (method !== "GET") await store.clearMoyaiApiDenials(runId).catch(() => {})
+          let data: unknown = response.body
+          try { data = JSON.parse(response.body) } catch { /* not JSON */ }
+          const text = typeof data === "string" ? data : JSON.stringify(data)
+          const result = { status: response.statusCode, body: text.length > MAX_API_RESPONSE_CHARS ? `${text.slice(0, MAX_API_RESPONSE_CHARS)}... [truncated]` : data }
+          return textResult(result)
+        } catch {
           const { route, errorClass } = moyaiApiFailure(method, matched.pattern, "failed")
-          const detail = error instanceof Error ? error.message : String(error)
-          const message = `${method} ${route} failed without an HTTP response: ${detail}`
+          const message = `${method} ${route} failed without an HTTP response: the Moyai API could not complete the request.`
           return textResult({ error: message, route }, errorClass, message)
         }
-        if (response.statusCode >= 400) {
-          const status = response.statusCode
-          const { route, errorClass } = moyaiApiFailure(method, matched.pattern, status)
-          const message = `${method} ${route} returned HTTP ${status}.`
-          return textResult({ error: message, route, status }, errorClass, message)
-        }
-        let data: unknown = response.body
-        try { data = JSON.parse(response.body) } catch { /* not JSON */ }
-        const text = typeof data === "string" ? data : JSON.stringify(data)
-        const result = { status: response.statusCode, body: text.length > MAX_API_RESPONSE_CHARS ? `${text.slice(0, MAX_API_RESPONSE_CHARS)}... [truncated]` : data }
-        return textResult(result)
       })
     }
 
@@ -699,7 +781,7 @@ export function registerOrchestration(
         limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional().describe("Max sessions to return (default 20)."),
       },
     }, async ({ scope = "children", query, limit = DEFAULT_LIST_LIMIT }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const descendants = collectDescendantIds(caller.id, owned)
       const effectiveScope = restricted && scope === "all" ? "descendants" : scope
       const needle = query?.toLowerCase()
@@ -732,7 +814,7 @@ export function registerOrchestration(
       // and a bot chat takes the bot's name back each time it reopens.
       if (current.parentSessionId || current.taskKey || current.isBotChat) return textResult({ updated: false, title: current.title, reason: "This session's title is set by whoever started it." })
       const clean = readableTitle(title, 80)
-      if (!clean) return textResult({ error: "Title has no readable text." }, true)
+      if (!clean) return textResult({ error: "Title has no readable text." }, "orchestration.invalid_target", "Title has no readable text.")
       // Agent titles leave titleEdited unset so a later call can keep the title current;
       // a rename by the user sets it and wins from then on.
       await store.updateSession(caller.id, { title: clean })
@@ -758,7 +840,7 @@ export function registerOrchestration(
         sessionId: z.string().trim().min(1).describe("Target session id."),
       },
     }, async ({ sessionId }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({
@@ -801,7 +883,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -869,7 +951,7 @@ export function registerOrchestration(
         beforeSeq: z.number().int().positive().optional().describe("Return messages strictly before this sequence number."),
       },
     }, async ({ sessionId, limit = DEFAULT_MESSAGE_LIMIT, beforeSeq }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return terminalSessionLookup()
@@ -912,10 +994,14 @@ export function registerOrchestration(
         offset: z.number().int().nonnegative().optional().describe("Byte offset to read from; pass the previous nextOffset."),
       },
     }, async ({ sessionId, fileId, offset = 0 }) => {
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        return textResult({
+          code: "not_found_or_inaccessible",
+          retryable: false,
+          message: "Session not found or inaccessible. Do not retry with this session ID.",
+        })
       }
       if (!fileId) {
         const files = new Map<string, ArtifactPublication & { createdAt: string }>()
@@ -925,9 +1011,20 @@ export function registerOrchestration(
         }
         return textResult({ session: summarizeSession(target), files: [...files.values()] })
       }
-      const meta = ArtifactPublication.safeParse(await store.lastPublication(target.id, "artifact_published", fileId))
-      const file = meta.success ? await store.attachments.readImport(target.id, `artifact:${fileId}`) : undefined
-      if (!meta.success || !file) return textResult({ error: "Attached file not found." }, "orchestration.not_found_or_inaccessible")
+      const rawMeta = await store.lastPublication(target.id, "artifact_published", fileId)
+      if (!rawMeta) {
+        return textResult({
+          sessionId: target.id,
+          fileId,
+          code: "file_not_found",
+          retryable: false,
+          message: "Attached file not found. Call read_attached_file without fileId to list this session's attached files.",
+        })
+      }
+      const meta = ArtifactPublication.safeParse(rawMeta)
+      if (!meta.success) return textResult({ error: "Attached file metadata is invalid." }, "orchestration.operation_failed")
+      const file = await store.attachments.readImport(target.id, `artifact:${fileId}`)
+      if (!file) return textResult({ error: "Attached file content is missing from storage." }, "orchestration.operation_failed")
       const bytes = await buffer(file.body)
       const binary = bytes.includes(0) || !Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)
       let end = Math.min(bytes.length, offset + ATTACHED_FILE_CHUNK_BYTES)
@@ -952,7 +1049,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot interrupt the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -972,7 +1069,7 @@ export function registerOrchestration(
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot delete the calling session itself." }, "orchestration.invalid_target")
       }
-      const owned = (await store.listSessions(caller.userId)).filter(s => !isDotSession(s) || s.id === caller.id)
+      const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
@@ -987,8 +1084,12 @@ export function registerOrchestration(
         // checkpointing, which interrupt_session cannot stop.
         if ((error as { statusCode?: number }).statusCode === 409) {
           return textResult({
-            error: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
-          }, "orchestration.operation_conflict")
+            sessionId: target.id,
+            deleted: false,
+            code: "operation_conflict",
+            retryable: true,
+            message: `${message} If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.`,
+          })
         }
         return textResult({ error: message }, "orchestration.operation_failed")
       }
@@ -1000,7 +1101,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled && bot.ownerId === caller.userId)
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot))
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -1022,7 +1123,7 @@ export function registerOrchestration(
       },
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
-      if (!bot?.enabled || bot.ownerId !== caller.userId) {
+      if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
         return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
       }
       try {
@@ -1063,19 +1164,22 @@ export function registerOrchestration(
       const readable = async (outcomeId?: string) => {
         if (!outcomeId) return service.forSession(caller)
         const outcome = await store.getOutcome(outcomeId)
-        return outcome?.ownerId === caller.userId ? outcome : null
+        return outcome?.ownerId === caller.userId && !(await hiddenBots(store, caller)).has(outcome.botId) ? outcome : null
       }
       const writable = async () => {
         const outcome = await service.forSession(caller)
         return outcome && outcome.botId === caller.botId && outcome.state !== "done" ? outcome : null
       }
-      const noOutcome = () => textResult({ error: "This session isn't working on an outcome. Pass outcomeId, or call list_outcomes." }, true)
-      async function outcomeTool(action: () => Promise<unknown>) {
+      const noSessionOutcome = "This session isn't working on an outcome. Pass outcomeId, or call list_outcomes."
+      const noOutcome = (message = noSessionOutcome) =>
+        textResult({ error: message }, "orchestration.not_found_or_inaccessible", message)
+      async function outcomeTool(action: () => Promise<unknown>, options?: { missing?: string; failed: string }) {
         try {
           const result = await action()
-          return result === null ? textResult({ error: "Outcome not found." }, true) : textResult(result)
+          return result === null ? noOutcome(options?.missing ?? "Outcome not found or inaccessible.") : textResult(result)
         } catch (error) {
-          return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+          return textResult({ error: options?.failed ?? (error instanceof Error ? error.message : String(error)) },
+            "orchestration.operation_failed", options?.failed)
         }
       }
       const outcomeId = z.string().trim().min(1).optional().describe("Outcome id. Defaults to the outcome this session works on.")
@@ -1084,7 +1188,10 @@ export function registerOrchestration(
         title: "List outcomes",
         description: "List the owner's outcomes with their bot, state and primary metric.",
         inputSchema: {},
-      }, async () => outcomeTool(async () => ({ outcomes: await service.list(caller.userId) })))
+      }, async () => outcomeTool(async () => {
+        const hidden = await hiddenBots(store, caller)
+        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId)) }
+      }))
 
       registerTool("outcome_state", {
         title: "Read outcome state",
@@ -1103,10 +1210,10 @@ export function registerOrchestration(
           limit: z.number().int().min(1).max(100).optional(),
           before: z.string().optional().describe("Only posts created before this ISO timestamp, for paging."),
         },
-      }, async ({ outcomeId: id, limit, before }) => {
+      }, async ({ outcomeId: id, limit, before }) => outcomeTool(async () => {
         const outcome = await readable(id)
-        return outcome ? outcomeTool(async () => ({ posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before) })) : noOutcome()
-      })
+        return outcome ? { posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before) } : null
+      }, { missing: id ? undefined : noSessionOutcome, failed: "Couldn't read the outcome feed." }))
 
       registerTool("define_metric", {
         title: "Define outcome metric",

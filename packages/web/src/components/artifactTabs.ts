@@ -37,6 +37,16 @@ export function tabFromHash(hash: string): ArtifactTab | undefined {
   return { kind: kind as ArtifactTab["kind"], id, name: kind === "workspace" ? id.split("/").at(-1) ?? id : kind === "preview" ? "Preview" : "Attachment" }
 }
 
+/** The artifact a link opens: a page in this app, or the same page on the gateway. */
+export function linkedArtifact(href: string, origin: string) {
+  try {
+    const url = new URL(href, origin)
+    const id = url.origin === origin && /^\/artifacts\/([^/]+)\/?$/.exec(url.pathname)?.[1]
+      || /^https?:$/.test(url.protocol) && /\/ui\/artifact\/?$/.test(url.pathname) && url.searchParams.get("id")
+    if (id && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return id.toLowerCase()
+  } catch { /* Invalid link. */ }
+}
+
 export function relativeDocumentPath(href: string, file: string) {
   if (!href || href.startsWith("/") || href.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(href)) return
   try {

@@ -257,8 +257,8 @@ export interface SlackThreadPage {
 // A session on someone's computer takes work only from its owner in Moyai.
 // A saved backlog draft is excluded: a Slack reply would start the task without it.
 export function canSyncToSlack(session: Session) {
-  return session.status !== "archived" && !session.botId && !session.isBotChat &&
-    !session.taskKey && !session.automationId && !session.parentSessionId && !session.backlogDraft && !session.computerId
+  return session.status !== "archived" && !session.incognito && !session.computerId && !session.botId && !session.isBotChat &&
+    !session.taskKey && !session.automationId && !session.parentSessionId && !session.backlogDraft
 }
 
 export const SlackSyncRequest = z.object({

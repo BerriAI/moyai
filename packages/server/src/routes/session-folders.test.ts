@@ -141,6 +141,17 @@ for (const backend of ["memory", "postgres"]) {
     const placed = (await patchStage(draft.session.id, "done")).json().session
     assert.equal(placed.boardStage, "done")
     assert.equal(placed.needsYou, null)
+    // Acknowledging clears only the ask the user saw and leaves the card's stage alone.
+    const acknowledge = async (ask: string) => {
+      const response = await app.inject({ method: "PATCH", url: `/api/sessions/${draft.session.id}`, payload: { acknowledge: ask } })
+      assert.equal(response.statusCode, 200, response.body)
+      const session = await store.getSession(draft.session.id)
+      return [session?.needsYou, session?.boardStage]
+    }
+    await patchStage(draft.session.id, "in_review")
+    await store.updateSession(draft.session.id, { needsYou: "Pick a region" })
+    assert.deepEqual(await acknowledge("An older ask"), ["Pick a region", "in_review"])
+    assert.deepEqual(await acknowledge("Pick a region"), [null, "in_review"])
     assert.equal((await patchStage(draft.session.id, null)).json().session.boardStage, null)
     assert.equal((await patchStage(draft.session.id, "backlog")).statusCode, 200)
     const start = () => app.inject({

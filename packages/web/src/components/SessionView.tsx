@@ -1,7 +1,5 @@
-import { isDotSession } from "@moyai/shared"
-import { dotTitle } from "./dotTitle"
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, EyeOff, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -48,7 +46,6 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 
 interface SessionViewProps {
   session: Session | null
-  accountName?: string
   slackChannelName?: string
   slackDestination?: string
   /** Moyai's replies are posted there too. */
@@ -69,6 +66,8 @@ interface SessionViewProps {
   homeFolders?: SessionFolder[]
   homeFolderId?: string | null
   onChangeHomeFolder?: (id: string | null) => void
+  incognito?: boolean
+  onChangeIncognito?: (incognito: boolean) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -110,7 +109,6 @@ interface SessionViewProps {
 }
 
 export function SessionView({
-  accountName,
   session,
   slackChannelName, slackDestination,
   slackReplies = false,
@@ -129,6 +127,8 @@ export function SessionView({
   onSaveProfile,
   homeFolders = [],
   homeFolderId,
+  incognito,
+  onChangeIncognito,
   onChangeHomeFolder,
   queued = false,
   activeRunId = null,
@@ -197,11 +197,11 @@ export function SessionView({
   React.useEffect(() => {
     const changed = lastArtifactEvent.current !== latestEvent
     lastArtifactEvent.current = latestEvent
-    if (!latestEvent || !session || computer.open || filesOpen || mediaOpen || pullRequestOpen || botChat.view === "settings") {
+    if (!session || computer.open || filesOpen || mediaOpen || pullRequestOpen || botChat.view === "settings") {
       setArtifact(undefined)
       return
     }
-    if (changed) setArtifact(latest[0])
+    if (changed && latest) setArtifact(latest[0])
   }, [session?.id, latestEvent, computer.open, filesOpen, mediaOpen, pullRequestOpen, botChat.view])
   const [activeTab, setActiveTab] = React.useState<string>()
   const [sideWidth, setSideWidth] = useSidePanelWidth()
@@ -286,8 +286,8 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${dotTitle(session, accountName)} · Moyai` : "New session · Moyai"
-  }, [session, accountName])
+    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
+  }, [session])
 
   React.useEffect(() => {
     setPanel(null)
@@ -416,6 +416,7 @@ export function SessionView({
     {hint && <p className="composer-hint" role="status">{hint}</p>}
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
+    {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
     <form className="composer" onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
       {uploads.previews}
       {input}
@@ -472,10 +473,14 @@ export function SessionView({
     ? session.backlogDraft : undefined
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
+      {onChangeIncognito && <button type="button" className="incognito-toggle" aria-pressed={incognito ?? false}
+        title="Keep this chat from your other sessions and bots" onClick={() => onChangeIncognito(!incognito)}>
+        <EyeOff size={16} aria-hidden />Incognito</button>}
       <div className="home-content">
         <h1>What are we building?</h1>
         <div className="home-prompt">{composer}</div>
         <div>
+          {incognito && <p className="incognito-note" role="status">Only you can open this chat. Your other sessions and bots can’t find or read it.</p>}
           <div className="session-access">
             <GitHubSessionAccess onManage={onManageRepositories} />
             <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
@@ -488,7 +493,7 @@ export function SessionView({
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
   const panelOpen = computer.open || filesOpen || mediaOpen || pullRequestOpen
-  const viewerOpen = Boolean(artifact && !panelOpen && timeline.artifacts.some(([id]) => id === artifact))
+  const viewerOpen = Boolean(artifact && !panelOpen)
   const showDetails = Boolean(rows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
   // A pull request, file or preview from the bot's work, open beside its chat.
   const botOutput = session.isBotChat && botChat.view === "results" && !artifact && !panelOpen && !showDetails ? botChat.output : undefined
@@ -525,10 +530,11 @@ export function SessionView({
               onClick={() => onSelectSession(parent.id)}>{parent.title}</button>
             <ChevronRight size={13} className="crumb-separator" aria-hidden />
           </>}
-          <h1 title={dotTitle(session, accountName)}>
+          <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : dotTitle(session, accountName))}
+            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
           </h1>
+          {(session.incognito || botChat.bot?.incognito) && <span className="session-incognito" title="Only you can open this. Your other sessions and bots can’t find or read it."><EyeOff size={14} aria-hidden />Incognito</span>}
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
@@ -579,13 +585,6 @@ export function SessionView({
         data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
         <div className="chat" {...(shared ? {} : uploads.dropZone)}>
-          {isDotSession(session) && <details className="dot-guide" key={session.id} open={!timeline.items.length}>
-            <summary>How dots work</summary>
-            <p>Dot disables gateway logging for requests and responses. The gateway still tracks usage and spend.</p>
-            <p>Dot always reopens this conversation. Other sessions can’t find it with session search.</p>
-            <p>Use <strong>New session</strong> for a fresh start or <strong>All Bots</strong> for a bot with its own instructions.</p>
-          </details>}
-          {session.goal && !shared && <SessionGoal goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
             <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>

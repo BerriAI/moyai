@@ -17,6 +17,7 @@ import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { SidebarLogo } from "./brand"
 import { ArtifactLibrary } from "./components/ArtifactLibrary"
+import { AutomationsPage } from "./components/AutomationsPage"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
@@ -39,6 +40,7 @@ import {
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
 import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
+import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
@@ -80,17 +82,16 @@ function App({ account, onAccountChange }: {
     clearSlackError,
     navigate: navigateRoute,
   } = useAppRoute(workspaceApps)
+  usePageUsage(route)
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
-  const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
   const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
   const lastSkillQuery = React.useRef(route.tab === "customizations" && route.section === "skills" ? route.q : "")
   if (route.tab === "board") {
     lastBoardScope.current = route.scope
-    lastBoardLayout.current = route.layout
   }
   if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
   if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
@@ -103,6 +104,7 @@ function App({ account, onAccountChange }: {
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
   const [homeProject, setHomeProject] = React.useState<string | null>()
   const defaultProject = folders.find(folder => folder.isDefault)?.id
+  const [incognito, setIncognito] = React.useState(false)
   const homeFolderId = homeProject === null ? null
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
@@ -282,7 +284,9 @@ function App({ account, onAccountChange }: {
   const switchingModel = activeSessionId && activeSession?.modelId !== selectedModel
   const pendingEffort = switchingModel ? draftEffort ?? undefined : undefined
   const selectedEffort = activeSessionId && !switchingModel ? activeSession?.reasoningEffort ?? null : draftEffort
-  React.useEffect(() => setDraftEffort(null), [activeSessionId, selectedModel, gatewayRevision])
+  // A new session on the Settings default's model starts at the effort saved with that default.
+  const defaultEffort = !activeSessionId && selectedModel === composerDefaults?.modelId ? composerDefaults.reasoningEffort ?? null : null
+  React.useEffect(() => setDraftEffort(defaultEffort), [activeSessionId, selectedModel, gatewayRevision, defaultEffort])
   const setSelectedEffort = async (reasoningEffort: ReasoningEffort | null) => {
     if (!activeSessionId || switchingModel) {
       setDraftEffort(reasoningEffort)
@@ -330,7 +334,7 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", harnessId: null })
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", harnessId: null })
     else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
@@ -797,6 +801,7 @@ function App({ account, onAccountChange }: {
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
         ...(runOn && { computer: { id: runOn.computerId, folder: runOn.folder } }),
+        ...(incognito && { incognito: true }),
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
@@ -811,6 +816,7 @@ function App({ account, onAccountChange }: {
         setAppliedProfile(current => current === appliedProfile
           ? profileAfterDraftCreation(current, accountId, profiles, detail.session) : current)
         setHomeProject(undefined)
+        setIncognito(false)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       }, creationGeneration)
@@ -888,6 +894,17 @@ function App({ account, onAccountChange }: {
             pinningSessionsRef.current.delete(session.id)
           }
         }}
+        onAcknowledgeSessions={async asking => {
+          const reasons = new Map(asking.map(session => [session.id, session.needsYou]))
+          // Optimistic, like pinning: the rows leave Needs you at once.
+          setSessions(prev => prev.map(s => reasons.has(s.id) ? { ...s, needsYou: null } : s))
+          const results = await Promise.allSettled(asking.map(session => api.editSession(session.id, { acknowledge: session.needsYou! })))
+          const failed = new Set(asking.filter((_, index) => results[index].status === "rejected").map(session => session.id))
+          if (failed.size) setSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, needsYou: reasons.get(s.id) } : s))
+          const error = results.find(result => result.status === "rejected")?.reason
+          setSessionError(error ? error instanceof Error ? error.message : "Could not update this session." : "")
+          await refreshSessions().catch(() => {})
+        }}
         onMoveSessionToFolder={async (sessionId, folderId) => {
           try {
             await api.editSession(sessionId, { folderId })
@@ -938,7 +955,6 @@ function App({ account, onAccountChange }: {
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
-            accountName={account?.name}
             key={activeSessionId}
             slackChannelName={channelName}
             slackDestination={slackDestination}
@@ -998,6 +1014,8 @@ function App({ account, onAccountChange }: {
             homeFolders={folders}
             homeFolderId={homeFolderId ?? null}
             onChangeHomeFolder={setHomeProject}
+            incognito={incognito}
+            onChangeIncognito={setIncognito}
             onSubmitPrompt={handleSubmitPrompt}
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
@@ -1072,8 +1090,6 @@ function App({ account, onAccountChange }: {
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.harnessId}
-            layout={route.layout}
-            onLayoutChange={layout => navigate({ ...route, layout })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onHarnessFilterChange={harnessId => navigate({ ...route, harnessId })}
             onClearFilters={() => navigate({ ...route, q: "", harnessId: null }, { replace: !route.harnessId })}
@@ -1090,6 +1106,12 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
+        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions} ownerName={account?.name}
+          onOpenSession={id => {
+            navigateSession(id)
+            void refreshSessions().catch(() => {})
+          }}
+          onRunStarted={() => void refreshSessions().catch(() => {})} />}
         {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>

@@ -314,10 +314,11 @@ export class SessionWakes {
         deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
       })
       await this.store.updateSessionPullRequest(repository, prNumber,
-        live ? { status: "closed", headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
+        live ? { status: live.state, headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
     } catch {
       await this.store.updateSessionPullRequest(repository, prNumber, {
-        closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
+        // A routine check without a pending close waits for the next round instead.
+        closeCheckAt: row.closeCheckAt ? new Date(now.getTime() + 60_000).toISOString() : null,
       }, row).catch(() => console.warn("Could not reschedule a pull request check."))
     }
   }
@@ -336,7 +337,7 @@ export class SessionWakes {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
         if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
         if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
-          pr?.state === "closed" || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
+          (pr && pr.state !== "open") || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
           return tx.removeWake(current.id, wake.id)
         }
         if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
