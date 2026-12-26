@@ -78,6 +78,8 @@ export const SessionSchema = z.object({
   isBotChat: z.boolean().optional(),
   // Only the owner can open it, and only related sessions can reach it. Never cleared.
   incognito: z.boolean().optional(),
+  // An incognito chat that leaves out what Moyai knows about its owner. Set when it starts and never cleared.
+  unpersonalized: z.boolean().optional(),
   botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
@@ -244,6 +246,7 @@ export const CreateSessionInputSchema = z.object({
   botId: z.string().nullable().optional(),
   operationKey: z.string().optional(),
   incognito: z.boolean().optional(),
+  unpersonalized: z.boolean().optional(),
   uploadIds: UploadIds,
   /** Run on this computer of the owner's. Null folder means their home folder. */
   computer: z.object({ id: ComputerId, folder: ComputerFolder.default(null) }).strict().optional(),
