@@ -3875,7 +3875,9 @@ export class SessionOrchestrator {
           throw new CheckpointSkipped(`Session ${sessionId} is waiting to retry its idle checkpoint`, "idle_checkpoint_backoff")
         }
         const checkpointStartedAt = new Date().toISOString()
-        await tx.updateSession(sessionId, { status: "checkpointing", checkpointStartedAt })
+        await tx.updateSession(sessionId, {
+          status: "checkpointing", checkpointStartedAt, checkpointAfterFailure: current.status === "failed",
+        })
         return { claimed: current, checkpointStartedAt }
       })
       let followup: QueuedFollowup | undefined
