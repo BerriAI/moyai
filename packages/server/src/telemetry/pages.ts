@@ -17,9 +17,18 @@ export async function recordPageView(db: Query, page: Page, firstToday: boolean,
   )
 }
 
-/** Totals for the whole UTC day that contains `at`. */
-export async function readPageUsage(db: Query, at: Date): Promise<PageUsage> {
-  const { rows } = await db.query("SELECT page, views, visitors FROM page_usage WHERE day = $1", [utcDay(at)])
+/**
+ * Totals for whole UTC days: the day containing `from`, up to but not including the day
+ * containing `to`. Without `to`, just the day containing `from`.
+ */
+export async function readPageUsage(db: Query, from: Date, to?: Date): Promise<PageUsage> {
+  const { rows } = to
+    ? await db.query(
+      `SELECT page, sum(views) AS views, sum(visitors) AS visitors FROM page_usage
+       WHERE day >= $1 AND day < $2 GROUP BY page`,
+      [utcDay(from), utcDay(to)],
+    )
+    : await db.query("SELECT page, views, visitors FROM page_usage WHERE day = $1", [utcDay(from)])
   return new PageUsage(new Map(rows.map(row => [row.page as Page, { views: Number(row.views), visitors: Number(row.visitors) }])))
 }
 

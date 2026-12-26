@@ -30,12 +30,13 @@ One `moyai_heartbeat` event, shaped like this:
 ```
 
 - `deployment_id` is a random UUID, created on first start and stored in `app_settings`. It isn't derived from anything about the deployment.
+- Each event covers the time since the previous one (`window_hours`, usually about 24), so windows sit back to back with no overlap or gap. A window ends 10 minutes before the send, by the database clock, so turns still committing are counted next time. The first event covers 24 hours. After downtime, or an event that waited to be delivered, the next window just runs longer. Turning telemetry off stops sending. If it's turned back on, the next event covers the time since the last one.
 - `turns` counts agent turns submitted in the window, by when they were submitted, so each turn is counted exactly once. This is daily request volume. Moyai sends model calls to its LiteLLM gateway, so `uses_ai_gateway` is `turns > 0`.
-- MCP and skills are only yes/no: whether the deployment used them at all that day. The server's gateway relay writes a timestamp to `app_settings` when it forwards a LiteLLM MCP tool call or loads a skill from LiteLLM. Built-in Moyai skills don't count. No tool, server or skill names are stored.
-- `page_views_<page>` and `page_visitors_<page>` cover the last full UTC day, for every page in [`PAGES`](../../../shared/src/pages.ts). The example shows only `board`; unused pages are sent as 0.
+- MCP and skills are only yes/no: whether the deployment used them at all that day. The server's gateway relay writes a timestamp to `app_settings` when it forwards a LiteLLM MCP tool call or loads a skill from LiteLLM. Built-in Moyai skills don't count. No tool, server or skill names are stored. Each heartbeat clears the timestamps it reported, so a use counts in exactly one event.
+- `page_views_<page>` and `page_visitors_<page>` cover the whole UTC days in the event's window, from the day it starts up to but not including the day it ends (normally just yesterday), for every page in [`PAGES`](../../../shared/src/pages.ts). The example shows only `board`; unused pages are sent as 0.
   - A view is counted when someone arrives on a page or reloads it. Moving between two sessions isn't a new view. Bot chats count as `session`, and opening Customizations counts as `knowledge` because that is the section it opens on.
   - Visitors are browsers, not accounts. Each browser remembers which pages it opened today and tells the server only "first time today" or not, so someone using two browsers counts twice.
-  - The server stores one row of totals per page per day in `page_usage`, with no user, session or browser ID, and deletes older days when it sends the event. If sending fails for a whole day, that day is skipped, like every other field. Nothing is counted while telemetry is off.
+  - The server stores one row of totals per page per day in `page_usage`, with no user, session or browser ID, and deletes the days an event covers once that event is stored for sending. An event that fails to send is retried with the same totals. Nothing is counted while telemetry is off.
 - Every other field is a count, a yes/no flag, the version, or a harness ID.
 - The counts are exact. They're read from the deployment's own Postgres (`runs`, `users`, `session_pull_requests`, `automations`, `bots`, `app_settings`, `page_usage`).
 - [`payload.ts`](payload.ts) is the full list of fields. Nothing outside it is sent.
@@ -47,7 +48,7 @@ PostHog sees the IP address of the request and turns it into a country. Moyai do
 - Nothing is sent in the first 24 hours after install, so admins can turn it off first.
 - After that, one event per UTC day. A Postgres advisory lock keeps multiple replicas from sending twice.
 - It only runs when Moyai has a database (`DATABASE_URL`) and the admin Settings page (accounts, LiteLLM or proxy sign-in), so every install that sends it can turn it off.
-- The day is marked as sent before the request goes out, and unmarked if the send fails. A successful send is never repeated, and no database connection is held during the request.
+- Claiming a day collects its window and stores the finished event in one transaction. That event is resent every hour until the endpoint accepts it, with the same `uuid` so PostHog keeps one copy, and no new window is collected meanwhile. A failed or interrupted send loses nothing. No database connection is held during the request.
 
 ## Where it goes
 

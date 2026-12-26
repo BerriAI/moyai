@@ -13,7 +13,7 @@ export const USAGE_KEYS: Record<GatewayProduct, string> = {
 
 // At most one write per product per process per interval keeps this off the hot path.
 // Uses inside the interval are not dropped: the latest one is written when it ends.
-const WRITE_INTERVAL_MS = 15 * 60_000
+export const USAGE_WRITE_INTERVAL_MS = 15 * 60_000
 
 interface Pending { writtenAt: number; latest: number; timer?: ReturnType<typeof setTimeout> }
 const state = new WeakMap<object, Map<GatewayProduct, Pending>>()
@@ -38,7 +38,7 @@ export function recordGatewayUse(store: UsageStore, product: GatewayProduct, now
   let entry = products.get(product)
   if (!entry) products.set(product, entry = { writtenAt: -Infinity, latest: -Infinity })
   const pending = entry
-  if (now - pending.writtenAt >= WRITE_INTERVAL_MS) {
+  if (now - pending.writtenAt >= USAGE_WRITE_INTERVAL_MS) {
     if (pending.timer) clearTimeout(pending.timer)
     pending.timer = undefined
     write(store, product, pending, now)
@@ -49,6 +49,6 @@ export function recordGatewayUse(store: UsageStore, product: GatewayProduct, now
   pending.timer = setTimeout(() => {
     pending.timer = undefined
     write(store, product, pending, pending.latest)
-  }, Math.max(0, pending.writtenAt + WRITE_INTERVAL_MS - now))
+  }, Math.max(0, pending.writtenAt + USAGE_WRITE_INTERVAL_MS - now))
   pending.timer.unref?.()
 }
