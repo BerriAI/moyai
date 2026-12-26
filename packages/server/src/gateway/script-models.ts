@@ -1,25 +1,33 @@
-import type { AccountLogin } from "../auth/account-login.js"
+import { z } from "zod"
+
+export const ModelList = z.object({ data: z.array(z.object({
+  id: z.string(), owned_by: z.string().nullish(), mode: z.string().nullish(), blocked: z.boolean().nullish(),
+}).catch({ id: "" })) })
+
+/** Leaves out blocked models, wildcards and price-map aliases such as "1024-x-1024/model". */
+export const callableModels = (models: z.infer<typeof ModelList>["data"]) => models.filter(({ id, blocked }) =>
+  id && !blocked && id !== "default" && !id.includes("*") && !/(?:^|\/)\d+-x-\d+\//.test(id))
 
 // Let scripts see embeddings, image and audio models too. Return only discovery
 // fields, never deployment parameters or price-map aliases from the gateway.
 export async function scriptModels(
-  login: AccountLogin, userId: string, revision: string, headers: Headers, signal: AbortSignal,
+  request: (path: string, init: RequestInit) => Promise<Response>, headers: Headers, signal: AbortSignal,
 ) {
-  const response = await login.exchange(userId, "/v1/models", {
+  const response = await request("/v1/models", {
     headers, signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
-  }, revision)
+  })
   if (!response.ok) {
     await response.body?.cancel()
     throw Object.assign(new Error("Cannot load the current user's models."), { statusCode: response.status })
   }
-  type Model = { id: string; owned_by?: string; mode?: string; blocked?: boolean }
-  const result = await response.json().catch(() => null) as { data?: Model[] } | null
-  const data = result?.data
-  if (!Array.isArray(data)) throw Object.assign(new Error("Invalid model list."), { statusCode: 502 })
-  return data.filter(model => typeof model?.id === "string" && model.id && !model.blocked && model.id !== "default"
-    && !model.id.includes("*") && !/(?:^|\/)\d+-x-\d+\//.test(model.id))
-    .map(({ id, owned_by, mode }) => ({ id, object: "model", owned_by, mode }))
+  const list = ModelList.safeParse(await response.json().catch(() => null)).data
+  if (!list) throw Object.assign(new Error("Invalid model list."), { statusCode: 502 })
+  return callableModels(list.data).map(({ id, owned_by, mode }) => ({ id, object: "model", owned_by, mode }))
 }
+
+/** Whether a request names other models to try. LiteLLM would allow any model of the session. */
+export const namesFallbacks = (body: unknown) => !!body && typeof body === "object" &&
+  ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks", "router_settings_override"].some(field => field in body)
 
 // Model inputs pass through, but the script cannot supply alternative gateway
 // credentials, destinations, deployment settings or routing fallbacks.

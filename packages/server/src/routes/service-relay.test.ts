@@ -23,6 +23,7 @@ async function setup(t: TestContext) {
     for await (const chunk of request) body += chunk
     reached.push({ line: `${request.method} ${request.url}`, headers: request.headers, body })
     const json = (value: unknown, status = 200) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value))
+    if (request.url === "/v1/models") return json({ data: [] })
     if (request.url === "/v1/mcp/server") return json([])
     if (request.url!.startsWith("/v1/services")) return json({ services: [] })
     if (request.url === "/v1/agent_sessions") return json({ id: "as-1", token: "session-token", expires_at: new Date(Date.now() + 3_600_000) }, 201)
