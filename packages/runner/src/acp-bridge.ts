@@ -1265,6 +1265,7 @@ function formatRecoveryHistory(history: RunnerTurnRequest["history"]): string | 
     "Prior conversation history:",
     "Use this history to continue the work; follow the current request if it changes direction.",
     turns.join("\n\n"),
+    "Current request:",
   ].join("\n\n")
 }
 

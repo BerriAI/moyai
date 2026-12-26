@@ -135,7 +135,7 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
   })
   const scope = (await app.inject("/activity")).json().turnAdmissionScope as string
   const token = randomUUID()
-  const submit = async (commands: string[], credential = token) => {
+  const submit = async (commands: string[], credential = token, prompt = "Continue my work.") => {
     const turn = { sessionId: "failure-session", runId: randomUUID(), writerEpoch: 1 }
     const expiresAt = Date.now() + 10_000
     const signature = sign(null, workspacePreparationPayload(turn, scope, commands, expiresAt), privateKey).toString("base64url")
@@ -143,7 +143,7 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
       method: "POST", url: "/turns",
       headers: { [RUNNER_TURN_SCOPE_HEADER]: scope, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE },
       payload: JSON.stringify({
-        ...turn, prompt: "Continue my work.", harness: DEFAULT_HARNESSES[0], modelId: "model",
+        ...turn, prompt, harness: DEFAULT_HARNESSES[0], modelId: "model",
         gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "", env: { GH_TOKEN: credential },
         attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": turn.sessionId, "x-moyai-run-id": turn.runId, "x-moyai-harness-id": "claude-code" },
         workspacePreparation: { commands, expiresAt, signature },
@@ -158,7 +158,7 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
   const fail = ["if ! test -f retry-ready; then touch retry-ready; printf 'missing tool: %s\n' \"$GH_TOKEN\" >&2; exit 7; fi",
     "printf recovered"]
   assert.match(await submit(fail), /exit code 7.*missing tool: \[REDACTED\]/)
-  assert.match(prompts.at(-1)!, /untrusted diagnostic output[\s\S]*missing tool: \[REDACTED\][\s\S]*Continue my work/)
+  assert.match(prompts.at(-1)!, /untrusted diagnostic output[\s\S]*missing tool: \[REDACTED\][\s\S]*\n\nCurrent request:\nContinue my work\.$/)
   await assert.rejects(stat(join(root, workspacePreparationState)), { code: "ENOENT" })
   assert.match(await submit(fail), /Workspace preparation completed.*recovered/)
   assert.doesNotMatch(await submit(fail), /Running workspace preparation/)
@@ -166,6 +166,9 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
   assert.match(await submit(["echo waiting; sleep 30", "touch unexpected"]), /timed out after 0\.5s.*waiting/)
   assert.match(prompts.at(-1)!, /timed out/)
   await assert.rejects(stat(join(root, "unexpected")), { code: "ENOENT" })
+  // A newer server already marks the message.
+  await submit(["exit 7"], token, "User request:\nContinue my work.")
+  assert.match(prompts.at(-1)!, /exit code 7[\s\S]*\n\nCurrent request:\nUser request:\nContinue my work\.$/)
   const prefix = randomUUID()
   const label = "setup message: "
   const padding = 4096 - Buffer.byteLength(label + prefix) - 1

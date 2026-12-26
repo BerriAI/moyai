@@ -61,7 +61,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   t.after(async () => { await skills.end(); await runner.close() })
   await runner.listen({ port: 0, host: "localhost" })
   const request = RunnerTurnRequestSchema.parse({
-    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "User request:\nPrepare a handoff",
+    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Prepare a handoff",
     harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
     gatewayBaseUrl: root + "/api/internal/gateway/v1",
     attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
@@ -157,6 +157,10 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.match(second!.prompt, /Use notes\.txt\n\nUser request:\nPrepare a handoff/)
   assert.notEqual(second?.skillServer?.token, local.token)
   assert.equal((await probe()).statusCode, 403)
+  await skills.end()
+  // A newer server already marks the message.
+  const marked = await skills.begin({ ...selected, prompt: "User request:\nPrepare a handoff" }, new AbortController().signal)
+  assert.match(marked!.prompt, /Use notes\.txt\n\n(User request:\n)+Prepare a handoff$/)
   await skills.end()
   offline = true
   const warnings: string[] = []
