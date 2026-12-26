@@ -723,17 +723,40 @@ describe("gateway MCP connector OAuth endpoints", () => {
   })
 
   it("sends the browser through gateway authorization so it receives the state cookie", async () => {
-    const login = loginFor(path => {
+    const paths: string[] = []
+    const login = loginFor((path, init) => {
+      paths.push(path)
+      if (path.endsWith("/register")) {
+        assert.equal(init.method, "POST")
+        assert.deepEqual(JSON.parse(String(init.body)), {
+          client_name: "Moyai", redirect_uris: ["https://app.example/cb"],
+          grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+          token_endpoint_auth_method: "none",
+        })
+        return Response.json({ client_id: "linear-1", client_secret: "private" })
+      }
       assert.ok(path.endsWith("/oauth-user-credential/status"))
       return Response.json({ has_credential: false })
     })
     const gateway = new LiteLLMGateway(config, login)
-    const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
+    const params = { redirectUri: "https://app.example/cb", sealState: () => "state-1", codeChallenge: "challenge" }
     const url = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
     assert.equal(url.origin, "https://gateway.example")
+    assert.deepEqual(paths, ["/v1/mcp/server/linear-1/oauth-user-credential/status", "/v1/mcp/server/oauth/linear-1/register"])
+    assert.equal(url.searchParams.has("client_id"), false)
+    assert.equal(url.searchParams.has("client_secret"), false)
     assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
     assert.equal(url.searchParams.get("state"), "state-1")
     assert.equal(url.searchParams.get("code_challenge_method"), "S256")
+  })
+
+  it("stops before authorization when registration fails without exposing gateway details", async () => {
+    const login = loginFor(path => path.endsWith("/register")
+      ? new Response("private", { status: 503 })
+      : Response.json({ has_credential: false }))
+    await assert.rejects(new LiteLLMGateway(config, login).mcpAuthorizeLocation("user-1", "attio", {
+      redirectUri: "https://app.example/cb", sealState: () => "state", codeChallenge: "challenge",
+    }), { message: "Connector OAuth client registration failed" })
   })
 
   it("scopes a connector wake to MCP without enabling other interactive capabilities", async () => {
