@@ -40,7 +40,7 @@
     "@temporalio/worker": "1.28.0",
     "@temporalio/workflow": "1.28.0",
     "croner": "^9.0.0",
-    "drizzle-orm": "^0.39.3",
+    "drizzle-orm": "^0.45.2",
     "eventsource-parser": "^3.1.1",
     "fastify": "^5.2.1",
     "fflate": "0.8.2",
