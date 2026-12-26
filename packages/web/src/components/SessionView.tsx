@@ -188,11 +188,11 @@ export function SessionView({
   React.useEffect(() => {
     const changed = lastArtifactEvent.current !== latestEvent
     lastArtifactEvent.current = latestEvent
-    if (!latestEvent || !session || computer.open || filesOpen || mediaOpen || pullRequestOpen || botChat.view === "settings") {
+    if (!session || computer.open || filesOpen || mediaOpen || pullRequestOpen || botChat.view === "settings") {
       setArtifact(undefined)
       return
     }
-    if (changed) setArtifact(latest[0])
+    if (changed && latest) setArtifact(latest[0])
   }, [session?.id, latestEvent, computer.open, filesOpen, mediaOpen, pullRequestOpen, botChat.view])
   const [activeTab, setActiveTab] = React.useState<string>()
   const [sideWidth, setSideWidth] = useSidePanelWidth()
@@ -473,7 +473,7 @@ export function SessionView({
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
   const panelOpen = computer.open || filesOpen || mediaOpen || pullRequestOpen
-  const viewerOpen = Boolean(artifact && !panelOpen && timeline.artifacts.some(([id]) => id === artifact))
+  const viewerOpen = Boolean(artifact && !panelOpen)
   const showDetails = Boolean(rows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
   // A pull request, file or preview from the bot's work, open beside its chat.
   const botOutput = session.isBotChat && botChat.view === "results" && !artifact && !panelOpen && !showDetails ? botChat.output : undefined

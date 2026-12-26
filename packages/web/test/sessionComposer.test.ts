@@ -359,6 +359,49 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
+test("artifact links in the conversation open the viewer beside it", async t => {
+  const [own, other] = [crypto.randomUUID(), crypto.randomUUID()]
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const id = [own, other].find(id => input.endsWith("/api/artifacts/" + id))
+    return Response.json(id ? { artifact_id: id, title: id === own ? "Own page" : "Other page", updated_at: null, visibility: "private",
+      can_edit: false, shared_with: [], source: { format: "markdown", content: "Body" } } : { bots: [] })
+  })
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  Object.defineProperty(globalThis, "location", { configurable: true, value: window.location })
+  Object.assign(globalThis, {
+    ResizeObserver: class { observe() {} disconnect() {} }, IntersectionObserver: class { observe() {} disconnect() {} },
+  })
+  t.after(() => { for (const key of ["location", "ResizeObserver", "IntersectionObserver"]) Reflect.deleteProperty(globalThis, key) })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "linked-artifacts", userId: "alex", title: "Publish", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
+    id: crypto.randomUUID(), sessionId: session.id, runId: null, seq, createdAt: now, kind, payload })
+  // The transcript does not list pages that only a Slack message links to.
+  const timeline = createSessionTimeline([
+    event(1, "user_message", { text: "", slack: { channel: "C1", author: "Olivia", ts: "1.1", text: `[theirs](https://gateway.example/ui/artifact?id=${other})` } }),
+    event(2, "assistant_message", { text: `[mine](http://localhost/artifacts/${own}) and [docs](https://example.com/artifacts/${own})` }),
+  ]).snapshot()
+  await render(false, session, [], undefined, [], { timeline })
+  const click = async (text: string, init: MouseEventInit = {}) => {
+    const link = [...container.querySelectorAll("a")].find(a => a.textContent === text)!
+    const click = new window.MouseEvent("click", { bubbles: true, cancelable: true, ...init })
+    await act(async () => { link.dispatchEvent(click) })
+    return click.defaultPrevented
+  }
+  const viewer = () => container.querySelector(".artifact-viewer header strong")?.textContent
+
+  assert.equal(await click("mine", { metaKey: true }), false)
+  assert.equal(await click("docs"), false)
+  assert.equal(viewer(), undefined)
+  assert.equal(await click("mine"), true)
+  assert.equal(viewer(), "Own page")
+  assert.equal(await click("theirs"), true)
+  assert.equal(viewer(), "Other page")
+})
+
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
   const artifactId = crypto.randomUUID()
   t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)
