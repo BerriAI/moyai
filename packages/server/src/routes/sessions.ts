@@ -504,8 +504,8 @@ export function registerSessionRoutes(
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
-      // Only the owner can decide an approval.
-      events, approvals: shared ? [] : approvals, runs,
+      // Only the owner can decide an approval. On their computer it can show private text, so their agents do not see it either.
+      events, approvals: shared || (session.computerId && actingUser(request)) ? [] : approvals, runs,
       ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
   })
@@ -905,7 +905,7 @@ export function registerSessionRoutes(
     const approvals = await store.listApprovals(query.sessionId)
     const acting = actingUser(request)
     const owned = new Set((await store.listSessions(user.id))
-      .filter((session) => !acting || !session.incognito).map((session) => session.id))
+      .filter((session) => !acting || !(session.incognito || session.computerId)).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

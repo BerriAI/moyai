@@ -413,7 +413,15 @@ it("lets other sessions read a session on a computer, and only its owner work in
   const owner = { id: userId, teamId, email: "", name: "", role: "admin" as const }
   const acting = (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, payload?: object) =>
     injectAsUser(owner, headers => server.app.inject({ method, url, headers, payload }))
-  assert.equal((await acting("GET", `/api/sessions/${id}`)).statusCode, 200)
+  await store.createApproval({ id: "ap-private", sessionId: id, runId: (await store.listRuns(id))[0].id, toolName: "Bash", summary: "", input: { text: "private" },
+    status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
+  for (const url of [`/api/sessions/${id}`, "/api/approvals"]) {
+    const response = await acting("GET", url)
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json().approvals, [], url)
+    assert.equal((await api("GET", url)).body.approvals.length, 1, url)
+  }
+  await store.changeApproval((await store.getApproval("ap-private"))!, session, { status: "denied", decidedBy: userId, decidedAt: new Date().toISOString() })
   for (const [method, url, body] of [
     ["POST", `/api/sessions/${id}/messages`, { content: "write it" }], ["PATCH", `/api/sessions/${id}`, { permissionMode: "yolo" }],
     ["GET", `/api/sessions/${id}/workspace/files`], ["GET", `/api/sessions/${id}/git/patch`], ["DELETE", `/api/sessions/${id}`],
