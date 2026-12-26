@@ -15,12 +15,18 @@ const nonChatModes = new Set<unknown>([
   "audio_speech", "moderation", "rerank", "realtime", "search", "video_generation",
 ])
 
-/** What Moyai adds to requests for a model: its output limit, and the picked effort or else the default. */
-export function policyFor(model?: ModelCapabilities, picked?: ReasoningEffort | null): ModelPolicy | undefined {
+/** Who sends a model request. A script chooses its own effort, since a default can need more tokens than its limit allows. */
+export type ModelCaller = { kind: "agent"; picked?: ReasoningEffort | null } | { kind: "script" }
+
+/** What Moyai adds to requests for a model: its output limit, and for an agent the picked effort or else the default. */
+export function policyFor(model: ModelCapabilities | undefined, caller: ModelCaller): ModelPolicy | undefined {
   if (!model || model.chat === false) return
   const { chat: _, reasoning, supportedEfforts, ...policy } = model
-  if (picked && supportedEfforts?.includes(picked)) {
-    return { ...policy, reasoningEffort: picked, reasoningEffortPinned: true }
+  if (caller.kind === "script") {
+    return policy.maxOutputTokens ? { maxOutputTokens: policy.maxOutputTokens, ...(reasoning && { reasoning }) } : undefined
+  }
+  if (caller.picked && supportedEfforts?.includes(caller.picked)) {
+    return { ...policy, reasoningEffort: caller.picked, reasoningEffortPinned: true }
   }
   const reasoningEffort = reasoning && supportedEfforts?.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : undefined
   if (policy.maxOutputTokens || reasoningEffort || policy.adaptiveThinking) return { ...policy, reasoningEffort }
