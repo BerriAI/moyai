@@ -18,7 +18,7 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { ATTACHED_FILE_CHUNK_BYTES, moyaiApiFailure } from "./orchestration.js"
 
-function fixture(mode = "dev", endpoints: string[] = []) {
+function fixture(mode = "dev", endpoints: string[] = [], store?: Store) {
   return createServer({
     config: loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
@@ -29,6 +29,7 @@ function fixture(mode = "dev", endpoints: string[] = []) {
       MOYAI_SESSION_SECRET: randomBytes(24).toString("hex"),
     }),
     sandboxes: new WarmEndpointPoolProvider(endpoints),
+    store,
   })
 }
 
@@ -133,6 +134,15 @@ describe("moyai_api failure classification", () => {
       { route: "/api/unknown", errorClass: "orchestration.moyai_api.get.unknown.failed" })
     assert.deepEqual(moyaiApiFailure("GET", "/healthz", 404),
       { route: "/api/unknown", errorClass: "orchestration.moyai_api.get.unknown.404" })
+  })
+
+  it("carries a not-found cause only on a 404", () => {
+    assert.equal(moyaiApiFailure("GET", "/api/sessions/:id/workspace/files", 404, "folder_not_found").errorClass,
+      "orchestration.moyai_api.get.sessions_id_workspace_files.folder_not_found.404")
+    assert.equal(moyaiApiFailure("GET", undefined, 404, "route_not_found").errorClass,
+      "orchestration.moyai_api.get.unknown.route_not_found.404")
+    assert.equal(moyaiApiFailure("GET", "/api/bots", 500, "bot_not_found").errorClass,
+      "orchestration.moyai_api.get.bots.500")
   })
 
   it("bounds the route slug so the error class stays within the telemetry limit", () => {
@@ -442,10 +452,14 @@ describe("control plane orchestration MCP", () => {
     const idleStatus = (await store.getSession(childId))!.status
     await store.updateSession(childId, { status: "running" })
     const busy = (await call("run-parent", undefined, "delete_session", { sessionId: childId })).result
-    assert.equal(busy?.isError, true)
-    assert.match(busy!.content[0]!.text, /orchestration\.operation_conflict/)
-    assert.match(busy!.content[1]!.text, /interrupt_session/)
-    assert.match(busy!.content[1]!.text, /checkpoint/)
+    assert.equal(busy?.isError, undefined)
+    assert.deepEqual(parseJson(busy), {
+      sessionId: childId,
+      deleted: false,
+      code: "operation_conflict",
+      retryable: true,
+      message: "Stop the active task before deleting this session. If a turn is active, call interrupt_session first. If the session is saving a checkpoint, wait and retry.",
+    })
     assert.notEqual(await store.getSession(childId), null)
     await store.updateSession(childId, { status: idleStatus })
 
@@ -550,13 +564,50 @@ describe("control plane orchestration MCP", () => {
     assert.equal(chunks, 2)
     assert.equal(content, large.toString())
 
-    const missing = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId: randomUUID() })
-    assert.equal(missing.result?.isError, true)
-    for (const [runId, sessionId] of [["run-attach-sibling", child.id], ["run-attach-parent", foreign.id]]) {
-      const denied = await call(runId, undefined, "read_attached_file", { sessionId, fileId: id })
-      assert.equal(denied.result?.isError, true)
-      assert.match(JSON.stringify(denied.result), /orchestration\.not_found_or_inaccessible/)
-    }
+    await t.test("returns the same non-error outcome for missing and out-of-scope sessions", async () => {
+      for (const [runId, sessionId] of [
+        ["run-attach-parent", randomUUID()], ["run-attach-sibling", child.id], ["run-attach-parent", foreign.id],
+      ]) {
+        const { result } = await call(runId, undefined, "read_attached_file", { sessionId, fileId: id })
+        assert.equal(result?.isError, undefined)
+        assert.deepEqual(parseJson(result), {
+          code: "not_found_or_inaccessible",
+          retryable: false,
+          message: "Session not found or inaccessible. Do not retry with this session ID.",
+        })
+      }
+    })
+
+    await t.test("returns a non-error lookup miss for an unknown file ID", async () => {
+      const fileId = randomUUID()
+      const { result } = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId })
+      assert.equal(result?.isError, undefined)
+      assert.deepEqual(parseJson(result), {
+        sessionId: child.id,
+        fileId,
+        code: "file_not_found",
+        retryable: false,
+        message: "Attached file not found. Call read_attached_file without fileId to list this session's attached files.",
+      })
+    })
+
+    await t.test("fails when published bytes are missing from storage", async () => {
+      const fileId = randomUUID()
+      await store.appendEvent(child.id, null, "artifact_published", { id: fileId, name: "lost.patch", path: "repo/lost.patch", size: 1 })
+      const { result } = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId })
+      assert.equal(result?.isError, true)
+      assert.match(result!.content[0]!.text, /orchestration\.operation_failed/)
+      assert.deepEqual(parseJson(result), { error: "Attached file content is missing from storage." })
+    })
+
+    await t.test("fails when publication metadata is invalid", async () => {
+      const fileId = randomUUID()
+      await store.appendEvent(child.id, null, "artifact_published", { id: fileId })
+      const { result } = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId })
+      assert.equal(result?.isError, true)
+      assert.match(result!.content[0]!.text, /orchestration\.operation_failed/)
+      assert.deepEqual(parseJson(result), { error: "Attached file metadata is invalid." })
+    })
   })
 
   it("lets a session keep its title current and keeps a title the user chose", async (t) => {
@@ -577,6 +628,9 @@ describe("control plane orchestration MCP", () => {
       { updated: true, title: "Fix SSO login and sessions" })
     assert.equal((await store.getSession(session.id))!.title, "Fix SSO login and sessions")
     assert.equal((await call("run-title", undefined, "set_session_title", { title: "bad\ntitle" })).result?.isError, true)
+    const unreadable = (await call("run-title", undefined, "set_session_title", { title: ":wave:" })).result
+    assert.equal(unreadable?.isError, true)
+    assert.match(unreadable.content[0].text, /^Moyai tool error: orchestration\.invalid_target\n/)
 
     await store.updateSession(session.id, { title: "My name", titleEdited: true })
     const kept = parseJson((await call("run-title", undefined, "set_session_title", { title: "Other" })).result)
@@ -1840,10 +1894,177 @@ describe("platform tools catalog and conversational automations", () => {
     assert.match(failed.content[0].text,
       /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.failed\nGET \/api\/unknown failed without an HTTP response: /)
     assert.equal(parseJson(failed).route, "/api/unknown")
+    assert.doesNotMatch(JSON.stringify(failed), /database connection lost|user-id-alice/)
 
     store.getUser = getUser
     const recovered = parseJson((await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots" })).result)
     assert.equal(recovered.status, 200)
+  })
+
+  it("tells the agent why a Moyai API call was not found without relaying other response text", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const alice = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await activeRun(store, alice.id, "run-alice")
+    await store.appendEvent(alice.id, "run-alice", "user_message", { text: "read the files" })
+    app.get<{ Querystring: { reason?: string } }>("/api/test/things/:id", async (request, reply) =>
+      reply.code(404).send(request.query.reason ? { error: request.query.reason, extra: "Private diagnostic" } : undefined))
+    const call = toolCaller(app, config, store)
+    const read = async (reason?: string) => {
+      const query = reason ? `?reason=${encodeURIComponent(reason)}` : ""
+      const { result } = await call("run-alice", undefined, "moyai_api", { method: "GET", path: `/api/test/things/secret-id${query}` })
+      assert.ok(result)
+      assert.equal(result.isError, true)
+      assert.doesNotMatch(JSON.stringify(result), /secret-id|Private/)
+      return result
+    }
+
+    for (const [reason, cause] of [
+      ["Session not found", "session_not_found"],
+      ["This folder does not exist in the workspace.", "folder_not_found"],
+      ["This file does not exist in the workspace.", "file_not_found"],
+      ["Bot not found", "bot_not_found"],
+      ["Parent session not found", "parent_session_not_found"],
+      ["Project not found", "project_not_found"],
+    ] as const) {
+      const result = await read(reason)
+      assert.equal(result.content[0].text,
+        `Moyai tool error: orchestration.moyai_api.get.test_things_id.${cause}.404\nGET /api/test/things/:id returned HTTP 404. ${reason}`)
+      assert.equal(parseJson(result).reason, reason)
+      assert.equal(parseJson(result).status, 404)
+    }
+    for (const reason of ["Private diagnostic about secret-id", undefined]) {
+      const result = await read(reason)
+      assert.equal(result.content[0].text,
+        "Moyai tool error: orchestration.moyai_api.get.test_things_id.404\nGET /api/test/things/:id returned HTTP 404. The route exists, but what it looked up was not found.")
+      assert.equal(parseJson(result).reason, undefined)
+    }
+  })
+
+  it("explains Moyai API denials and suppresses unchanged 403 retries only in the same run", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture("proxy")
+    t.after(close)
+    const replica = await fixture("proxy", [], store)
+    t.after(replica.close)
+    const alice = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await store.ensureUser({
+      id: "alice", email: "alice@example.test", name: "Alice", role: "member", teamId: null, passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    for (const runId of ["run-denied", "run-next"]) {
+      await activeRun(store, alice.id, runId)
+      await store.appendEvent(alice.id, runId, "user_message", { text: "join a channel" })
+    }
+    let requests = 0
+    let channelAllowed = false
+    for (const server of [app, replica.app]) {
+      server.get("/api/test/bots/:id/slack", async () => ({ allowed: channelAllowed }))
+      server.patch<{ Body: { channel: string } }>("/api/test/bots/:id/slack", async (request, reply) => {
+        if (request.body.channel !== "C1") return reply.code(400).send()
+        channelAllowed = true
+        return { ok: true }
+      })
+      server.post<{ Body: { channel: string } }>("/api/test/bots/:id/slack/channels", async (request, reply) => {
+        requests++
+        if (request.body.channel === "C2" || (request.body.channel === "C1" && channelAllowed)) return { ok: true }
+        if (request.body.channel === "C3") return reply.code(403).send({ error: "Untrusted diagnostic with private data" })
+        if (request.body.channel === "C4") return reply.code(403).send()
+        if (request.body.channel === "C5") return reply.code(403).send({ message: "Choose a public channel in this workspace." })
+        return reply.code(403).send({ error: "Allow this channel before joining.", extra: "Private diagnostic" })
+      })
+    }
+    const call = toolCaller(app, config, store)
+    const callReplica = toolCaller(replica.app, replica.config, store)
+    const join = async (runId: string, body: Record<string, unknown>, caller = call) => {
+      const { result } = await caller(runId, undefined, "moyai_api", {
+        method: "POST", path: "/api/test/bots/example/slack/channels", body,
+      })
+      assert.ok(result)
+      return result
+    }
+
+    const first = await join("run-denied", { channel: "C1", options: { a: true, b: false } })
+    assert.equal(first.isError, true)
+    assert.match(first.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.post\.test_bots_id_slack_channels\.slack_channel_not_allowed\.403\n/)
+    assert.match(first.content[0].text, /Allow this channel before joining\./)
+    assert.match(first.content[0].text, /do not retry.*unchanged/i)
+    assert.doesNotMatch(JSON.stringify(first), /Private diagnostic/)
+    assert.equal(parseJson(first).reason, "Allow this channel before joining.")
+    assert.equal(parseJson(first).actingRole, "member")
+
+    const retry = await join("run-denied", { options: { b: false, a: true }, channel: "C1" }, callReplica)
+    assert.equal(retry.isError, true)
+    assert.equal(retry.content[0].text, first.content[0].text)
+    assert.deepEqual(parseJson(retry), { ...parseJson(first), cached: true })
+    assert.equal(requests, 1)
+
+    assert.deepEqual(parseJson(await join("run-denied", { channel: "C2" })).body, { ok: true })
+    assert.equal(parseJson(await join("run-next", { channel: "C1", options: { a: true, b: false } })).cached, undefined)
+    assert.equal(requests, 3)
+
+    const slackPath = "/api/test/bots/example/slack"
+    const joinBody = { channel: "C1", options: { a: true, b: false } }
+    assert.equal(parseJson((await call("run-next", undefined, "moyai_api", { method: "GET", path: slackPath })).result).status, 200)
+    assert.equal(parseJson((await call("run-next", undefined, "moyai_api", {
+      method: "PATCH", path: slackPath, body: { channel: "C4" },
+    })).result).status, 400)
+    assert.equal(parseJson(await join("run-next", joinBody, callReplica)).cached, true)
+    assert.equal(requests, 3)
+
+    assert.equal(parseJson((await call("run-next", undefined, "moyai_api", {
+      method: "PATCH", path: slackPath, body: { channel: "C1" },
+    })).result).status, 200)
+    assert.deepEqual(parseJson(await join("run-next", joinBody, callReplica)), { status: 200, body: { ok: true } })
+    assert.equal(requests, 4)
+
+    for (const channel of ["C3", "C4"]) {
+      const denied = await join("run-denied", { channel })
+      assert.equal(parseJson(denied).status, 403)
+      assert.equal(parseJson(denied).actingRole, "member")
+      assert.doesNotMatch(JSON.stringify(denied), /Untrusted diagnostic|private data/)
+    }
+    const privateChannel = await join("run-denied", { channel: "C5" })
+    assert.match(privateChannel.content[0].text, /\.slack_public_channel_only\.403\n/)
+    assert.equal(parseJson(privateChannel).reason, "Choose a public channel in this workspace.")
+
+    const admin = await call("run-denied", undefined, "moyai_api", { method: "GET", path: "/api/admin/workload-identity" })
+    assert.match(admin.result?.content[0].text ?? "", /\.role_permission_missing\.403\n/)
+    assert.match(admin.result?.content[0].text ?? "", /Your role does not include configuring workload identity\./)
+    assert.equal(parseJson(admin.result).actingRole, "member")
+  })
+
+  it("classifies missing, inaccessible and failed outcome feed reads", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const alice = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await activeRun(store, alice.id, "run-feed")
+    const call = toolCaller(app, config, store)
+    const now = new Date().toISOString()
+    const outcome = {
+      id: "alice-outcome", ownerId: "alice", botId: "example-bot", statement: "Follow up",
+      state: "active" as const, automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now,
+    }
+    await store.upsertOutcome(outcome)
+    await store.upsertOutcome({ ...outcome, id: "bob-outcome", ownerId: "bob" })
+
+    const read = async (outcomeId?: string) => {
+      const { result } = await call("run-feed", undefined, "read_feed", outcomeId ? { outcomeId } : {})
+      assert.ok(result)
+      return result
+    }
+    assert.deepEqual(parseJson(await read(outcome.id)), { posts: [] })
+    for (const id of [undefined, "missing-outcome", "bob-outcome"]) {
+      const result = await read(id)
+      assert.equal(result.isError, true)
+      assert.match(result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+    }
+    store.listOutcomePosts = async () => { throw new Error("Private diagnostic") }
+    const failed = await read(outcome.id)
+    assert.equal(failed.isError, true)
+    assert.match(failed.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
+    assert.doesNotMatch(JSON.stringify(failed), /Private diagnostic/)
+    store.getOutcome = async () => { throw new Error("Private lookup diagnostic") }
+    assert.match((await read(outcome.id)).content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
   })
 
   it("lets the owner's own turn call the web API as the owner, and nobody else", async (t) => {
@@ -1878,7 +2099,7 @@ describe("platform tools catalog and conversational automations", () => {
       method: "GET", path: "/api/sessions/missing-session?private=query-value",
     })).result
     assert.equal(missing?.isError, true)
-    assert.match(missing.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.sessions_id\.404\nGET \/api\/sessions\/:id returned HTTP 404\.$/)
+    assert.match(missing.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.sessions_id\.session_not_found\.404\nGET \/api\/sessions\/:id returned HTTP 404\. Session not found$/)
     assert.equal(parseJson(missing).route, "/api/sessions/:id")
     assert.equal(parseJson(missing).status, 404)
     assert.doesNotMatch(JSON.stringify(missing), /missing-session|query-value/)
@@ -1887,13 +2108,14 @@ describe("platform tools catalog and conversational automations", () => {
       method: "GET", path: "/api/unregistered-path?private=query-value",
     })).result
     assert.equal(unmatched?.isError, true)
-    assert.match(unmatched.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.404\n/)
+    assert.match(unmatched.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.route_not_found\.404\n/)
+    assert.match(unmatched.content[0].text, /no Moyai API route for this method and path.*moyai_api_routes/)
     assert.doesNotMatch(JSON.stringify(unmatched), /unregistered-path|query-value/)
 
     for (const [method, path] of [
       ["POST", "/api/internal/orchestration/run-alice"], ["POST", "/api/../api/internal/uploads"],
       ["POST", "/api/approvals/a1/decide"], ["GET", "/api/sessions/stream"], ["POST", "/api/auth/logout"],
-      ["PUT", "/api/integrations/mcps/m1/credential"], ["PUT", "/api/integrations/mcps/m1/oauth-client"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["GET", "/api/x%2f..%2finternal"],
+      ["PUT", "/api/integrations/mcps/m1/credential"], ["PUT", "/api/integrations/mcps/m1/oauth-client"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["POST", "/api/usage/page"], ["GET", "/api/x%2f..%2finternal"],
     ] as const) {
       const denied = await call("run-alice", undefined, "moyai_api", { method, path })
       assert.equal(denied.result?.isError, true, path)

@@ -35,6 +35,7 @@ type ActiveTurn = {
   signal: AbortSignal
   traceHeaders: Record<string, string>
   onActivity?: () => void
+  onModelRequest?: () => (() => void) | undefined
   discoveryOnly?: boolean
   blockedMcp?: Map<string, GatewayMcpAuthFailure>
   lastGatewayError?: GatewayError
@@ -242,12 +243,13 @@ export class AcpRelaySession {
     signal: AbortSignal,
     onActivity?: () => void,
     discoveryOnly?: boolean,
+    onModelRequest?: () => (() => void) | undefined,
   ): void {
     const abort = new AbortController()
     this.active = {
       gateway, mcp: new Map(servers.map(server => [server.name, {
         url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
-      }])), sessions: new Map(), traceHeaders, onActivity, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
+      }])), sessions: new Map(), traceHeaders, onActivity, onModelRequest, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
     }
   }
 
@@ -483,6 +485,12 @@ export class AcpRelaySession {
     const upstream = geminiModel
       ? endpoint.url.replace(/\/v1\/?$/, "") + `/v1beta/models/${encodeURIComponent(geminiModel)}:streamGenerateContent?alt=sse`
       : model ? endpoint.url + "/" + model : endpoint.url
+    const finishModelRequest = model && method === "POST" && model !== "messages/count_tokens"
+      ? turn.onModelRequest?.() : undefined
+    if (finishModelRequest) {
+      reply.once("finish", finishModelRequest)
+      reply.once("close", finishModelRequest)
+    }
     const response = await fetch(upstream, {
       method, headers, signal, redirect: "error",
       ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),

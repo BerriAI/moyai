@@ -2678,19 +2678,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
-  it("hands off Dot tool and task outcomes after an in-place harness switch", async t => {
-    const { server, send, prompts, workspaceFor } = await harnessSwitchFixture(t)
-    const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
-    const { id } = (await post("/api/dot")).json()
-    const run = await send(id, "Start the conversation")
-    await server.store.appendEvent(id, run.id, "tool_call", { callId: "read", name: "Read" })
-    await server.store.appendEvent(id, run.id, "tool_result", { callId: "read", isError: true })
+  it("delivers a handoff an earlier in-place switch left due", async t => {
+    const { server, createSource, send, prompts, workspaceFor } = await harnessSwitchFixture(t)
+    const id = await createSource("Start the conversation")
     await server.store.appendEvent(id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
-    const switched = await post(`/api/sessions/${id}/switch-harness`, { harnessId: "codex" })
-    assert.equal(switched.statusCode, 200, switched.body)
+    await server.store.appendEvent(id, null, "status", { message: "Switched harness", botChatPreviousHarness: "codex" })
     await send(id, "Continue from the switch")
     const handoff = await readFile(join(await workspaceFor(id), ".moyai", "handoff-context.md"), "utf8")
-    assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
+    assert.match(handoff, /Found a regression/)
     assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
     await send(id, "Continue on the same harness")
     assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)

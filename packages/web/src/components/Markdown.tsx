@@ -67,19 +67,28 @@ function SlackChannel({ id, name }: { id: string; name?: string }) {
   </a>
 }
 
+// Replies mention people as <@U123>, which only Slack itself turns into a name.
+function SlackUser({ id, name }: { id: string; name?: string }) {
+  const { data } = useQuery({
+    queryKey: ["slack-user", id], queryFn: ({ signal }) => api.slackUser(id, signal), staleTime: 5 * 60_000, enabled: !name,
+  })
+  return <span className="slack-user">{name || data?.name ? `@${name || data?.name}` : "Slack user"}</span>
+}
+
 type TextNode = { type: string; value?: string; children?: TextNode[]; data?: unknown }
 // Only text nodes, so code samples keep what they show.
-function slackChannels() {
+function slackMentions() {
   return (tree: TextNode) => {
     const visit = (node: TextNode) => {
       node.children = node.children?.flatMap(child => {
-        if (child.type !== "text" || !child.value?.includes("<#")) {
+        if (child.type !== "text" || !/<[#@]/.test(child.value ?? "")) {
           if (child.type !== "link") visit(child)
           return [child]
         }
-        return child.value.split(/(<#[CG][A-Z0-9]+(?:\|[^<>]*)?>)/).filter(Boolean).map((value): TextNode => {
-          const [, id, name] = /^<#([CG][A-Z0-9]+)(?:\|([^<>]*))?>$/.exec(value) ?? []
-          return id ? { type: "slackChannel", data: { hName: "slack-channel", hProperties: { id, name } } } : { type: "text", value }
+        return child.value!.split(/(<(?:#[CG]|@[UW])[A-Z0-9]+(?:\|[^<>]*)?>)/).filter(Boolean).map((value): TextNode => {
+          const [, kind, id, name] = /^<([#@])((?:(?<=#)[CG]|(?<=@)[UW])[A-Z0-9]+)(?:\|([^<>]*))?>$/.exec(value) ?? []
+          return id ? { type: "slackMention", data: { hName: kind === "#" ? "slack-channel" : "slack-user", hProperties: { id, name } } }
+            : { type: "text", value }
         })
       })
     }
@@ -91,13 +100,13 @@ const primitives: Components = {
   pre: CodeBlock,
   table: ScrollableTable,
   a: MarkdownLink,
-  // A custom element only the plugin above creates.
-  ...{ "slack-channel": SlackChannel },
+  // Custom elements only the plugin above creates.
+  ...{ "slack-channel": SlackChannel, "slack-user": SlackUser },
 }
 
 const plugins = [remarkGfm]
-const replyPlugins = [remarkGfm, slackChannels]
-const chatPlugins = [remarkGfm, remarkBreaks, slackChannels]
+const replyPlugins = [remarkGfm, slackMentions]
+const chatPlugins = [remarkGfm, remarkBreaks, slackMentions]
 const documentSchema = { ...defaultSchema, tagNames: [...new Set([...(defaultSchema.tagNames ?? []), "details", "summary"])] }
 
 type HtmlNode = { type?: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HtmlNode[] }
@@ -118,18 +127,18 @@ function documentHeadings() {
 /**
  * Shared Markdown renderer: GFM (tables, task lists, strikethrough,
  * autolinks) plus the primitives above. `breaks` treats single newlines as
- * hard breaks for chat-style text such as Slack messages. `channels` links
- * Slack channel mentions in Moyai's replies, as `breaks` does.
+ * hard breaks for chat-style text such as Slack messages. `mentions` names
+ * the Slack channels and people in Moyai's replies, as `breaks` does.
  */
-export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, channels = false, document = false }: {
+export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, mentions = false, document = false }: {
   text: string
   urlTransform?: UrlTransform
   breaks?: boolean
-  channels?: boolean
+  mentions?: boolean
   document?: boolean
 }) {
   return <div className="markdown">
-    <ReactMarkdown remarkPlugins={breaks ? chatPlugins : channels ? replyPlugins : plugins} urlTransform={urlTransform}
+    <ReactMarkdown remarkPlugins={breaks ? chatPlugins : mentions ? replyPlugins : plugins} urlTransform={urlTransform}
       rehypePlugins={document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] : undefined}
       components={primitives}>{text}</ReactMarkdown>
   </div>

@@ -19,26 +19,33 @@ permissions:
   contents: read
 
 jobs:
-  # The desktop app ships only for macOS. Its tests start the real app, server, Claude Code and Codex.
-  desktop:
-    runs-on: macos-latest
-    timeout-minutes: 30
+  cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: packages/cli
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - id: changes
-        name: Check whether anything the app uses changed
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if git diff --quiet "$BASE"...HEAD -- packages/desktop packages/runner packages/shared packages/server/src/runtime/local-sessions.ts packages/server/src/routes/local-sessions.ts packages/server/src/auth packages/web/src package-lock.json .github/workflows/ci.yml; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-node@v4
-        if: steps.changes.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/cli/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:e2e
+  # The desktop app ships only for macOS. Its tests start the real app, server, Claude Code and Codex.
+  desktop:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
@@ -46,17 +53,14 @@ jobs:
             package-lock.json
             packages/desktop/package-lock.json
             packages/desktop/runtime/package-lock.json
-      - name: Test the desktop app
-        if: steps.changes.outputs.run == 'true'
-        run: |
-          npm ci --no-audit --no-fund
-          npm exec -- tsc -b packages/shared
-          npm run build -w @moyai/web
-          cd packages/desktop
-          npm ci --no-audit --no-fund
-          node runtime/prepare.mjs
-          npm run typecheck
-          npm test
+      - run: npm ci --no-audit --no-fund && npm exec -- tsc -b packages/shared && npm run build -w @moyai/web
+        working-directory: .
+      - run: npm ci --no-audit --no-fund
+      - run: node runtime/prepare.mjs
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:e2e
+      - run: npm run test:package
   verify:
     runs-on: ubuntu-latest
     services:

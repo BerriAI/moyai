@@ -2220,10 +2220,10 @@ for (const origin of ["channel", "dm"] as const) {
     for (const command of ["!model", "!agent", "!harness", "!allow", "!revoke", "!help", "!commands"]) {
       assert.ok(turn.prompt.includes(command), `Slack turn prompt missing ${command}`)
     }
-    for (const target of [{}, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {
+    for (const target of [{}, { channel: "D1" }, { channel: "C3" }, { threadTs: "1700.123" }]) {
       assert.ok((await call(1, "send_message", { ...target, text: "Done." })).isError)
     }
-    if (origin === "dm") assert.ok((await call(1, "send_message", { channel: "C1", text: "Done." })).isError)
+    if (origin === "dm") assert.ok((await call(1, "send_message", { channel: "C2", text: "Done." })).isError)
     await complete()
     await workspace.recover()
     assert.deepEqual(sends, [])
@@ -2296,7 +2296,7 @@ test("a poll can start in the current channel without a tag and its replies can 
   ]
   const votes = await call(2, "read_thread", { threadTs: receipt.ts })
   assert.deepEqual(JSON.parse(votes.content[0].text).messages.map((m: { text: string }) => m.text), [sends[0].text, "2"])
-  assert.ok((await call(3, "send_message", { ...poll, channel: "C5" })).isError)
+  assert.ok((await call(3, "send_message", { ...poll, channel: "C3" })).isError)
 })
 
 test("a leading here alert accepts sentence punctuation without rewriting longer names", async t => {
@@ -2541,12 +2541,16 @@ for (const [question, why] of [
   ["post it to the team", "no channel name"],
   ["post in team-eng and <#C6>", "a tag that names another channel"],
 ] as const) {
-  test(`an untagged cross-post is refused for ${why}`, async t => {
-    const { start, call, controls, sends } = await fixture(t)
+  test(`a teammate's untagged cross-post is refused for ${why}`, async t => {
+    const { start, join, call, controls, sends, store } = await fixture(t)
     controls.channels.set("C5", { name: "team-eng" })
-    controls.question = question
-    await start()
-    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR" })).isError)
+    const { sessionId, runId } = await start()
+    await join(runId)
+    const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+    await store.appendEvent(sessionId, runId, "user_message", {
+      source: { ...source, senderId: "U3", ownerId: "U2", ts: "1700.125" }, text: question,
+    })
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR", requestTs: "1700.125" })).isError)
     assert.deepEqual(sends, [])
   })
 }
@@ -2561,12 +2565,63 @@ for (const [question, why] of [
   ["see https://example.com/?q=team-eng", "a query parameter"],
   ["curl team-eng:8080 for the status", "a host and port"],
 ] as const) {
-  test(`a channel name inside ${why} does not authorize a cross-post`, async t => {
+  test(`a channel name inside ${why} does not authorize a teammate's cross-post`, async t => {
+    const { start, join, call, controls, sends, store } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    const { sessionId, runId } = await start()
+    await join(runId)
+    const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+    await store.appendEvent(sessionId, runId, "user_message", {
+      source: { ...source, senderId: "U3", ownerId: "U2", ts: "1700.125" }, text: question,
+    })
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR", requestTs: "1700.125" })).isError)
+    assert.deepEqual(sends, [])
+  })
+}
+
+for (const question of ["do it", "post it to the team", "post in eng"]) {
+  test(`the owner can cross-post without spelling out the channel: ${question}`, async t => {
     const { start, call, controls, sends } = await fixture(t)
     controls.channels.set("C5", { name: "team-eng" })
+    controls.channels.set("C6", { name: "alerts" })
     controls.question = question
     await start()
-    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR" })).isError)
+    // The app is not in C3 and the owner is not in C2.
+    for (const channel of ["C3", "C2"]) assert.ok((await call(1, "send_message", { channel, text: "Alert" })).isError)
+    for (const [id, channel] of [[2, "C5"], [3, "C6"]] as const) {
+      assert.equal((await call(id, "send_message", { channel, text: "Alert" })).isError, undefined)
+    }
+    assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined], ["C6", undefined]])
+  })
+}
+
+test("the owner's live confirmation must be cited to post in an unnamed channel", async t => {
+  const { start, call, controls, sends, store } = await fixture(t)
+  controls.channels.set("C5", { name: "team-eng" })
+  controls.question = "Draft an alert"
+  const { sessionId, runId } = await start()
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  await store.appendEvent(sessionId, runId, "user_message", { source: { ...source, ts: "1700.124" }, text: "post it" })
+  const post = (id: number, requestTs?: string) => call(id, "send_message", { channel: "C5", text: "Alert", requestTs })
+  assert.match((await post(1)).content[0].text, /requestTs/)
+  assert.ok((await post(2, "1700.123")).isError)
+  assert.equal((await post(3, "1700.124")).isError, undefined)
+  assert.deepEqual(sends.map(s => s.channel), ["C5"])
+})
+
+for (const operationKey of ["delegation-result:child", "session-wake:timer"]) {
+  test(`an automatic turn still needs a named channel (${operationKey})`, async t => {
+    const { start, rpc, controls, sends, store, tools } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = "do it"
+    const { sessionId, runId } = await start()
+    const session = (await store.getSession(sessionId))!
+    const run = (await store.getRun(runId))!
+    const { source } = (await store.turnStart(sessionId, runId))!
+    const workspace = await tools.forTurn(session, { ...run, operationKey }, { ...actor, interactive: false }, source as Record<string, string>)
+    assert.ok(workspace?.slackToken)
+    const result = (await rpc(1, "send_message", { channel: "C5", text: "Alert" }, workspace.slackToken)).json().result
+    assert.ok(result.isError)
     assert.deepEqual(sends, [])
   })
 }

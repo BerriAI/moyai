@@ -28,9 +28,9 @@ Moyai replies in the same thread or DM. To start a separate thread, tag a channe
 
 To continue a web chat in Slack, open the session’s **… → Sync with Slack** menu. Choose **Direct message (you)** or a workspace channel you and Moyai both belong to. Moyai posts the session title and link. Reply in that thread to continue with the same context. Use **View Slack conversation** to return to the thread.
 
-After you sync, Moyai also posts each new message you send on the web in that thread, including follow-ups while the harness works on a web message. Everyone in a synced channel can see them. Earlier messages, attachments and the harness’s answers to web messages stay in Moyai. If a message cannot be shared, for example because you left the channel or replies are paused with `@Moyai sleep`, it stays in Moyai and the web chat says so.
+After you sync, Moyai also posts each new message you send on the web in that thread, with its attachments, including follow-ups while the harness works on a web message. Everyone in a synced channel can see them. Earlier messages and the harness’s answers to web messages stay in Moyai. If a message cannot be shared, for example because you left the channel or replies are paused with `@Moyai sleep`, it stays in Moyai and the web chat says so.
 
-Web chat in a session you started in Slack stays private. To share something from it, ask Moyai to post in a channel you and the bot both belong to. With LiteLLM sign-in, you can enable personal Gateway tools when you link Slack.
+In a session you started in Slack, new web messages, their attachments and the harness’s answers are posted in the thread or DM where it started. To share something elsewhere, ask Moyai to post in a channel you and the bot both belong to. With LiteLLM sign-in, you can enable personal Gateway tools when you link Slack.
 
 Ask Moyai to find a phrase or filename in a channel or thread. From a workspace channel, it can also search public channels in that workspace that you and the bot both belong to. From a DM or web chat, you can also search private channels you share with the bot. Slack Connect requests stay in the original channel. Moyai does not index your workspace or search DMs.
 

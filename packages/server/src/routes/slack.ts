@@ -320,6 +320,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       reply.header("cache-control", "no-store")
       return { name: await slack.mentionedChannelName(getRequestUser(request, config)!, request.params.id) }
     })
+    routes.get<{ Params: { id: string } }>("/api/integrations/slack/users/:id", async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      return { name: await slack.mentionedUserName(getRequestUser(request, config)!, request.params.id) }
+    })
     routes.get("/api/integrations/slack/threads/:id/files/:messageId/:fileId", (request, reply) => {
       const { id, messageId, fileId } = request.params as Record<string, string>
       return serveAttachment(reply, { messageId, fileId }, () =>

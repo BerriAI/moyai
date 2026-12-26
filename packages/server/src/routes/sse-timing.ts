@@ -48,7 +48,9 @@ export function observeFirstChunk(source: Readable, onFirstToken: TokenObserver)
   return stream
 }
 
-export function observeAnthropicSse(source: Readable, span: Span, onFirstToken?: TokenObserver): Readable {
+export function observeAnthropicSse(
+  source: Readable, span: Span, onFirstToken?: TokenObserver, onFirstText?: (receivedAt: number) => void,
+): Readable {
   const frame = Buffer.alloc(MAX_FRAME_BYTES)
   let frameBytes = 0
   let lineBytes = 0
@@ -96,6 +98,7 @@ export function observeAnthropicSse(source: Readable, span: Span, onFirstToken?:
             if (!firstText && event.textDelta) {
               firstText = true
               span.addEvent("sse.first_text_delta", receivedAt)
+              onFirstText?.(receivedAt)
             }
           }
         }

@@ -611,6 +611,18 @@ describe("organization GitHub App access", () => {
     }
   })
 
+  it("tells a merged pull request from a closed one", async () => {
+    for (const [pull, state] of [[{ state: "open" }, "open"], [{ state: "closed" }, "closed"], [{ state: "closed", merged: true }, "merged"]] as const) {
+      const github = new GitHubAccess(config, async input => {
+        const url = String(input)
+        if (url.endsWith("/installation")) return json(installation)
+        if (url.endsWith("/pulls/19")) return json({ number: 19, mergeable: null, head: { sha: "a".repeat(40) }, ...pull })
+        return json({ token: "token", expires_at: new Date(now + 3600_000).toISOString() })
+      }, () => now)
+      assert.equal((await github.sessionPullRequestDetails("alice", "example/repo-1", 19)).state, state)
+    }
+  })
+
   it("prefers a linked legacy OAuth client over the legacy installation", async () => {
     const origin = "https://moyai.example.com"
     const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
