@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, EyeOff, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -39,8 +39,9 @@ import { HomeBots } from "./BotsPanel"
 import { BotChatControls, BotChatSurface, useBotChatView } from "./BotChat"
 import { useApprovalTarget } from "./useApprovalTarget"
 import { BotAvatar } from "./BotAvatar"
-import type { MessageDraft } from "./Mention"
+import type { ComposerDraft } from "./composerDraft"
 import { GitHubSessionAccess } from "./GitHubAccess"
+import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode } from "./Incognito"
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
@@ -65,6 +66,8 @@ function useComposing() {
 
 interface SessionViewProps {
   session: Session | null
+  /** This session's unsent message, kept while the person looks elsewhere. */
+  composerDraft: ComposerDraft
   slackChannelName?: string
   slackDestination?: string
   /** Moyai's replies are posted there too. */
@@ -85,8 +88,8 @@ interface SessionViewProps {
   homeFolders?: SessionFolder[]
   homeFolderId?: string | null
   onChangeHomeFolder?: (id: string | null) => void
-  incognito?: boolean
-  onChangeIncognito?: (incognito: boolean) => void
+  incognito?: IncognitoMode
+  onChangeIncognito?: (incognito?: IncognitoMode) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -183,6 +186,7 @@ export function SessionView({
   onDecideApproval,
   onGoalChange,
   onSendNow,
+  composerDraft,
 }: SessionViewProps) {
   const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
     `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`, mentionsEnabled)
@@ -250,10 +254,15 @@ export function SessionView({
     !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const phone = usePhone()
   const [composing, setComposing] = useComposing()
-  const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
+  const { message: draft, submitting, error: sendError } = React.useSyncExternalStore(composerDraft.subscribe, composerDraft.get)
   const prompt = draft.text
-  const [submitting, setSubmitting] = React.useState(false)
-  const [submissionError, setSubmissionError] = React.useState("")
+  // A failed send is kept with its draft. Other errors describe an action in this view and leave with it.
+  const [actionError, setActionError] = React.useState("")
+  const submissionError = actionError || sendError
+  const setSubmissionError = (message: string) => {
+    setActionError(message)
+    composerDraft.update(() => ({ error: "" }))
+  }
   /** The queue refusal from submissionRefusal, pinned to the run it described; visibility is derived each render. */
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
@@ -281,7 +290,7 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = Boolean(computer.open || computer.state?.recording || computer.state?.controlled)
   const [busy, setBusy] = React.useState(false)
-  const uploads = useComposerUploads(submitting)
+  const uploads = useComposerUploads(composerDraft)
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
@@ -375,7 +384,7 @@ export function SessionView({
         return
       }
     }
-    setSubmitting(true)
+    composerDraft.update(() => ({ submitting: true }))
     setSubmissionError("")
     setRefusal(null)
     try {
@@ -383,13 +392,13 @@ export function SessionView({
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
       await onSubmitPrompt(trimmed, mentions, batch)
-      uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
-      setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
+      composerDraft.sent(prompt)
     } catch (error) {
-      setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
+      const message = error instanceof Error ? error.message : "Could not send your message. Please try again."
+      composerDraft.update(() => ({ error: message }))
     } finally {
-      setSubmitting(false)
+      composerDraft.update(() => ({ submitting: false }))
     }
   }
 
@@ -406,12 +415,12 @@ export function SessionView({
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
-      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
+      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
     <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
-      onChange={e => setDraft({ text: e.target.value, mentions: [] })}
+      onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
         if (e.key === "Enter" && !e.shiftKey) {
@@ -420,7 +429,7 @@ export function SessionView({
         } else if (e.key === "ArrowUp" && !prompt && lastSent && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
           // An empty composer recalls the last sent message, like a terminal.
           e.preventDefault()
-          setDraft({ text: lastSent, mentions: [] })
+          composerDraft.setMessage({ text: lastSent, mentions: [] })
         }
       }} />
   )
@@ -500,22 +509,20 @@ export function SessionView({
     ? session.backlogDraft : undefined
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
-      {onChangeIncognito && <button type="button" className="incognito-toggle" aria-pressed={incognito ?? false}
-        title="Keep this chat from your other sessions and bots" onClick={() => onChangeIncognito(!incognito)}>
-        <EyeOff size={16} aria-hidden />Incognito</button>}
+      {onChangeIncognito && <IncognitoControls mode={incognito} onChange={onChangeIncognito} />}
       <div className="home-content">
-        <h1>What are we building?</h1>
+        {incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
         {phone && !incognito && <HomeActivity sessions={sessions} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
-          {incognito && <p className="incognito-note" role="status">Only you can open this chat. Your other sessions and bots can’t find or read it.</p>}
           <div className="session-access">
             <GitHubSessionAccess onManage={onManageRepositories} />
-            <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
+            {incognito !== "unpersonalized" && <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />}
           </div>
-          {!phone && <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />}
+          {!phone && !incognito && <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />}
         </div>
       </div>
+      {incognito && <p className="incognito-footnote">This chat is saved in your sessions. Your gateway may also log it.</p>}
     </section>
   )
 
@@ -565,7 +572,7 @@ export function SessionView({
             {isSlack && <Slack size={15} aria-label="Slack" />}
             {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
           </h1>
-          {(session.incognito || botChat.bot?.incognito) && <span className="session-incognito" title="Only you can open this. Your other sessions and bots can’t find or read it."><EyeOff size={14} aria-hidden />Incognito</span>}
+          {(session.incognito || botChat.bot?.incognito) && <IncognitoBadge unpersonalized={session.unpersonalized} />}
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}

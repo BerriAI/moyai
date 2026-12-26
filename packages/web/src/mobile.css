@@ -82,8 +82,12 @@
     .home-activity .home-more { display: flex; align-items: center; gap: 10px; min-height: 48px; padding-block: 0; color: var(--ui-muted); font-size: 15px; }
     .home-more svg { margin-left: auto; }
     .home-more[data-tone="working"]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-accent); }
-    .incognito-toggle { top: 8px; right: 8px; min-width: 44px; min-height: 44px; justify-content: center; font-size: 14px; }
-    .incognito-note { margin: 0 0 12px; font-size: 14px; }
+    .incognito-controls { top: 8px; }
+    .home .incognito-intro { align-self: center; margin: auto 8px; padding: 60px 0 24px; }
+    .home .incognito-intro h1 { margin: 0 0 12px; }
+    .incognito-intro p { font-size: 15px; }
+    .incognito-intro ~ .home-prompt { margin-top: 0; }
+    .incognito-footnote { margin-top: 12px; }
     .home .session-access { margin-left: -9px; }
     .session-access button { font-size: 14px; }
 

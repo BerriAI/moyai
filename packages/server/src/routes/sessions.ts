@@ -69,6 +69,7 @@ const SessionGitPatchQuery = z.object({
   // The pre-rename path: pairs both sides so a staged rename diffs as edits, not a full addition.
   from: z.string().min(1).max(1024).optional(),
 })
+const unpersonalizedMentions = "This chat is unpersonalized, so skills and connectors are off. Start a personalized chat to use them."
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
@@ -424,6 +425,13 @@ export function registerSessionRoutes(
     }
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
+    if (input.unpersonalized && !input.incognito) return reply.code(400).send({ error: "Only an incognito chat can be unpersonalized." })
+    // A bot brings its own memory, and a personalized parent would open the past sessions this setting leaves out.
+    if (input.unpersonalized && (input.botId || (parent && !parent.unpersonalized))) {
+      return reply.code(400).send({ error: "An unpersonalized chat can't use a bot or start from a personalized chat." })
+    }
+    const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
+    if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
     if (input.computer) {
       if (input.botId || input.parentSessionId || backlog || actingUser(request)) return reply.code(400).send({ error: "Only a new chat of your own can run on your computer." })
@@ -452,6 +460,7 @@ export function registerSessionRoutes(
       botId: input.botId,
       computer: input.computer,
       incognito: input.incognito || undefined,
+      unpersonalized: input.unpersonalized || undefined,
       acting: Boolean(actingUser(request)),
     })
 
@@ -721,6 +730,7 @@ export function registerSessionRoutes(
       return reply.status(202).send({ ok: true })
     }
 
+    if (target?.unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const selection = await skills.select(user.id, input.content, input.mentions)
     const shared = await chats?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({

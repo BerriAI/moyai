@@ -305,6 +305,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }, { creatorOptional: true })) return refuseInactive("grant_inactive")
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
+        if (session.unpersonalized && inlineMcp) return reply.code(403).send({ error: "Connectors are off in this unpersonalized chat." })
         // Every creator credential an automation holds is rechecked against the
         // stored automation, creator and team on each request.
         if (automation && !access.service) {
