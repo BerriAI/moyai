@@ -8,7 +8,7 @@ export function BotGitHubIdentity({ bot, busy, update }: {
 }) {
   const value = bot.githubIdentity ?? "owner"
   return <section className="bot-sharing" aria-label="GitHub identity">
-    <Field label="GitHub identity for triggers">
+    <Field label="GitHub for automations">
       <Select value={value} disabled={busy}
         onChange={event => { if (event.target.value !== value) void update({ githubIdentity: event.target.value as Bot["githubIdentity"] }) }}>
         <option value="owner">Your GitHub account</option>
@@ -16,7 +16,7 @@ export function BotGitHubIdentity({ bot, busy, update }: {
       </Select>
     </Field>
     <p className="management-muted">{value === "app"
-      ? "Triggered runs use GitHub tools as the Moyai GitHub App, only on repositories you can see. Changes also need your own write access."
-      : "Triggered runs have no GitHub access. Choose the Moyai GitHub App to let them review, comment on or label pull requests."}</p>
+      ? "Automations use GitHub as the Moyai GitHub App, only on repositories you can see. Changes also need your own write access."
+      : "Schedules use your GitHub account, so they can open pull requests as you. Runs started by a webhook or GitHub event get no GitHub access, because other people can write that text."}</p>
   </section>
 }

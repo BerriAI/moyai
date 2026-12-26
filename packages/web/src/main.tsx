@@ -11,7 +11,8 @@ import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./compon
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { DesktopSignIn } from "./components/DesktopSignIn"
-import { Sidebar, showsBotPane } from "./components/Sidebar"
+import { Sidebar } from "./components/Sidebar"
+import { botSession, personalSessions } from "./components/SessionHistory"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, needsYou, type OrganizationAction } from "./components/SessionHistory"
@@ -27,7 +28,7 @@ import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
-  BotsPanel,
+  BotsHome,
   ConnectorsPanel,
   OutcomeDetailPanel,
 } from "./components/Panels"
@@ -350,6 +351,14 @@ function App({ account, onAccountChange }: {
 
   const selectSession = (id: string | null) => {
     navigateSession(id)
+  }
+
+  const openBotSession = (id: string, { draft, replace }: { draft?: string; replace?: boolean } = {}) => {
+    // A new bot can start with an example message, ready to change or send.
+    if (draft) composerDrafts.open(id).setMessage({ text: draft, mentions: [] })
+    setSessionsCollapsed(false)
+    navigate({ tab: "sessions", sessionId: id }, { replace })
+    void refreshSessions().catch(() => {})
   }
 
   function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {
@@ -864,7 +873,7 @@ function App({ account, onAccountChange }: {
       setSessionsCollapsed(false)
       // A bot chat replaces the sessions pane with its bot's.
       const current = sessions.find(session => session.id === activeSessionId)
-      if (current && showsBotPane(current)) navigateSession(null)
+      if (botSession(current, personalSessions(sessions))) navigateSession(null)
       else if (activeTab !== "sessions") navigateSession(activeSessionId)
     },
   })
@@ -887,6 +896,7 @@ function App({ account, onAccountChange }: {
         sessions={sessions}
         activeSessionId={activeSessionId}
         onSelectSession={selectSession}
+        onOpenBotSession={(id, draft) => openBotSession(id, { draft })}
         onTogglePinSession={async (session) => {
           if (pinningSessionsRef.current.has(session.id)) return
           pinningSessionsRef.current.add(session.id)
@@ -1011,7 +1021,8 @@ function App({ account, onAccountChange }: {
             onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions().catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
             onOpenMenu={openMobileSidebar}
-            onOpenOutcome={outcomeId => navigate({ tab: "bots", q: "", outcomeId, archived: false })}
+            onOpenOutcome={outcomeId => navigate({ tab: "bots", outcomeId })}
+            onOpenAutomations={() => selectTab("automations")}
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
@@ -1156,20 +1167,7 @@ function App({ account, onAccountChange }: {
           />
         )}
         {route.tab === "bots" && !route.outcomeId && (
-          <BotsPanel
-            accountId={accountId}
-            toolsEnabled={account?.skillsEnabled}
-            search={route.q}
-            onSearchChange={q => navigate({ ...route, q }, { replace: true })}
-            onSelectOutcome={outcomeId => navigate({ ...route, outcomeId })}
-            archived={route.archived}
-            onArchivedChange={(archived, q = route.q) => navigate({ ...route, archived, q }, { replace: true })}
-            onOpenSession={(id) => {
-              setSessionsCollapsed(false)
-              navigateSession(id)
-              void refreshSessions().catch(() => {})
-            }}
-          />
+          <BotsHome accountId={accountId} sessions={sessions} toolsEnabled={account?.skillsEnabled} onOpenSession={openBotSession} />
         )}
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>

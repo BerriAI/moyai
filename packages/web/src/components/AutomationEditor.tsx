@@ -24,10 +24,8 @@ function initialSchedule(auto?: Automation) {
   return { frequency: auto?.cronExpression ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
 
-/** Creates or edits one automation. A given `bot` fixes who runs it; otherwise the form offers Moyai and `bots`. Mount it to open it. */
-export function AutomationEditor({ noun, bot, bots, editing, onClose, onSaved }: {
-  noun: "trigger" | "automation"
-  bot?: Bot
+/** Creates or edits one automation, run by Moyai or one of `bots`. Mount it to open it. */
+export function AutomationEditor({ bots, editing, onClose, onSaved }: {
   bots?: Bot[]
   editing?: Automation
   onClose: () => void
@@ -78,10 +76,10 @@ export function AutomationEditor({ noun, bot, bots, editing, onClose, onSaved }:
     if (trigger === "github" && !/^[\w-]+\/[\w.-]+$/.test(repository.trim())) {
       setFormError("Enter the GitHub repository as owner/name."); return
     }
-    if (trigger === "github" && !bot && !botId) { setFormError("GitHub events need a bot. Choose one under Run with."); return }
+    if (trigger === "github" && !botId) { setFormError("GitHub events need a bot. Choose one under Run with."); return }
     setFormError("")
     saveMutation.mutate({
-      name: name.trim(), prompt: prompt.trim(), conditionScript: condition.trim() || null, botId: bot?.id ?? (botId || null),
+      name: name.trim(), prompt: prompt.trim(), conditionScript: condition.trim() || null, botId: botId || null,
       triggerType: trigger === "schedule" ? "cron" : "webhook",
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
@@ -94,11 +92,11 @@ export function AutomationEditor({ noun, bot, bots, editing, onClose, onSaved }:
   }
 
   return <ManagementDialog open onOpenChange={value => { if (!value && !saving) onClose() }}
-    title={`${editing ? "Edit" : "New"} ${noun}`}
+    title={editing ? "Edit automation" : "New automation"}
     footer={<>
       <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
       <Button type="submit" form={formId} disabled={saving}>
-        {saving ? "Saving…" : editing ? "Save changes" : `Create ${noun}`}
+        {saving ? "Saving…" : editing ? "Save changes" : "Create automation"}
       </Button>
     </>}>
     <form id={formId} className="management-form" onSubmit={save}>
@@ -142,24 +140,24 @@ export function AutomationEditor({ noun, bot, bots, editing, onClose, onSaved }:
         </div>
         <small>Runs when the Moyai GitHub App sends a matching event. Leave Events empty to run on every event. Events caused by the App itself are ignored.</small>
       </div> : trigger === "slack" ? <small>Runs when someone mentions it in Slack.</small> : <div className="automation-trigger-help">
-        Each request runs one task{bot ? " with this bot" : ""}. An optional <code>prompt</code> field adds the task for that run. The rest of the JSON body is passed as event context.
+        Each request runs one task. An optional <code>prompt</code> field adds the task for that run. The rest of the JSON body is passed as event context.
         {editing?.webhookProvider !== "webhook" ? " You get a dedicated URL and token after saving." : ""}
       </div>}
       <Field label="What should run?"><textarea required rows={4} placeholder="What should run?"
         value={prompt} onChange={event => setPrompt(event.target.value)} /></Field>
-      {!bot && <Field label="Run with">
+      <Field label="Run with">
         <SearchSelect label="Run with" value={botId} onChange={setBotId} options={[
           { value: "", label: "Moyai" },
           ...(bots ?? []).filter(item => item.enabled || item.id === botId).map(item => ({ value: item.id, label: item.name })),
           ...(botId && !bots?.some(item => item.id === botId) ? [{ value: botId, label: "Unavailable bot" }] : []),
         ]} />
-      </Field>}
+      </Field>
       <Field label="Only run when (optional)"><textarea rows={2} maxLength={8192} spellCheck={false}
         placeholder={"Bash script. Exit 0 runs the agent; any other exit skips the run.\ne.g. test $(curl -sf https://internal/queue-depth) -gt 100"}
         value={condition} onChange={event => setCondition(event.target.value)} /></Field>
       {condition.trim() !== "" && <small>The script runs in the sandbox before the agent starts. A skipped run costs no model usage.</small>}
       {formIssue && <div ref={errorRef}><ErrorNotice>{formIssue}</ErrorNotice></div>}
-      {editing && !editing.enabled && <small>Saving keeps this {noun} paused.</small>}
+      {editing && !editing.enabled && <small>Saving keeps this automation paused.</small>}
     </form>
   </ManagementDialog>
 }

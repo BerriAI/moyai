@@ -7,8 +7,8 @@ import type {
   OutcomeDetail,
   OutcomeSummary,
   Bot,
-  BotActivity,
   BotChatAccessChange,
+  WorkspacePerson,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -491,8 +491,7 @@ export const api = {
   joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
-  botActivity: (id: string, offset: number, limit: number) =>
-    req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
+  people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
   updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange; expectedWorkspaceEdit?: string }) =>
@@ -501,16 +500,9 @@ export const api = {
     }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
-  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[], uploads?: MessageFiles) =>
-    req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
-      method: "POST",
-      body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions, ...uploads }),
-    }),
 
   listOutcomes: () => req<{ outcomes: OutcomeSummary[] }>("/api/outcomes"),
   outcome: (id: string) => req<OutcomeDetail>(`/api/outcomes/${encodeURIComponent(id)}`),
-  createOutcome: (body: { statement: string; botId: string; cronExpression: string; timezone: string }) =>
-    req<{ outcome: Outcome }>("/api/outcomes", { method: "POST", body: JSON.stringify(body) }),
   updateOutcome: (id: string, body: Partial<Pick<Outcome, "statement" | "state" | "cronExpression" | "timezone">>) =>
     req<{ outcome: Outcome }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteOutcome: (id: string) => req<{ ok: boolean }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "DELETE" }),

@@ -71,6 +71,26 @@ it("drops the legacy session feedback table when upgrading", { skip: !databaseUr
   assert.equal((await pool.query("SELECT to_regclass('session_feedback') AS legacy")).rows[0].legacy, null)
 })
 
+it("drops retired tools from outcome check-ins, keeps their owner's edits, and lets an outcome have no schedule", { skip: !databaseUrl }, async t => {
+  const { pool, connectionString } = await isolatedDatabase(t)
+  const dashboards = "Keep one to three simple dashboards current with upsert_dashboard so a person can see how it's going at a glance."
+  const feed = "Post to your feed with post_feed when there's something worth saying: what you did, what you're seeing, what's blocking you, or what you learned. Keep posts short and specific."
+  const prompt = ["You own this outcome.", dashboards, "Mind the owner's own note.", feed].join("\n")
+  await pool.query("INSERT INTO automations (id, name, owner_id, trigger_type, prompt) VALUES ('checkin', 'Outcome', 'owner', 'cron', $1), ('other', 'Mine', 'owner', 'cron', $1)", [prompt])
+  await pool.query("INSERT INTO outcomes (id, owner_id, bot_id, statement, automation_id, cron_expression) VALUES ('o1', 'owner', 'bot', 'Grow', 'checkin', '0 9 * * *')")
+  const upgraded = new PostgresStore(connectionString)
+  try {
+    await upgraded.init()
+    const prompts = Object.fromEntries((await pool.query("SELECT id, prompt FROM automations")).rows.map(row => [row.id, row.prompt]))
+    assert.equal(prompts.checkin, "You own this outcome.\nMind the owner's own note.")
+    assert.equal(prompts.other, prompt, "only an outcome's own check-in changes")
+    await pool.query("INSERT INTO outcomes (id, owner_id, bot_id, statement) VALUES ('o2', 'owner', 'bot', 'Answer')")
+    assert.equal((await upgraded.getOutcome("o2"))?.cronExpression, null)
+  } finally {
+    await upgraded.close()
+  }
+})
+
 it("backfills only attributable unfinished legacy turns and preserves existing initiators", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   const scenarios = [

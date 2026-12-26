@@ -70,6 +70,24 @@ export async function runPrincipal(store: Store, run: Run) {
 }
 
 /**
+ * Whose GitHub account a run may use. This is `runPrincipal`, plus one case: a
+ * bot's schedule acts as the owner who set it up, so work they moved from the
+ * bot's chat to a schedule can still open pull requests. It covers GitHub only.
+ * Their Slack, secrets and other tools stay withheld. Runs started by a webhook
+ * or an event never qualify, because strangers can write that text, and the
+ * server records which kind started the run when it starts.
+ */
+export async function githubPrincipal(store: Store, run: Run) {
+  const principal = await runPrincipal(store, run)
+  if (principal || run.initiatorSource !== "automation" || !run.initiatorUserId) return principal
+  const session = await store.getSession(run.sessionId)
+  if (!session?.botId || !await automationCreator(store, run, session)) return null
+  const [bot, start] = await Promise.all([store.getBot(session.botId), store.turnStart(session.id, run.id)])
+  return bot?.enabled && bot.ownerId === run.initiatorUserId && bot.githubIdentity !== "app" && start?.ownerSchedule === true
+    ? run.initiatorUserId : null
+}
+
+/**
  * The automation creator behind a background child turn whose grant was
  * delegated from the admitted automation task turn. The automation id comes
  * from the server-recorded task origin, never agent input, and the automation

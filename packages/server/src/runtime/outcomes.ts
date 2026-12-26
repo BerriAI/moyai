@@ -2,25 +2,23 @@ import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import {
   OUTCOME_LIMITS,
-  OutcomeDashboardSchema,
   OutcomeMetricSchema,
-  OutcomePanelSchema,
   OutcomePointSchema,
-  OutcomePostKindSchema,
   OutcomeSchema,
   OutcomeStateSchema,
+  currentOutcome,
   mergePoints,
+  outcomeDay,
   outcomeWakePrompt,
   primaryMetric,
   type Outcome,
   type OutcomeData,
   type OutcomeDetail,
-  type OutcomePost,
   type OutcomeSummary,
   type Session,
 } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { AutomationService } from "./automation-service.js"
+import { isValidTimezone, type AutomationService } from "./automation-service.js"
 
 function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode })
@@ -29,8 +27,9 @@ function serviceError(statusCode: number, message: string): Error & { statusCode
 export const OutcomeCreateSchema = z.object({
   statement: z.string().trim().min(1, "Describe the outcome.").max(OUTCOME_LIMITS.statement),
   botId: z.string().min(1, "Choose a bot."),
-  cronExpression: z.string().trim().min(1).default("0 9 * * *"),
-  timezone: z.string().trim().min(1).default("UTC"),
+  // A check-in of its own. Most bots don't need one: they work on their own automations or when asked.
+  cronExpression: z.string().trim().min(1).optional(),
+  timezone: z.string().trim().min(1).refine(isValidTimezone, "Enter a valid IANA timezone, for example America/Los_Angeles.").default("UTC"),
 }).strict()
 
 export const OutcomeUpdateSchema = z.object({
@@ -41,20 +40,19 @@ export const OutcomeUpdateSchema = z.object({
 }).partial().strict()
 
 export const DefineMetricInput = OutcomeMetricSchema.pick({
-  id: true, name: true, unit: true, howComputed: true, target: true, isPrimary: true,
-}).partial({ unit: true, target: true, isPrimary: true })
+  id: true, name: true, unit: true, howComputed: true, kind: true, target: true, isPrimary: true,
+}).partial({ unit: true, kind: true, target: true, isPrimary: true })
+export const SetOutcomeInput = z.object({
+  statement: OutcomeSchema.shape.statement,
+  timezone: OutcomeCreateSchema.shape.timezone.optional(),
+  metric: DefineMetricInput.omit({ isPrimary: true }),
+})
+export const CountMetricInput = z.object({
+  key: z.string().trim().min(1).max(300),
+  id: z.string().optional(),
+  amount: z.number().int().min(1).max(1000).optional(),
+})
 export const RecordMetricInput = z.object({ id: z.string(), points: z.array(OutcomePointSchema).min(1).max(OUTCOME_LIMITS.pointsPerMetric) })
-export const UpsertDashboardInput = z.object({
-  id: OutcomeDashboardSchema.shape.id,
-  title: OutcomeDashboardSchema.shape.title,
-  description: z.string().trim().max(2000).optional(),
-  panels: z.array(OutcomePanelSchema).min(1).max(OUTCOME_LIMITS.panelsPerDashboard),
-})
-export const PostFeedInput = z.object({
-  kind: OutcomePostKindSchema,
-  text: z.string().trim().min(1).max(OUTCOME_LIMITS.postChars),
-  metricId: z.string().optional(),
-})
 
 const MAX_SESSIONS = 100
 
@@ -97,6 +95,7 @@ export class OutcomeService {
     const bot = await this.store.getBot(parsed.data.botId)
     if (!bot || bot.ownerId !== ownerId) throw serviceError(404, "Bot not found")
     if (!bot.enabled) throw serviceError(400, "Choose an available bot.")
+    if (await this.forBot(ownerId, bot.id)) throw serviceError(409, "This bot already has an outcome. Change it in the bot's chat.")
     const now = new Date().toISOString()
     const outcome = OutcomeSchema.parse({
       id: `outcome-${randomUUID()}`,
@@ -105,11 +104,12 @@ export class OutcomeService {
       statement: parsed.data.statement,
       state: "active",
       automationId: null,
-      cronExpression: parsed.data.cronExpression,
+      cronExpression: parsed.data.cronExpression ?? null,
       timezone: parsed.data.timezone,
       createdAt: now,
       updatedAt: now,
     })
+    if (!outcome.cronExpression) return this.store.upsertOutcome(outcome)
     // The automation validates the schedule, so create it before the outcome.
     const automation = await this.automations.create(ownerId, {
       name: `Outcome: ${outcome.statement.slice(0, 80)}`,
@@ -139,7 +139,7 @@ export class OutcomeService {
       await this.automations.update(ownerId, next.automationId, {
         name: `Outcome: ${next.statement.slice(0, 80)}`,
         prompt: outcomeWakePrompt(next),
-        cronExpression: next.cronExpression,
+        ...(next.cronExpression && { cronExpression: next.cronExpression }),
         timezone: next.timezone,
         enabled: next.state === "active",
       })
@@ -174,15 +174,21 @@ export class OutcomeService {
     return {
       outcome,
       botName: bot?.name ?? null,
-      data: data ?? { metrics: [], dashboards: [] },
+      // What was counted can name other people's threads, and the page only needs the numbers.
+      data: { dashboards: data?.dashboards ?? [], metrics: (data?.metrics ?? []).map(metric => ({ ...metric, counted: [] })) },
       feed,
       sessions: outcomeSessions(outcome, sessions),
       nextRunAt: automation && outcome.state === "active" ? this.automations.nextRun(automation) : null,
     }
   }
 
-  // The outcome a session works on: the one whose schedule started it (or an
-  // ancestor), otherwise the bot's only active outcome for this owner.
+  /** The bot's current outcome. */
+  async forBot(ownerId: string, botId: string): Promise<Outcome | null> {
+    return currentOutcome((await this.store.listOutcomes(ownerId)).filter(o => o.botId === botId)) ?? null
+  }
+
+  // The outcome a session of the owner's works on: the one whose schedule
+  // started it (or an ancestor), otherwise the bot's current one.
   async forSession(caller: Session): Promise<Outcome | null> {
     if (!caller.botId) return null
     const outcomes = (await this.store.listOutcomes(caller.userId)).filter(o => o.botId === caller.botId)
@@ -192,17 +198,54 @@ export class OutcomeService {
       if (match) return match
       session = session.parentSessionId ? await this.store.getSession(session.parentSessionId) : null
     }
-    const active = outcomes.filter(o => o.state === "active")
-    return active.length === 1 ? active[0] : null
+    return currentOutcome(outcomes) ?? null
+  }
+
+  /** Set what the bot is for and its main number. Changing either keeps the history of a number with the same id. */
+  async set(ownerId: string, botId: string, input: z.infer<typeof SetOutcomeInput>) {
+    // One bot, one outcome: two chats setting it at once must not create two.
+    const outcome = await this.store.withTaskLock(botId, null, async tx => {
+      const bot = await tx.getBot(botId)
+      if (!bot?.enabled || bot.ownerId !== ownerId) throw serviceError(404, "Bot not found")
+      const now = new Date().toISOString()
+      const current = currentOutcome((await tx.listOutcomes(ownerId)).filter(o => o.botId === botId))
+      const timezone = input.timezone ?? current?.timezone ?? "UTC"
+      return tx.upsertOutcome(OutcomeSchema.parse(current
+        ? { ...current, statement: input.statement, timezone, updatedAt: now }
+        : { id: `outcome-${randomUUID()}`, ownerId, botId, statement: input.statement, timezone, createdAt: now, updatedAt: now }))
+    })
+    // An outcome with its own check-in repeats the statement in that automation's instructions.
+    if (outcome.automationId) await this.update(ownerId, outcome.id, { statement: outcome.statement, timezone: outcome.timezone })
+    await this.defineMetric(outcome, { ...input.metric, isPrimary: true })
+    return outcome
+  }
+
+  /** Add finished work to today's count. Safe to call twice for the same piece of work. */
+  async count(outcome: Outcome, { key, id, amount = 1 }: z.infer<typeof CountMetricInput>) {
+    const day = outcomeDay(outcome.timezone)
+    let result = { counted: false, day, today: 0 }
+    const data = await this.store.updateOutcomeData(outcome.id, data => {
+      const metric = id ? data.metrics.find(m => m.id === id) : primaryMetric(data)
+      if (!metric) throw serviceError(400, id ? `Define metric "${id}" first with define_metric.` : "This outcome has no number yet.")
+      if (metric.kind !== "count") throw serviceError(400, `"${metric.id}" is a reading, not a count. Save its current value with record_metric.`)
+      const today = metric.points.find(point => point.date === day)?.value ?? 0
+      result = { counted: !metric.counted.includes(key), day, today: today + (metric.counted.includes(key) ? 0 : amount) }
+      if (!result.counted) return data
+      const next = {
+        ...metric, points: mergePoints(metric.points, [{ date: day, value: result.today }]),
+        counted: [...metric.counted, key].slice(-OUTCOME_LIMITS.countedKeys), updatedAt: new Date().toISOString(),
+      }
+      return withData(data, { metrics: data.metrics.map(m => m.id === metric.id ? next : m) })
+    })
+    return data ? result : null
   }
 
   async state(outcome: Outcome, recent = 12) {
     const data = await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] }
     return {
       outcome: { id: outcome.id, statement: outcome.statement, state: outcome.state, createdAt: outcome.createdAt },
-      today: new Date().toISOString().slice(0, 10),
-      metrics: data.metrics.map(({ points, ...metric }) => ({ ...metric, pointCount: points.length, recentPoints: points.slice(-recent) })),
-      dashboards: data.dashboards.map(d => ({ id: d.id, title: d.title, revision: d.revision, updatedAt: d.updatedAt, panels: d.panels.map(p => `${p.type}: ${p.title}`) })),
+      today: outcomeDay(outcome.timezone),
+      metrics: data.metrics.map(({ points, counted: _, ...metric }) => ({ ...metric, pointCount: points.length, recentPoints: points.slice(-recent) })),
     }
   }
 
@@ -211,7 +254,7 @@ export class OutcomeService {
     return this.store.updateOutcomeData(outcome.id, data => {
       const current = data.metrics.find(m => m.id === input.id)
       if (!current && data.metrics.length >= OUTCOME_LIMITS.metrics) throw serviceError(400, `An outcome can have at most ${OUTCOME_LIMITS.metrics} metrics.`)
-      const metric = OutcomeMetricSchema.parse({ ...current, ...input, points: current?.points ?? [], updatedAt: now })
+      const metric = OutcomeMetricSchema.parse({ ...current, ...input, points: current?.points ?? [], counted: current?.counted ?? [], updatedAt: now })
       const metrics = data.metrics.filter(m => m.id !== input.id)
         // Exactly one primary metric keeps the headline number unambiguous.
         .map(m => metric.isPrimary ? { ...m, isPrimary: false } : m)
@@ -230,34 +273,6 @@ export class OutcomeService {
       return withData(data, { metrics: data.metrics.map(m => m.id === metric.id ? { ...m, points, updatedAt: now } : m) })
     })
     return data ? { ok: true, points: count } : null
-  }
-
-  async upsertDashboard(outcome: Outcome, input: z.infer<typeof UpsertDashboardInput>) {
-    const now = new Date().toISOString()
-    let revision = 1
-    const data = await this.store.updateOutcomeData(outcome.id, data => {
-      const current = data.dashboards.find(d => d.id === input.id)
-      if (!current && data.dashboards.length >= OUTCOME_LIMITS.dashboards) throw serviceError(400, `An outcome can have at most ${OUTCOME_LIMITS.dashboards} dashboards.`)
-      const known = new Set(data.metrics.map(m => m.id))
-      const missing = input.panels.flatMap(p => p.metrics ?? []).filter(id => !known.has(id))
-      if (missing.length) throw serviceError(400, `Unknown metrics: ${[...new Set(missing)].join(", ")}. Define them first.`)
-      revision = (current?.revision ?? 0) + 1
-      const dashboard = OutcomeDashboardSchema.parse({ ...input, description: input.description ?? current?.description ?? "", revision, updatedAt: now })
-      return withData(data, { dashboards: [...data.dashboards.filter(d => d.id !== input.id), dashboard] })
-    })
-    return data ? { ok: true, revision } : null
-  }
-
-  async post(outcome: Outcome, input: z.infer<typeof PostFeedInput>, sessionId: string | null): Promise<OutcomePost> {
-    return this.store.addOutcomePost({
-      id: `post-${randomUUID()}`,
-      outcomeId: outcome.id,
-      kind: input.kind,
-      text: input.text,
-      metricId: input.metricId ?? null,
-      sessionId,
-      createdAt: new Date().toISOString(),
-    })
   }
 }
 

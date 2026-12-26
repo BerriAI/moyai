@@ -108,12 +108,12 @@ describe("outcomes", () => {
     assert.equal((await app.inject({ method: "GET", url: `/api/outcomes/${outcome.id}` })).statusCode, 404)
   })
 
-  it("lets the outcome's bot build metrics, dashboards and a feed over MCP", async t => {
+  it("lets the outcome's bot define and record metrics over MCP", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     await store.upsertBot(bot())
     const { outcome } = (await app.inject({
-      method: "POST", url: "/api/outcomes", payload: { statement: "Increase OSS downloads by 10% MoM", botId: "bot-growth" },
+      method: "POST", url: "/api/outcomes", payload: { statement: "Increase OSS downloads by 10% MoM", botId: "bot-growth", cronExpression: "0 9 * * *" },
     })).json()
     const call = mcp(app, config, store)
 
@@ -122,7 +122,7 @@ describe("outcomes", () => {
     await store.updateSession(wake.id, { automationId: outcome.automationId })
     await activeRun(store, wake.id, "run-wake")
     const tools = (await call("run-wake", "tools/list")).result!.tools!.map(tool => tool.name)
-    for (const name of ["outcome_state", "read_feed", "define_metric", "record_metric", "upsert_dashboard", "post_feed"]) {
+    for (const name of ["outcome_state", "read_feed", "define_metric", "record_metric", "count_metric"]) {
       assert.ok(tools.includes(name), `${name} should be available to the outcome's bot`)
     }
     const tool = async (name: string, args: Record<string, unknown> = {}) => (await call("run-wake", "tools/call", { name, arguments: args })).result
@@ -149,16 +149,6 @@ describe("outcomes", () => {
     const offset = await rejection({ id: "downloads_mom", points: [{ date: "2026-12-03", value: 9 }, { date: "2026-12-03T20:00:00+00:00", value: 9 }] })
     assert.match(offset, /Invalid arguments for tool record_metric: Use YYYY-MM-DD or an ISO timestamp\. at points\[1\]\.date$/)
     assert.ok(!offset.includes("metrics"), "the stored document's path is not the caller's")
-    const unknown = await tool("upsert_dashboard", { id: "growth", title: "Growth", panels: [{ type: "line", title: "x", metrics: ["nope"] }] })
-    assert.equal(unknown?.isError, true)
-    assert.equal(json(await tool("upsert_dashboard", { id: "growth", title: "Growth", panels: [
-      { type: "stat", title: "Headline", metrics: ["downloads_mom"] },
-      { type: "line", title: "Trend", metrics: ["downloads_mom", "weekly"] },
-      { type: "note", title: "Read me", text: "Baseline starts Aug 31." },
-    ] })).revision, 1)
-    assert.equal(json(await tool("upsert_dashboard", { id: "growth", title: "Growth", panels: [{ type: "stat", title: "Headline", metrics: ["downloads_mom"] }] })).revision, 2)
-    json(await tool("post_feed", { kind: "finding", text: "Baseline set at +5.4%.", metricId: "downloads_mom" }))
-
     const state = json(await tool("outcome_state"))
     assert.equal(state.outcome.id, outcome.id)
     const primary = state.metrics.filter((m: { isPrimary: boolean }) => m.isPrimary)
@@ -166,19 +156,15 @@ describe("outcomes", () => {
     assert.deepEqual(state.metrics.find((m: { id: string }) => m.id === "downloads_mom").recentPoints, [
       { date: "2026-12-01", value: 5.4 }, { date: "2026-12-02", value: 8.1 },
     ])
-    assert.equal(json(await tool("read_feed")).posts[0].text, "Baseline set at +5.4%.")
 
     // A child the wake spawns works on the same outcome.
     const child = await orchestrator.createSession({ userId: OWNER, botId: "bot-growth", parentSessionId: wake.id, title: "Research" })
     await activeRun(store, child.id, "run-child")
-    const childPost = (await call("run-child", "tools/call", { name: "post_feed", arguments: { kind: "update", text: "Research started." } })).result
-    assert.notEqual(childPost?.isError, true)
+    const recorded = (await call("run-child", "tools/call", { name: "record_metric", arguments: { id: "weekly", points: [{ date: "2026-12-02", value: 90 }] } })).result
+    assert.notEqual(recorded?.isError, true)
 
     const detail = (await app.inject({ method: "GET", url: `/api/outcomes/${outcome.id}` })).json() as OutcomeDetail
     assert.equal(detail.botName, "oss-growth")
-    assert.deepEqual(detail.data.dashboards.map(d => [d.id, d.revision]), [["growth", 2]])
-    assert.deepEqual(detail.feed.map(p => p.text), ["Research started.", "Baseline set at +5.4%."])
-    assert.equal(detail.feed[1].sessionId, wake.id)
     assert.deepEqual(new Set(detail.sessions.map(s => s.id)), new Set([wake.id, child.id]))
   })
 
@@ -197,7 +183,7 @@ describe("outcomes", () => {
     await activeRun(store, person.id, "run-person")
     const tools = (await call("run-person", "tools/list")).result!.tools!.map(tool => tool.name)
     assert.ok(tools.includes("list_outcomes") && tools.includes("read_feed") && tools.includes("outcome_state"))
-    assert.ok(!tools.includes("post_feed") && !tools.includes("define_metric"), "people read the feed, the bot writes it")
+    assert.ok(!tools.includes("count_metric") && !tools.includes("define_metric"), "people read the feed, the bot writes it")
     const listed = json((await call("run-person", "tools/call", { name: "list_outcomes", arguments: {} })).result)
     assert.deepEqual(listed.outcomes.map((o: { id: string }) => o.id), [outcome.id])
     const feed = json((await call("run-person", "tools/call", { name: "read_feed", arguments: { outcomeId: outcome.id } })).result)
@@ -206,7 +192,7 @@ describe("outcomes", () => {
     // A different bot owned by the same person can't write to this outcome.
     const other = await orchestrator.createSession({ userId: OWNER, botId: "bot-other", title: "Other bot" })
     await activeRun(store, other.id, "run-other")
-    const denied = (await call("run-other", "tools/call", { name: "post_feed", arguments: { kind: "update", text: "hi" } })).result
+    const denied = (await call("run-other", "tools/call", { name: "count_metric", arguments: { key: "x" } })).result
     assert.equal(denied?.isError, true)
 
     // Someone else's session can't read it.
@@ -215,5 +201,92 @@ describe("outcomes", () => {
     const hidden = (await call("run-stranger", "tools/call", { name: "read_feed", arguments: { outcomeId: outcome.id } })).result
     assert.equal(hidden?.isError, true)
     assert.equal((await store.listOutcomePosts(outcome.id, 10)).length, 1)
+  })
+
+  it("lets the owner's chat set one outcome, and every chat with the bot count toward it once", async t => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    await store.upsertBot(bot({ visibility: "organization" }))
+    const call = mcp(app, config, store)
+    const use = async (run: string, name: string, args: Record<string, unknown> = {}) =>
+      (await call(run, "tools/call", { name, arguments: args })).result
+    const names = async (run: string) => (await call(run, "tools/list")).result!.tools!.map(tool => tool.name)
+
+    const chat = await orchestrator.createSession({ userId: OWNER, botId: "bot-growth", isBotChat: true, title: "Support" })
+    await activeRun(store, chat.id, "run-chat")
+    const metric = { id: "answered", name: "questions answered", kind: "count", howComputed: "one per answered Slack thread" }
+    assert.equal(json(await use("run-chat", "set_outcome", { statement: "Support questions answered per day", metric })).ok, true)
+    const [outcome] = await store.listOutcomes(OWNER)
+    assert.equal(outcome.cronExpression, null, "no schedule needed")
+    assert.equal((await store.listAutomations()).length, 0)
+    // Rewording keeps the one outcome and its history.
+    assert.equal(json(await use("run-chat", "count_metric", { key: "thread-1" })).today, 1)
+    await use("run-chat", "set_outcome", { statement: "Questions answered", metric })
+    assert.deepEqual((await store.listOutcomes(OWNER)).map(o => [o.id, o.statement]), [[outcome.id, "Questions answered"]])
+
+    // A teammate's chat can add to the count, but not see or change the outcome.
+    const guest = await orchestrator.createSession({ userId: "sam", botId: "bot-growth", isBotChat: true, title: "Support" })
+    await activeRun(store, guest.id, "run-guest")
+    assert.ok(!(await names("run-guest")).includes("set_outcome"))
+    const [first, second] = await Promise.all(["thread-2", "thread-3"].map(key => use("run-guest", "count_metric", { key })))
+    assert.deepEqual([json(first).counted, json(second).counted], [true, true])
+    const again = json(await use("run-guest", "count_metric", { key: "thread-2" }))
+    assert.deepEqual([again.counted, again.today], [false, 3], "a retry never counts twice")
+    assert.equal((await use("run-guest", "outcome_state", { outcomeId: outcome.id }))?.isError, true)
+    assert.equal((await use("run-guest", "record_metric", { id: "answered", points: [{ date: "2026-12-01", value: 99 }] }))?.isError, true)
+    // Losing access to the bot ends it.
+    await store.upsertBot(bot({ visibility: "private" }))
+    assert.equal((await use("run-guest", "count_metric", { key: "thread-4" }))?.isError, true)
+
+    const detail = (await app.inject({ method: "GET", url: `/api/outcomes/${outcome.id}` })).json() as OutcomeDetail
+    assert.deepEqual(detail.data.metrics[0].points.map(p => p.value), [3])
+    assert.deepEqual(detail.data.metrics[0].counted, [], "what was counted stays on the server")
+    // A reading is recorded, never added up.
+    await use("run-chat", "set_outcome", { statement: "Failing tests, down to 0", metric: { id: "failing", name: "failing tests", kind: "level", howComputed: "CI on main", target: 0 } })
+    assert.equal((await use("run-chat", "count_metric", { key: "x" }))?.isError, true)
+    // A second outcome is refused rather than added.
+    const extra = await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement: "Another", botId: "bot-growth" } })
+    assert.equal(extra.statusCode, 409)
+  })
+
+  it("lets the owner's bot chat manage only that bot's automations", async t => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    await store.upsertBot(bot())
+    await store.upsertBot(bot({ id: "bot-other", name: "other" }))
+    const call = mcp(app, config, store)
+    const use = async (run: string, name: string, args: Record<string, unknown> = {}) =>
+      (await call(run, "tools/call", { name, arguments: args })).result
+    const chat = await orchestrator.createSession({ userId: OWNER, botId: "bot-growth", isBotChat: true, title: "Growth" })
+    // A live turn: these tools depend on how it started.
+    const live = async (sessionId: string, run: string) => {
+      await activeRun(store, sessionId, run)
+      await store.appendEvent(sessionId, run, "user_message", { text: "work" })
+    }
+    await live(chat.id, "run-chat")
+    const schedule = { name: "Morning check", prompt: "Check mobile", cronExpression: "0 9 * * *", timezone: "UTC" }
+    const { automation } = json(await use("run-chat", "create_automation", schedule))
+    assert.equal(automation.botId, "bot-growth", "the schedule belongs to this bot")
+    assert.equal((await use("run-chat", "create_automation", { ...schedule, botId: "bot-other" }))?.isError, true)
+    assert.equal((await use("run-chat", "update_automation", { id: automation.id, botId: "bot-other" }))?.isError, true)
+    assert.equal(json(await use("run-chat", "update_automation", { id: automation.id, name: "Daily check" })).automation.name, "Daily check")
+    const mine = (await app.inject({ method: "POST", url: "/api/automations", payload: schedule })).json().automation
+    for (const name of ["update_automation", "delete_automation", "run_automation"]) {
+      assert.equal((await use("run-chat", name, { id: mine.id, name: "x" }))?.isError, true, `${name} can't reach a personal automation`)
+    }
+    // A worker of the bot, and a teammate's chat, get none of these tools.
+    const worker = await orchestrator.createSession({ userId: OWNER, botId: "bot-growth", parentSessionId: chat.id, title: "Worker" })
+    await live(worker.id, "run-worker")
+    await store.upsertBot(bot({ visibility: "organization" }))
+    const guest = await orchestrator.createSession({ userId: "sam", botId: "bot-growth", isBotChat: true, title: "Growth" })
+    await live(guest.id, "run-guest")
+    // Nor does a wake in the same chat, whose text can come from outside.
+    const wake = await orchestrator.createSession({ userId: OWNER, botId: "bot-other", isBotChat: true, title: "Other" })
+    await activeRun(store, wake.id, "run-wake")
+    await store.appendEvent(wake.id, "run-wake", "user_message", { text: "work", background: true })
+    for (const run of ["run-worker", "run-guest", "run-wake"]) {
+      const tools = (await call(run, "tools/list")).result!.tools!.map(tool => tool.name)
+      assert.ok(!tools.includes("create_automation"), run)
+    }
   })
 })

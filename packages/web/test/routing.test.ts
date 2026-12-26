@@ -207,8 +207,8 @@ test("legacy Integrations and automation links replace their history entries", (
     ["/connections?provider=slack", "/settings/connections", "?provider=slack&view=account"],
     ["/integrations", "/settings/connections", ""],
     ["/integrations?tab=connectors&q=tickets", "/customizations/mcp", "?q=tickets"],
-    ["/integrations?tab=triggers", "/bots", ""],
-    ["/settings/automation-triggers", "/bots", ""],
+    ["/integrations?tab=triggers", "/automations", ""],
+    ["/settings/automation-triggers", "/automations", ""],
   ]) {
     const harness = mountWithRouter(["/board", legacy + "#top"], true)
     try {

@@ -277,7 +277,7 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual((await store.listOutcomes(ownerId)).map(o => o.id), [id])
     assert.deepEqual(await store.getOutcomeData(id), { metrics: [], dashboards: [] })
 
-    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
+    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", kind: "level" as const, counted: [], target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
     await Promise.all([1, 2, 3].map(n => store.updateOutcomeData(id, data => ({ ...data, metrics: [...data.metrics, { ...metric, id: `m${n}` }] }))))
     assert.deepEqual((await store.getOutcomeData(id))?.metrics.map(m => m.id).sort(), ["m1", "m2", "m3"])
     assert.equal(await store.updateOutcomeData(`missing-${randomUUID()}`, data => data), null)

@@ -23,7 +23,7 @@ export const slackManifestReadScope = "app_configurations:read"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
 export const BotSlackSetup = z.object({
   sessionId: z.string().min(1),
-  action: z.enum(["authorize", "install"]).optional(),
+  action: z.literal("install").optional(),
   name: z.string().trim().min(1).max(35).optional(),
 }).strict()
 export type BotSlackSetup = z.infer<typeof BotSlackSetup>

@@ -46,7 +46,7 @@ describe("platform tools JSON catalog", () => {
     assert.ok(!resolved.allowedTools.includes("delegate_to_bot"))
   })
   it("lets every caller read outcomes but only bots and background turns write them", () => {
-    const writers = ["define_metric", "record_metric", "upsert_dashboard", "post_feed"]
+    const writers = ["set_outcome", "define_metric", "record_metric", "count_metric"]
     const person = resolveAllowedPlatformTools("interactive_user")
     for (const tool of ["list_outcomes", "outcome_state", "read_feed"]) assert.ok(person.allowedTools.includes(tool))
     for (const tool of writers) assert.ok(!person.allowedTools.includes(tool), `expected ${tool} to be denied for people`)

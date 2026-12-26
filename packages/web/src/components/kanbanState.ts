@@ -143,8 +143,8 @@ export function boardTasks(
       awaiting.add(session.parentSessionId)
     }
   }
-  // A bot chat is not a task, but one whose agent needs the user shows here as it does in the sidebar.
-  const taskSessions = sessions.filter(session => (!session.isBotChat || needsYou(session)) && !session.sharedBy)
+  // A chat with a bot is not a task. When the bot needs the user, its row in Bots says so.
+  const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
     column: columnForSession(row.session, now, unseen, awaiting.has(row.session.id)),

@@ -336,8 +336,8 @@ test("only the agent's own request puts a card in Needs you", () => {
     assert.equal(columnForSession({ ...base, ...extra, needsYou: "Pick a region" }), "needs_input", JSON.stringify(extra))
   }
   const chat = { ...base, isBotChat: true, botId: "b-1" }
-  assert.deepEqual(boardTasks([chat, { ...chat, id: "asking", needsYou: "Pick a region" }], [], new Set()).map(task => [task.session.id, task.column]),
-    [["asking", "needs_input"]])
+  // A bot that needs you says so in Bots, not here.
+  assert.deepEqual(boardTasks([chat, { ...chat, id: "asking", needsYou: "Pick a region" }], [], new Set()), [])
 })
 
 test("cards say what their column alone would hide, and search finds it", () => {

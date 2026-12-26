@@ -151,6 +151,54 @@ export function goalSessions(sessions: Session[]) {
     .sort((a, b) => b.goal.updatedAt.localeCompare(a.goal.updatedAt))
 }
 
+/** The session at the top of a parent chain. A missing or looping parent ends the walk. */
+function rootOf(session: Session, byId: ReadonlyMap<string, Session>) {
+  let root = session
+  for (const seen = new Set([root.id]); root.parentSessionId; seen.add(root.id)) {
+    const parent = byId.get(root.parentSessionId)
+    if (!parent || seen.has(parent.id)) break
+    root = parent
+  }
+  return root
+}
+
+/**
+ * Sessions that belong on the list of personal work. A bot's chat, its tasks and the
+ * threads it runs live with the bot, so anything rooted in a bot session is left out.
+ * Work a personal session handed to a bot stays, nested under that session. A teammate's
+ * session stays too: their bot does not list it for anyone else.
+ */
+export function personalSessions(sessions: Session[]) {
+  const byId = new Map(sessions.map(session => [session.id, session]))
+  return sessions.filter(session => {
+    if (session.sharedBy) return true
+    const root = rootOf(session, byId)
+    return !root.botId && !root.isBotChat
+  })
+}
+
+/** The open session when it is kept off the list above, so it opens beside its bot instead. */
+export function botSession(selected: Session | undefined, personal: readonly Session[]) {
+  return selected && !personal.includes(selected) ? selected : null
+}
+
+/** The bot a session works for. One a bot's session started may not name the bot itself. */
+export function sessionBotId(session: Session, sessions: Session[]) {
+  return session.botId ?? rootOf(session, new Map(sessions.map(item => [item.id, item]))).botId ?? undefined
+}
+
+/** What the left bar lists under a bot: everything it did that is off the personal list, except the chat itself. */
+export function botSessions(botId: string | undefined, sessions: Session[]) {
+  if (!botId) return []
+  const personal = new Set(personalSessions(sessions))
+  return sessions.filter(session => !session.isBotChat && !personal.has(session) && sessionBotId(session, sessions) === botId)
+}
+
+/** This person's existing chat with a bot. An archived bot cannot start one, but its old chat still opens. */
+export function botChat(botId: string, sessions: Session[]) {
+  return sessions.find(session => session.isBotChat && session.botId === botId && !session.sharedBy)
+}
+
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
@@ -474,8 +522,10 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
-export function SessionHistory({ rows, folders = [], flat, matches, inProject, openFolder, onToggleDefault, ...actions }: Actions & {
+export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** Leaves out the group heading of a flat list that already has its own. */
+  unlabeled?: boolean
   /** Narrows Recent to the families it accepts. Search results ignore it. */
   matches?(row: Row): boolean
   /** The project facet alone, applied per session: pinned rows and nested children from elsewhere step aside. */
@@ -488,7 +538,7 @@ export function SessionHistory({ rows, folders = [], flat, matches, inProject, o
   // The project facet is about where each session is filed, so it narrows per session before families nest:
   // a matching child stands alone when its parent is pinned, filed elsewhere, or filtered out. Search ignores it.
   const shown = !flat && inProject ? rows.filter(inProject) : rows
-  if (flat) return <DayGroups rows={shown} flat {...actions} />
+  if (flat) return <DayGroups rows={shown} flat unlabeled={unlabeled} {...actions} />
   const { pinned, groups, recent } = splitFolders(shown, folders)
   return <>
     {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
