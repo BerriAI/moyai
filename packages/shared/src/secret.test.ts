@@ -48,7 +48,7 @@ test("a turn request survives the trip from server to runner", () => {
     relayedSecrets: { STRIPE_KEY: { host: "api.example.com", value: "relayed" } },
     gatewayServices: {
       url: "https://moyai.example/api/internal/gateway/apis/", token: "services",
-      available: [{ name: "stripe", url: "https://api.example.com", howToUse: "", allow: [{ methods: ["GET"], paths: ["/*"], asks: false }] }],
+      available: [{ name: "stripe", type: "http", url: "https://api.example.com", howToUse: "", allow: [{ methods: ["GET"], paths: ["/*"], asks: false }] }],
     },
     computerKey: "computer", steeringKey: "steer",
     gitRelay: { baseUrl: "https://moyai.example/api/internal/git/", token: "git-token", hosts: ["gitlab.example.com"], identities: { "gitlab.example.com": { name: "a", email: "a@example.com" } } },

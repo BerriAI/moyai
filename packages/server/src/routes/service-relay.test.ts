@@ -3,7 +3,9 @@ import { once } from "node:events"
 import { createServer, type IncomingMessage } from "node:http"
 import type { AddressInfo } from "node:net"
 import { test, type TestContext } from "node:test"
+import websocket from "@fastify/websocket"
 import Fastify from "fastify"
+import { WebSocket, WebSocketServer } from "ws"
 import type { Approval } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -30,9 +32,17 @@ async function setup(t: TestContext) {
     if (request.url!.startsWith("/v1/agent_approvals/")) return json({})
     response.writeHead(418, { "content-type": "text/html", "set-cookie": "a=b", "x-litellm-error": "none" }).end("<script>")
   })
+  const databases = new WebSocketServer({ noServer: true })
+  litellm.on("upgrade", (request, socket, head) => {
+    reached.push({ line: `CONNECT ${request.url}`, headers: request.headers, body: "" })
+    if (request.url !== "/apis/analytics/connect") {
+      return socket.end("HTTP/1.1 429 Too Many Requests\r\nx-litellm-error: too_many_connections\r\ncontent-length: 0\r\n\r\n")
+    }
+    databases.handleUpgrade(request, socket, head, opened => opened.on("message", data => opened.send(data)))
+  })
   litellm.listen(0, "127.0.0.1")
   await once(litellm, "listening")
-  t.after(() => { litellm.close(); litellm.closeAllConnections() })
+  t.after(() => { databases.clients.forEach(client => client.terminate()); litellm.close(); litellm.closeAllConnections() })
 
   const store = new MemoryStore()
   const session = await store.createSession({ id: "chat-1", userId: "alice", teamId: "team-a", harnessId: "claude-code", modelId: "team-model" } as Parameters<MemoryStore["createSession"]>[0])
@@ -49,18 +59,21 @@ async function setup(t: TestContext) {
   } as unknown as Parameters<typeof registerServiceRelay>[1]
   const app = Fastify()
   t.after(() => app.close())
+  await app.register(websocket)
   registerServiceRelay(app, login, store, new AgentSessions(store, async () => `http://127.0.0.1:${(litellm.address() as AddressInfo).port}`,
     { key: "platform-key", sessionSecret: "<SESSION_SECRET>".repeat(3) }))
   const url = await app.listen({ host: "127.0.0.1", port: 0 })
   const seal = (purpose = "run-services", userId = "alice") => box.seal(purpose, { userId, runId: run.id, revision: "1", expires: Date.now() + 60_000 })
   const send = (path: string, init: RequestInit = {}, token = seal()) =>
     fetch(`${url}/api/internal/gateway${path}`, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } })
+  const connect = (path: string, token = seal()) =>
+    new WebSocket(`${url.replace("http", "ws")}/api/internal/gateway${path}`, { headers: { authorization: `Bearer ${token}` } })
   const ask = (requestId: string, decided: Partial<Approval>) => store.createApproval({
     id: "asked-1", sessionId: session.id, runId: run.id, toolName: "POST /stripe/refunds", summary: "", input: { requestId },
     status: "approved", decidedBy: "alice", decidedAt: now(), createdAt: now(), ...decided,
   })
   const answer = () => send("/approvals", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ approvalId: "asked-1", requestId: "ap-1" }) })
-  return { store, run, reached, seal, send, ask, answer, called: () => reached.filter(({ line }) => line.includes("/apis/")) }
+  return { store, run, reached, databases, seal, send, connect, ask, answer, called: () => reached.filter(({ line }) => line.includes("/apis/")) }
 }
 
 test("a call reaches LiteLLM as it was sent, with the run's session instead of the run's credential", async t => {
@@ -86,6 +99,47 @@ test("only the credential of a run in progress is accepted", async t => {
   await store.updateRun(run.id, { status: "completed", finishedAt: now() })
   assert.equal((await send("/apis/stripe/x")).status, 403)
   assert.equal(called().length, 0)
+})
+
+test("a database connection is carried both ways with the run's session, and ends with either side", async t => {
+  const { connect, called, databases } = await setup(t)
+  const socket = connect("/apis/analytics/connect")
+  await once(socket, "open")
+  socket.send("anything")
+  assert.equal(String((await once(socket, "message"))[0]), "anything")
+  assert.deepEqual(called().map(({ line, headers }) => [line, headers.authorization]),
+    [["CONNECT /apis/analytics/connect", "Bearer session-token"]])
+  const [behind] = databases.clients
+  socket.close()
+  await once(behind!, "close", { signal: AbortSignal.timeout(5000) })
+})
+
+for (const [name, path, purpose, status, code] of [
+  ["LiteLLM's own reason is passed on", "/apis/payroll/connect", "run-services", 429, "too_many_connections"],
+  ["another credential", "/apis/analytics/connect", "run", 403, undefined],
+  ["another path", "/apis/analytics/other", "run-services", 403, undefined],
+] as const) {
+  test(`a database connection is refused before it opens: ${name}`, async t => {
+    const { connect, seal } = await setup(t)
+    const [, response] = await once(connect(path, seal(purpose)), "unexpected-response") as [unknown, IncomingMessage]
+    assert.deepEqual([response.statusCode, response.headers["x-litellm-error"]], [status, code])
+    response.destroy()
+  })
+}
+
+test("a database connection ends when its run does", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const { connect, store, run } = await setup(t)
+  const socket = connect("/apis/analytics/connect")
+  await once(socket, "open")
+  socket.send("anything")
+  await once(socket, "message")
+  t.mock.timers.tick(15_000)
+  socket.send("still open")
+  await once(socket, "message")
+  await store.updateRun(run.id, { status: "completed", finishedAt: now() })
+  t.mock.timers.tick(15_000)
+  await once(socket, "close", { signal: AbortSignal.timeout(5000) })
 })
 
 test("the person's own answer is passed on", async t => {

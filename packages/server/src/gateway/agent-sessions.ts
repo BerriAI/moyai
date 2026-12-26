@@ -1,4 +1,5 @@
 import type { Run } from "@moyai/shared"
+import { WebSocket } from "ws"
 import { z } from "zod"
 import type { AuthUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
@@ -14,15 +15,26 @@ const MAX_MODELS = 200
 const Period = z.object({ expires_at: z.coerce.date() })
 const Started = Period.extend({ id: z.string().min(1), token: z.string().min(1) })
 const McpServers = z.array(z.object({ server_id: z.string().min(1) }))
-const Services = z.object({ services: z.array(z.object({
+const Service = z.object({
   name: z.string().min(1),
+  type: z.enum(["http", "postgres"]).default("http"),
   url: z.string(),
   allow: z.array(z.object({ methods: z.array(z.string()), paths: z.array(z.string()), approval: z.literal("required").nullish() })),
   how_to_use: z.string().default(""),
   status: z.enum(["ready", "not_connected", "not_allowed"]),
   connect_url: z.string().nullish(),
-})) })
-export type GatewayService = z.infer<typeof Services>["services"][number]
+})
+export type GatewayService = z.infer<typeof Service>
+// Leaves out a kind of service that only a newer LiteLLM knows.
+const Services = z.object({ services: z.array(z.unknown()) }).transform(({ services }) => ({
+  services: services.flatMap(service => Service.safeParse(service).data ?? []),
+}))
+
+export class ConnectionRefused extends Error {
+  constructor(readonly statusCode: number, readonly code: string) {
+    super("LiteLLM did not open this connection")
+  }
+}
 
 interface Live { id: string; token: string; expires: number }
 type AgentRun = Pick<Run, "id" | "sessionId" | "modelId">
@@ -59,6 +71,27 @@ export class AgentSessions {
   async request(run: AgentRun, acting: ActingFor, path: string, init: RequestInit): Promise<Response> {
     const { token } = await this.live(run, acting)
     return this.send(token, path, init)
+  }
+
+  /** One connection to a database, as the run. Refused with the status and headers LiteLLM gave. */
+  async connect(run: AgentRun, acting: ActingFor, path: string): Promise<WebSocket> {
+    const { token } = await this.live(run, acting)
+    const url = new URL(await this.root() + path)
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
+    const socket = new WebSocket(url, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 30_000, perMessageDeflate: false })
+    return new Promise((resolve, reject) => {
+      socket.once("open", () => resolve(socket))
+      socket.once("unexpected-response", (request, response) => {
+        request.destroy()
+        reject(new ConnectionRefused(response.statusCode ?? 502, String(response.headers["x-litellm-error"] ?? "")))
+      })
+      socket.on("error", () => reject(new ConnectionRefused(502, "")))
+    })
+  }
+
+  /** Renews a session that runs out soon, for a run that only waits for a long query. */
+  async keep(run: AgentRun, acting: ActingFor): Promise<void> {
+    await this.live(run, acting)
   }
 
   async services(run: AgentRun, acting: ActingFor): Promise<GatewayService[]> {
