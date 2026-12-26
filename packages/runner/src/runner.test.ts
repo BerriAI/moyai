@@ -1325,6 +1325,59 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)
   })
 
+  it("redacts the GitHub API grant when the harness echoes the gh relay state", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-gh-grant-"))
+    const previous = { path: process.env.PATH, internal: process.env.MOYAI_INTERNAL_URL }
+    t.after(async () => {
+      process.env.PATH = previous.path
+      if (previous.internal === undefined) delete process.env.MOYAI_INTERNAL_URL
+      else process.env.MOYAI_INTERNAL_URL = previous.internal
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
+const fs = require("node:fs")
+const { join } = require("node:path")
+const { createInterface } = require("node:readline")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") send({ id, result: { protocolVersion: 1 } })
+  else if (method === "session/new") send({ id, result: { sessionId: "native" } })
+  else if (method === "session/set_model") send({ id, result: {} })
+  else if (method === "session/prompt") {
+    const state = fs.readFileSync(join(process.env.GH_CONFIG_DIR, "gh-relay.json"), "utf8")
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "gh relay state: " + state },
+    } } })
+    send({ id, result: { stopReason: "end_turn" } })
+  } else send({ id, error: { code: -32601, message: "Unexpected ACP method " + method } })
+})
+`, { mode: 0o700 })
+    process.env.PATH = [workspaceDir, previous.path].filter(Boolean).join(delimiter)
+    const server = "http://127.0.0.1:9"
+    process.env.MOYAI_INTERNAL_URL = server
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    // Composed at runtime so the fixture never commits a credential-shaped literal.
+    const grant = randomBytes(24).toString("hex")
+    const response = await app.inject({
+      method: "POST",
+      url: "/turns",
+      payload: {
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+        env: {
+          MOYAI_GITHUB_API_RELAY: JSON.stringify({ baseUrl: `${server}/api/internal/github/api/`, token: grant }),
+          MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: `${server}/api/internal/git/`, token: randomBytes(24).toString("hex") }),
+        },
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+      },
+    })
+    assert.match(response.body, /gh relay state: /)
+    assert.ok(!response.body.includes(grant), "the GitHub API grant leaked into turn events")
+  })
+
   it("redacts database URL environment values echoed by the harness", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-dburl-"))
     const originalPath = process.env.PATH

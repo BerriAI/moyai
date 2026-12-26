@@ -148,8 +148,9 @@ function collectTurnSecrets(req: {
   const secrets: string[] = []
   if (req.nativeStateKey) secrets.push(req.nativeStateKey)
   secrets.push(...Object.values(req.personalSecrets ?? {}))
-  if (req.env?.MOYAI_GIT_READ_RELAY) {
-    const grant = JSON.parse(req.env.MOYAI_GIT_READ_RELAY) as { token?: string }
+  for (const relay of [req.env?.MOYAI_GIT_READ_RELAY, req.env?.MOYAI_GITHUB_API_RELAY]) {
+    if (!relay) continue
+    const grant = JSON.parse(relay) as { token?: string }
     if (grant.token) secrets.push(grant.token)
   }
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
