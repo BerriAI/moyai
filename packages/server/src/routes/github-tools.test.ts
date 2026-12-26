@@ -450,6 +450,29 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     }
   })
 
+  it("tells the agent what to do when GitHub refuses to enable auto-merge", async t => {
+    let message = ""
+    const { app, run, mcpToken } = await createLiveFixture(path => path === "/graphql"
+      ? json({ errors: [{ type: "UNPROCESSABLE", message }] }) : undefined)
+    t.after(() => app.close())
+    // The class stays the same, the hint names the next step, and GitHub's own text never reaches the agent.
+    const expectHint = (hint: string) => callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+      { repository: "Example/repo-1", prNumber: 10, autoMerge: true },
+      new RegExp("^(?![\\s\\S]*(?:Pull request Pull request|Protected branch rules|Private upstream))"
+        + "Moyai tool error: github\\.merge_pr_http_200_validation_failed\n[\\s\\S]*" + hint))
+    for (const [upstream, hint] of [
+      ["Pull request Pull request is in clean status", "call merge_pr without autoMerge to merge it now"],
+      ["Pull request Pull request is in unstable status", "call merge_pr without autoMerge to merge it now"],
+      ["Pull request Auto merge is not allowed for this repository", "Auto-merge is turned off for this repository"],
+      ["Pull request Protected branch rules not configured for this branch", "The base branch has no required checks or reviews"],
+    ] as const) {
+      message = upstream
+      await expectHint(hint)
+    }
+    message = "Private upstream detail"
+    await expectHint("Check the arguments against the GitHub API requirements")
+  })
+
   it("reports safe status and reason for issue comments and reviews", async t => {
     const privateDetail = randomBytes(24).toString("base64url")
     const { app, run, mcpToken } = await createLiveFixture(path => {
