@@ -1017,6 +1017,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       clearTimeout(pending.expiry)
       controller.signal.addEventListener("abort", () => pending.cancel.abort(), { once: true })
     }
+    let adoptedPreparedMcp = false
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const slack = slackServer(parsed.slackToken)
@@ -1268,10 +1269,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             additionalServers.slack = slack
             if (parsed.slackScope !== "wake") {
               let files
-              if (reuseFiles && pending) {
-                const attached = await pending.attached.then(result => result.attached, () => false)
-                if (attached && !pending.cancel.signal.aborted) files = pending.files
-                else await dropPreparedMcp(pending)
+              if (reuseFiles && pending?.files && !pending.cancel.signal.aborted) {
+                files = pending.files
+                adoptedPreparedMcp = true
+                if (preparedMcp === pending) preparedMcp = undefined
               }
               controller.signal.throwIfAborted()
               files ??= attachments.begin(slack, controller.signal)
@@ -1350,7 +1351,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
         })
-        if (pending && preparedMcp === pending) await dropPreparedMcp(pending)
+        if (pending && (adoptedPreparedMcp || preparedMcp === pending)) await dropPreparedMcp(pending)
         attachments.end()
         await computer?.end().catch(() => {
           stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)

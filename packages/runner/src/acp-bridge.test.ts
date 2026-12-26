@@ -1736,6 +1736,56 @@ describe("ACP process reuse", () => {
     await waitForExit(prepared.pid)
   })
 
+  it("falls back to a fresh Slack turn with live slack_files while early attach is stalled", async t => {
+    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS: "200",
+      MOYAI_INTERNAL_URL: "http://127.0.0.1:1" }
+    const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
+    Object.assign(process.env, env)
+    t.after(() => {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    })
+    const workspaceDir = await mkdtemp(join(root, "slack-workspace-"))
+    await writeFile(join(workspaceDir, "attach-mcp"), "gated")
+    await writeFile(join(workspaceDir, "list-attached-tools"), "slack-files")
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    await app.listen({ host: "127.0.0.1", port: 0 })
+    const start = (await messages()).length
+    assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
+    const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      prompt: "Continue the Slack turn", slackToken: randomUUID(),
+      gatewayBaseUrl: env.MOYAI_INTERNAL_URL + "/api/internal/gateway/v1" }
+    const early = app.inject({ method: "POST", url: "/acp/prepared-mcp-attach", payload: {
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch, admissionScope,
+      slackToken: req.slackToken, gatewayBaseUrl: req.gatewayBaseUrl,
+    } }).then(response => response)
+    const earlyAttachCall = async () => (await messages()).slice(start).find(line => line.method === "_moyai/attach_prepared_mcp")
+    for (let attempt = 0; attempt < 100 && !await earlyAttachCall(); attempt++) await delay(10)
+    const stalled = await earlyAttachCall()
+    assert.ok(stalled)
+    assert.deepEqual(stalled.mcpNames, ["slack", "slack_files"])
+
+    const turnStartedAt = performance.now()
+    const response = await app.inject({ method: "POST", url: "/turns", payload: req,
+      headers: { [RUNNER_TURN_SCOPE_HEADER]: admissionScope, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE } })
+    const elapsedMs = Math.round(performance.now() - turnStartedAt)
+    assert.ok(elapsedMs < 8_000, `Slack turn took ${elapsedMs}ms instead of falling back before the 10s attach deadline`)
+    assert.deepEqual((await early).json(), { attached: false, servers: [] })
+    assert.equal(response.statusCode, 200)
+    const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+    assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
+    assert.equal(events.at(-1)?.type, "complete")
+    assert.equal(events.find(event => event.type === "complete")?.text, "download_file,download_profile_picture,send_file")
+    const prompts = (await messages()).slice(start).filter(line => line.method === "session/prompt")
+    assert.equal(prompts.length, 1)
+    assert.notEqual(prompts[0]?.pid, stalled.pid)
+    await waitForExit(stalled.pid)
+  })
+
   it("emits prepared_mcp_prompt on the fresh ACP fallback when early-attach is rejected (runId mismatch)", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
