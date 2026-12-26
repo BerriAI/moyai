@@ -24,6 +24,7 @@ import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
+import type { IncognitoMode } from "./components/Incognito"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
@@ -103,7 +104,7 @@ function App({ account, onAccountChange }: {
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
   const [homeProject, setHomeProject] = React.useState<string | null>()
   const defaultProject = folders.find(folder => folder.isDefault)?.id
-  const [incognito, setIncognito] = React.useState(false)
+  const [incognito, setIncognito] = React.useState<IncognitoMode>()
   const homeFolderId = homeProject === null ? null
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
@@ -797,7 +798,7 @@ function App({ account, onAccountChange }: {
         ...options,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
-        ...(incognito && { incognito: true }),
+        ...(incognito && { incognito: true, unpersonalized: incognito === "unpersonalized" }),
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
@@ -812,7 +813,7 @@ function App({ account, onAccountChange }: {
         setAppliedProfile(current => current === appliedProfile
           ? profileAfterDraftCreation(current, accountId, profiles, detail.session) : current)
         setHomeProject(undefined)
-        setIncognito(false)
+        setIncognito(undefined)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       }, creationGeneration)
@@ -995,7 +996,7 @@ function App({ account, onAccountChange }: {
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
-            mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (!activeSession?.botId || activeSession.botPersonalTools))}
+            mentionsEnabled={Boolean(account?.skillsEnabled && !(activeSessionId ? activeSession?.unpersonalized : incognito === "unpersonalized") && !activeSession?.sharedBy && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
             isAdmin={account?.role === "admin"}
             onOpenGatewaySettings={() => openSettings("gateway")}

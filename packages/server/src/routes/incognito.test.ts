@@ -84,6 +84,39 @@ it("keeps an incognito chat from the owner's other sessions but not from the ses
   assert.equal((await call(child.id, "session-lookup", "read_session", { sessionId: secret.id })).messages[0].text, "private kubernetes answer")
 })
 
+it("limits an unpersonalized chat to its own sessions and passes the setting on", async t => {
+  const { store, orchestrator, call, listed, chat, api } = await fixture(t)
+  const plain = await chat("Plain")
+  const start = (body: object) => api("POST", "/api/sessions", body)
+  const mentions = [{ kind: "connector", name: "Files", start: 0 }]
+  assert.equal((await start({ title: "Open", unpersonalized: true })).statusCode, 400)
+  assert.equal((await start({ prompt: "@Files read", mentions, incognito: true, unpersonalized: true })).statusCode, 400)
+  const { session } = (await start({ title: "Clean", incognito: true, unpersonalized: true })).json()
+  assert.equal(session.unpersonalized, true)
+  assert.equal((await api("POST", `/api/sessions/${session.id}/messages`, { content: "@Files read", mentions })).statusCode, 400)
+
+  const child = (await call(session.id, "orchestration", "create_session", { title: "Child" })).session
+  assert.equal((await store.getSession(child.id))?.unpersonalized, true)
+  assert.deepEqual(await listed(session.id), [session.id, child.id].sort())
+  for (const id of [session.id, child.id]) {
+    assert.equal((await call(id, "orchestration", "read_session", { sessionId: plain.id })).code, "not_found_or_inaccessible")
+  }
+  // The web API would hand over the same memory and sessions.
+  const list = { method: "GET", path: "/api/sessions" }
+  assert.match((await call(session.id, "orchestration", "moyai_api", list)).error, /tool_unavailable/)
+  const personalized = await chat("Personalized", { incognito: true })
+  assert.equal((await call(personalized.id, "orchestration", "moyai_api", list)).status, 200)
+
+  // A bot brings its own memory and connectors to the work it is handed.
+  const { bot } = (await api("POST", "/api/bots", { name: "Notes" })).json()
+  const task = await chat("Task", { botId: bot.id, parentSessionId: session.id })
+  assert.deepEqual([task.incognito, task.unpersonalized ?? false], [true, false])
+
+  const idle = await chat("Idle", { incognito: true, unpersonalized: true, harnessId: "claude-code" })
+  const linked = (await api("POST", `/api/sessions/${idle.id}/switch-harness`, { harnessId: "codex" })).json().session
+  assert.equal((await store.getSession(linked.id))?.unpersonalized, true)
+})
+
 it("shows incognito chats to their owner in the app and not to an agent acting as the owner", async t => {
   const { store, api } = await fixture(t)
   const created = await api("POST", "/api/sessions", { title: "Secret", incognito: true })
@@ -300,7 +333,8 @@ it("stores the incognito flag on sessions and bots", async t => {
     // A harness switch keeps only the link to the session it continues.
     const switched = await save({ linkedFromSessionId: child.id })
     const grandchild = await save({ parentSessionId: switched.id })
-    const other = await save({})
+    const other = await save({ unpersonalized: true })
+    assert.deepEqual([(await store.getSession(other.id))?.unpersonalized, (await store.getSession(root.id))?.unpersonalized ?? false], [true, false])
     await store.hideBotSessions(botId, userId)
     const flags = await Promise.all([root, child, switched, grandchild, other].map(async ({ id }) => Boolean((await store.getSession(id))?.incognito)))
     assert.deepEqual(flags, [true, true, true, true, false])

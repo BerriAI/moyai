@@ -15,6 +15,7 @@ import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
 import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import { Accounts, directoryId } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 
@@ -537,6 +538,34 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(turn.computerKey, undefined)
       assert.equal(turn.skills, undefined)
     }
+  })
+
+  it("leaves an unpersonalized chat without its owner's memory, preferences and connections", async t => {
+    const { store, orchestrator, userId, task } = await taskMcpFixture(t)
+    await writeResponsePreference(store, userId, "Answer in haiku")
+    await writeOrganizationInstructions(store, "Cite sources")
+    const slack = t.mock.method(orchestrator.credentials.slack, "forTurn", async () => ({ slackToken: "slack" }))
+    const vault = t.mock.method(orchestrator.credentials.onePassword, "forTurn", async () => "vault")
+    const turn = async (unpersonalized: boolean) => {
+      const session = await orchestrator.createSession({ userId, incognito: true, unpersonalized })
+      await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true, initiator: { source: "web", userId } })
+      return task(session.id, true)
+    }
+    const usual = await turn(false)
+    assert.match(usual.prompt, /Answer in haiku/)
+    assert.ok(usual.gatewayMcpToken && usual.skills && usual.sessionLookup && usual.slackToken && usual.onePasswordGrant)
+    const calls = [slack.mock.callCount(), vault.mock.callCount()]
+
+    const clean = await turn(true)
+    assert.doesNotMatch(clean.prompt, /Answer in haiku/)
+    assert.match(clean.prompt, /Cite sources/)
+    assert.match(clean.prompt, /started this chat as unpersonalized/)
+    for (const key of ["gatewayMcpToken", "skills", "sessionLookup", "slackToken", "onePasswordGrant", "knowledge"] as const) {
+      assert.equal(clean[key], undefined, key)
+    }
+    assert.deepEqual([slack.mock.callCount(), vault.mock.callCount()], calls)
+    // It can still work: models, the computer and child sessions stay.
+    assert.ok(clean.gatewayApiKey && clean.computerKey && clean.orchestration)
   })
 
   async function taskMcpFixture(t: TestContext) {

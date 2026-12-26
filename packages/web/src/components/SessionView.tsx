@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, EyeOff, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -40,6 +40,7 @@ import { useApprovalTarget } from "./useApprovalTarget"
 import { BotAvatar } from "./BotAvatar"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
+import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode } from "./Incognito"
 
 const PromptInput = React.lazy(() => import("./PromptInput"))
 
@@ -65,8 +66,8 @@ interface SessionViewProps {
   homeFolders?: SessionFolder[]
   homeFolderId?: string | null
   onChangeHomeFolder?: (id: string | null) => void
-  incognito?: boolean
-  onChangeIncognito?: (incognito: boolean) => void
+  incognito?: IncognitoMode
+  onChangeIncognito?: (incognito?: IncognitoMode) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -254,7 +255,7 @@ export function SessionView({
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
-  const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+  const mentions = !mentionsEnabled ? [] : draft.mentions.map(item => ({ ...item, start: item.start - leading }))
   // A participant can pin. The server refuses their other commands, as Slack does.
   const parsed = composerCommand(trimmed, mentions, harnesses)
   const command = shared && parsed?.action !== "pin" ? undefined : parsed
@@ -453,21 +454,19 @@ export function SessionView({
     ? session.backlogDraft : undefined
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
-      {onChangeIncognito && <button type="button" className="incognito-toggle" aria-pressed={incognito ?? false}
-        title="Keep this chat from your other sessions and bots" onClick={() => onChangeIncognito(!incognito)}>
-        <EyeOff size={16} aria-hidden />Incognito</button>}
+      {onChangeIncognito && <IncognitoControls mode={incognito} onChange={onChangeIncognito} />}
       <div className="home-content">
-        <h1>What are we building?</h1>
+        {incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
         <div className="home-prompt">{composer}</div>
         <div>
-          {incognito && <p className="incognito-note" role="status">Only you can open this chat. Your other sessions and bots can’t find or read it.</p>}
           <div className="session-access">
             <GitHubSessionAccess onManage={onManageRepositories} />
-            <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
+            {incognito !== "unpersonalized" && <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />}
           </div>
-          <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />
+          {!incognito && <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />}
         </div>
       </div>
+      {incognito && <p className="incognito-footnote">This chat is saved in your sessions. Your gateway may also log it.</p>}
     </section>
   )
 
@@ -514,7 +513,7 @@ export function SessionView({
             {isSlack && <Slack size={15} aria-label="Slack" />}
             {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
           </h1>
-          {(session.incognito || botChat.bot?.incognito) && <span className="session-incognito" title="Only you can open this. Your other sessions and bots can’t find or read it."><EyeOff size={14} aria-hidden />Incognito</span>}
+          {(session.incognito || botChat.bot?.incognito) && <IncognitoBadge unpersonalized={session.unpersonalized} />}
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}

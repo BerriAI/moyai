@@ -8,11 +8,12 @@ import type { Store } from "../db/store.js"
  *
  * An incognito session is reachable only from itself, the sessions it started or was started by, and, for an
  * incognito bot, everything that bot's sessions started. A harness switch counts as starting the linked session.
+ * An unpersonalized caller reaches only its own family of sessions, incognito or not.
  * Every tool that looks across sessions must start from this list.
  */
 export async function reachableSessions(store: Store, caller: Session, userId = caller.userId): Promise<Session[]> {
   const sessions = await store.listSessions(userId)
-  if (!sessions.some(session => session.incognito)) return sessions
+  if (!caller.unpersonalized && !sessions.some(session => session.incognito)) return sessions
   const ownBot = caller.botId && (await store.getBot(caller.botId))?.incognito ? caller.botId : undefined
   const byId = new Map(sessions.map(session => [session.id, session]))
   /** The session itself and everything that led to it. */
@@ -25,6 +26,7 @@ export async function reachableSessions(store: Store, caller: Session, userId = 
     return found
   }
   const callerLineage = lineage(caller)
+  if (caller.unpersonalized) return sessions.filter(session => callerLineage.has(session.id) || lineage(session).has(caller.id))
   return sessions.filter(session => {
     if (!session.incognito) return true
     // A standard bot's new task can sit under a chat from when the bot was incognito. It must not open that chat.
