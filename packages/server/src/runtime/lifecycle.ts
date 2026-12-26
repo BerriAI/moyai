@@ -1515,7 +1515,7 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       if (await this.observeCheckpoint(tx, session)) return "checkpointing" as const
-      const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
+      const state = await tx.claimTurn(run.id, workerId, Date.now() + RUN_CREDENTIAL_TTL_MS)
       if (!state) return
       if (!state.submitted) {
         if (await tx.hasDeliveredInterrupt(run.id)) {
@@ -2051,7 +2051,7 @@ export class SessionOrchestrator {
     }
     if (!run.initiatorUserId || run.initiatorSource === "delegation" || (run.initiatorSource === "automation" && !await githubPrincipal(this.store, run))) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
-      writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
+      writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS, renews: true as const }
     const assertActive = async () => {
       if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
     }
