@@ -38,7 +38,7 @@ Each part can be placed or skipped on its own:
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-commit` |
+| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-commit` with `--opensandbox-sha256` |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -134,9 +134,13 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/opensandbox-group/OpenSandbox/blob/0ffc3cf1b75b88027dd208582366944e7bb0dd2d/manifests/HELM-DEPLOYMENT.md) from its pinned commit, `0ffc3cf1b75b88027dd208582366944e7bb0dd2d` (tag `release-1.3.1`), and put the same generated API key in both Kubernetes namespaces that need it.
 
 ```bash
-mkdir ../opensandbox-v1.3.1
-curl -fsSL https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz |
-  tar -xz -C ../opensandbox-v1.3.1 --strip-components 1
+# Download, verify and extract as one chain: a failed checksum stops before tar runs.
+# shasum -a 256 covers macOS, where sha256sum is not installed by default.
+mkdir ../opensandbox-v1.3.1 &&
+curl -fsSL -o ../opensandbox-v1.3.1.tar.gz https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz &&
+echo "7f5597d9ca7cc52f771300e0d95b42afcffae0b4ddf2d6bcea26dc2308358f12  ../opensandbox-v1.3.1.tar.gz" > ../opensandbox-v1.3.1.tar.gz.sha256 &&
+if command -v sha256sum >/dev/null; then sha256sum -c ../opensandbox-v1.3.1.tar.gz.sha256; else shasum -a 256 -c ../opensandbox-v1.3.1.tar.gz.sha256; fi &&
+tar -xzf ../opensandbox-v1.3.1.tar.gz -C ../opensandbox-v1.3.1 --strip-components 1 &&
 helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
 
 kubectl create namespace opensandbox-system
