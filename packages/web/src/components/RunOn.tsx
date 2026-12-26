@@ -38,7 +38,7 @@ export function RunOn({ session, available, value, disabled, onChange, onBusy }:
   const [error, setError] = React.useState("")
   // An admin turned local sessions off. Without this the hidden choice would still apply.
   const lost = Boolean(value && data && !data.settings.enabled)
-  React.useEffect(() => { if (lost) onChange(null) }, [lost])
+  React.useEffect(() => { if (lost) onChange(null) }, [lost, value])
   if (!local || !data?.settings.enabled) return null
 
   const target = session ? session.computerId ? { computerId: session.computerId, folder: session.computerFolder ?? null } : null : value
@@ -65,7 +65,7 @@ export function RunOn({ session, available, value, disabled, onChange, onBusy }:
     if (folder && value) { onChange({ ...value, folder }); setOpen(false) }
   })
   const label = target?.folder ? `${place} · ${folderName(target.folder)}` : place
-  return <Popover.Root open={open} onOpenChange={next => { setOpen(next); setError("") }}>
+  return <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (!next) setError("") }}>
     <Popover.Trigger type="button" aria-label={`Run on: ${label}`} disabled={disabled}
       title={target ? `Runs in ${target.folder ?? "your home folder"}` : "Choose where this session runs"} onMouseDown={event => event.preventDefault()}>
       {icon}<span>{label}</span>
