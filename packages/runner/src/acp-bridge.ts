@@ -878,6 +878,9 @@ const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 // repeat the whole handshake, which costs more than waiting for the one in flight.
 // Only a hung adapter should hit this deadline.
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
+// A turn arriving mid-attach gets a fresh adapter (initialize + session/new,
+// ~1-2s) sooner than a wedged attach reaches its 10s disposal deadline.
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 5_000
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
@@ -1169,7 +1172,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch" | "early_attach_finalize_failed" | "settings_ineligible"
+  | "early_attach_mismatch" | "early_attach_finalize_failed" | "early_attach_timeout" | "settings_ineligible"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -1383,6 +1386,7 @@ export class AcpBridge {
   private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
+  private readonly earlyAttachTurnWaitMs: number
   private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
@@ -1405,6 +1409,7 @@ export class AcpBridge {
     promptTimeoutMs?: number
     maxPromptDurationMs?: number
     toolUpdateIntervalMs?: number
+    earlyAttachTurnWaitMs?: number
   } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
@@ -1419,6 +1424,10 @@ export class AcpBridge {
       defaultMaxDuration,
     )
     this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
+    this.earlyAttachTurnWaitMs = positiveInteger(
+      options.earlyAttachTurnWaitMs ?? process.env.MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS,
+      EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS,
+    )
   }
 
   async clear(): Promise<void> {
@@ -1741,7 +1750,19 @@ export class AcpBridge {
         }
         const early = entry.earlyAttach
         if (early) {
-          await early.settled
+          let timer: NodeJS.Timeout | undefined
+          const settled = await Promise.race([
+            early.settled,
+            new Promise<"timeout">(resolve => {
+              timer = setTimeout(() => resolve("timeout"), this.earlyAttachTurnWaitMs).unref()
+            }),
+          ]).finally(() => clearTimeout(timer))
+          if (settled === "timeout") {
+            reportPrewarmRejection("early_attach_timeout")
+            await this.dispose(entry)
+            signal.throwIfAborted()
+            continue
+          }
           signal.throwIfAborted()
           if (this.prepared.get(req.harness.id) !== prepared) continue
         }

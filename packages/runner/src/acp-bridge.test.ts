@@ -1683,6 +1683,56 @@ describe("ACP process reuse", () => {
     await waitForExit(prepared.pid)
   })
 
+  it("stops waiting for a stalled early attach after earlyAttachTurnWaitMs and prompts on a fresh process", async t => {
+    const bridge = new AcpBridge({ earlyAttachTurnWaitMs: 200 })
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "gated")  // the fake adapter never replies: release-attach is never written
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = request()
+    const early = bridge.earlyAttachPreparedMcp({
+      runId: req.runId,
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await messages()).slice(start + idle.length).some(line => line.method === "_moyai/attach_prepared_mcp")) break
+      await delay(10)
+    }
+    await turn(bridge, req, root)
+    assert.deepEqual(await early, { attached: false, servers: [] })
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prewarmed process must not receive prompt while its attach is stalled")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "a fresh process should receive the prompt instead")
+    await waitForExit(prepared.pid)
+  })
+
   it("emits prepared_mcp_prompt on the fresh ACP fallback when early-attach is rejected (runId mismatch)", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
