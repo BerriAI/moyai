@@ -4,7 +4,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
-import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
+import { botMcpServers, hasInlineMcp, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
@@ -66,6 +66,15 @@ function mcpConnectionErrorCode(error: unknown) {
     }
   }
 }
+
+// A stalled or dropped `initialize` fails every tool call the harness queued
+// behind it, and harnesses do not retry the handshake. A healthy handshake
+// answers in a second or two, so each attempt gets 10 seconds for headers and
+// body: two attempts still finish inside the 30 seconds MCP clients commonly
+// allow for startup. A session-less `initialize` has no side effect to repeat.
+const MCP_INITIALIZE_TIMEOUT_MS = 10_000
+const MCP_INITIALIZE_ATTEMPTS = 2
+const mcpRetryableStatus = (status: number) => status === 502 || status === 503 || status === 504
 
 // LiteLLM's /mcp rejects date-based protocol versions newer than the revision
 // it implements with HTTP 400, which harnesses then retry. Clamp newer
@@ -205,6 +214,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
   const configuredKeepAlive = Number(process.env.MOYAI_GATEWAY_KEEPALIVE_MS)
   const keepAliveMs = Number.isInteger(configuredKeepAlive) && configuredKeepAlive >= 0 && configuredKeepAlive <= 2 ** 31 - 1
     ? configuredKeepAlive : 15_000
+  const configuredInitialize = Number(process.env.MOYAI_GATEWAY_MCP_INITIALIZE_TIMEOUT_MS)
+  const initializeTimeoutMs = Number.isInteger(configuredInitialize) && configuredInitialize > 0 && configuredInitialize <= 2 ** 31 - 1
+    ? configuredInitialize : MCP_INITIALIZE_TIMEOUT_MS
   const toolLists = new Map<string, { until: number; message: { result: unknown } }>()
   const readToolList = (key: string) => {
     const entry = toolLists.get(key)
@@ -543,6 +555,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }] },
           })
         }
+        const mcpFailure = (status: number, code: string | undefined, cause: string, retryable: boolean) => {
+          relaySpan.setAttribute("http.response.status_code", status)
+          relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
+          endSpan()
+          return reply.code(status).header("cache-control", "no-store").send({
+            error: `LiteLLM could not complete this MCP request. (${cause})`,
+            code,
+            status,
+            ...(retryable && { retryable }),
+          })
+        }
         try {
           const propagated = injectTraceHeaders({}, relayCtx)
           const headers = new Headers(gateway.buildAttributionHeaders({
@@ -717,6 +740,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           let response: Response
           let toolListKey: string | undefined
           let closeNewSession: (() => void) | undefined
+          let initialized: Awaited<ReturnType<typeof jsonRpcReply>> | undefined
+          let retriedInitialize = false
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
@@ -750,27 +775,72 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const sendMcp = access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            try {
-              response = await context.with(relayCtx, async () =>
-                sendMcp(access.userId, path, {
-                  method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
-                  // Give MCP DELETE a bounded chance to finish even after disconnect.
-                  signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-                }, revision))
-            } catch (err) {
-              const code = mcpToolCallId !== undefined && !abort.signal.aborted ? mcpConnectionErrorCode(err) : undefined
-              if (code) return mcpToolFailure(code)
-              throw err
+            const dispatch = (signal: AbortSignal) => context.with(relayCtx, async () =>
+              sendMcp(access.userId, path, {
+                method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body), signal,
+              }, revision))
+            const closeUpstreamSession = (id: string) => {
+              const sessionHeaders = new Headers(headers)
+              sessionHeaders.set("mcp-session-id", id)
+              void sendMcp(access.userId, path, {
+                method: "DELETE", headers: sessionHeaders, signal: AbortSignal.timeout(4000),
+              }, revision).then(response => response.body?.cancel()).catch(() => {})
+            }
+            // Only a handshake that is not yet bound to a session is repeated:
+            // tools/call is not idempotent and session requests carry state.
+            const handshakeId = !closing && rpc?.method === "initialize" && mcpSession === undefined ? rpc.id : undefined
+            if (handshakeId !== undefined) {
+              for (let attempt = 1; ; attempt++) {
+                const last = attempt === MCP_INITIALIZE_ATTEMPTS
+                const expiry = new AbortController()
+                const timer = setTimeout(() => expiry.abort(new DOMException("The MCP handshake timed out.", "TimeoutError")),
+                  initializeTimeoutMs)
+                const deadline = AbortSignal.any([abort.signal, expiry.signal])
+                let candidate: Response | undefined
+                let failure: { error: unknown; code?: string } | undefined
+                try {
+                  candidate = await dispatch(deadline)
+                  // The reply is buffered up to its JSON-RPC response so the
+                  // deadline also covers a body that stalls after headers.
+                  if (candidate.ok && candidate.body) initialized = await jsonRpcReply(candidate, handshakeId)
+                } catch (error) {
+                  // Past the headers, any failure is a dropped or unusable reply.
+                  // A caller that disconnected is never retried.
+                  failure = { error, code: abort.signal.aborted ? undefined
+                    : mcpConnectionErrorCode(error) ?? (candidate ? "upstream_connection_error" : undefined) }
+                } finally {
+                  clearTimeout(timer)
+                }
+                if (candidate && !failure && (last || !mcpRetryableStatus(candidate.status))) {
+                  response = candidate
+                  break
+                }
+                // An abandoned attempt may already have opened a session.
+                const stale = candidate?.headers.get("mcp-session-id")
+                if (stale) closeUpstreamSession(stale)
+                void candidate?.body?.cancel().catch(() => {})
+                const code = failure ? failure.code : mcpHttpErrorCode(candidate!.status)
+                if (failure && !code) throw failure.error
+                if (failure && last) return mcpFailure(code === "upstream_timeout" ? 504 : 502, code, code!, true)
+                retriedInitialize = true
+                relaySpan.setAttribute("moyai.gateway.mcp_initialize_retry",
+                  failure ? code! : `HTTP ${candidate!.status}: ${code}`)
+              }
+            } else {
+              try {
+                // Give MCP DELETE a bounded chance to finish even after disconnect.
+                response = await dispatch(closing ? AbortSignal.timeout(4000) : abort.signal)
+              } catch (err) {
+                const code = mcpToolCallId !== undefined && !abort.signal.aborted ? mcpConnectionErrorCode(err) : undefined
+                if (code) return mcpToolFailure(code)
+                throw err
+              }
             }
             const newSessionId = response.headers.get("mcp-session-id")
             if (rpc?.method === "tools/list" && mcpSession === undefined && newSessionId) {
               closeNewSession = () => {
                 closeNewSession = undefined
-                const sessionHeaders = new Headers(headers)
-                sessionHeaders.set("mcp-session-id", newSessionId)
-                void sendMcp(access.userId, path, {
-                  method: "DELETE", headers: sessionHeaders, signal: AbortSignal.timeout(4000),
-                }, revision).then(response => response.body?.cancel()).catch(() => {})
+                closeUpstreamSession(newSessionId)
               }
               if (!response.ok || abort.signal.aborted) closeNewSession()
               else reply.raw.once("close", () => {
@@ -795,13 +865,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               void response.body?.cancel().catch(() => {})
               const status = response.status
               const cause = mcpErrorCode ? `HTTP ${status}: ${mcpErrorCode}` : `HTTP ${status}`
-              relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
-              endSpan()
-              return reply.code(status).header("cache-control", "no-store").send({
-                error: `LiteLLM could not complete this MCP request. (${cause})`,
-                code: mcpErrorCode,
-                status,
-              })
+              return mcpFailure(status, mcpErrorCode, cause, retriedInitialize && mcpRetryableStatus(status))
             }
             const timer = streamingModel ? armIdleTimeout() : undefined
             let rawError: string
@@ -852,6 +916,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               return reply
             }
             return reply.send()
+          }
+          if (initialized) {
+            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            endSpan()
+            return reply.send(initialized)
           }
           if (access.perUser && rpc?.method === "tools/call" && rpc.id !== undefined &&
             (rpc.params?.name === "litellm_publish_artifact" || rpc.params?.name === "litellm_publish_files")) {
