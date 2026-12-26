@@ -72,6 +72,20 @@ describe("a runner on a person's own computer", () => {
     assert.deepEqual(await snapshot(project), before)
   })
 
+  it("never empties a folder its workspace was linked to", async t => {
+    const { project, workspace, app, reset } = await setup(t)
+    await reset("bind", "session")
+    // A copied marker makes the person's folder look like the runner's own.
+    await writeFile(join(project, "src", WORKSPACE_MARKER), "")
+    await rm(workspace, { recursive: true })
+    await symlink(join(project, "src"), workspace)
+    const before = await snapshot(project)
+    for (const session of ["session", "other"]) assert.notEqual((await reset(session === "session" ? "release" : "bind", session)).statusCode, 200)
+    const response = await app.inject({ method: "POST", url: "/turns", headers, payload: turn() })
+    assert.doesNotMatch(response.body, /"type":"complete"/)
+    assert.deepEqual(await snapshot(project), before)
+  })
+
   it("refuses to upload or restore anything", async t => {
     const { project, app, reset } = await setup(t)
     await reset("bind", "session")
