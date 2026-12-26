@@ -7,6 +7,7 @@ import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
+import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
 import type Settings from "../src/components/Settings"
@@ -62,10 +63,17 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
+  const drafts = new Map<string | undefined, ComposerDraft>()
+  const draftFor = (id?: string) => {
+    if (!drafts.has(id)) drafts.set(id, new ComposerDraft())
+    return drafts.get(id)!
+  }
+  let mode: "visible" | "hidden" = "visible"
+  const show = (next: typeof mode) => { mode = next }
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
     overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(React.createElement(AccountQueries, null,
-    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(SessionView, {
-      key: session?.id,
+    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(SessionView, {
+      key: session?.id, composerDraft: draftFor(session?.id),
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
       models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
       selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
@@ -75,7 +83,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
       onDecideApproval: async () => {},
       ...overrides,
-    })),
+    }) })),
   )))
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
@@ -153,7 +161,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { show, window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -1410,6 +1418,135 @@ test("GitLab bot-only projects are available from workspace setup, not from pers
   assert.equal(fetched.mock.calls.filter(call => String(call.arguments[0]).endsWith("/gitlab/repositories")).length, 1)
 })
 
+async function draftScenario(t: TestContext) {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const view = await sessionView(t)
+  const { window, form, container } = view
+  const requests: XMLHttpRequest[] = []
+  t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest) { requests.push(this) })
+  const abort = t.mock.method(window.XMLHttpRequest.prototype, "abort", function (this: XMLHttpRequest) { this.dispatchEvent(new window.Event("loadend")) })
+  const session = (id: string) => SessionSchema.parse({
+    id, title: id, userId: "alex", harnessId: "h", modelId: "test-model", blueprintId: "b", status: "idle",
+    createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(), lastActiveAt: new Date(0).toISOString(),
+  })
+  const text = () => form().querySelector("textarea")!.value
+  return {
+    ...view, requests, abort, text, a: session("a"), b: session("b"),
+    files: () => form().querySelectorAll(".draft-file").length,
+    alert: () => container.querySelector('[role="alert"]')?.textContent,
+    type: (value: string) => act(() => {
+      const input = form().querySelector("textarea")!
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, value)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    }),
+    attach: () => act(async () => {
+      const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
+      Object.defineProperty(picker, "files", { value: [new window.File(["a"], "a.txt")] })
+      picker.dispatchEvent(new window.Event("change", { bubbles: true }))
+    }),
+    send: () => act(async () => form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click()),
+    finishUpload: () => act(async () => {
+      Object.defineProperties(requests[0], { status: { value: 201 }, response: { value: { id: "file-a", name: "a.txt", size: 1 } } })
+      requests[0].dispatchEvent(new window.Event("loadend"))
+    }),
+  }
+}
+
+test("each session keeps its own unsent text and files while another is open", async t => {
+  const v = await draftScenario(t)
+  await v.render(false, v.a)
+  await v.type("half typed")
+  await v.attach()
+  await v.render(false, v.b)
+  assert.deepEqual([v.text(), v.files()], ["", 0])
+  await v.type("other")
+  await v.render(false)
+  assert.deepEqual([v.text(), v.files()], ["", 0])
+  await v.render(false, v.a)
+  assert.deepEqual([v.text(), v.files()], ["half typed", 1])
+  await v.render(false, v.b)
+  assert.equal(v.text(), "other")
+})
+
+test("a send waiting on an upload finishes for its own session after the person leaves", async t => {
+  const v = await draftScenario(t)
+  const other = t.mock.fn(async () => {})
+  await v.render(false, v.a)
+  await v.type("with file")
+  await v.attach()
+  await v.send()
+  await v.render(false, v.b, [], undefined, [], { onSubmitPrompt: other })
+  await v.render(false, v.a)
+  assert.equal(v.form().querySelector<HTMLButtonElement>('button[type="submit"]')!.getAttribute("aria-label"), "Sending…")
+  await v.render(false, v.b, [], undefined, [], { onSubmitPrompt: other })
+  await v.type("typed in b")
+  await v.finishUpload()
+  assert.equal(v.abort.mock.callCount(), 0)
+  assert.equal(other.mock.callCount(), 0)
+  assert.equal(v.submit.mock.callCount(), 1)
+  const [text, , batch] = v.submit.mock.calls[0].arguments
+  assert.equal(text, "with file")
+  assert.deepEqual(batch?.uploadIds, ["file-a"])
+  assert.equal(v.text(), "typed in b")
+  await v.render(false, v.a)
+  assert.deepEqual([v.text(), v.files()], ["", 0])
+})
+
+test("opening another page does not cancel an upload", async t => {
+  const v = await draftScenario(t)
+  await v.render(false, v.a)
+  await v.attach()
+  await v.send()
+  v.show("hidden")
+  await v.render(false, v.a)
+  await v.finishUpload()
+  assert.equal(v.abort.mock.callCount(), 0)
+  assert.equal(v.submit.mock.callCount(), 1)
+  v.show("visible")
+  await v.render(false, v.a)
+  assert.equal(v.files(), 0)
+})
+
+test("a send that fails after the person leaves keeps its text and error", async t => {
+  const v = await draftScenario(t)
+  let fail!: (error: Error) => void
+  v.submit.mock.mockImplementation(() => new Promise<void>((_resolve, reject) => { fail = reject }))
+  await v.render(false, v.a)
+  await v.type("slow one")
+  await v.send()
+  await v.render(false, v.b)
+  await act(async () => fail(new Error("Server refused")))
+  assert.equal(v.alert(), undefined)
+  await v.render(false, v.a)
+  assert.equal(v.text(), "slow one")
+  assert.match(v.alert() ?? "", /Server refused/)
+})
+
+for (const [event, end] of [
+  ["signing out", ({ unmount }) => unmount()],
+  ["deleting the session", ({ drafts }) => drafts.drop("a")],
+] satisfies [string, (app: { drafts: ReturnType<typeof useComposerDrafts>; unmount: () => void }) => void][]) {
+  test(`${event} stops an upload and never sends its message`, async t => {
+    const v = await draftScenario(t)
+    const { createRoot } = await import("react-dom/client")
+    let drafts!: ReturnType<typeof useComposerDrafts>
+    const root = createRoot(document.createElement("div"))
+    function SignedIn() { drafts = useComposerDrafts(); return null }
+    await act(() => root.render(React.createElement(SignedIn)))
+    const draft = drafts.open("a")
+    await v.render(false, v.a, [], undefined, [], { composerDraft: draft })
+    await v.attach()
+    await v.send()
+    await act(async () => end({ drafts, unmount: () => root.unmount() }))
+    assert.equal(v.abort.mock.callCount(), 1)
+    assert.equal(v.submit.mock.callCount(), 0)
+    if (event === "deleting the session") {
+      assert.notEqual(drafts.open("a"), draft)
+      await act(() => root.unmount())
+    }
+  })
+}
+
 test("files stay local until Send and a retry uploads only the failed file", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, render, submit } = await sessionView(t)
@@ -1459,12 +1596,15 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   assert.equal(text, ATTACHMENT_PROMPT)
   assert.deepEqual(batch?.uploadIds, ["a.txt", "b.txt"])
   assert.equal(form().querySelectorAll(".draft-file").length, 0)
-  // A file removed before its finished upload is drawn is not sent, and its copy on the server is discarded.
+  // Stopping one file cancels the send. Removing one that finished discards its copy on the server.
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   await act(async () => send.click())
-  await act(async () => { await finish(3, "a.txt"); form().querySelector<HTMLButtonElement>('[aria-label="Stop uploading a.txt"]')!.click() })
+  await finish(3, "a.txt")
+  assert.equal(form().querySelector<HTMLButtonElement>('[aria-label="Remove a.txt"]')!.disabled, true)
+  await act(async () => form().querySelector<HTMLButtonElement>('[aria-label="Stop uploading b.txt"]')!.click())
   await finish(4, "b.txt")
   assert.equal(submit.mock.callCount(), 1)
+  await act(async () => form().querySelector<HTMLButtonElement>('[aria-label="Remove a.txt"]')!.click())
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
@@ -2576,6 +2716,41 @@ test("New bot opens a blank form and browsing templates keeps the draft", async 
   await act(async () => { form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
   assert.deepEqual(created.map(({ name, description, systemPrompt }) => [name, description, systemPrompt]),
     [["Support helper", "", ""]])
+})
+
+test("Home switches incognito on and chooses what the chat can use", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, container, render } = await sessionView(t)
+  type Props = React.ComponentProps<typeof import("../src/components/SessionView").SessionView>
+  let mode: Props["incognito"]
+  const onChangeIncognito: Props["onChangeIncognito"] = next => { mode = next }
+  const show = () => render(false, null, [], undefined, [], { incognito: mode, onChangeIncognito })
+  const toggle = () => container.querySelector<HTMLButtonElement>('button[aria-label="Incognito"]')!
+  const picker = () => container.querySelector<HTMLButtonElement>(".incognito-mode")
+  await show()
+  assert.equal(container.querySelector("h1")!.textContent, "What are we building?")
+  assert.equal(toggle().getAttribute("aria-pressed"), "false")
+  assert.equal(picker(), null)
+
+  await act(async () => toggle().click())
+  assert.equal(mode, "personalized")
+  await show()
+  assert.equal(toggle().getAttribute("aria-pressed"), "true")
+  assert.equal(container.querySelector("h1")!.textContent, "Incognito chat")
+  assert.match(container.textContent!, /can use your memory/)
+  assert.match(container.textContent!, /saved in your sessions/)
+
+  await act(async () => { picker()!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+  const choices = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+  assert.deepEqual(choices.map(item => item.getAttribute("aria-checked")), ["true", "false"])
+  await act(async () => choices[1].click())
+  assert.equal(mode, "unpersonalized")
+  await show()
+  assert.equal(picker()!.textContent, "Unpersonalized")
+  assert.match(container.textContent!, /ignores your memory/)
+
+  await act(async () => toggle().click())
+  assert.equal(mode, undefined)
 })
 
 test("New bot offers Access up front and keeps an incognito bot personal", async t => {
