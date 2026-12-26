@@ -2607,7 +2607,10 @@ export class PostgresStore implements Store {
   }
 
   async listLocalStops(computerId: string): Promise<LocalStop[]> {
-    const { rows } = await this.db.execute(sql`SELECT run_id, sandbox_id FROM local_stops WHERE computer_id = ${computerId} ORDER BY created_at LIMIT 100`)
+    // A cleanup waits until its session is gone. Those still waiting must not crowd out the rest.
+    const { rows } = await this.db.execute(sql`SELECT run_id, sandbox_id FROM local_stops WHERE computer_id = ${computerId}
+      AND (run_id <> sandbox_id OR NOT EXISTS (SELECT 1 FROM sessions WHERE 'local-' || sessions.id = local_stops.sandbox_id))
+      ORDER BY created_at LIMIT 100`)
     return rows.map(row => ({ runId: String(row.run_id), sandboxId: String(row.sandbox_id), computerId }))
   }
 

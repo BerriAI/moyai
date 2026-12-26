@@ -107,7 +107,15 @@ export class ComputerConnection {
       message: value => {
         // A newer server may send commands this version does not know.
         const { data: command } = ComputerCommand.safeParse(value)
-        if (command?.type === "ready") { this.delay = FIRST_RETRY_MS; this.computerId = command.computerId; this.become("online") }
+        if (command?.type === "ready") {
+          const previous = this.computerId
+          this.delay = FIRST_RETRY_MS
+          this.computerId = command.computerId
+          const online = () => { if (this.socket === socket) this.become("online") }
+          // Someone else signed in. The last person's work must not go on, or reach Moyai through this connection.
+          if (previous && previous !== command.computerId) void runners.stopAll().then(online, online)
+          else online()
+        }
         if (command?.type === "release") {
           const { sandboxId } = command
           void runners.release(sandboxId).then(() => tunnel.message({ type: "released", sandboxId } satisfies ComputerReleased))
