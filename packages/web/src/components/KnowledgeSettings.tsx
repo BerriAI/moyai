@@ -286,7 +286,7 @@ export function KnowledgePanel({
       {scopedBot ? <div className="knowledge-toolbar knowledge-toolbar-embedded">
         <SearchField value={query} onChange={q => { setQuery(q); setPage(1) }} placeholder="Search bot knowledge" />
         {target && <Button size="sm" disabled={loading} onClick={add}><Plus />Add knowledge</Button>}
-      </div> : <div className="knowledge-toolbar">
+      </div> : <div className="management-tabs">
         <nav aria-label="Knowledge categories">{(Object.keys(labels) as Tab[]).map(t =>
           <button key={t} aria-pressed={t === effectiveTab} onClick={() => select(t)}>{labels[t]}</button>)}</nav>
         <SearchField value={query} onChange={q => { setQuery(q); setPage(1) }} placeholder="Search knowledge" />

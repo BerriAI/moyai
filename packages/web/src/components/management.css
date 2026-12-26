@@ -24,6 +24,22 @@
 }
 .management-search input { flex: 1; min-width: 0; height: var(--ui-control-height); outline: 0; background: none; padding: 0; color: var(--ui-foreground); }
 .management-search:focus-within { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+/* Category tabs on the left and search on the right, above a collection. */
+.management-tabs { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--ui-border); }
+.management-tabs nav { display: flex; gap: 25px; }
+.management-tabs nav button { position: relative; padding: 14px 0 16px; line-height: 22px; color: var(--ui-muted); font-weight: 490; }
+.management-tabs nav button[aria-pressed=true] { color: var(--ui-accent); font-weight: 580; }
+.management-tabs nav button[aria-pressed=true]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 2px; background: currentColor; border-radius: 4px; }
+.management-tabs .management-search { width: min(235px, 32%); margin-bottom: 6px; font-size: 13px; }
+@container management-panel (max-width: 790px) {
+  .management-tabs { flex-direction: column-reverse; align-items: start; gap: 0; }
+  .management-tabs .management-search { width: 100%; }
+  .management-tabs nav { gap: 18px; }
+}
+@container management-panel (max-width: 570px) {
+  .management-tabs nav { justify-content: space-between; gap: 6px; width: 100%; overflow: auto; }
+  .management-tabs nav button { font-size: 12px; padding: 9px 0 11px; }
+}
 .management-count, .management-muted { color: var(--ui-muted); font-size: 13px; }
 /* Loads that finish fast shouldn't flash a loading message. */
 .loading-hint { animation: loading-hint-reveal 0.15s ease 0.4s backwards; }
