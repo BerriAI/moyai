@@ -113,6 +113,7 @@ interface NewSession extends HarnessSubject {
   botId?: string | null
   isBotChat?: boolean
   incognito?: boolean
+  unpersonalized?: boolean
   /** An agent is asking as the owner, so it may not open or start under something already incognito. */
   acting?: boolean
   permissionMode?: Session["permissionMode"]
@@ -1071,6 +1072,8 @@ export class SessionOrchestrator {
       if (params.acting) throw taskError(404, "Session not found")
       params = { ...params, incognito: params.incognito ?? true }
     }
+    // A bot brings its own instructions, memory and connectors, so only plain children follow this.
+    if (parent?.unpersonalized && !params.botId) params = { ...params, unpersonalized: true }
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
     if (harnessId !== undefined) assertHarnessAllowed(policy, harnessId)
@@ -1092,6 +1095,7 @@ export class SessionOrchestrator {
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
       ...(params.incognito && { incognito: true }),
+      ...(params.unpersonalized && { unpersonalized: true }),
       folderId: params.folderId ?? null,
       ...(params.boardStage !== undefined && { boardStage: params.boardStage }),
       ...(params.backlogDraft && { backlogDraft: params.backlogDraft }),
@@ -2300,6 +2304,8 @@ export class SessionOrchestrator {
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
+    // Whose memory and preferences shape this turn. Agent-started turns have no human sender.
+    const personalSender = agentStarted || session.unpersonalized ? null : userId
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     // Workspace tools, gateway access, and handoff are mutually independent after
@@ -2309,7 +2315,7 @@ export class SessionOrchestrator {
     const [workspace, granted, handoff, knowledge, preferences, memories] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
-          this.credentials.slack.forTurn(session, run, actor, source))),
+          session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
@@ -2320,18 +2326,19 @@ export class SessionOrchestrator {
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
-      (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
+      !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
         ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)
         : undefined,
       // A turn another turn started keeps the owner principal for its grants, but nobody sent it.
       // A participant in someone else's thread gets their own team's instructions, not the owner's.
-      (async () => responsePreferencePrompt(this.store, agentStarted ? null : userId, !userId ? null
+      (async () => responsePreferencePrompt(this.store, personalSender, !userId ? null
         : userId === actor.userId ? teamId ?? null : (await findDirectoryUser(this.store, userId))?.teamId ?? null))(),
       // Rotated every turn to what this turn's sender can read through the gateway.
-      // Agent-started turns have no human sender, so they get empty files.
-      knowledgeFiles(this.store, this.gateway, session, agentStarted ? null : userId, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
+      // Without a personal sender the files are empty.
+      knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
     ])
-    const access = policy ? policy.withholdUnusable(granted) : granted
+    const usable = policy ? policy.withholdUnusable(granted) : granted
+    const access = session.unpersonalized ? { ...usable, gatewayMcpToken: undefined, skills: undefined } : usable
     const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
     const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
     // Bot sessions attach early too. The grants must be the ones the turn will carry:
@@ -2468,8 +2475,8 @@ export class SessionOrchestrator {
       repositories: appGitHub, githubApp: true,
     }) : undefined)
     if (delegation) secrets.push(delegation.token)
-    const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
-    const onePasswordGrant = allowTools ? await this.credentials.onePassword.forTurn(session, run) : undefined
+    const sessionLookup = allowTools && !session.unpersonalized && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
+    const onePasswordGrant = allowTools && !session.unpersonalized ? await this.credentials.onePassword.forTurn(session, run) : undefined
     if (onePasswordGrant) secrets.push(onePasswordGrant)
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
@@ -2528,6 +2535,8 @@ export class SessionOrchestrator {
       prompt: [
         repositories.promptPrefix, bot?.systemPrompt, preferences,
         knowledgeFilesPrompt(memories),
+        session.unpersonalized ? "The person started this chat as unpersonalized. Their saved memory, preferences, past sessions, skills and connectors are turned off here. " +
+          "If they ask for one of these, say it needs a personalized chat." : undefined,
         knowledge ? "When asked to remember something, save or update it with save_knowledge, not in harness memory files such as ~/.claude/projects/*/memory, which no other session sees. " +
           (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : session.incognito ? "This chat is incognito and the person's other sessions can read saved knowledge, so save only when they ask you to. Saves stay personal by default."
           : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
@@ -4153,6 +4162,7 @@ export class SessionOrchestrator {
       linkedFromSessionId: source.id,
       permissionMode: source.permissionMode,
       incognito: source.incognito,
+      unpersonalized: source.unpersonalized,
     })
 
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
