@@ -281,7 +281,8 @@ export class LiteLLMGateway {
         (this.agentSessions || connection?.method !== "service-account")
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
-      gatewayServiceToken: interactive && this.agentSessions ? login.seal("run-services", runAccess) : undefined,
+      // Services follow the connector tools, whoever started the turn. A connector request is for its connector alone.
+      gatewayServiceToken: gatewayMcpToken && typeof mcp !== "object" && this.agentSessions ? login.seal("run-services", runAccess) : undefined,
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser

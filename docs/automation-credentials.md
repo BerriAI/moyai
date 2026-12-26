@@ -16,7 +16,7 @@ There is no list of tools that automations may use. A tool that works in the cre
 | 2 | The creator is the one saved on the automation. Nothing in a webhook body or event can change who the run acts as. | Incoming data is not identity. |
 | 3 | The creator is rechecked when the run starts and on every use of a credential that acts for them: gateway, Slack, GitHub, session search, 1Password and cloud tokens. | A person who leaves, is disabled or changes team stops having runs act for them, including a run already in progress. |
 | 4 | Only the automation's own run qualifies. A later wake-up or a result message in the same session gets no credentials. | Those turns were not started by the automation and carry text the creator never wrote. |
-| 5 | An automation that runs a bot stays on the bot's rules: the connector tools the bot's owner selected, and none of the creator's other credentials. | The bot's tool list is a limit its owner chose. Picking a bot is how you run an automation with less access. |
+| 5 | An automation that runs a bot stays on the bot's rules: the connector tools the bot's owner selected, and none of the creator's other credentials. LiteLLM services come with a bot that has all tools, and not with one whose tools were picked by hand. | The bot's tool list is a limit its owner chose. Picking a bot is how you run an automation with less access. |
 | 6 | Model calls stay on the shared service credential, not the creator's own gateway login. | A scheduled job keeps running when the creator's sign-in has expired. Without a current sign-in the run still starts, but without connector tools, skills or image generation. |
 | 7 | Child sessions an automation starts keep today's behavior: the creator's connector tools, not their secrets or GitHub access. | Unchanged by this decision. Revisit separately if a job needs it. |
 | 8 | Accepted risk: an automation started by an outside event reads outside text while holding its creator's secrets, GitHub access and Slack. | The owner chose one rule for all triggers over a second, limited mode. The guidance below covers how to reduce the exposure. |
@@ -29,6 +29,7 @@ With a valid creator and no bot:
 - GitHub: repository checkout, the `github_*` tools and `open_pull_request`, limited to repositories the creator can reach
 - Slack tools, when the creator has linked their Slack profile
 - Skills Hub skills, image generation and calls to other models
+- APIs and databases an administrator added to LiteLLM as services
 - Connector (MCP) tools, session search, browser and desktop use, 1Password, cloud access, knowledge
 
 ## Posting to Slack from an automation
