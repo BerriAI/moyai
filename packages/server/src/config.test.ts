@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { loadConfig } from "./config.js"
+import { loadConfig, loadServerConfig } from "./config.js"
 
 it("ignores removed app-level env vars because the admin UI owns them", () => {
   const defaults = loadConfig({})
@@ -130,4 +130,12 @@ it("keeps the Teams home tenant when more tenants are allowed", () => {
   assert.deepEqual(loadConfig({ ...teams, TEAMS_TENANT_ID: "home", TEAMS_ALLOWED_TENANTS: "partner,home" }).teams?.allowedTenants, ["home", "partner"])
   assert.deepEqual(loadConfig({ ...teams, TEAMS_ALLOWED_TENANTS: "partner" }).teams?.allowedTenants, ["partner"])
   assert.deepEqual(loadConfig(teams).teams?.allowedTenants, [])
+})
+
+it("runs the server with accounts unless another auth mode is set", () => {
+  assert.equal(loadServerConfig({}).authMode, "accounts")
+  assert.equal(loadServerConfig({ MOYAI_AUTH_MODE: "" }).authMode, "accounts")
+  assert.equal(loadServerConfig({ LITELLM_API_URL: "https://gateway.example.com" }).litellmApiBase, "https://gateway.example.com/v1")
+  assert.equal(loadServerConfig({ MOYAI_AUTH_MODE: "dev" }).authMode, "dev")
+  assert.throws(() => loadServerConfig({ MOYAI_GATEWAY_LOGIN: "true" }), /Replace MOYAI_GATEWAY_LOGIN/)
 })

@@ -107,13 +107,13 @@ jobs:
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
         run: |
-          helm template demo charts/moyai \
+          helm template demo charts/moyai --set auth.mode=dev \
             | yq -o=json | jq -se '
               all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
               and any(.[] | .spec.template.spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ENABLED" and .value == "false")
             '
           helm template demo charts/moyai \
-            --set temporal.address=remote:7233,temporal.namespace=team,nodeSelector.pool=agents,podLabels.team=platform \
+            --set auth.mode=dev,temporal.address=remote:7233,temporal.namespace=team,nodeSelector.pool=agents,podLabels.team=platform \
             | yq -o=json | jq -se '
               [ .[] | select(.kind == "Deployment") | .spec.template ] as $pods
               | all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
