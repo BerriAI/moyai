@@ -146,12 +146,15 @@ export function registerSessionRoutes(
     }))
   }
   // Saving the workspace replaces a failed status until the save ends, so say when the last run failed.
+  // The run that finished last set that status, whichever started last or is queued behind the save.
   // A list without this is still worth sending.
   async function attachFailures(sessions: Session[]): Promise<Session[]> {
-    const saving = sessions.filter(session => session.status === "checkpointing").map(session => session.id)
-    if (!saving.length) return sessions
-    const runs = await Promise.resolve().then(() => store.latestRunStatuses(saving)).catch(() => new Map<string, string>())
-    return sessions.map(session => runs.get(session.id) === "failed" ? { ...session, lastRunFailed: true } : session)
+    return Promise.all(sessions.map(async session => {
+      if (session.status !== "checkpointing") return session
+      const runs = await Promise.resolve().then(() => store.listRuns(session.id)).catch(() => [])
+      const last = runs.filter(run => run.finishedAt).sort((a, b) => Date.parse(b.finishedAt!) - Date.parse(a.finishedAt!))[0]
+      return last?.status === "failed" ? { ...session, lastRunFailed: true } : session
+    }))
   }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
