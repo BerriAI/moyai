@@ -31,6 +31,8 @@ it("reads upstream error classes only for the matching MCP tool", () => {
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.bots.failed"],
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.post.bots_id_slack_channels.slack_channel_not_allowed.403"],
     ["orchestration: moyai_api", `orchestration.moyai_api.delete.${"a".repeat(64)}.slack_channel_not_allowed.403`],
+    ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.unknown.route_not_found.404"],
+    ["orchestration: moyai_api", `orchestration.moyai_api.delete.${"a".repeat(64)}.parent_session_not_found.404`],
     ["orchestration: read_feed", "orchestration.not_found_or_inaccessible"],
     ["mcp__slack_files__send_file", "slack.file_invalid_metadata"],
     ["slack_files: send_file", "slack.file_invalid_destination"],

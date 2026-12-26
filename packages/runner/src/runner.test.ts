@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto"
-import { ReadStream } from "node:fs"
+import { existsSync, ReadStream } from "node:fs"
 import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, stat, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -262,41 +262,33 @@ describe("@moyai/runner", () => {
       return { source, workspace, path, archive: (...names: string[]) => execFileSync("tar", ["-czf", path, "-C", source, "work.txt", ...names]) }
     }
 
-    const setCompression = (t: Cleanup, value: string | undefined) => {
-      const previous = process.env.MOYAI_CHECKPOINT_COMPRESSION
-      t.after(() => {
-        if (previous === undefined) delete process.env.MOYAI_CHECKPOINT_COMPRESSION
-        else process.env.MOYAI_CHECKPOINT_COMPRESSION = previous
+    it("excludes package-manager caches from checkpoints", async t => {
+      const { source, workspace } = await fixture(t)
+      await mkdir(join(source, ".npm", "_cacache"), { recursive: true })
+      await writeFile(join(source, ".npm", "_cacache", "blob"), "cached tarball")
+      await mkdir(join(source, ".cache", "uv"), { recursive: true })
+      await writeFile(join(source, ".cache", "uv", "wheel"), "cached wheel")
+      await writeFile(join(source, ".cache", "notes.txt"), "keep me")
+      await createWorkspaceBundle(source, [], async bundle => {
+        await extractWorkspaceBundle(workspace, bundle)
+        assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+        assert.equal(await readFile(join(workspace, ".cache", "notes.txt"), "utf8"), "keep me")
+        assert.equal(existsSync(join(workspace, ".npm", "_cacache")), false)
+        assert.equal(existsSync(join(workspace, ".cache", "uv")), false)
       })
-      if (value === undefined) delete process.env.MOYAI_CHECKPOINT_COMPRESSION
-      else process.env.MOYAI_CHECKPOINT_COMPRESSION = value
-    }
+    })
 
-    for (const value of [undefined, "ZSTD"]) {
-      it(`writes an old-runner-compatible gzip checkpoint when compression is ${value ?? "unset"}`, async t => {
-        setCompression(t, value)
-        const { source, workspace } = await fixture(t)
-        await createWorkspaceBundle(source, [], async bundle => {
-          assert.equal((await readFile(bundle.path)).subarray(0, 2).toString("hex"), "1f8b")
-          execFileSync("tar", ["-xzf", bundle.path, "-C", workspace])
-          assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
-        })
-      })
-    }
-
-    it("round-trips a zstd checkpoint with magic bytes split across stream chunks", async t => {
+    it("round-trips the default zstd checkpoint with magic bytes split across stream chunks", async t => {
       try {
         execFileSync("zstd", ["--version"], { stdio: "ignore" })
       } catch {
         return t.skip("zstd is unavailable")
       }
-      setCompression(t, "zstd")
       const { source, workspace } = await fixture(t)
       const key = randomBytes(32).toString("base64url")
       await createWorkspaceBundle(source, [], async bundle => {
         const bytes = await readFile(bundle.path)
         assert.equal(bytes.subarray(0, 4).toString("hex"), "28b52ffd")
-        delete process.env.MOYAI_CHECKPOINT_COMPRESSION
         const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1, 3), bytes.subarray(3)])
         const result = await extractWorkspaceStream(workspace, input, key)
         assert.equal(result.bytes, bundle.bytes)

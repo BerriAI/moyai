@@ -140,25 +140,21 @@ const verifyBundle = async bundle => {
   await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
   await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
 }
-for (const format of ["gzip", "zstd"]) {
-  if (format === "gzip") delete process.env.MOYAI_CHECKPOINT_COMPRESSION
-  else process.env.MOYAI_CHECKPOINT_COMPRESSION = "zstd"
-  await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
-  await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
-  await resetAgent({ preserveHome: true })
-  await agent("/usr/bin/test", "-f", sessionFile)
-  await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
-    const magic = format === "gzip" ? "1f8b" : "28b52ffd"
-    assert.equal((await readFile(bundle.path)).subarray(0, magic.length / 2).toString("hex"), magic)
-    if (format === "gzip") {
-      await exec("tar", ["-xzf", bundle.path, "-C", restored, "./shared.txt"])
-      assert.equal(await readFile(join(restored, "shared.txt"), "utf8"), "shared work")
-    }
-    await rm(join(restored, "shared.txt"), { force: true })
-    delete process.env.MOYAI_CHECKPOINT_COMPRESSION
-    await verifyBundle(bundle)
-  }, undefined, alice)
-}
+await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
+await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
+await resetAgent({ preserveHome: true })
+await agent("/usr/bin/test", "-f", sessionFile)
+await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
+  assert.equal((await readFile(bundle.path)).subarray(0, 4).toString("hex"), "28b52ffd")
+  await rm(join(restored, "shared.txt"), { force: true })
+  await verifyBundle(bundle)
+}, undefined, alice)
+const legacy = join(workspace, "legacy.tar.gz")
+await exec("tar", ["-czf", legacy, "-C", workspace, "shared.txt"])
+await rm(join(restored, "shared.txt"), { force: true })
+await extractWorkspaceBundle(restored, { path: legacy, bytes: 0 })
+assert.equal(await readFile(join(restored, "shared.txt"), "utf8"), "shared work")
+await rm(legacy)
 await resetAgent()
 """, workspace, restored)
 print("Checkpoint restores encrypted native state only for its original principal")

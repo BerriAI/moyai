@@ -53,7 +53,13 @@ test("all merged or all closed PRs prevent only a manual move to review", () => 
 test("columnForSession prioritizes every runtime status over manual stages", () => {
   assert.equal(columnForSession({ ...base, status: "running", boardStage: "done" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "allocating", boardStage: "backlog" }), "in_progress")
-  assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_progress")
+  assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_review")
+  assert.equal(columnForSession({ ...base, status: "checkpointing" }), "done")
+  // A failed run stays failed while its workspace is saved, whatever its timers still say.
+  const saving = { ...base, status: "checkpointing" as const, checkInAt: new Date(Date.now() + 60_000).toISOString() }
+  assert.equal(columnForSession({ ...saving, checkpointAfterFailure: true }), "done")
+  assert.equal(columnForSession(saving), "in_progress")
+  assert.equal(cardNote({ column: "done", session: { ...saving, checkpointAfterFailure: true } }), "The run failed")
   assert.equal(columnForSession({ ...base, status: "waiting_approval", boardStage: "done" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "idle" }), "done")
   assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "done")
@@ -296,6 +302,14 @@ test("live work follows placement: goals and awaited children count only in Work
   // A turn paused on an approval stays in Working but must not count as working.
   assert.equal(column("s-apr"), "in_progress")
   assert.equal(summarizeBoard(tasks, []).workingCount, 6)
+  // A turn can be queued behind a child's workspace save. Only a save that hides such a turn keeps the parent live.
+  const saving = boardTasks([
+    { ...between }, { ...between, id: "s-other" },
+    { ...child, status: "checkpointing" }, { ...botChild, status: "checkpointing" },
+  ], [], new Set())
+  assert.equal(saving.find(task => task.session.id === "s-1")?.column, "in_progress")
+  assert.equal(saving.find(task => task.session.id === "s-other")?.column, "done")
+  assert.equal(summarizeBoard(saving, []).workingCount, 1)
 })
 
 test("what the agent needs from the user outranks PRs, timers and age, but not live work or a card marked done", () => {
