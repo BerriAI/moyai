@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto"
 import { lstat, mkdir, rm, writeFile } from "node:fs/promises"
-import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
 /** Sent by the desktop app with every request. Other programs on the computer can reach the runner's port too. */
@@ -28,6 +28,8 @@ export function resolveProject(projectDir: string, workspaceDir: string | undefi
   if (contains(realpathSync(workspaceDir), project)) {
     throw new Error("The project folder cannot be the runner's workspace or inside it. The workspace is emptied between sessions.")
   }
+  // The agent can replace this folder with a link. Emptying it would then empty whatever the link points to.
+  if (lstatSync(workspaceDir).isSymbolicLink()) throw new Error("The runner's workspace must be a real folder, not a link.")
   const marker = join(workspaceDir, WORKSPACE_MARKER)
   if (!existsSync(marker)) {
     if (readdirSync(workspaceDir).length > 0) throw new Error("The runner's workspace must be an empty folder. It is emptied between sessions.")
