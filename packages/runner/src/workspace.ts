@@ -248,8 +248,16 @@ function archiveArgs() {
 }
 
 function extractArgs(prefix: Buffer, toStdout = false) {
+  return argsForCodec(checkpointCodec(prefix), toStdout)
+}
+
+function checkpointCodec(prefix: Buffer): "zstd" | "gzip" {
+  return prefix.subarray(0, zstdMagic.length).equals(zstdMagic) ? "zstd" : "gzip"
+}
+
+function argsForCodec(codec: "zstd" | "gzip", toStdout = false) {
   const mode = toStdout ? "-xO" : "-x"
-  return prefix.subarray(0, zstdMagic.length).equals(zstdMagic)
+  return codec === "zstd"
     ? ["-I", "zstd -d", mode + "f"]
     : [mode + "zf"]
 }
@@ -408,6 +416,9 @@ async function extractAsAgent(destination: string, path: string, args: string[] 
 async function extractTar(destination: string, source: Readable, args: string[], signal?: AbortSignal) {
   if (source.errored) throw source.errored
   let bytes = 0
+  let codec: "zstd" | "gzip" = "gzip"
+  let tarWriteWaitMs = 0
+  let tarFinalizeMs = 0
   await pipeline(source, async chunks => {
     const iterator = chunks[Symbol.asyncIterator]()
     const first: Uint8Array[] = []
@@ -422,7 +433,8 @@ async function extractTar(destination: string, source: Readable, args: string[],
       prefix.set(signature, length)
       length += signature.length
     }
-    const tar = isolatedHarness("tar", [...extractArgs(prefix.subarray(0, length)), "-", "-C", destination, ...args])
+    codec = checkpointCodec(prefix.subarray(0, length))
+    const tar = isolatedHarness("tar", [...argsForCodec(codec), "-", "-C", destination, ...args])
     const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
     async function* archive() {
       for (const chunk of first) {
@@ -434,26 +446,51 @@ async function extractTar(destination: string, source: Readable, args: string[],
         yield chunk.value
       }
     }
+    const stdin = extracting.child.stdin!
+    const input = Readable.from(archive(), { objectMode: false, highWaterMark: 0 })
+    let drainStarted: number | undefined
+    let inputEnded: number | undefined
+    input.on("pause", () => {
+      if (stdin.writableNeedDrain) drainStarted ??= performance.now()
+    })
+    stdin.on("drain", () => {
+      if (drainStarted === undefined) return
+      tarWriteWaitMs += performance.now() - drainStarted
+      drainStarted = undefined
+    })
+    input.once("end", () => { inputEnded = performance.now() })
+    extracting.child.once("exit", () => {
+      if (inputEnded !== undefined) tarFinalizeMs = performance.now() - inputEnded
+    })
     try {
-      await Promise.all([extracting, pipeline(archive(), extracting.child.stdin!, { signal })])
+      await Promise.all([extracting, pipeline(input, stdin, { signal })])
     } catch (error) {
       extracting.child.kill()
       await extracting.catch(() => {})
       throw error
     }
   }, { signal })
-  return bytes
+  return { bytes, codec, tarWriteWaitMs, tarFinalizeMs }
 }
 
-export async function extractWorkspaceStream(workspaceDir: string, source: Readable, nativeStateKey?: string, signal?: AbortSignal) {
+type CheckpointReadTiming = {
+  responseHeadersMs: number
+  firstByteMs: number
+  streamReadWaitMs: number
+}
+
+const noHttpTiming: CheckpointReadTiming = { responseHeadersMs: 0, firstByteMs: 0, streamReadWaitMs: 0 }
+
+export async function extractWorkspaceStream(workspaceDir: string, source: Readable, nativeStateKey?: string, signal?: AbortSignal, timing = noHttpTiming) {
   const sealed = join(workspaceDir, nativeStateEntry)
   const args = agentIsolation ? ["--no-same-owner", "--no-same-permissions", "--skip-old-files", "--mode=g+rwX"] : []
   if (!nativeStateKey) args.push("--exclude=" + nativeStateEntry)
   try {
     const started = performance.now()
-    const bytes = await extractTar(workspaceDir, source, args, signal)
+    const extraction = await extractTar(workspaceDir, source, args, signal)
     const extractMs = performance.now() - started
-    if (!nativeStateKey) return { bytes, extractMs, nativeMs: 0, nativeRestored: false }
+    const result = { ...extraction, ...timing, extractMs }
+    if (!nativeStateKey) return { ...result, nativeMs: 0, nativeRestored: false }
     const nativeStarted = performance.now()
     signal?.throwIfAborted()
     const info = await lstat(sealed).catch(error => {
@@ -461,7 +498,7 @@ export async function extractWorkspaceStream(workspaceDir: string, source: Reada
     })
     if (info && !info.isFile()) throw new Error("Checkpoint native state is not a regular file.")
     const nativeRestored = info ? await restoreSealedNativeState(sealed, nativeStateKey) : false
-    return { bytes, extractMs, nativeMs: performance.now() - nativeStarted, nativeRestored }
+    return { ...result, nativeMs: performance.now() - nativeStarted, nativeRestored }
   } finally {
     if (nativeStateKey) await rm(sealed, { recursive: true, force: true })
   }
@@ -642,6 +679,7 @@ async function checkpointResponseBody(target: URL, signal?: AbortSignal, retry: 
       await delay(Math.min(retry.maxDelayMs, retry.baseDelayMs * 2 ** (attempt - 1)), undefined, { signal })
     }
     let res: Response
+    const started = performance.now()
     try {
       res = await fetch(target, { redirect: "error", signal })
     } catch (error) {
@@ -649,7 +687,7 @@ async function checkpointResponseBody(target: URL, signal?: AbortSignal, retry: 
       await backoff()
       continue
     }
-    if (res.ok && res.body) return res.body
+    if (res.ok && res.body) return { body: res.body, started, responseHeadersMs: performance.now() - started }
     let body: string
     try {
       body = await res.text()
@@ -685,7 +723,7 @@ async function useBundleStream<T>(body: Readable, use: (body: Readable) => Promi
 export async function streamBundle<T>(
   url: string,
   allowed: ReadonlySet<string>,
-  use: (body: Readable) => Promise<T>,
+  use: (body: Readable, timing?: CheckpointReadTiming) => Promise<T>,
   signal?: AbortSignal,
   retry?: CheckpointDownloadRetry,
 ): Promise<T> {
@@ -703,7 +741,28 @@ export async function streamBundle<T>(
     } finally { await file.close() }
   }
   const response = await checkpointResponseBody(trustedCheckpointUrl(parsed, allowed), signal, retry)
-  return useBundleStream(Readable.fromWeb(response), use)
+  const timing: CheckpointReadTiming = { ...noHttpTiming, responseHeadersMs: response.responseHeadersMs }
+  const reader = response.body.getReader()
+  let firstByte = true
+  const measured = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const started = performance.now()
+      const chunk = await reader.read()
+      const arrived = performance.now()
+      timing.streamReadWaitMs += arrived - started
+      if (chunk.done) {
+        controller.close()
+        return
+      }
+      if (firstByte && chunk.value.byteLength > 0) {
+        firstByte = false
+        timing.firstByteMs = arrived - response.started
+      }
+      controller.enqueue(chunk.value)
+    },
+    cancel: reason => reader.cancel(reason),
+  })
+  return useBundleStream(Readable.fromWeb(measured), body => use(body, timing))
 }
 
 export async function downloadBundle<T>(
@@ -728,7 +787,7 @@ export async function downloadBundle<T>(
   const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
   const path = join(scratch, "workspace.tar.gz")
   try {
-    await pipeline(await checkpointResponseBody(target, signal, retry), createWriteStream(path), { signal })
+    await pipeline((await checkpointResponseBody(target, signal, retry)).body, createWriteStream(path), { signal })
     return await use({ path, bytes: (await stat(path)).size })
   } finally {
     await rm(scratch, { recursive: true, force: true })

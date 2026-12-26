@@ -1152,13 +1152,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = false
                 }
                 try {
-                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async body => {
+                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async (body, timing) => {
                     await restore(async () => {
                       const key = agentIsolation && parsed.nativeSessionId ? nativeStateKey : undefined
-                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal)
+                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal, timing)
                       span.setAttribute("moyai.checkpoint.bytes", result.bytes)
+                      span.setAttribute("moyai.checkpoint.codec", result.codec)
                       span.setAttribute("moyai.restore.extract_ms", result.extractMs)
                       span.setAttribute("moyai.restore.native_ms", result.nativeMs)
+                      span.setAttribute("moyai.restore.response_headers_ms", result.responseHeadersMs)
+                      span.setAttribute("moyai.restore.first_byte_ms", result.firstByteMs)
+                      span.setAttribute("moyai.restore.stream_read_wait_ms", result.streamReadWaitMs)
+                      span.setAttribute("moyai.restore.tar_write_wait_ms", result.tarWriteWaitMs)
+                      span.setAttribute("moyai.restore.tar_finalize_ms", result.tarFinalizeMs)
                       nativeRestored = result.nativeRestored
                     })
                   }, controller.signal)
