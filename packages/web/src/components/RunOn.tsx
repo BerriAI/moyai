@@ -49,6 +49,7 @@ export function RunOn({ session, available, value, disabled, onChange, onBusy }:
   if (session) return <button type="button" disabled aria-label={`Runs on: ${name}`}
     title={target ? `Runs in ${target.folder ?? "your home folder"} on ${name}` : "Runs in the cloud"}>{icon}<span>{name}</span></button>
 
+  const close = () => { setOpen(false); setError("") }
   const perform = async (action: () => Promise<void>) => {
     setError("")
     setConnecting(true)
@@ -62,10 +63,10 @@ export function RunOn({ session, available, value, disabled, onChange, onBusy }:
   })
   const chooseFolder = () => perform(async () => {
     const folder = await local.chooseFolder()
-    if (folder && value) { onChange({ ...value, folder }); setOpen(false) }
+    if (folder && value) { onChange({ ...value, folder }); close() }
   })
   const label = target?.folder ? `${place} · ${folderName(target.folder)}` : place
-  return <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (!next) setError("") }}>
+  return <Popover.Root open={open} onOpenChange={next => next ? setOpen(true) : close()}>
     <Popover.Trigger type="button" aria-label={`Run on: ${label}`} disabled={disabled}
       title={target ? `Runs in ${target.folder ?? "your home folder"}` : "Choose where this session runs"} onMouseDown={event => event.preventDefault()}>
       {icon}<span>{label}</span>
@@ -74,14 +75,14 @@ export function RunOn({ session, available, value, disabled, onChange, onBusy }:
       <Popover.Content className="menu select-menu run-on-menu" aria-label="Run on" sideOffset={6} align="start" collisionPadding={10}>
         <div className="select-options" role="listbox" aria-label="Run on">
           <Choice icon={<Cloud size={16} />} label="Cloud" hint="Keeps going when you close the app" selected={!target}
-            disabled={connecting} onChoose={() => { onChange(null); setOpen(false) }} />
+            disabled={connecting} onChoose={() => { onChange(null); close() }} />
           <Choice icon={connecting && !target ? <LoaderCircle size={16} className="spinning" /> : <Laptop size={16} />} label="This computer" selected={Boolean(target)}
             hint={available ? "Uses your files, terminal and apps" : "Needs Claude Code or Codex"} disabled={connecting || !available} onChoose={() => void useComputer()} />
         </div>
         {error && <p role="alert">{error}</p>}
         {target && <div className="select-options run-on-folders" role="listbox" aria-label="Folder">
           <Choice icon={<House size={16} />} label="Home folder" selected={!target.folder} disabled={connecting}
-            onChoose={() => { onChange({ ...target, folder: null }); setOpen(false) }} />
+            onChoose={() => { onChange({ ...target, folder: null }); close() }} />
           <Choice icon={<FolderOpen size={16} />} label={target.folder ? folderName(target.folder) : "Choose folder…"} hint={target.folder ? "Change…" : undefined}
             title={target.folder ?? undefined} selected={Boolean(target.folder)} disabled={connecting} onChoose={() => void chooseFolder()} />
         </div>}
