@@ -152,6 +152,10 @@ const ConfigSchema = z.object({
   litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
+  /** A LiteLLM agent key that may start agent sessions. Each run then gets its own session instead of the shared key. */
+  litellmAgentKey: z.string().optional(),
+  /** The LiteLLM team for runs whose person has none. */
+  litellmAgentTeam: z.string().optional(),
   gatewayRequestTagsEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")).default([]),
   anthropicApiKey: z.string().optional(),
@@ -303,6 +307,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
+    litellmAgentKey: env.LITELLM_AGENT_KEY?.trim() || undefined,
+    litellmAgentTeam: env.LITELLM_AGENT_TEAM?.trim() || undefined,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     githubOrganization: env.GITHUB_ORGANIZATION,
     githubAppId: env.GITHUB_APP_ID,

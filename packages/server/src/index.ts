@@ -28,7 +28,9 @@ import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
+import { registerServiceRelay } from "./routes/service-relay.js"
 import { ConnectorOAuth } from "./gateway/connector-oauth.js"
+import { AgentSessions } from "./gateway/agent-sessions.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
@@ -187,7 +189,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
-  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
+  if (config.litellmAgentKey && !gatewayLogin) throw new Error("LITELLM_AGENT_KEY needs people to sign in. Set MOYAI_AUTH_MODE to accounts, proxy, or litellm.")
+  const agentSessions = config.litellmAgentKey && gatewayLogin ? new AgentSessions(store,
+    async () => (await gatewaySettings?.current())?.url ?? stripTrailingSlashes(config.litellmApiBase).replace(/\/v1$/, ""),
+    { key: config.litellmAgentKey, defaultTeam: config.litellmAgentTeam, sessionSecret: config.sessionSecret }) : undefined
+  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions, agentSessions)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
@@ -354,6 +360,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAppSettingsRoutes(app, config, gatewayOptions)
   registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
+  if (gatewayLogin && agentSessions) registerServiceRelay(app, gatewayLogin, store, agentSessions)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)

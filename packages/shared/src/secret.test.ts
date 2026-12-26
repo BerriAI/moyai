@@ -46,6 +46,10 @@ test("a turn request survives the trip from server to runner", () => {
     attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
     restoreUrl: null, workspaceFiles: {}, env: { PLAIN: "value" }, personalSecrets: { EXAMPLE: "personal" },
     relayedSecrets: { STRIPE_KEY: { host: "api.example.com", value: "relayed" } },
+    gatewayServices: {
+      url: "https://moyai.example/api/internal/gateway/apis/", token: "services",
+      available: [{ name: "stripe", url: "https://api.example.com", howToUse: "", allow: [{ methods: ["GET"], paths: ["/*"], asks: false }] }],
+    },
     computerKey: "computer", steeringKey: "steer",
     gitRelay: { baseUrl: "https://moyai.example/api/internal/git/", token: "git-token", hosts: ["gitlab.example.com"], identities: { "gitlab.example.com": { name: "a", email: "a@example.com" } } },
     gitHubApiRelay: { baseUrl: "https://moyai.example/api/internal/github/api/", token: "api-token" },

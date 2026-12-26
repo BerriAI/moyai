@@ -1,0 +1,116 @@
+import assert from "node:assert/strict"
+import { once } from "node:events"
+import { createServer, type IncomingMessage } from "node:http"
+import type { AddressInfo } from "node:net"
+import { test, type TestContext } from "node:test"
+import Fastify from "fastify"
+import type { Approval } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { AgentSessions } from "../gateway/agent-sessions.js"
+import { createServer as createMoyai } from "../index.js"
+import { SecretBox } from "../workspace/messages.js"
+import { registerServiceRelay } from "./service-relay.js"
+
+const email = "alice@example.test"
+const now = () => new Date().toISOString()
+
+/** A run in progress, the relay, and a LiteLLM that records what reaches it. */
+async function setup(t: TestContext) {
+  const reached: { line: string; headers: IncomingMessage["headers"]; body: string }[] = []
+  const litellm = createServer(async (request, response) => {
+    let body = ""
+    for await (const chunk of request) body += chunk
+    reached.push({ line: `${request.method} ${request.url}`, headers: request.headers, body })
+    const json = (value: unknown, status = 200) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value))
+    if (request.url === "/v1/mcp/server") return json([])
+    if (request.url!.startsWith("/v1/services")) return json({ services: [] })
+    if (request.url === "/v1/agent_sessions") return json({ id: "as-1", token: "session-token", expires_at: new Date(Date.now() + 3_600_000) }, 201)
+    if (request.url!.startsWith("/v1/agent_approvals/")) return json({})
+    response.writeHead(418, { "content-type": "text/html", "set-cookie": "a=b", "x-litellm-error": "none" }).end("<script>")
+  })
+  litellm.listen(0, "127.0.0.1")
+  await once(litellm, "listening")
+  t.after(() => { litellm.close(); litellm.closeAllConnections() })
+
+  const store = new MemoryStore()
+  const session = await store.createSession({ id: "chat-1", userId: "alice", teamId: "team-a", harnessId: "claude-code", modelId: "team-model" } as Parameters<MemoryStore["createSession"]>[0])
+  await store.updateSession(session.id, { sandboxId: "box-1" })
+  const run = await store.createRun({
+    id: "run-1", sessionId: session.id, operationKey: "one", status: "running", prompt: "", initiatorUserId: "alice", initiatorSource: "web",
+    harnessId: "claude-code", modelId: "team-model", sandboxId: "box-1", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: now(), finishedAt: null,
+  })
+  const box = new SecretBox("<SESSION_SECRET>".repeat(3))
+  const login = {
+    open: <T>(purpose: string, sealed?: string | null) => box.open<T>(purpose, sealed),
+    account: async () => ({ user: { id: "alice", email, name: "Alice", role: "member" as const, teamId: "team-a" } }),
+  } as unknown as Parameters<typeof registerServiceRelay>[1]
+  const app = Fastify()
+  t.after(() => app.close())
+  registerServiceRelay(app, login, store, new AgentSessions(store, async () => `http://127.0.0.1:${(litellm.address() as AddressInfo).port}`,
+    { key: "platform-key", sessionSecret: "<SESSION_SECRET>".repeat(3) }))
+  const url = await app.listen({ host: "127.0.0.1", port: 0 })
+  const seal = (purpose = "run-services", userId = "alice") => box.seal(purpose, { userId, runId: run.id, revision: "1", expires: Date.now() + 60_000 })
+  const send = (path: string, init: RequestInit = {}, token = seal()) =>
+    fetch(`${url}/api/internal/gateway${path}`, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } })
+  const ask = (requestId: string, decided: Partial<Approval>) => store.createApproval({
+    id: "asked-1", sessionId: session.id, runId: run.id, toolName: "POST /stripe/refunds", summary: "", input: { requestId },
+    status: "approved", decidedBy: "alice", decidedAt: now(), createdAt: now(), ...decided,
+  })
+  const answer = () => send("/approvals", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ approvalId: "asked-1", requestId: "ap-1" }) })
+  return { store, run, reached, seal, send, ask, answer, called: () => reached.filter(({ line }) => line.includes("/apis/")) }
+}
+
+test("a call reaches LiteLLM as it was sent, with the run's session instead of the run's credential", async t => {
+  const { send, called } = await setup(t)
+  const body = '{"amount": 10.0}'
+  const response = await send("/apis/stripe/v1/refunds?b=2&a=1", { method: "POST", body, headers: { "content-type": "application/json", "stripe-version": "1" } })
+
+  const [request, ...more] = called()
+  assert.equal(more.length, 0)
+  assert.equal(request!.line, "POST /apis/stripe/v1/refunds?b=2&a=1")
+  assert.equal(request!.body, body)
+  assert.equal(request!.headers.authorization, "Bearer session-token")
+  assert.equal(request!.headers["stripe-version"], "1")
+  assert.deepEqual([response.status, await response.text(), response.headers.get("x-litellm-error")], [418, "<script>", "none"])
+  assert.match(response.headers.get("content-security-policy")!, /sandbox/)
+  assert.equal(response.headers.get("set-cookie"), null)
+})
+
+test("only the credential of a run in progress is accepted", async t => {
+  const { send, seal, store, run, called } = await setup(t)
+  assert.equal((await send("/apis/stripe/x", {}, seal("run"))).status, 403)
+  assert.equal((await send("/apis/stripe/x", {}, seal("run-services", "bob"))).status, 403)
+  await store.updateRun(run.id, { status: "completed", finishedAt: now() })
+  assert.equal((await send("/apis/stripe/x")).status, 403)
+  assert.equal(called().length, 0)
+})
+
+test("the person's own answer is passed on", async t => {
+  const { ask, answer, reached } = await setup(t)
+  await ask("ap-1", { status: "denied" })
+  assert.equal((await answer()).status, 204)
+  const { line, headers, body } = reached.at(-1)!
+  assert.deepEqual([line, headers.authorization, JSON.parse(body)],
+    ["POST /v1/agent_approvals/ap-1", "Bearer platform-key", { decision: "denied", decided_by: { email } }])
+})
+
+for (const [name, requestId, decided, status] of [
+  ["one nobody gave yet", "ap-1", { status: "pending", decidedBy: null }, 409],
+  ["one about another request", "ap-2", {}, 409],
+  ["one from another run", "ap-1", { runId: "run-2" }, 409],
+  ["one a colleague gave", "ap-1", { decidedBy: "bob" }, 403],
+] as const) {
+  test(`an answer is not passed on: ${name}`, async t => {
+    const { ask, answer, reached } = await setup(t)
+    await ask(requestId, decided)
+    assert.equal((await answer()).status, status)
+    assert.equal(reached.some(({ line }) => line.includes("agent_approvals")), false)
+  })
+}
+
+test("Moyai does not start when it was given an agent key but nobody signs in", async () => {
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local", LITELLM_AGENT_KEY: "platform-key" })
+  await assert.rejects(createMoyai({ config, store: new MemoryStore() }), /needs people to sign in/)
+})

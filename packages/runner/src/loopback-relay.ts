@@ -52,7 +52,7 @@ export function forward(incoming: IncomingMessage, outgoing: ServerResponse, ups
 }
 
 /** A path that means the same thing to this relay and to the server behind it. */
-function plainPath(url: string): boolean {
+export function plainPath(url: string): boolean {
   const path = url.split("?", 1)[0]
   return path.startsWith("/") && !/\\|\/\/|%2e|%2f|%5c|\/\.{1,2}(?:\/|$)/i.test(path)
 }

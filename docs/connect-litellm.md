@@ -12,6 +12,20 @@ Automations use the service model credential for inference. An automation withou
 
 To set the gateway at install time instead, set `gateway.apiBase` (`--gateway-url` with the install script). For a shared key, create a Kubernetes Secret with a scoped `LITELLM_API_KEY` and set `gateway.existingSecret` to its name; the script does this when `LITELLM_API_KEY` is set in its environment.
 
+## Give each run its own agent session
+
+By default a run uses the shared key or the signed-in user's token. With LiteLLM agent sessions, each run gets a short-lived session instead. LiteLLM then limits every model, MCP, and API call to what the agent, the team, and the person are all allowed, and records the call under that person. The token stays on the Moyai server and ends with the run.
+
+1. In LiteLLM, set `general_settings.enable_agent_sessions: true`. Create an agent for Moyai with the models, MCP servers, and services it may use.
+2. Create a key for that agent that may start sessions for your teams, with `permissions.start_agent_sessions`. Give the key the same MCP servers as the agent, because Moyai reads the list with this key.
+3. Set `LITELLM_AGENT_KEY` to that key on the Moyai server. Set `LITELLM_AGENT_TEAM` to the LiteLLM team ID for people who have no team in Moyai, such as password users.
+
+LiteLLM finds the person by their verified email, so each person needs a LiteLLM user with that email in the team. A run fails when LiteLLM starts no session. It never falls back to the shared key.
+
+The agent can also call the APIs an admin added as LiteLLM services. LiteLLM adds the key. When a call needs approval, Moyai asks the person in the chat, and only the person the run works for can approve it. When they have not connected their own key, the agent gives them the link.
+
+Additional models in scripts, image generation, the Skills Hub, and Moyai's own model catalog still use the connection from **Settings → AI Gateway**.
+
 ## Identify Moyai requests in LiteLLM
 
 Moyai sends `x-litellm-tags: moyai` to LiteLLM and adds a harness tag such as `moyai-harness:claude-code` and a session tag `moyai-session:<session id>` on session requests. **Settings → Usage** in Moyai links to the LiteLLM usage dashboard pre-filtered to the `moyai` tag, so spend and usage analytics live in the gateway rather than a second dashboard. It sets the gateway-facing User-Agent to `Moyai`. In the LiteLLM dashboard, open **Logs** and look for `moyai` in the **Tags** column (`request_tags` in the spend log).

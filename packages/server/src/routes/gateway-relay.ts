@@ -25,8 +25,9 @@ import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { withUpstreamRequest } from "../gateway/upstream.js"
 import { activeCredentialGrant, automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
+import { actingFor } from "../gateway/agent-sessions.js"
 
-interface RunAccess extends LoginRef {
+export interface RunAccess extends LoginRef {
   connectorId?: string
   service?: boolean
   task?: boolean
@@ -577,6 +578,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             traceparent: propagated.traceparent ?? access.traceparent,
             tracestate: propagated.tracestate,
           }))
+          const { agentSessions } = gateway
+          const asRun = async (path: string, init: RequestInit, revision: string) => agentSessions!.request(run,
+            access.service ? { teamId: session.teamId } : actingFor((await login.account(access.userId, revision, "task")).user), path, init)
           const availableModels = (revision: string) => scriptModels(login, access.userId, revision, headers, abort.signal)
           if (catalog) {
             const data = access.service
@@ -725,7 +729,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               abort.signal.addEventListener("abort", abortFirstToken, { once: true })
             }
             try {
-              const result = await (access.service
+              const result = await (agentSessions && !script
+                ? withUpstreamRequest(signal => asRun(upstream, { ...init, signal }, revision), init.signal, onUpstreamRequest)
+                : access.service
                 ? withUpstreamRequest(signal => gateway.serviceModelRequest(upstream, { ...init, signal }), init.signal, onUpstreamRequest)
                 : script ? login.scriptRequest(access.userId, path + search, init, revision, onUpstreamRequest)
                 : login.request(access.userId, upstream, init, revision, onUpstreamRequest))
@@ -759,7 +765,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // scope, the bot's tool selection and the forwarded (clamped)
             // protocol version, so a rotation or scope change never serves a
             // stale catalog.
-            const replayScope = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
+            const replayScope = !agentSessions && !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
               mcpSession === undefined && rpc.params?.cursor === undefined && !access.perUser && !access.connectorId
               ? await login.sharedMcpDiscoveryScope(access.userId, revision) : undefined
             toolListKey = replayScope !== undefined
@@ -773,7 +779,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               endSpan()
               return reply.header("cache-control", "no-store").send({ ...fresh, id: rpc!.id })
             }
-            const sendMcp = access.perUser ? login.connectorRequest.bind(login)
+            const sendMcp = agentSessions
+              ? (_userId: string, path: string, init: RequestInit, revision?: string) => asRun(path, init, revision ?? access.revision)
+              : access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
             const dispatch = (signal: AbortSignal) => context.with(relayCtx, async () =>
               sendMcp(access.userId, path, {

@@ -16,6 +16,7 @@ import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 import type { GatewayAppOptions } from "./app-options.js"
+import type { AgentSessions } from "./agent-sessions.js"
 
 export interface ModelEntry {
   id: string
@@ -192,6 +193,7 @@ export class LiteLLMGateway {
     readonly login?: DelegatedGatewayLogin,
     private readonly settings?: GatewaySettings,
     private readonly options?: GatewayAppOptions,
+    readonly agentSessions?: AgentSessions,
   ) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
     this.skills = new SkillsHub(login)
@@ -277,6 +279,7 @@ export class LiteLLMGateway {
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
+      gatewayServiceToken: interactive && this.agentSessions ? login.seal("run-services", runAccess) : undefined,
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
