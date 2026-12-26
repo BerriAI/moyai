@@ -2350,6 +2350,41 @@ test("bot chat identifies the owner without exposing an account ID or offering a
   assert.equal(submit.mock.callCount(), 0)
 })
 
+test("Home switches incognito on and chooses what the chat can use", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, container, render } = await sessionView(t)
+  type Props = React.ComponentProps<typeof import("../src/components/SessionView").SessionView>
+  let mode: Props["incognito"]
+  const onChangeIncognito: Props["onChangeIncognito"] = next => { mode = next }
+  const show = () => render(false, null, [], undefined, [], { incognito: mode, onChangeIncognito })
+  const toggle = () => container.querySelector<HTMLButtonElement>('button[aria-label="Incognito"]')!
+  const picker = () => container.querySelector<HTMLButtonElement>(".incognito-mode")
+  await show()
+  assert.equal(container.querySelector("h1")!.textContent, "What are we building?")
+  assert.equal(toggle().getAttribute("aria-pressed"), "false")
+  assert.equal(picker(), null)
+
+  await act(async () => toggle().click())
+  assert.equal(mode, "personalized")
+  await show()
+  assert.equal(toggle().getAttribute("aria-pressed"), "true")
+  assert.equal(container.querySelector("h1")!.textContent, "Incognito chat")
+  assert.match(container.textContent!, /can use your memory/)
+  assert.match(container.textContent!, /saved in your sessions/)
+
+  await act(async () => { picker()!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+  const choices = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+  assert.deepEqual(choices.map(item => item.getAttribute("aria-checked")), ["true", "false"])
+  await act(async () => choices[1].click())
+  assert.equal(mode, "unpersonalized")
+  await show()
+  assert.equal(picker()!.textContent, "Unpersonalized")
+  assert.match(container.textContent!, /ignores your memory/)
+
+  await act(async () => toggle().click())
+  assert.equal(mode, undefined)
+})
+
 test("an owner can edit a bot without exposing or replacing its saved blueprint", async t => {
   const { bot: original, chat } = botChat()
   const bot = { ...original, blueprintId: "custom-blueprint" }
