@@ -47,17 +47,17 @@ it("reads upstream error classes only for the matching MCP tool", () => {
   }
 })
 
-it("reads 1Password error classes for both tools in every tool name form", () => {
-  for (const tool of ["list_onepassword", "use_onepassword_field"]) {
-    for (const errorClass of ["onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled",
-      "onepassword.access_denied", "onepassword.invalid_request", "onepassword.upstream_error"]) {
+it("reads secret manager error classes for both tools in every tool name form", () => {
+  for (const tool of ["list_secrets", "use_secret"]) {
+    for (const errorClass of ["secrets.no_match", "secrets.unavailable", "secrets.lookup_failed", "secrets.cancelled",
+      "secrets.access_denied", "secrets.invalid_request", "secrets.upstream_error"]) {
       const { text } = toolErrorContent(errorClass, "safe guidance")
-      assert.equal(readToolErrorClass(`mcp__onepassword__${tool}`, text), errorClass)
-      assert.equal(readToolErrorClass(`onepassword: ${tool}`, text), errorClass)
-      assert.equal(readToolErrorClass(`onepassword · ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`mcp__secrets__${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`secrets: ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`secrets · ${tool}`, text), errorClass)
       assert.equal(readToolErrorClass(`other: ${tool}`, text), undefined)
     }
-    assert.equal(readToolErrorClass(`mcp__onepassword__${tool}`, toolErrorContent("skills.not_found", "").text), undefined)
+    assert.equal(readToolErrorClass(`mcp__secrets__${tool}`, toolErrorContent("skills.not_found", "").text), undefined)
   }
 })
 

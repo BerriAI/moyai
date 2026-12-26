@@ -2,14 +2,39 @@ import assert from "node:assert/strict"
 import { randomBytes, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { ItemFieldType, ItemState } from "@1password/sdk"
-import { RunSchema, SessionSchema } from "@moyai/shared"
+import { reveal, RunSchema, SessionSchema, type Run, type Secret, type Session } from "@moyai/shared"
+import Fastify from "fastify"
+import { registerProxyApiAuthentication } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
+import { registerCredentialRoutes } from "../routes/credentials.js"
 import { SecretBox } from "../workspace/messages.js"
-import { OnePasswordSecrets } from "./onepassword.js"
+import type { CredentialBroker } from "./broker.js"
+import { onePasswordSource } from "./onepassword.js"
+import { SecretSources } from "./secret-sources.js"
 
 const vaults = Array.from({ length: 5 }, (_, i) => ({ id: `v${i}`, title: `Vault ${i}` }))
-const lookup = { vault: "Vault 4", item: "Example", field: "API key" }
+const path = ["Vault 4", "Example", "API key"]
+const lookup = { action: "read", source: "onepassword", path } as const
+
+function connection(...args: ConstructorParameters<typeof SecretSources>) {
+  const sources = new SecretSources(...args)
+  const source = sources.get("onepassword")
+  assert.ok(source)
+  return {
+    sources,
+    change: (token: string | null) => source.change(token),
+    status: () => source.status(),
+    async forTurn(session: Session, run: Run) {
+      const [grant] = await sources.forTurn(session, run)
+      return grant && reveal(grant.token)
+    },
+    async request(grant: string, request: Parameters<typeof sources.request>[1]) {
+      const result = await sources.request(grant, request)
+      return result && "value" in result ? { value: reveal(result.value as Secret) } : result
+    },
+  }
+}
 
 async function fixture() {
   const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomBytes(32).toString("hex") })
@@ -43,21 +68,21 @@ async function fixture() {
       },
     },
   }
-  const secrets = new OnePasswordSecrets(config, store, new SecretBox(config.sessionSecret), async token => {
+  const secrets = connection(config, store, new SecretBox(config.sessionSecret), [onePasswordSource(async token => {
     if (token === "invalid") throw new Error("Invalid service account")
     return reader
-  })
-  return { config, secrets, store, session, run, field, reader }
+  })])
+  return { config, secrets, sources: secrets.sources, store, session, run, field, reader }
 }
 
 test("the saved connection survives a broker restart and a replacement with no vaults", async () => {
   const { config, secrets, store, session, run, field, reader } = await fixture()
   const token = randomUUID()
   await secrets.change(token)
-  const restarted = new OnePasswordSecrets(config, store, new SecretBox(config.sessionSecret), async auth => {
+  const restarted = connection(config, store, new SecretBox(config.sessionSecret), [onePasswordSource(async auth => {
     if (auth === token) return reader
     return { ...reader, vaults: { list: async () => [] } }
-  })
+  })])
   assert.equal(await restarted.change(randomUUID()), undefined)
   assert.deepEqual(await restarted.status(), { vaults: vaults.map(v => v.title) })
   const grant = await restarted.forTurn(session, run)
@@ -76,17 +101,19 @@ test("one connection lists five vaults, only reveals the requested field, and se
   assert.ok(grant)
   assert.ok(!(await store.getGatewayGrant("organization:onepassword"))?.includes(token))
   assert.deepEqual(await secrets.status(), { vaults: vaults.map(v => v.title) })
-  assert.deepEqual(await secrets.request(grant, {}), { entries: vaults, nextOffset: undefined })
-  assert.deepEqual(await secrets.request(grant, { vault: "v4", item: lookup.item }), {
+  assert.deepEqual(await secrets.request(grant, { action: "list", source: "onepassword", path: [] }), { entries: vaults, nextOffset: undefined })
+  assert.deepEqual(await secrets.request(grant, { action: "list", source: "onepassword", path: ["v4", "Example"] }), {
     entries: [{ id: "key", title: "API key" }], nextOffset: undefined,
   })
   assert.deepEqual(await secrets.request(grant, lookup), { value: field.value })
+  assert.deepEqual(await secrets.request(grant, { ...lookup, path: ["other", ...path.slice(1)] }), { missing: true })
+  assert.deepEqual(await secrets.request(grant, { ...lookup, path: path.slice(0, 2) }), { missing: true }, "an item is not a field")
+  assert.deepEqual(await secrets.request(grant, { ...lookup, path: [...path, "more"] }), { missing: true }, "nothing is below a field")
   field.value = randomUUID()
   await assert.rejects(secrets.change("invalid"))
   assert.deepEqual(await secrets.request(grant, lookup), { value: field.value })
   reader.items.list = async () => ["a", "b"].map(id => ({ id, title: "Example", state: ItemState.Active }))
   assert.deepEqual(await secrets.request(grant, lookup), { missing: true })
-  assert.deepEqual(await secrets.request(grant, { ...lookup, vault: "other" }), { missing: true })
 })
 
 test("turn grants stop on replacement, disconnect and loss of the current human's access", async () => {
@@ -119,4 +146,38 @@ test("a completed turn cannot collect an in-flight field", async () => {
   }
   assert.equal(await secrets.request(grant, lookup), undefined)
   assert.equal((await store.getRun(run.id))?.status, "completed")
+})
+
+test("a connection and a turn grant from before the shared interface still work", async () => {
+  const { config, secrets, store, session, run, field } = await fixture()
+  const box = new SecretBox(config.sessionSecret)
+  const saved = { id: "connection", token: "saved fixture", vaults: ["Vault 4"] }
+  await store.updateGatewayGrant("organization:onepassword", async () => box.seal("organization:onepassword", saved))
+  assert.deepEqual(await secrets.status(), { vaults: ["Vault 4"] })
+  const grant = box.seal("onepassword-turn", {
+    connectionId: "connection", runId: run.id, userId: "member", sessionId: session.id,
+    sandboxId: "sandbox", writerEpoch: 1, expires: Date.now() + 60_000,
+  })
+  assert.deepEqual(await secrets.request(grant, lookup), { value: field.value })
+})
+
+test("a runner from before the shared interface can still list and read", async () => {
+  const { config, secrets, sources, session, run, field } = await fixture()
+  await secrets.change(randomUUID())
+  const grant = await secrets.forTurn(session, run)
+  const app = Fastify()
+  registerProxyApiAuthentication(app, config, async () => null)
+  registerCredentialRoutes(app, config, { secretSources: sources } as unknown as CredentialBroker)
+  const ask = async (payload: object) => {
+    const response = await app.inject({
+      method: "POST", url: "/api/internal/onepassword", payload, headers: { authorization: `Bearer ${grant}` },
+    })
+    return response.statusCode === 200 ? response.json() : response.statusCode
+  }
+  assert.deepEqual(await ask({}), { entries: vaults })
+  assert.deepEqual(await ask({ query: "vault 3" }), { entries: [vaults[3]] })
+  assert.deepEqual(await ask({ vault: "Vault 4", item: "Example" }), { entries: [{ id: "key", title: "API key" }] })
+  assert.deepEqual(await ask({ vault: "Vault 4", item: "Example", field: "API key" }), { value: field.value })
+  assert.equal(await ask({ vault: "Vault 4", item: "Example", field: "nope" }), 404)
+  assert.equal(await ask({ vault: 4 }), 400)
 })
