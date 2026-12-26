@@ -7,7 +7,7 @@ import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
-import { ComposerDraft } from "../src/components/composerDraft"
+import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
 import type Settings from "../src/components/Settings"
@@ -1467,21 +1467,30 @@ test("a send that fails after the person leaves keeps its text and error", async
   assert.match(v.alert() ?? "", /Server refused/)
 })
 
-test("signing out stops an upload and never sends its message", async t => {
-  const v = await draftScenario(t)
-  const { useComposerDrafts } = await import("../src/components/composerDraft")
-  const { createRoot } = await import("react-dom/client")
-  let draft!: ComposerDraft
-  const root = createRoot(document.createElement("div"))
-  function SignedIn() { draft = useComposerDrafts()("a"); return null }
-  await act(() => root.render(React.createElement(SignedIn)))
-  await v.render(false, v.a, [], undefined, [], { composerDraft: draft })
-  await v.attach()
-  await v.send()
-  await act(() => root.unmount())
-  assert.equal(v.abort.mock.callCount(), 1)
-  assert.equal(v.submit.mock.callCount(), 0)
-})
+for (const [event, end] of [
+  ["signing out", ({ unmount }) => unmount()],
+  ["deleting the session", ({ drafts }) => drafts.drop("a")],
+] satisfies [string, (app: { drafts: ReturnType<typeof useComposerDrafts>; unmount: () => void }) => void][]) {
+  test(`${event} stops an upload and never sends its message`, async t => {
+    const v = await draftScenario(t)
+    const { createRoot } = await import("react-dom/client")
+    let drafts!: ReturnType<typeof useComposerDrafts>
+    const root = createRoot(document.createElement("div"))
+    function SignedIn() { drafts = useComposerDrafts(); return null }
+    await act(() => root.render(React.createElement(SignedIn)))
+    const draft = drafts.open("a")
+    await v.render(false, v.a, [], undefined, [], { composerDraft: draft })
+    await v.attach()
+    await v.send()
+    await act(async () => end({ drafts, unmount: () => root.unmount() }))
+    assert.equal(v.abort.mock.callCount(), 1)
+    assert.equal(v.submit.mock.callCount(), 0)
+    if (event === "deleting the session") {
+      assert.notEqual(drafts.open("a"), draft)
+      await act(() => root.unmount())
+    }
+  })
+}
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))

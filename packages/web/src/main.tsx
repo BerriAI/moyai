@@ -119,7 +119,7 @@ function App({ account, onAccountChange }: {
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   const activeSessionIdRef = React.useRef(activeSessionId)
-  const composerDraft = useComposerDrafts()
+  const composerDrafts = useComposerDrafts()
   const creationGeneration = React.useRef(0)
   // Counts the times the person left a composer, so a send can tell whether they are still there.
   const composerExits = React.useRef(0)
@@ -925,6 +925,7 @@ function App({ account, onAccountChange }: {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
+            composerDrafts.drop(id)
             if (activeSessionIdRef.current === id) navigateSession(null, { replace: true })
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
@@ -961,7 +962,7 @@ function App({ account, onAccountChange }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
-            composerDraft={composerDraft(activeSessionId)}
+            composerDraft={composerDrafts.open(activeSessionId)}
             slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}

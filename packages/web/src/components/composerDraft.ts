@@ -43,9 +43,16 @@ export function useComposerDrafts() {
   React.useEffect(() => () => {
     for (const draft of drafts.values()) draft.stop()
   }, [drafts])
-  return (sessionId: string | null) => {
-    let draft = drafts.get(sessionId)
-    if (!draft) drafts.set(sessionId, draft = new ComposerDraft())
-    return draft
+  return {
+    open(sessionId: string | null) {
+      let draft = drafts.get(sessionId)
+      if (!draft) drafts.set(sessionId, draft = new ComposerDraft())
+      return draft
+    },
+    /** Let go of a deleted session's draft and files. */
+    drop(sessionId: string) {
+      drafts.get(sessionId)?.stop()
+      drafts.delete(sessionId)
+    },
   }
 }
