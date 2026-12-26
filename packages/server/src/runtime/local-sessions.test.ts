@@ -20,7 +20,7 @@ import { injectAsUser } from "../auth/auth.js"
 import { internalMcpAccess } from "./delegation-access.js"
 import { accountComputerId, localizeRunnerRequest } from "./local-sessions.js"
 
-const runnerEntry = fileURLToPath(new URL("../../../runner/dist/index.js", import.meta.url))
+const runnerEntry = fileURLToPath(new URL("../../../runner/src/index.ts", import.meta.url))
 
 const harness = `#!${process.execPath}
 const fs = require("node:fs")
@@ -112,7 +112,7 @@ class TestComputer {
     await once(probe, "listening")
     const { port } = probe.address() as AddressInfo
     probe.close()
-    const child = spawn(process.execPath, [runnerEntry], { stdio: ["pipe", "pipe", "inherit"], env: {
+    const child = spawn(process.execPath, ["--import", "tsx", runnerEntry], { stdio: ["pipe", "pipe", "inherit"], env: {
       PATH: this.path, HOME: this.root, PORT: String(port), MOYAI_PROJECT_DIR: folder ?? join(this.root, "home"),
       MOYAI_WORKSPACE_DIR: join(this.root, "state", sandboxId), MOYAI_RUNNER_ACCESS_KEY: accessKey, OPENSANDBOX_ID: sandboxId,
       MOYAI_INTERNAL_URL: `http://127.0.0.1:${this.callbackPort}`,
@@ -259,6 +259,24 @@ it("stops a turn while the computer is away, and tells the computer when it retu
   await api("POST", `/api/sessions/${id}/messages`, { content: "write it" })
   await delay(100)
   assert.equal((await settled(id)).status, "idle", JSON.stringify((await store.listEvents(id)).at(-1)))
+})
+
+it("keeps a stop when the connection breaks before the computer answers", async t => {
+  const { store, computer, api, enable, start, settled, until } = await setup(t)
+  await enable()
+  await computer.connect()
+  const { body } = await start("SLOW")
+  const id = body.session.id as string
+  await until(async () => (await store.listEvents(id)).some(event => String(event.payload.text).includes("tick2")))
+  // A sleeping computer looks connected until the next heartbeat.
+  computer.serveRaw = stream => { stream.destroy() }
+  assert.equal((await api("POST", `/api/sessions/${id}/interrupt`)).status, 200)
+  assert.equal((await store.listLocalStops(computer.id)).length, 1)
+  computer.serveRaw = undefined
+  await computer.drop()
+  await computer.connect()
+  await settled(id)
+  assert.equal((await store.listRuns(id))[0].status, "interrupted")
 })
 
 it("still stops a turn that reconnects before it sees the stop", async t => {
@@ -410,7 +428,7 @@ it("lets other sessions read a session on a computer, and only its owner work in
 })
 
 it("reports a turn as failed when the app restarted while it ran", async t => {
-  const { store, computer, enable, start, settled, until } = await setup(t)
+  const { store, server, computer, enable, start, settled, until } = await setup(t)
   await enable()
   await computer.connect()
   const { body } = await start("SLOW")
@@ -421,6 +439,13 @@ it("reports a turn as failed when the app restarted while it ran", async t => {
   assert.equal(session.status, "failed")
   assert.match(String((await store.listEvents(id)).findLast(event => event.kind === "error")!.payload.message), /app on your computer restarted/)
   assert.equal(session.sandboxId, `local-${id}`)
+
+  // A restarted server resumes the turn with a new request, and gets the same answer.
+  const { endpoint, headers } = await (server.orchestrator as unknown as { runner(of: typeof session): Promise<{ endpoint: string; headers: Record<string, string> }> }).runner(session)
+  const [run] = await store.listRuns(id)
+  const resumed = await fetch(`${endpoint}/turns/${run.id}/events?${new URLSearchParams({ sessionId: id, epoch: String(run.writerEpoch), after: "2" })}`, { headers })
+  assert.equal(resumed.status, 200)
+  assert.match(await resumed.text(), /app on your computer restarted/)
 })
 
 it("lets runners reach only Moyai's internal routes, without a browser session", async t => {
