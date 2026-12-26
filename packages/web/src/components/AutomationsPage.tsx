@@ -19,7 +19,7 @@ type AutomationList = Awaited<ReturnType<typeof api.listAutomations>>
 const automationsKey = ["automations"]
 const runsShown = 10
 const icons: Record<RunState, typeof CircleCheck> = {
-  running: Loader2, approval: CircleAlert, finished: CircleCheck, failed: CircleAlert, sign_in: CircleAlert, skipped: CircleMinus,
+  running: Loader2, approval: CircleAlert, finished: CircleCheck, failed: CircleAlert, sign_in: CircleAlert, skipped: CircleMinus, ended: CircleMinus,
 }
 
 function RunIcon({ state }: { state: RunState }) {
@@ -68,22 +68,33 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
   const openList = (options?: { replace?: boolean }) => navigate({ ...route, automationId: null }, options)
   const nextLabel = (item: Automation) => !item.enabled ? "Paused" : nextRuns[item.id] ? relativeTime(nextRuns[item.id]!) : ""
 
+  const nextOf = (item: Automation) => nextLabel(item) || (item.triggerType === "webhook" ? "When triggered" : automations.isFetching ? "Updating…" : "Not scheduled")
+
   // Show the write at once, then refetch. The refetch also replaces a list request that started before the write.
-  function applyWrite(change: (list: Automation[]) => Automation[]) {
-    queryClient.setQueryData<AutomationList>(automationsKey, list => ({ ...list, automations: change(list?.automations ?? []) }))
+  // Only the server works out the next run, so the old one goes until it answers.
+  function applyWrite(id: string, change: (list: Automation[]) => Automation[]) {
+    queryClient.setQueryData<AutomationList>(automationsKey, list => ({
+      ...list, automations: change(list?.automations ?? []), nextRuns: { ...list?.nextRuns, [id]: null },
+    }))
     void queryClient.invalidateQueries({ queryKey: automationsKey })
   }
   const action = useMutation({
     mutationFn: async ({ item, kind }: { item: Automation; kind: "run" | "toggle" }) => {
       if (kind === "run") {
         const { sessionId } = await api.runAutomation(item.id)
-        if (!sessionId) throw new Error("Task limit reached. Try again when a session finishes.")
+        if (!sessionId) {
+          // The automation records why when its own previous run is in the way.
+          const { automations: latest } = await api.listAutomations()
+          const current = latest.find(value => value.id === item.id)
+          throw new Error(current?.lastRunStatus === "skipped_concurrency" && current.lastRunError
+            ? current.lastRunError : "Task limit reached. Try again when a session finishes.")
+        }
         onRunStarted()
         setNotice(`${item.name} is running.`)
         return
       }
       const { automation } = await api.updateAutomation(item.id, { enabled: !item.enabled })
-      applyWrite(list => list.map(value => value.id === item.id ? { ...automation, webhookToken: null } : value))
+      applyWrite(item.id, list => list.map(value => value.id === item.id ? { ...automation, webhookToken: null } : value))
       setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
     },
     onMutate: () => setNotice(""),
@@ -95,7 +106,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
     onSuccess: (_removed, item) => {
       setRemoving(undefined)
       openList({ replace: true })
-      applyWrite(list => list.filter(value => value.id !== item.id))
+      applyWrite(item.id, list => list.filter(value => value.id !== item.id))
       setNotice(`${item.name} removed.`)
     },
   })
@@ -113,7 +124,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
       <Button className="automation-back" variant="ghost" size="sm" onClick={() => openList()}><ArrowLeft />Automations</Button>
       {loadError}
       {selected ? <Detail key={selected.id} item={selected} agent={automationAgent(selected, bots).name} avatar={<BotAvatar bot={automationAgent(selected, bots)} />}
-        ownerName={ownerName} next={nextLabel(selected) || "When triggered"} sessions={sessions} onOpenSession={onOpenSession}
+        ownerName={ownerName} next={nextOf(selected)} sessions={sessions} onOpenSession={onOpenSession}
         error={action.error ? errorMessage(action.error) : ""}
         actions={<div className="management-actions">
           <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => action.mutate({ item: selected, kind: "run" })}>
@@ -155,7 +166,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
     </div>}
     {editor && <AutomationEditor noun="automation" bots={bots} editing={editor.item} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
       if (credential) setCredentials(credential)
-      applyWrite(list => list.some(item => item.id === saved.id) ? list.map(item => item.id === saved.id ? saved : item) : [saved, ...list])
+      applyWrite(saved.id, list => list.some(item => item.id === saved.id) ? list.map(item => item.id === saved.id ? saved : item) : [saved, ...list])
       setNotice(`${saved.name} ${editor.item ? "updated" : "created"}.`)
       setEditor(undefined)
       if (!editor.item) navigate({ ...route, automationId: saved.id })
@@ -177,6 +188,11 @@ function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error
 }) {
   const [all, setAll] = React.useState(false)
   const runs = sessions.filter(session => session.automationId === item.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  // The key follows each session's status, so a run that finishes is read again at once.
+  const statuses = useQuery({
+    queryKey: ["automation-runs", item.id, runs.map(session => `${session.id}:${session.status}`).join()], enabled: runs.length > 0,
+    queryFn: ({ signal }) => api.automationRuns(item.id, signal), placeholderData: previous => previous, refetchInterval: 30_000,
+  }).data?.statuses
   const problem = error || item.lastStartError || (item.lastRunStatus === "failed" || item.lastRunStatus === "auth_required" ? item.lastRunError : "")
   return <>
     <PanelHeader title={item.name}>{actions}</PanelHeader>
@@ -191,7 +207,7 @@ function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error
     {item.conditionScript && <section className="automation-block"><h2>Only runs when this passes</h2><pre className="automation-prompt">{item.conditionScript}</pre></section>}
     <section className="automation-block"><h2>Runs{runs.length > 0 && <span>{runs.length}</span>}</h2>
       {!runs.length ? <p className="management-muted">No runs yet.</p> : <ul className="automation-runs">{(all ? runs : runs.slice(0, runsShown)).map(session => {
-        const state = runState(session, item)
+        const state = runState(session, statuses?.[session.id], item)
         return <li key={session.id}><button onClick={() => onOpenSession(session.id)}>
           <span className="run-state" data-state={state}><RunIcon state={state} /><span className="run-word">{runStateLabel[state]}</span></span>
           <span className="automation-run-title">{session.title}</span><time dateTime={session.createdAt}>{relativeTime(session.createdAt)}</time><ChevronRight size={14} aria-hidden />

@@ -1,4 +1,4 @@
-import type { Automation, Bot, Session } from "@moyai/shared"
+import type { Automation, Bot, Run, Session } from "@moyai/shared"
 
 export const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
@@ -59,30 +59,38 @@ export function relativeTime(date: string, now = new Date()): string {
   return `${day}, ${value.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
 }
 
-export type RunState = "running" | "approval" | "finished" | "failed" | "sign_in" | "skipped"
+export type RunState = "running" | "approval" | "finished" | "failed" | "sign_in" | "skipped" | "ended"
 export const runStateLabel: Record<RunState, string> = {
-  running: "Running", approval: "Needs approval", finished: "Finished", failed: "Failed", sign_in: "Sign-in needed", skipped: "Skipped",
+  running: "Running", approval: "Needs approval", finished: "Finished", failed: "Failed", sign_in: "Sign-in needed", skipped: "Skipped", ended: "Ended",
 }
 type RunSession = Pick<Session, "id" | "status">
 
-/** One run is one session. Only the latest run records that its condition skipped it. */
-export function runState(session: RunSession, auto: Pick<Automation, "lastRunSessionId" | "lastRunStatus">): RunState {
+/**
+ * How one run went. A run is a session's first turn, so its own `status` decides: the session keeps changing as its
+ * sandbox pauses or someone replies. Without it, claim success or failure only where the session still shows it.
+ */
+export function runState(session: RunSession, status: Run["status"] | undefined, auto: Pick<Automation, "lastRunSessionId" | "lastRunStatus">): RunState {
+  switch (status) {
+    case "queued": case "running": return "running"
+    case "waiting_approval": return "approval"
+    case "failed": case "interrupted": return "failed"
+    // Only the latest run records that its condition skipped it.
+    case "completed": return session.id === auto.lastRunSessionId && auto.lastRunStatus === "condition_not_met" ? "skipped" : "finished"
+  }
   switch (session.status) {
     case "waiting_approval": return "approval"
-    case "running": case "allocating": case "checkpointing": return "running"
+    case "running": case "allocating": return "running"
     case "failed": return "failed"
-    default: return session.id === auto.lastRunSessionId && auto.lastRunStatus === "condition_not_met" ? "skipped" : "finished"
+    default: return "ended"
   }
 }
 
 /** The latest attempt, including one that never got as far as a session. */
 export function lastRun(auto: Automation, sessions: readonly RunSession[]): { state: RunState; at: string } | null {
   if (!auto.lastRunAt || !auto.lastRunStatus) return null
-  const session = sessions.find(item => item.id === auto.lastRunSessionId)
   const state = (): RunState => {
-    if (session?.status === "waiting_approval") return "approval"
     switch (auto.lastRunStatus) {
-      case "running": return "running"
+      case "running": return sessions.find(item => item.id === auto.lastRunSessionId)?.status === "waiting_approval" ? "approval" : "running"
       case "failed": return "failed"
       case "auth_required": return "sign_in"
       case "condition_not_met": case "skipped_concurrency": return "skipped"

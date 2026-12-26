@@ -42,14 +42,23 @@ test("the last run covers attempts that never started a session", () => {
     ["succeeded", "finished"], ["failed", "failed"], ["auth_required", "sign_in"], ["condition_not_met", "skipped"], ["skipped_concurrency", "skipped"], ["running", "running"],
   ] as const) assert.deepEqual(lastRun(auto({ lastRunAt: stamp, lastRunStatus }), []), { state, at: stamp })
   assert.equal(lastRun(auto({ lastRunAt: stamp, lastRunStatus: "running", lastRunSessionId: "s" }), [{ id: "s", status: "waiting_approval" }])?.state, "approval")
+  assert.equal(lastRun(auto({ lastRunAt: stamp, lastRunStatus: "succeeded", lastRunSessionId: "s" }), [{ id: "s", status: "waiting_approval" }])?.state, "finished", "a later reply is not the run")
+})
+
+test("a run keeps its own outcome when its session pauses or gets a reply", () => {
+  const latest = auto({ lastRunSessionId: "new", lastRunStatus: "succeeded" })
+  assert.equal(runState({ id: "old", status: "paused" }, "failed", latest), "failed")
+  assert.equal(runState({ id: "old", status: "running" }, "completed", latest), "finished")
+  assert.equal(runState({ id: "old", status: "idle" }, "interrupted", latest), "failed")
+  assert.equal(runState({ id: "new", status: "allocating" }, "queued", latest), "running")
+  assert.equal(runState({ id: "old", status: "paused" }, undefined, latest), "ended", "an unknown outcome is not called a success")
+  assert.equal(runState({ id: "new", status: "running" }, undefined, latest), "running")
 })
 
 test("only the latest run can show as skipped", () => {
   const skipped = auto({ lastRunSessionId: "new", lastRunStatus: "condition_not_met" })
-  assert.equal(runState({ id: "new", status: "idle" }, skipped), "skipped")
-  assert.equal(runState({ id: "old", status: "paused" }, skipped), "finished")
-  assert.equal(runState({ id: "old", status: "failed" }, skipped), "failed")
-  assert.equal(runState({ id: "new", status: "allocating" }, skipped), "running")
+  assert.equal(runState({ id: "new", status: "paused" }, "completed", skipped), "skipped")
+  assert.equal(runState({ id: "old", status: "paused" }, "completed", skipped), "finished")
 })
 
 test("an automation shows who runs it", () => {

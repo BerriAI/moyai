@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake, type Session } from "@moyai/shared"
+import { AutomationSchema, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -236,6 +236,14 @@ export class AutomationService {
     this.scheduler.schedule(saved)
     // Disclose a newly issued credential once, never on ordinary edits.
     return needsToken && !wasWebhook ? saved : { ...saved, webhookToken: null }
+  }
+
+  /** How each run went, limited to the sessions this request may list. */
+  async runStatuses(ownerId: string, id: string, sessions: Pick<Session, "id">[]): Promise<Record<string, RunStatus>> {
+    const auto = await this.store.getAutomation(id)
+    if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+    const visible = new Set(sessions.map(session => session.id))
+    return Object.fromEntries(Object.entries(await this.store.automationRunStatuses(id)).filter(([sessionId]) => visible.has(sessionId)))
   }
 
   async runNow(ownerId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {

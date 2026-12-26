@@ -16,7 +16,7 @@ const make = (change: Partial<Automation>) => AutomationSchema.parse({
 })
 const bot = BotSchema.parse({ id: "bot-1", name: "Build bot", ownerId: "moe", createdAt: stamp, updatedAt: stamp })
 const run = SessionSchema.parse({
-  id: "sess-1", title: "Nightly run", userId: "moe", modelId: "m", harnessId: "h", blueprintId: "b", automationId: "nightly", status: "failed", createdAt: stamp, updatedAt: stamp, lastActiveAt: stamp,
+  id: "sess-1", title: "Nightly run", userId: "moe", modelId: "m", harnessId: "h", blueprintId: "b", automationId: "nightly", status: "paused", createdAt: stamp, updatedAt: stamp, lastActiveAt: stamp,
 })
 
 async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean }) {
@@ -31,6 +31,10 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     if (path.startsWith("/api/bots")) return Response.json({ bots: [bot] })
     if (options.fail?.()) return Response.json({ error: "List unavailable" }, { status: 500 })
     const id = path.split("/")[3]
+    if (path.endsWith("/runs")) return Response.json({ statuses: { "sess-1": "failed" } })
+    if (path.endsWith("/run") && automations.find(item => item.id === id)?.maxConcurrency === 2) {
+      automations = automations.map(item => ({ ...item, lastRunStatus: "skipped_concurrency" as const, lastRunError: "Skipped because a previous run is still active." }))
+    }
     if (path.endsWith("/run")) return Response.json({ ok: false, sessionId: null })
     if (method === "POST") {
       automations = [make({ ...JSON.parse(String(init!.body)), id: "made" }), ...automations]
@@ -95,6 +99,7 @@ test("the list names who runs each automation, and a row opens its prompt and ru
   await view.click("Check the build")
   assert.equal(view.route().automationId, "nightly")
   assert.match(view.page(), /Could not clone.*Created by.*Moe.*Runs with.*Build bot.*Read my mail/)
+  await view.until(() => /Failed.*Nightly run/.test(document.querySelector(".automation-runs li")?.textContent ?? ""))
   await view.click("Nightly run")
   assert.deepEqual(view.opened, ["sess-1"])
 })
@@ -112,6 +117,14 @@ test("a refused run explains itself until the next action, and pausing saves", {
   await view.click("Pause")
   await view.until(() => view.page().includes("Resume"))
   assert.deepEqual(view.requests.at(-1), { method: "PATCH", path: "/api/automations/inbox", body: { enabled: false } })
+  assert.doesNotMatch(view.page(), /Task limit reached/)
+})
+
+test("a run held back by the previous one says so", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ maxConcurrency: 2 })], route: { automationId: "inbox" } })
+  assert.match(view.page(), /Next run.*Not scheduled/)
+  await view.click("Run now")
+  await view.until(() => view.page().includes("a previous run is still active"))
   assert.doesNotMatch(view.page(), /Task limit reached/)
 })
 

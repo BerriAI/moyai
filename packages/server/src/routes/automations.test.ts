@@ -1,7 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
-import { AutomationSchema, BotSchema, SessionSchema, type Automation } from "@moyai/shared"
+import { AutomationSchema, BotSchema, RunSchema, SessionSchema, type Automation } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { MemoryStore } from "../db/store.js"
@@ -60,6 +60,32 @@ describe("automation management", () => {
       assert.equal((await patch({ enabled: true })).statusCode, 404)
       assert.equal((await app.inject({ method: "POST", url: url + "/run" })).statusCode, 404)
     }
+  })
+
+  it("reports how each run went to the owner, without later turns or other automations", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    await store.upsertAutomation(automation())
+    await store.upsertAutomation(automation({ id: "auto-foreign", ownerId: "other-user" }))
+    const session = async (id: string, automationId: string, userId = "user-dev") => {
+      await store.createSession(SessionSchema.parse({
+        id, title: id, userId, automationId, taskKey: "task-" + id, status: "paused", harnessId: "h", blueprintId: "b", modelId: "m",
+        createdAt: timestamp, updatedAt: timestamp, lastActiveAt: timestamp,
+      }))
+      const run = (operationKey: string, status: "failed" | "completed") => store.createRun(RunSchema.parse({
+        id: `${id}-${operationKey}`, sessionId: id, operationKey, status, prompt: "Go", harnessId: "h", modelId: "m", writerEpoch: 0, startedAt: timestamp,
+      }))
+      await run("task-" + id, "failed")
+      await run("reply", "completed")
+    }
+    await session("mine", "auto-test")
+    await session("another", "auto-other")
+    await session("foreign", "auto-test", "other-user")
+    const response = await app.inject("/api/automations/auto-test/runs")
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { statuses: { mine: "failed" } })
+    assert.equal((await app.inject("/api/automations/auto-foreign/runs")).statusCode, 404)
+    assert.equal((await app.inject("/api/automations/auto-missing/runs")).statusCode, 404)
   })
 
   it("requires an App-identity bot for GitHub triggers and replaces their filters on edit", async t => {
