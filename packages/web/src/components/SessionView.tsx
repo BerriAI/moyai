@@ -16,6 +16,7 @@ import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SetupPicker } from "./SetupPicker"
+import { RunOn, localHarnesses, type LocalTarget } from "./RunOn"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
@@ -117,6 +118,9 @@ interface SessionViewProps {
   onChangeModel: (id: string) => void | Promise<void>
   selectedEffort?: ReasoningEffort | null
   onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
+  /** Where a new session runs. Null is the cloud. */
+  runOn?: LocalTarget | null
+  onChangeRunOn?: (target: LocalTarget | null) => void
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
   hasRuns: boolean
   onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
@@ -171,6 +175,8 @@ export function SessionView({
   onChangeModel,
   selectedEffort = null,
   onChangeEffort,
+  runOn = null,
+  onChangeRunOn,
   onSubmitPrompt,
   hasRuns,
   onStartBacklog,
@@ -394,6 +400,14 @@ export function SessionView({
     }
   }
 
+  // Only some harnesses run on a person's computer, and a session there keeps the one it started with.
+  const onComputer = Boolean(session ? session.computerId : runOn)
+  const usableHarnesses = onComputer && !session ? localHarnesses(harnesses) : harnesses
+  const usableProfiles = onComputer && profiles ? Object.fromEntries(Object.entries(profiles).filter(([, profile]) =>
+    session ? profile.harnessId === session.harnessId : usableHarnesses.some(item => item.id === profile.harnessId))) : profiles
+  const localHarness = onComputer && !session && !usableHarnesses.some(item => item.id === selectedHarness) ? usableHarnesses[0]?.id : undefined
+  React.useEffect(() => { if (localHarness) onChangeHarness(localHarness) }, [localHarness])
+
   const label = session ? "Follow-up message" : "Message"
   const placeholder = !session ? "Describe a task or ask a question…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
@@ -449,6 +463,8 @@ export function SessionView({
             <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
               onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
           </>}
+          {!shared && !session?.isBotChat && onChangeRunOn && <RunOn session={session ?? null} available={localHarnesses(harnesses).length > 0}
+            value={runOn} disabled={blocked} onChange={onChangeRunOn} onBusy={setBusy} />}
         </div>
         {!shared && <div className="composer-selects">
           {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}
@@ -456,14 +472,15 @@ export function SessionView({
               { value: "", label: "No project" },
               ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
             ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
-          <SetupPicker harnesses={harnesses} models={models} profiles={onApplyProfile && profiles} preferredProfiles={[appliedProfileName, defaultProfileName]}
+          <SetupPicker harnesses={usableHarnesses} models={models} profiles={onApplyProfile && usableProfiles} preferredProfiles={[appliedProfileName, defaultProfileName]}
             harnessId={session?.harnessId ?? selectedHarness} modelId={selectedModel}
             effort={selectedEffort} disabled={blocked} busy={busy}
             profilesDisabled={running || desktopBusy || modelsLoading || models.length === 0}
-            harnessDisabled={running || desktopBusy}
+            harnessDisabled={running || desktopBusy || Boolean(session?.computerId)}
             modelDisabled={Boolean(session?.isBotChat && (running || desktopBusy))}
             note={desktopBusy ? "Close Computer to switch profile or harness."
-              : running ? "You can switch profile or harness when this task finishes." : undefined}
+              : running ? "You can switch profile or harness when this task finishes."
+              : session?.computerId ? "A session on your computer keeps its harness." : undefined}
             onApplyProfile={name => perform(async () => { if (profiles) await onApplyProfile?.(name, profiles[name]) })}
             onSaveProfile={onSaveProfile && ((name, profile) => { setSubmissionError(""); return onSaveProfile(name, profile) })}
             onSaveFailed={setSubmissionError}

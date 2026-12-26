@@ -12,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { Readable } from "node:stream"
 import type { ReadableStream } from "node:stream/web"
 import { test, type TestContext } from "node:test"
-import { _electron } from "playwright-core"
+import { _electron, type ElectronApplication } from "playwright-core"
 import { WebSocketServer } from "ws"
 import { Tunnel } from "../../shared/src/tunnel"
 import { scriptedModel } from "./scripted-model"
@@ -23,6 +23,7 @@ const electronPath = createRequire(import.meta.url)("electron") as unknown as st
 // The runtime is a large download, and the server needs the repository's own packages.
 const skip = !existsSync(join(packageRoot, "runtime/node_modules/.moyai-runtime")) ? "Run node runtime/prepare.mjs first"
   : !existsSync(resolve(packageRoot, "../../node_modules/tsx")) ? "Run npm ci in the repository first" : false
+const skipPage = !existsSync(resolve(packageRoot, "../web/dist/index.html")) && "Run npm run build -w @moyai/web first"
 
 async function freePort() {
   const probe = createServer().listen(0, "127.0.0.1")
@@ -49,7 +50,10 @@ async function setup(t: TestContext) {
   } })
   let log = ""
   for (const stream of [server.stdout, server.stderr]) stream.on("data", chunk => { log = (log + chunk).slice(-20_000) })
+  const apps: ElectronApplication[] = []
   t.after(async () => {
+    // The app and its runners write below root until they have quit.
+    await Promise.all(apps.map(app => app.close().catch(() => {})))
     model.close()
     server.kill("SIGKILL")
     await rm(root, { recursive: true, force: true, maxRetries: 5 })
@@ -85,7 +89,7 @@ async function setup(t: TestContext) {
       executablePath: electronPath, args: [...(process.platform === "linux" ? ["--no-sandbox"] : []), packageRoot],
       env: { ...process.env as Record<string, string>, HOME: home, SHELL: "/bin/sh", MOYAI_DESKTOP_USER_DATA: join(root, "app"), MOYAI_DESKTOP_URL: origin },
     })
-    t.after(() => app.close().catch(() => {}))
+    apps.push(app)
     await app.evaluate(({ dialog }) => {
       const asked: string[] = (globalThis as any).asked = [];
       (dialog as any).showMessageBox = async (...args: any[]) => { asked.push(args.at(-1).message); return { response: (globalThis as any).answer ?? 0 } }
@@ -145,6 +149,73 @@ test("runs Claude Code and Codex on this computer, and stops them when the app q
   await api("DELETE", `/api/sessions/${codex}`)
   for (let i = 0; (await readdir(join(home, ".moyai", "sessions"))).length !== 1; i++) { assert.ok(i < 200); await delay(100) }
   assert.deepEqual((await readdir(project)).sort(), before)
+})
+
+test("picks this computer in the composer", { skip: skip || skipPage, timeout: 180_000 }, async t => {
+  const { home, api, settled, answer, launch, log } = await setup(t)
+  const { app, page } = await launch()
+  const composer = page.getByRole("textbox", { name: "Message" })
+  const send = page.getByRole("button", { name: "Send message" }), runOn = page.getByRole("button", { name: /^Run on:/ })
+  await composer.waitFor()
+  await delay(500)
+  assert.equal(await runOn.count(), 0, "hidden until an admin turns local sessions on")
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  await page.reload()
+  await runOn.click()
+  // Sending while the app still connects must not start the task in the cloud.
+  await composer.fill("too early")
+  await runOn.click()
+  await app.evaluate(({ dialog }) => {
+    (dialog as any).showMessageBox = () => new Promise(resolve => { (globalThis as any).allow = () => resolve({ response: 0 }) })
+  })
+  await page.getByRole("option", { name: /^This computer/ }).click()
+  await page.waitForFunction(() => document.querySelector<HTMLButtonElement>(".composer-send")?.disabled)
+  await page.evaluate(() => document.querySelector<HTMLFormElement>("form.composer")!.requestSubmit())
+  await app.evaluate(() => (globalThis as any).allow())
+  assert.equal(await page.getByRole("option", { name: "Home folder" }).getAttribute("aria-selected"), "true")
+  const project = join(home, "My Project")
+  await app.evaluate(({ dialog }, folder) => { (dialog as any).showOpenDialog = async () => ({ canceled: false, filePaths: [folder] }) }, project)
+  await page.getByRole("option", { name: "Choose folder…" }).click()
+  await page.getByRole("button", { name: "Run on: This computer · My Project" }).waitFor()
+  await composer.fill("RUN `pwd > picked.txt; cat picked.txt`")
+  await send.click()
+  await page.waitForURL(/\/sessions\//)
+  assert.equal((await api("GET", "/api/sessions")).sessions.length, 1)
+  const id = page.url().split("/sessions/")[1].split(/[?#]/)[0]
+  assert.equal(await settled(id), "idle", `${await answer(id)}\n${log()}`)
+  assert.equal((await readFile(join(project, "picked.txt"), "utf8")).trim(), project)
+  await page.getByText("Online", { exact: true }).waitFor({ state: "attached" })
+  assert.equal(await page.getByRole("button", { name: /^Runs on:/ }).isDisabled(), true)
+  assert.equal(await page.getByText("Pause sandbox").count(), 0)
+
+  // The same pages without the app's bridge, as a browser shows them.
+  const opened = app.waitForEvent("window")
+  await app.evaluate(({ BrowserWindow }, url) => { void new BrowserWindow({ width: 1280, height: 800 }).loadURL(url) }, page.url())
+  const browser = await opened
+  await browser.getByRole("textbox", { name: "Follow-up message" }).waitFor()
+  await delay(1_000)
+  assert.equal(await browser.getByRole("button", { name: /^Runs? on:/ }).count(), 0)
+  await browser.getByRole("button", { name: "New session" }).click()
+  await browser.getByRole("heading", { name: "What are we building?" }).waitFor()
+  assert.equal(await browser.getByRole("button", { name: /^Runs? on:/ }).count(), 0)
+
+  // Turning it off drops the choice along with the button, so new sessions go to the cloud again.
+  // A Mac hides a covered window, and a hidden page does not refresh.
+  await browser.close()
+  const refreshed = async (check: () => Promise<number>, count: number) => {
+    for (let i = 0; await check() !== count; i++) {
+      assert.ok(i < 100, "the page did not refresh")
+      await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")))
+      await delay(100)
+    }
+  }
+  await page.getByRole("button", { name: "New session" }).click()
+  await runOn.waitFor()
+  assert.match(await runOn.getAttribute("aria-label") ?? "", /This computer/)
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: false })
+  await refreshed(() => runOn.count(), 0)
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  await refreshed(() => page.getByRole("button", { name: "Run on: Cloud" }).count(), 1)
 })
 
 test("says why a session cannot start", { skip, timeout: 120_000 }, async t => {
