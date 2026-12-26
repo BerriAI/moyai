@@ -35,3 +35,32 @@ test("waking up replaces the connection once", async t => {
   assert.equal(connections, 2)
   assert.equal(connection.state, "online")
 })
+
+test("stops the last person's work before someone else is connected", async t => {
+  const server = new WebSocketServer({ port: 0, host: "127.0.0.1" })
+  await once(server, "listening")
+  const ids = ["0b8d3f0e-6c0b-8a55-8d53-00000000000a", "0b8d3f0e-6c0b-8a55-8d53-00000000000a", "0b8d3f0e-6c0b-8a55-8d53-00000000000b"]
+  server.on("connection", socket => {
+    const computerId = ids.shift()!
+    const tunnel = new Tunnel({ send: data => socket.send(data), close: () => socket.close() }, "server", {
+      open: (_target, stream) => stream.destroy(), message: () => tunnel.message({ type: "ready", computerId }),
+    })
+    socket.on("message", data => tunnel.receive(data as Buffer))
+  })
+  const seen: string[] = []
+  const connection: ComputerConnection = new ComputerConnection({
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    runners: { stopAll: async () => { await delay(50); seen.push(`stopped while ${connection.state}`) } } as unknown as LocalRunners,
+    identity: async () => ({ computerId: "7f1f8a4e-6c0b-4a55-9d53-0f1a2b3c4d5e", name: "Test Mac", platform: "darwin", version: "1" }),
+    cookies: async () => "",
+  })
+  t.after(() => { connection.close(); for (const client of server.clients) client.terminate(); server.close() })
+  await connection.start()
+  await connection.settled()
+  connection.reconnect()
+  assert.equal(await connection.settled(), "online")
+  assert.deepEqual(seen, [], "the same person keeps their work")
+  connection.reconnect()
+  assert.equal(await connection.settled(), "online")
+  assert.deepEqual(seen, ["stopped while connecting"])
+})
