@@ -145,6 +145,14 @@ export function registerSessionRoutes(
       return wakes ? { ...session, wakesParent: true } : session
     }))
   }
+  // Saving the workspace replaces a failed status until the save ends, so say when the last run failed.
+  // A list without this is still worth sending.
+  async function attachFailures(sessions: Session[]): Promise<Session[]> {
+    const saving = sessions.filter(session => session.status === "checkpointing").map(session => session.id)
+    if (!saving.length) return sessions
+    const runs = await Promise.resolve().then(() => store.latestRunStatuses(saving)).catch(() => new Map<string, string>())
+    return sessions.map(session => runs.get(session.id) === "failed" ? { ...session, lastRunFailed: true } : session)
+  }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
@@ -285,8 +293,8 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
-      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
+    const sessions = await attachFailures(await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
+      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id))))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -355,7 +363,7 @@ export function registerSessionRoutes(
           }
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
-          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
+          sendSse({ sessions: await attachFailures(await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next)))) })
         }
       } finally {
         flushing = false

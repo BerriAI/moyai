@@ -88,6 +88,9 @@ export const SessionSchema = z.object({
   // Whether the parent session is waiting on an unfinished turn of this child: its result will wake the parent.
   // Computed on authenticated session list responses. Never accepted as input.
   wakesParent: z.boolean().optional(),
+  // Set while the workspace is saved after a failed run, when the status no longer says it failed.
+  // Computed on authenticated session list responses. Never accepted as input.
+  lastRunFailed: z.boolean().optional(),
   // The owner's name, for a viewer who reached this session through its Slack channel.
   // Computed on authenticated responses. Never accepted as input.
   sharedBy: z.string().optional(),

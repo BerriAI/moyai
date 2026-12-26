@@ -253,6 +253,7 @@ test("saving the workspace after a turn reads like an idle session, not Working"
   // A save that keeps failing is retried long after the agent stopped.
   assert.deepEqual(state({ lastActiveAt: "2026-11-23T12:00:00Z" }), { tone: "quiet", label: timeAgo(sent, now) })
   assert.deepEqual(state({ needsYou: "Pick a region" }), { tone: "attention", label: "Needs you" })
+  assert.deepEqual(state({ lastRunFailed: true }), { tone: "failed", label: "Failed" })
 })
 
 test("pull requests show as a count and history is one recent list", () => {

@@ -1,6 +1,6 @@
 import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
-import { autoArchived, historyRows, needsYou } from "./SessionHistory"
+import { autoArchived, historyRows, needsYou, settledStatus } from "./SessionHistory"
 
 // The board has no Backlog column: a saved draft is placed like any other quiet session and keeps its Start action.
 export type KanbanColumnId = Exclude<BoardStage, "backlog">
@@ -85,7 +85,7 @@ export function cardNote({ column, session }: Pick<KanbanTask, "column" | "sessi
   if (column === "needs_input") return session.needsYou ?? null
   if (session.status === "waiting_approval") return "Waiting for your approval"
   if (column === "archived" || session.boardStage === "done" || isWorkingStatus(session.status)) return null
-  if (session.status === "failed") return "The run failed"
+  if (settledStatus(session) === "failed") return "The run failed"
   if (session.boardStage === "backlog" || neverStarted(session)) return "Not started yet"
   if (session.goal?.state === "blocked") return session.goal.note || "The goal is blocked"
   if (allClosed(session)) return "PR closed without merging"
@@ -96,7 +96,8 @@ export function cardNote({ column, session }: Pick<KanbanTask, "column" | "sessi
 const NO_UNSEEN: ReadonlySet<string> = new Set()
 
 export function columnForSession(session: Session, now = Date.now(), unseen: ReadonlySet<string> = NO_UNSEEN, awaitingChild = false): KanbanColumnId | "archived" {
-  const { status, boardStage, pullRequests } = session
+  const { boardStage, pullRequests } = session
+  const status = settledStatus(session)
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
   if (needsYou(session)) return "needs_input"

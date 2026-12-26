@@ -91,10 +91,17 @@ export function needsYou(session: Session): boolean {
     && !["allocating", "running", "archived"].includes(session.status)
 }
 
-/** One word and a color per row so in-progress, blocked and finished work stand apart at a glance.
-    Saving the workspace happens after the agent is done, and can be retried for days, so it reads like idle. */
+/** Saving the workspace happens after the agent is done, and can be retried for days, so a saving session
+    reads as the state it was in before: failed if its last run failed, otherwise idle. */
+export function settledStatus({ status, lastRunFailed }: Pick<Session, "status" | "lastRunFailed">): Session["status"] {
+  if (status !== "checkpointing") return status
+  return lastRunFailed ? "failed" : "idle"
+}
+
+/** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
-  switch (session.status) {
+  const status = settledStatus(session)
+  switch (status) {
     case "allocating": case "running": return { tone: "working", label: "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
     case "failed": return { tone: "failed", label: "Failed" }
@@ -110,7 +117,7 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.
   const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
-  if ((session.status === "idle" || session.status === "checkpointing") && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
+  if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
   return { tone: "quiet", label: timeAgo(sent, now) }
 }
 
