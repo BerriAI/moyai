@@ -397,8 +397,9 @@ const RESTORE_TRACKED_TIMEOUT_MS = 30_000
  * Writes back the tracked files a restore left out because a secret exclusion matched
  * their path, such as a source directory named `credentials`. They come from the Git
  * index the bundle already holds, so no excluded working file is ever persisted, and an
- * edit that was never staged is not recovered. Dotenv files are never written back, and
- * neither is a file with a content filter, so no command the repository configures runs.
+ * edit that was never staged is not recovered. Dotenv files are never written back, nor
+ * is an intent-to-add entry, nor a file with a content filter, so no command the
+ * repository configures runs.
  * Best effort: a restore never fails here.
  */
 export async function restoreExcludedTrackedFiles(workspaceDir: string, signal?: AbortSignal): Promise<void> {
@@ -411,10 +412,17 @@ export async function restoreExcludedTrackedFiles(workspaceDir: string, signal?:
       try {
         const { stdout: missing } = await git(["ls-files", "-z", "--deleted", "--", ...excludedTrackedPaths])
         if (!missing.length) continue
+        // An intent-to-add entry has no content in the index: it is a staged add only when made visible.
+        const stagedAdds = async (ita: string) => new Set(nullPaths((await git([
+          "diff", "--cached", "--name-only", "--diff-filter=A", "-z", ita,
+          "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...excludedTrackedPaths,
+        ])).stdout))
+        const withContent = await stagedAdds("--ita-invisible-in-index")
+        const intentToAdd = new Set([...await stagedAdds("--ita-visible-in-index")].filter(path => !withContent.has(path)))
         // check-attr -z answers with path, attribute and value for each path.
         const { stdout: attributes } = await git(["check-attr", "-z", "--stdin", "filter"], missing)
         const fields = [...nullPaths(attributes)]
-        const plain = fields.filter((_, i) => i % 3 === 0 && ["unspecified", "unset"].includes(fields[i + 2]!))
+        const plain = fields.filter((path, i) => i % 3 === 0 && !intentToAdd.has(path) && ["unspecified", "unset"].includes(fields[i + 2]!))
         if (plain.length) await git(["checkout-index", "-z", "--stdin"], Buffer.from(plain.map(path => `${path}\0`).join(""), "latin1"))
       } catch {
         // An unusable repository keeps its other files; the next repository still gets its own.

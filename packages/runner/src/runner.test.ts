@@ -684,6 +684,11 @@ createInterface({ input: process.stdin }).on("line", line => {
     await writeFile(join(repo, "credentials/filtered.ts"), "tracked\n")
     await writeFile(join(repo, ".gitattributes"), "credentials/filtered.ts filter=run\n")
     execFileSync("git", ["-C", repo, "add", "-f", "--", "credentials/filtered.ts", ".gitattributes"])
+    // An intent-to-add entry holds no content, so nothing is written for it.
+    await writeFile(join(repo, "credentials.json"), "{}\n")
+    await writeFile(join(repo, "credentials/empty.ts"), "")
+    execFileSync("git", ["-C", repo, "add", "-N", "--", "credentials.json"])
+    execFileSync("git", ["-C", repo, "add", "-f", "--", "credentials/empty.ts"])
     execFileSync("git", ["-C", repo, "config", "filter.run.smudge", `sh -c 'cat; touch "${join(root, "filter-ran")}"'`])
     await writeFile(join(broken, ".git", "index"), "invalid index")
 
@@ -691,6 +696,8 @@ createInterface({ input: process.stdin }).on("line", line => {
 
     assert.equal(await readFile(join(restored, "repo", "credentials/broker.ts"), "utf8"), "tracked\n")
     await assert.rejects(access(join(restored, "repo", "credentials/filtered.ts")), { code: "ENOENT" })
+    await assert.rejects(access(join(restored, "repo", "credentials.json")), { code: "ENOENT" })
+    assert.equal(await readFile(join(restored, "repo", "credentials/empty.ts"), "utf8"), "")
     await assert.rejects(access(join(root, "filter-ran")), { code: "ENOENT" })
     await assert.rejects(access(join(restored, "repo", "kept.ts")), { code: "ENOENT" })
     assert.equal(await readFile(join(restored, "broken", "kept.ts"), "utf8"), "kept\n")
