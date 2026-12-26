@@ -12,7 +12,8 @@ import { createRunnerApp } from "./index.js"
 // Stands in for the agent. It keeps every message the runner sends it, and on a prompt
 // it saves all it can read: those messages, its environment, and every temp file or
 // directory its environment points at. It calls each MCP server it was given, then
-// repeats all it could read as its reply.
+// repeats all it could read as its reply. It also says the secrets in PROBE_SAYS, which
+// arrive hex-encoded, to stand in for a secret it learned some other way.
 const probingAgent = `#!${process.execPath}
 const fs = require("node:fs")
 const os = require("node:os")
@@ -47,6 +48,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     fs.writeFileSync(process.env.PROBE_OUT, readable)
     send({ method: "session/update", params: { sessionId: params.sessionId, update: {
       sessionUpdate: "agent_message_chunk", content: { type: "text", text: "I can read: " + readable },
+    } } })
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Someone told me: " + Buffer.from(process.env.PROBE_SAYS, "hex") + " (end)" },
     } } })
     send({ id, result: { stopReason: "end_turn" } })
   } else if (id !== undefined) send({ id, error: { code: -32601, message: "Unexpected ACP method " + method } })
@@ -99,19 +103,24 @@ async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPat
     onePasswordGrant: secrets.onePasswordGrant, acpPeerToken: secrets.acpPeerToken,
     personalSecrets: { EXAMPLE: secrets["personalSecrets.*"] },
     computerKey: secrets.computerKey, steeringKey: secrets.steeringKey,
-    env: { PROBE_OUT: probeOut },
+    gitRelay: { baseUrl: `${serverUrl}/api/internal/git/`, token: secrets["gitRelay.token"] },
+    gitHubApiRelay: { baseUrl: `${serverUrl}/api/internal/github/api/`, token: secrets["gitHubApiRelay.token"] },
+    env: { PROBE_OUT: probeOut, PROBE_SAYS: Buffer.from(Object.values(secrets).join(" ")).toString("hex") },
     attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
   }
   const sent = JSON.stringify(payload)
-  assert.deepEqual(Object.keys(secrets).filter(path => !sent.includes(secrets[path]!)), [], "every secret in the schema is in this request")
+  assert.deepEqual(Object.keys(secrets).filter(path => !sent.includes(secrets[path]!)), [],
+    "add every new secret() field to the payload above, so this test can look for it")
 
   const response = await app.inject({ method: "POST", url: "/turns", payload })
   const readable = await readFile(probeOut, "utf8").catch(() => assert.fail(`the agent never ran: ${response.body}`))
+  assert.match(response.body, /Someone told me: [\s\S]*\(end\)/, "the reply that repeats every secret arrived")
   const holding = (text: string) => Object.keys(secrets).filter(path => text.includes(secrets[path]!)).sort()
   return { agentCanRead: holding(readable), inEvents: holding(response.body), reachedServer: holding(presented.join(" ")) }
 }
 
 // Each list is what the agent can read today. A new name here is a new leak, and a fix removes one.
+// AGENTS.md has the rules for a new secret.
 describe("agent boundary", () => {
   it("lets the agent read only these secrets behind the Moyai gateway", async t => {
     const turn = await probe(t, "/api/internal/gateway/v1")
@@ -241,9 +250,9 @@ async function githubTurn(t: { after: (fn: () => Promise<void>) => void }) {
       harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
       gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
       // The two grants the server sends together for a turn with repositories.
+      gitHubApiRelay: { baseUrl: `${serverUrl}/api/internal/github/api/`, token: tokens.api },
+      gitRelay: { baseUrl: `${serverUrl}/api/internal/git/`, token: tokens.git },
       env: {
-        MOYAI_GITHUB_API_RELAY: JSON.stringify({ baseUrl: `${serverUrl}/api/internal/github/api/`, token: tokens.api }),
-        MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: `${serverUrl}/api/internal/git/`, token: tokens.git }),
         PROBE_OUT: probeOut, PROBE_SERVER: serverUrl,
       },
       attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },

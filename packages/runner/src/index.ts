@@ -37,6 +37,8 @@ import {
   SESSION_WORKSPACE_LIMITS,
   reveal,
   Secret,
+  secretsIn,
+  withoutGrantsInEnv,
   type RunnerStreamEvent,
   type RunnerTurnRequest,
 } from "@moyai/shared"
@@ -125,34 +127,7 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
 function collectTurnSecrets(req: RunnerTurnRequest): string[] {
-  const secrets: string[] = []
-  const add = (secret?: Secret) => { if (secret) secrets.push(reveal(secret)) }
-  add(req.nativeStateKey)
-  secrets.push(...Object.values(req.personalSecrets ?? {}).map(reveal))
-  if (req.env?.MOYAI_GIT_READ_RELAY) {
-    const grant = JSON.parse(req.env.MOYAI_GIT_READ_RELAY) as { token?: string }
-    if (grant.token) secrets.push(grant.token)
-  }
-  add(req.gatewayApiKey)
-  add(req.gitHubRefresh?.capability)
-  add(req.workloadIdentity?.capability)
-  add(req.gatewayMcpToken)
-  add(req.gatewayImageToken)
-  add(req.gatewayScriptToken)
-  add(req.skills?.token)
-  add(req.skills?.management)
-  add(req.computerKey)
-  add(req.steeringKey)
-  add(req.slackToken)
-  add(req.delegation?.token)
-  add(req.uploadToken)
-  add(req.publication?.token)
-  add(req.publication?.previewKey)
-  add(req.knowledge?.token)
-  add(req.sessionLookup?.token)
-  add(req.onePasswordGrant)
-  add(req.orchestration?.token)
-  add(req.acpPeerToken)
+  const secrets = secretsIn(req).map(reveal)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
   }
@@ -916,7 +891,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/turns", async (request, reply) => {
     const runnerStartedAt = performance.now()
-    const parsed = RunnerTurnRequestSchema.parse(request.body)
+    const parsed = RunnerTurnRequestSchema.parse(withoutGrantsInEnv(request.body))
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
     assertTurnAdmissionScope(scope, scoped)

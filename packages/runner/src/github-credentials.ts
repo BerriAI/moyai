@@ -7,16 +7,16 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { agentDirectoryMode, agentFileMode, agentIsolation } from "./agent-isolation.js"
 import { configuredServer } from "./relay.js"
-import { reveal, Secret } from "@moyai/shared"
+import { reveal, type RunnerTurnRequest, type Secret } from "@moyai/shared"
 import { listenOnLoopback, LoopbackRelay, newPlaceholder, readRequestBody } from "./loopback-relay.js"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
 const socketKey = "MOYAI_GITHUB_CREDENTIAL_SOCKET"
-const gitRelayKey = "MOYAI_GIT_READ_RELAY"
-const githubApiRelayKey = "MOYAI_GITHUB_API_RELAY"
 // The Moyai route behind the relay takes no more than this.
 const githubApiBodyBytes = 10 * 1024 * 1024
+
+type GitHubTurn = Pick<RunnerTurnRequest, "env" | "gitRelay" | "gitHubApiRelay">
 
 interface InstallationCredential {
   token: string
@@ -61,16 +61,14 @@ function excludeWorkspaceGitConfig(workspaceRoot: string): void {
 export type GitIdentity = { name: string; email: string }
 export type GitHubTurnFiles = { credentials?: string; gitConfig?: string; gitDefaults?: SessionGitDefaults }
 
-export function hasGitHubCredentials(env: Record<string, string>): boolean {
-  return Boolean(env[gitRelayKey] || env[githubApiRelayKey] || env[scopedTokensKey] || env.GITHUB_TOKEN || env.GH_TOKEN)
+export function hasGitHubCredentials({ env, gitRelay, gitHubApiRelay }: GitHubTurn): boolean {
+  return Boolean(gitRelay || gitHubApiRelay || env[scopedTokensKey] || env.GITHUB_TOKEN || env.GH_TOKEN)
 }
 
 export function withoutGitHubCredentials<T extends NodeJS.ProcessEnv>(baseEnv: T): T {
   const env = { ...baseEnv }
   delete env.GITHUB_TOKEN
   delete env.GH_TOKEN
-  delete env[gitRelayKey]
-  delete env[githubApiRelayKey]
   delete env[scopedTokensKey]
   delete env[scopedFileKey]
   delete env[socketKey]
@@ -128,8 +126,8 @@ class SessionGitDefaults {
   private readonly relay = new LoopbackRelay()
 
   /** Set when the turn's Git grant needs the loopback relay and it is still starting. */
-  pending(turnEnv: Record<string, string>): Promise<void> | undefined {
-    return turnEnv[gitRelayKey] && !this.relay.listening ? this.relay.ready : undefined
+  pending(turn: GitHubTurn): Promise<void> | undefined {
+    return turn.gitRelay && !this.relay.listening ? this.relay.ready : undefined
   }
 
   ready(): Promise<void> {
@@ -155,26 +153,25 @@ class SessionGitDefaults {
     return env
   }
 
-  begin(turnEnv: Record<string, string>): void {
+  begin({ env, gitRelay: relay }: GitHubTurn): void {
     excludeWorkspaceGitConfig(this.workspaceRoot)
     this.relay.release()
-    const identity = gitIdentity(turnEnv)
-    const relay = turnEnv[gitRelayKey] && JSON.parse(turnEnv[gitRelayKey]) as { baseUrl: string; token: string; hosts?: unknown; identities?: Record<string, unknown> }
+    const identity = gitIdentity(env)
     let entries = identity ? gitIdentityConfig(identity) : ""
     if (relay) {
       const url = new URL(relay.baseUrl)
       const hosts = relay.hosts ?? []
       if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
-        || !url.pathname.endsWith("/api/internal/git/") || !/^[\w-]+$/.test(relay.token)
-        || !Array.isArray(hosts) || hosts.some(host => typeof host !== "string" || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?$/.test(host) || host === "github.com")) {
+        || !url.pathname.endsWith("/api/internal/git/") || !/^[\w-]+$/.test(reveal(relay.token))
+        || hosts.some(host => !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?$/.test(host) || host === "github.com")) {
         throw new Error("Invalid Git read relay")
       }
-      const local = this.relay.bind(url, new Secret(relay.token))
+      const local = this.relay.bind(url, relay.token)
       entries += `[url ${configValue(local.url)}]\n\tinsteadOf = https://github.com/\n`
       // Other providers keep their host in the relay path: https://gitlab.example.com/a/b -> <relay>gitlab.example.com/a/b
-      for (const host of hosts as string[]) entries += `[url ${configValue(`${local.url}${host}/`)}]\n\tinsteadOf = https://${host}/\n`
+      for (const host of hosts) entries += `[url ${configValue(`${local.url}${host}/`)}]\n\tinsteadOf = https://${host}/\n`
       // Commits in a checkout of another provider use that provider's account, not the GitHub one above.
-      for (const [index, host] of (hosts as string[]).entries()) {
+      for (const [index, host] of hosts.entries()) {
         const hostIdentity = validIdentity(relay.identities?.[host])
         if (!hostIdentity) continue
         const path = `${this.identityConfig}-${index}`
@@ -238,7 +235,7 @@ export function scopedGitHubTokens(serialized?: string): string[] {
 }
 
 export async function withGitHubCredentialFile<T>(
-  turnEnv: Record<string, string>,
+  { env: turnEnv }: Pick<GitHubTurn, "env">,
   run: (files?: GitHubTurnFiles) => Promise<T>,
   workspaceRoot?: string,
 ): Promise<T> {
@@ -274,14 +271,15 @@ export async function withGitHubCredentialFile<T>(
  */
 export function withGitHubCredentials(
   baseEnv: NodeJS.ProcessEnv,
-  turnEnv: Record<string, string>,
+  turn: GitHubTurn,
   files?: GitHubTurnFiles,
 ): NodeJS.ProcessEnv {
+  const turnEnv = turn.env
   const env = withoutGitHubCredentials(baseEnv)
   if (files?.gitConfig) appendGitConfig(env, [["include.path", files.gitConfig]])
   if (files?.gitDefaults) {
     files.gitDefaults.environment(env)
-    files.gitDefaults.begin(turnEnv)
+    files.gitDefaults.begin(turn)
   }
   const scoped = turnEnv[scopedTokensKey]
   const token = scoped ? "" : turnEnv.GITHUB_TOKEN || turnEnv.GH_TOKEN
@@ -309,16 +307,14 @@ export function withGitHubCredentials(
   return env
 }
 
-function parseGitHubApiRelay(raw: string | undefined): { baseUrl: string; token: Secret } | undefined {
-  if (!raw) return
-  const parsed = JSON.parse(raw) as { baseUrl?: string; token?: string }
-  if (!parsed?.baseUrl || !parsed?.token) throw new Error("Invalid GitHub API relay")
-  const url = new URL(parsed.baseUrl)
+function checkedApiRelay(relay: GitHubTurn["gitHubApiRelay"]): GitHubTurn["gitHubApiRelay"] {
+  if (!relay) return
+  const url = new URL(relay.baseUrl)
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
-    || !url.pathname.endsWith("/api/internal/github/api/") || !/^[\w-]+$/.test(parsed.token)) {
+    || !url.pathname.endsWith("/api/internal/github/api/") || !/^[\w-]+$/.test(reveal(relay.token))) {
     throw new Error("Invalid GitHub API relay")
   }
-  return { baseUrl: url.href, token: new Secret(parsed.token) }
+  return { baseUrl: url.href, token: relay.token }
 }
 
 function ghWrapperScript(binDir: string, relayStateFile: string): string {
@@ -518,14 +514,15 @@ export class GitHubCredentialLease {
     })
   }
 
-  begin(turnEnv: Record<string, string>, refresh?: GitHubCredentialRefresh): void | Promise<void> {
-    const pending = this.defaults.pending(turnEnv)
-    return pending ? pending.then(() => this.start(turnEnv, refresh)) : this.start(turnEnv, refresh)
+  begin(turn: GitHubTurn, refresh?: GitHubCredentialRefresh): void | Promise<void> {
+    const pending = this.defaults.pending(turn)
+    return pending ? pending.then(() => this.start(turn, refresh)) : this.start(turn, refresh)
   }
 
-  private start(turnEnv: Record<string, string>, refresh?: GitHubCredentialRefresh): void | Promise<void> {
+  private start(turn: GitHubTurn, refresh?: GitHubCredentialRefresh): void | Promise<void> {
     this.end()
-    const apiRelay = parseGitHubApiRelay(turnEnv[githubApiRelayKey])
+    const turnEnv = turn.env
+    const apiRelay = checkedApiRelay(turn.gitHubApiRelay)
     const scoped = turnEnv[scopedTokensKey]
     const token = scoped ? "" : turnEnv.GITHUB_TOKEN || turnEnv.GH_TOKEN || ""
     const tokens = scopedGitHubTokens(scoped)
@@ -570,7 +567,7 @@ export class GitHubCredentialLease {
         }
       })
       this.server = server
-      this.defaults.begin(turnEnv)
+      this.defaults.begin(turn)
       const listenSocket = new Promise<void>((resolve, reject) => {
         server.once("error", reject)
         server.listen(this.socket, () => {
@@ -587,7 +584,7 @@ export class GitHubCredentialLease {
     }
     writeFileSync(this.file, JSON.stringify({ token, repositories }), { mode: agentFileMode, flag: "wx" })
     // Apply the identity only once the turn's credential grant succeeds.
-    this.defaults.begin(turnEnv)
+    this.defaults.begin(turn)
     if (apiRelay) return this.startApiRelay(apiRelay)
   }
 

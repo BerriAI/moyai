@@ -88,7 +88,7 @@ async function githubRelay(t: TestContext, onRequest: () => void) {
   const lease = new GitHubCredentialLease(workspace)
   t.after(() => { lease.close(); rmSync(workspace, { recursive: true, force: true }) })
   const env = lease.environment({ PATH: process.env.PATH })
-  await lease.begin({ MOYAI_GITHUB_API_RELAY: JSON.stringify({ baseUrl: `http://127.0.0.1:${upstream}/api/internal/github/api/`, token: "grant" }) })
+  await lease.begin({ env: {}, gitHubApiRelay: { baseUrl: `http://127.0.0.1:${upstream}/api/internal/github/api/`, token: new Secret("grant") } })
   const state = JSON.parse(readFileSync(join(env.GH_CONFIG_DIR!, "gh-relay.json"), "utf8")) as { host: string; token: string; cert: string }
   return { ...state, port: Number(state.host.split(":")[1]) }
 }

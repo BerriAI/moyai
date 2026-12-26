@@ -4,7 +4,8 @@ import { inspect } from "node:util"
 import { z } from "zod"
 import { DEFAULT_HARNESSES } from "./catalog.js"
 import { RunnerTurnRequestSchema } from "./protocol.js"
-import { reveal, seal, Secret, secret, secretOrEmpty, secretPaths } from "./secret.js"
+import { reveal, seal, Secret, secret, secretOrEmpty, secretPaths, secretsIn } from "./secret.js"
+import { withGrantsInEnv, withoutGrantsInEnv } from "./turn-grants.js"
 
 test("a secret never prints its value", () => {
   const key = new Secret("hunter2")
@@ -44,10 +45,22 @@ test("a turn request survives the trip from server to runner", () => {
     attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
     restoreUrl: null, workspaceFiles: {}, env: { PLAIN: "value" }, personalSecrets: { EXAMPLE: "personal" },
     computerKey: "computer", steeringKey: "steer",
+    gitRelay: { baseUrl: "https://moyai.example/api/internal/git/", token: "git-token", hosts: ["gitlab.example.com"], identities: { "gitlab.example.com": { name: "a", email: "a@example.com" } } },
+    gitHubApiRelay: { baseUrl: "https://moyai.example/api/internal/github/api/", token: "api-token" },
   }
   const request = RunnerTurnRequestSchema.parse(wire)
   assert.ok(!JSON.stringify(request).includes("-token") && !JSON.stringify(request).includes("gateway-key"))
   assert.deepEqual(RunnerTurnRequestSchema.encode(request), wire)
+  assert.equal(secretsIn(request).length, secretPaths(RunnerTurnRequestSchema).length, "every secret field is found by value")
+  assert.ok(secretsIn(request).map(reveal).includes("git-token"))
+
+  // An older runner reads the grants from env, and an older server sends them only there.
+  const both = withGrantsInEnv(RunnerTurnRequestSchema.encode(request))
+  assert.deepEqual(JSON.parse(both.env.MOYAI_GIT_READ_RELAY!), wire.gitRelay)
+  assert.deepEqual(JSON.parse(both.env.MOYAI_GITHUB_API_RELAY!), wire.gitHubApiRelay)
+  const { gitRelay, gitHubApiRelay, ...older } = both
+  assert.deepEqual(withoutGrantsInEnv(both), wire)
+  assert.deepEqual(withoutGrantsInEnv(older), wire)
 })
 
 test("a schema lists where its secrets are", () => {
@@ -69,4 +82,32 @@ test("a secret is listed behind a description, a check, or a union", () => {
 test("listing secrets fails on a schema it cannot look inside", () => {
   assert.throws(() => secretPaths(z.object({ pair: z.tuple([secret(), z.string()]) })), /tuple schema at "pair"/)
   assert.throws(() => secretPaths(z.object({ key: secret().transform(value => value) })), /pipe schema at "key"/)
+})
+
+test("a grant that cannot be read from env fails without repeating it", () => {
+  const field = RunnerTurnRequestSchema.shape.gitRelay
+  for (const text of ["{hunter2", JSON.stringify("hunter2"), JSON.stringify({ baseUrl: "https://moyai.example/", tokn: "hunter2" })]) {
+    const { gitRelay, env } = withoutGrantsInEnv({ env: { MOYAI_GIT_READ_RELAY: text } }) as { gitRelay: unknown; env: object }
+    assert.deepEqual(env, {})
+    const result = field.safeParse(gitRelay)
+    assert.ok(!result.success && !result.error.message.includes("hunter2"))
+  }
+})
+
+// Plain strings whose name sounds like a credential. Add one here only if knowing it gives no access.
+const notSecret = ["condition.signature", "workspacePreparation.signature"]
+
+test("a field that sounds like a credential is a secret", () => {
+  const secrets = new Set(secretPaths(RunnerTurnRequestSchema))
+  type Node = { type?: string; properties?: Record<string, Node>; items?: Node; additionalProperties?: Node | boolean; anyOf?: Node[]; oneOf?: Node[] }
+  const strings = (node: Node, path: string[]): string[] => [
+    ...(node.type === "string" ? [path.join(".")] : []),
+    ...Object.entries(node.properties ?? {}).flatMap(([key, child]) => strings(child, [...path, key])),
+    ...[node.items, node.additionalProperties].flatMap(child => child && typeof child === "object" ? strings(child, [...path, "*"]) : []),
+    ...[...node.anyOf ?? [], ...node.oneOf ?? []].flatMap(child => strings(child, path)),
+  ]
+  const sounding = /token|key|secret|password|credential|capability|grant|signature|auth(?!or)/i
+  const plain = strings(z.toJSONSchema(RunnerTurnRequestSchema, { io: "input", unrepresentable: "any" }) as Node, [])
+    .filter(path => sounding.test(path.split(".").at(-1)!) && !secrets.has(path))
+  assert.deepEqual([...new Set(plain)].sort(), notSecret, "declare it with secret(), as AGENTS.md describes")
 })

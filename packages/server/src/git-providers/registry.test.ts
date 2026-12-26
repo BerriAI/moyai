@@ -123,8 +123,8 @@ describe("a new Git provider plugs in without engine changes", () => {
     const config = loadConfig({ MOYAI_SESSION_SECRET: randomBytes(32).toString("hex") })
     const broker = new CredentialBroker(config, store, githubAccess(), {} as never, undefined, router.registry)
     const gitIdentities = { [HOST]: { name: "alice", email: "alice@bitbucket.example" } }
-    const { env } = await broker.github.workspaceEnv(session, run, { ...emptyWorkspace(), repositories: [KEY], gitIdentities })
-    assert.deepEqual(JSON.parse(env.MOYAI_GIT_READ_RELAY!).identities, gitIdentities)
+    const { gitRelay } = await broker.github.workspaceEnv(session, run, { ...emptyWorkspace(), repositories: [KEY], gitIdentities })
+    assert.deepEqual(gitRelay!.identities, gitIdentities)
     const relay = (await broker.github.gitRelay(session, run, [KEY, "org/repo", `${HOST}/too/many/parts`]))!
     assert.deepEqual(relay.hosts, [HOST])
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
