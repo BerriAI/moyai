@@ -1723,7 +1723,10 @@ describe("ACP process reuse", () => {
       if ((await messages()).slice(start + idle.length).some(line => line.method === "_moyai/attach_prepared_mcp")) break
       await delay(10)
     }
+    const turnStartedAt = performance.now()
     await turn(bridge, req, root)
+    assert.ok(performance.now() - turnStartedAt < 8_000,
+      "the turn must fall back within earlyAttachTurnWaitMs, not the 10s early attach disposal deadline")
     assert.deepEqual(await early, { attached: false, servers: [] })
     const active = (await messages()).slice(start + idle.length)
     assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
