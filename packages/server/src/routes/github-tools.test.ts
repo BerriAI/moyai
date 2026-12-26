@@ -463,7 +463,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     for (const [upstream, hint] of [
       ["Pull request Pull request is in clean status", "call merge_pr without autoMerge to merge it now"],
       ["Pull request Pull request is in unstable status", "call merge_pr without autoMerge to merge it now"],
-      ["Pull request Auto merge is not allowed for this repository", "Auto-merge is turned off for this repository"],
+      ["Pull request Auto merge is not allowed for this repository", "Auto-merge is turned off for this repository\\. Ask a repository admin to allow it\\. If the base branch does not use a merge queue"],
       ["Pull request Protected branch rules not configured for this branch", "The base branch has no required checks or reviews"],
     ] as const) {
       message = upstream

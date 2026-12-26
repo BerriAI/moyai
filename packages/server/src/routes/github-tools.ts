@@ -130,7 +130,7 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
 // fixed guidance; anything else keeps the generic hint.
 const autoMergeRefusals: Array<[RegExp, string]> = [
   [/\bin (?:clean|unstable) status\b/i, "GitHub has no pending merge requirement to wait for on this pull request, so auto-merge cannot be enabled. Check its state with view_pr, then call merge_pr without autoMerge to merge it now."],
-  [/\bauto.?merge is not allowed\b/i, "Auto-merge is turned off for this repository. Call merge_pr without autoMerge once the pull request is mergeable, or ask a repository admin to allow auto-merge."],
+  [/\bauto.?merge is not allowed\b/i, "Auto-merge is turned off for this repository. Ask a repository admin to allow it. If the base branch does not use a merge queue, merge_pr without autoMerge also works once the pull request is mergeable."],
   [/\bprotected branch rules not configured\b/i, "The base branch has no required checks or reviews, so GitHub has nothing to wait for. Call merge_pr without autoMerge once the pull request is mergeable."],
 ]
 
