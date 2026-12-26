@@ -1454,7 +1454,7 @@ describe("gateway-relay tracing", () => {
     })
   }
 
-  it("records only effort and source", async t => {
+  it("records only effort and source, and gives scripts no default effort", async t => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { store } = server
@@ -1470,9 +1470,10 @@ describe("gateway-relay tracing", () => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/model/info`) {
         return Response.json({ data: [{ model_name: modelId, model_info: {
-          mode: "chat", supports_reasoning: true, supports_adaptive_thinking: true,
+          mode: "chat", supports_reasoning: true, supports_adaptive_thinking: true, max_output_tokens: 2048,
         } }] })
       }
+      if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: modelId }] })
       assert.ok(url.startsWith(`${issuer}/v1/`))
       forwarded = JSON.parse(String(init?.body))
       return Response.json({})
@@ -1480,7 +1481,8 @@ describe("gateway-relay tracing", () => {
     const { url, flow } = await login.begin()
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
-    const session = await server.orchestrator.createSession({ userId: user.id })
+    await new Accounts(config, store).recordSignIn(user)
+    const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
     modelId = session.modelId
     const sandboxId = "effort-sandbox"
     await store.updateSession(session.id, { sandboxId })
@@ -1490,7 +1492,7 @@ describe("gateway-relay tracing", () => {
       harnessId: session.harnessId, modelId, sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await gateway.runnerAccess(user.id, run.id, "effort-trace")
+    const access = await gateway.runnerAccess(user.id, run.id, "effort-trace", true)
     const ref = relayLogin.open<{ revision: string }>("run", access.gatewayApiKey)
     assert.ok(ref)
     await gateway.modelPolicy(modelId, user.id, ref.revision)
@@ -1525,6 +1527,24 @@ describe("gateway-relay tracing", () => {
       assert.equal(span.attributes["moyai.gateway.thinking_effort"], effort)
       assert.equal(span.attributes["moyai.gateway.thinking_effort_source"], source)
       assert.ok(!JSON.stringify(span.attributes).includes(invalidEffort))
+    }
+
+    const scriptCases = [
+      { path: "chat/completions", input: {}, output: { max_completion_tokens: 2048 } },
+      { path: "chat/completions", input: { max_tokens: 8 }, output: { max_tokens: 8 } },
+      { path: "chat/completions", input: { max_tokens: 4096, reasoning_effort: "low" }, output: { max_tokens: 2048, reasoning_effort: "low" } },
+      { path: "responses", input: { max_output_tokens: 16 }, output: { max_output_tokens: 16 } },
+      { path: "messages", input: { max_tokens: 8 }, output: { max_tokens: 8 } },
+      { path: "messages", input: { max_tokens: 8, thinking: { type: "adaptive" } }, output: { max_tokens: 8, thinking: { type: "adaptive" } } },
+    ]
+    for (const { path, input, output } of scriptCases) {
+      const res = await app.inject({
+        method: "POST", url: `/api/internal/gateway/scripts/v1/${path}`,
+        headers: { authorization: `Bearer ${access.gatewayScriptToken}` },
+        payload: { model: modelId, ...input },
+      })
+      assert.equal(res.statusCode, 200, res.body)
+      assert.deepEqual(forwarded, { model: modelId, ...output })
     }
   })
 

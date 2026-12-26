@@ -8,7 +8,7 @@ import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToo
 import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
-import { modelCapabilities, policyFor, type ModelCapabilities } from "./model-capabilities.js"
+import { modelCapabilities, policyFor, type ModelCaller, type ModelCapabilities } from "./model-capabilities.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { GatewaySettings } from "./settings.js"
@@ -276,10 +276,10 @@ export class LiteLLMGateway {
   }
 
   async modelPolicy(
-    modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null,
+    modelId: string, userId?: string | null, revision?: string, caller: ModelCaller = { kind: "agent" },
     { waitForMetadata = true } = {},
   ): Promise<ModelPolicy | undefined> {
-    return policyFor((await this.modelMetadata(userId, revision, waitForMetadata))?.get(modelId), effort)
+    return policyFor((await this.modelMetadata(userId, revision, waitForMetadata))?.get(modelId), caller)
   }
 
   /** An empty list means a known model has no levels. Undefined means no metadata. */
@@ -290,12 +290,12 @@ export class LiteLLMGateway {
     return model.chat === false ? [] : model.supportedEfforts ?? []
   }
 
-  async directModelMetadata(modelId: string, effort?: ReasoningEffort | null) {
+  async directModelMetadata(modelId: string, picked?: ReasoningEffort | null) {
     if (this.login) return
     const models = await this.modelMetadata()
     if (!models) return
     const nonChat = [...models].filter(([, model]) => model.chat === false).map(([id]) => id)
-    const policy = policyFor(models.get(modelId), effort)
+    const policy = policyFor(models.get(modelId), { kind: "agent", picked })
     if (nonChat.length || policy) return { nonChat, policy }
   }
 

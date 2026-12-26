@@ -669,7 +669,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               relaySpan.setAttribute("gen_ai.request.model", modelId)
             }
-            const runReasoningEffort = !script && modelId === run.modelId ? run.reasoningEffort : undefined
+            const picked = !script && modelId === run.modelId ? run.reasoningEffort : undefined
             const policy = path === "/v1/messages/count_tokens" ? undefined
               : await withSpan("moyai.gateway.model_policy", {
                   "moyai.session_id": session.id,
@@ -677,7 +677,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                   "gen_ai.request.model": modelId,
                 }, () => gateway.modelPolicy(
                   modelId, access.service ? null : access.userId, access.service ? undefined : revision,
-                  runReasoningEffort, { waitForMetadata: Boolean(runReasoningEffort) },
+                  script ? { kind: "script" } : { kind: "agent", picked }, { waitForMetadata: Boolean(picked) },
                 ))
             if (script) {
               await checkOwner() // Discovery can outlast the turn.
