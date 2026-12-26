@@ -119,6 +119,8 @@ export const SessionSchema = z.object({
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   checkpointStartedAt: z.string().nullable().optional(),
+  // Whether the session was failed when its latest checkpoint started, since "checkpointing" hides that.
+  checkpointAfterFailure: z.boolean().optional(),
   // Backoff after a failed idle checkpoint, shared by every server replica. It applies only while the
   // session keeps this sandbox and has not been active since.
   idleCheckpointRetry: z.object({
