@@ -8,12 +8,12 @@ import { MicrosoftSetupError, TeamsSetup, type TeamsSetupOptions } from "../team
 import { WorkspaceError } from "../workspace/messages.js"
 
 const admin = "/api/admin/integrations/teams"
-const revision = z.string().uuid()
+const revision = z.string().guid()
 const guid = z.string().trim().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i).toLowerCase()
 const credentials = z.object({
   revision: revision.nullable(), clientId: guid, tenantId: guid, clientSecret: z.string().trim().min(1).max(4096),
 }).strict()
-const setupId = z.object({ id: z.string().uuid() })
+const setupId = z.object({ id: z.string().guid() })
 
 /**
  * Admin setup for the Microsoft Teams bot, like the Slack app's: `GET|PUT|DELETE /api/admin/integrations/teams`.

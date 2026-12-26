@@ -33,7 +33,7 @@ export const MAX_HARNESS_SETTINGS_BYTES = 64 * 1024
 
 const knownHarnessIds = new Set(DEFAULT_HARNESSES.map(harness => harness.id))
 
-const HarnessId = z.string().refine(id => knownHarnessIds.has(id), id => ({ message: `Unknown harness '${id}'` }))
+const HarnessId = z.string().refine(id => knownHarnessIds.has(id), { error: issue => `Unknown harness '${issue.input}'` })
 
 export const DisabledHarnessesInput = z.object({
   disabledHarnessIds: z.array(HarnessId).max(DEFAULT_HARNESSES.length),
@@ -100,7 +100,7 @@ export async function readHarnessPolicy(store: Store, subject?: HarnessSubject, 
   return { global, disabled }
 }
 
-const SettingsDocument = z.record(z.unknown())
+const SettingsDocument = z.record(z.string(), z.unknown())
   .refine(value => !Array.isArray(value), { message: "Harness settings must be a JSON object" })
   .refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= MAX_HARNESS_SETTINGS_BYTES,
     { message: `Harness settings must stay under ${MAX_HARNESS_SETTINGS_BYTES / 1024}KB` })

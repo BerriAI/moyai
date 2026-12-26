@@ -15,7 +15,7 @@ import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 import { captureWebhookBodies, isRecord, slackSignatureVerifier } from "./integrations.js"
 
 const oauthStateCookie = "moyai_slack_oauth_state"
-const revision = z.string().uuid()
+const revision = z.string().guid()
 const appCredentials = z.object({
   revision: revision.nullable(),
   clientId: z.string().trim().min(1).max(256),

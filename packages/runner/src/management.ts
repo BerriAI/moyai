@@ -6,7 +6,7 @@ import { isNetworkError, NetworkHttpError, retryNetworkRead } from "./network-er
 
 const catalog = z.object({ skills: z.array(z.string()), mcp: z.array(z.string()).default([]) })
 const rpc = z.object({ method: z.string(), params: z.object({ name: z.string().optional() }).passthrough().optional() })
-const relayError = z.object({ detail: z.unknown() })
+const relayError = z.object({ detail: z.unknown().optional() })
 
 type Save = (name: string, bytes: Buffer) => Promise<string>
 type Send = <T>(body: object, read: (response: Response) => Promise<T>, safe: boolean) => Promise<T>
@@ -86,7 +86,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
     const allowed = await send({ group: "discover" }, async response => catalog.parse(await response.json()), true)
     const mcp = mcpOperation.options.filter(option => allowed.mcp.includes(option.shape.action.value))
     if (mcp.length) {
-      const operation: z.ZodTypeAny = z.discriminatedUnion("action", [mcp[0], ...mcp.slice(1)])
+      const operation: z.ZodType<{ action: string }> = z.discriminatedUnion("action", [mcp[0], ...mcp.slice(1)])
       server.registerTool("manage_mcp", {
         description: "Manage gateway MCP servers as the signed-in user. List first to avoid duplicates. A source repo is not a running MCP server. Ask for the deployed HTTP or SSE endpoint when it is missing. Request submits a server for review. Use request_connector_auth in Slack or connect for browser setup. Never ask for secrets in chat. Check tools after creation or approval before reporting a connector ready. Never grant shared access unless requested.",
         inputSchema: { operation },
@@ -94,7 +94,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
     }
     const skills = skillOperation.options.filter(option => allowed.skills.includes(option.shape.action.value))
     if (skills.length) {
-      const operation: z.ZodTypeAny = z.discriminatedUnion("action", [skills[0], ...skills.slice(1)])
+      const operation: z.ZodType<{ action: string }> = z.discriminatedUnion("action", [skills[0], ...skills.slice(1)])
       server.registerTool("manage_skills", {
         description: "Manage LiteLLM Skills Hub as the signed-in user. To save a skill, upload a complete SKILL.md with supporting files or import from a repository directly without a draft scan. Check for pending review before reporting success. Use the latest revision for edits and reviews. Publish makes a skill public.",
         inputSchema: { operation },

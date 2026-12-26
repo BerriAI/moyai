@@ -71,8 +71,8 @@ const read = [
 const write = [
   operation("upload", { archive, metadata: upload.optional(), version }),
   operation("import", { source, metadata: upload.optional(), version }),
-  operation("register_reference", { metadata: upload, source: z.record(z.string()) }),
-  operation("update", { ...prior, changes: z.object({ ...metadata, source: z.record(z.string()).optional() }).strict() }),
+  operation("register_reference", { metadata: upload, source: z.record(z.string(), z.string()) }),
+  operation("update", { ...prior, changes: z.object({ ...metadata, source: z.record(z.string(), z.string()).optional() }).strict() }),
   operation("replace_archive", { ...named, expected_updated_at: z.string().trim().min(1), archive, version }),
   operation("refresh", { ...prior, ref: z.string().optional(), version }),
 ] as const

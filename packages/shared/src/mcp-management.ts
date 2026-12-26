@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { httpsUrl, operation, resourceId, type GatewayRole } from "./management.js"
+import { partialUpdate } from "./partial.js"
 
 // Source links are useful metadata, but saving one as a transport URL can
 // create an active gateway record even when no MCP server is listening.
@@ -25,8 +26,8 @@ const remote = {
     .describe("OAuth uses individual browser sign-in. Key-based methods require each user to supply their key in the dashboard."),
   source_url: httpsUrl.optional(),
   allowed_tools: z.array(text).optional(),
-  tool_name_to_display_name: z.record(text).optional(),
-  tool_name_to_description: z.record(text).optional(),
+  tool_name_to_display_name: z.record(z.string(), text).optional(),
+  tool_name_to_description: z.record(z.string(), text).optional(),
 }
 const settings = {
   mcp_access_groups: z.array(text).optional(),
@@ -69,7 +70,7 @@ const review = [
 ] as const
 const admin = [
   operation("create", { server: z.object({ ...remote, ...settings }).strict() }),
-  operation("update", { ...server, changes: z.object({ ...remote, ...settings, description: z.string() }).partial().strict() }),
+  operation("update", { ...server, changes: partialUpdate(z.object({ ...remote, ...settings, description: z.string() })).strict() }),
   operation("delete", server),
   operation("import", {
     servers: z.array(z.object({

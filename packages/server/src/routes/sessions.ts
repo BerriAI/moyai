@@ -252,7 +252,7 @@ export function registerSessionRoutes(
     }
     const input = z.union([
       z.object({ title: z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f]+$/) }).strict(),
-      z.object({ folderId: z.string().uuid().nullable() }).strict(),
+      z.object({ folderId: z.string().guid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
       z.object({ acknowledge: z.string().min(1) }).strict(),

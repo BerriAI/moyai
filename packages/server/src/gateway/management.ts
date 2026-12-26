@@ -16,7 +16,7 @@ type Send = (path: string, init: RequestInit) => Promise<Response>
 const profile = z.object({
   user_info: z.object({ user_role: z.string(), user_id: z.string().min(1) }),
 })
-const gatewayError = z.object({ detail: z.unknown() })
+const gatewayError = z.object({ detail: z.unknown().optional() })
 const MAX_SKILL_RETRIES = 2
 const SKILL_BACKOFF_BUDGET_MS = 5000
 

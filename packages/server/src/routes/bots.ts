@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
 import {
-  ArtifactPublication, BotSchema, canEditBot, Mentions, PreviewPublication, sharedBot, UploadIds,
+  ArtifactPublication, BotSchema, canEditBot, Mentions, partialUpdate, PreviewPublication, sharedBot, UploadIds,
   type Bot, type BotActivity, type BotWorkOutput, type Session,
 } from "@moyai/shared"
 import { z } from "zod"
@@ -18,15 +18,15 @@ import { resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { Email } from "./auth.js"
 
-const GeneralSettings = BotSchema.pick({
+const GeneralSettings = partialUpdate(BotSchema.pick({
   name: true,
   description: true,
   avatarIcon: true,
   avatarColor: true,
   systemPrompt: true,
-}).partial().strict()
+})).strict()
 
-const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
+const BotUpdateSchema = GeneralSettings.merge(partialUpdate(BotSchema.pick({
   harnessId: true,
   blueprintId: true,
   modelId: true,
@@ -36,7 +36,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   visibility: true,
   incognito: true,
   mcpAccess: true,
-}).partial()).extend({
+}))).extend({
   expectedUpdatedAt: z.string().optional(),
   expectedWorkspaceEdit: z.string().optional(),
   workspaceEdit: z.null().optional(),

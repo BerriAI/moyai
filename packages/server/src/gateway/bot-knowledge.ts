@@ -13,7 +13,7 @@ type Registry = {
   issued?: boolean
   reader: { user_id: string; key: string }
 }
-const agent = z.object({ agent_name: z.string(), agent_id: z.string().uuid() })
+const agent = z.object({ agent_name: z.string(), agent_id: z.string().guid() })
 const unavailable = () => new AccountError("Bot knowledge isn’t ready. Check that the gateway service account can manage agents and their grants.", 503)
 
 function registryKey(connection: Connection) {

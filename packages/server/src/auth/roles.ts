@@ -15,7 +15,7 @@ export const CUSTOM_ROLES_KEY = "custom_roles"
 
 const knownPermissions = new Set<string>(ALL_PERMISSIONS)
 const PermissionId = z.string().refine((id): id is Permission => knownPermissions.has(id),
-  id => ({ message: `Unknown permission '${id}'` }))
+  { error: issue => `Unknown permission '${issue.input}'` })
 
 export const RoleInput = z.object({
   name: z.string().trim().min(1, "Name the role.").max(60, "Use at most 60 characters."),

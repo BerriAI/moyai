@@ -144,8 +144,8 @@ describe("outcomes", () => {
       assert.equal(result?.isError, true)
       return result!.content[0].text
     }
-    assert.match(await rejection({ id: "downloads_mom", date: "2026-12-03", value: 9 }), /Invalid arguments for tool record_metric: Required at points$/)
-    assert.match(await rejection({ id: "downloads_mom", points: [{ date: "2026-12-03", value: "9" }] }), /Expected number, received string at points\[0\]\.value$/)
+    assert.match(await rejection({ id: "downloads_mom", date: "2026-12-03", value: 9 }), /Invalid arguments for tool record_metric: Invalid input: expected array, received undefined at points$/)
+    assert.match(await rejection({ id: "downloads_mom", points: [{ date: "2026-12-03", value: "9" }] }), /expected number, received string at points\[0\]\.value$/)
     const offset = await rejection({ id: "downloads_mom", points: [{ date: "2026-12-03", value: 9 }, { date: "2026-12-03T20:00:00+00:00", value: 9 }] })
     assert.match(offset, /Invalid arguments for tool record_metric: Use YYYY-MM-DD or an ISO timestamp\. at points\[1\]\.date$/)
     assert.ok(!offset.includes("metrics"), "the stored document's path is not the caller's")

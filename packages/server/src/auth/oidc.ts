@@ -51,7 +51,7 @@ const OidcTokenResponseSchema = z.object({
 })
 
 const JwksSchema = z.object({
-  keys: z.array(z.record(z.unknown())),
+  keys: z.array(z.record(z.string(), z.unknown())),
 })
 
 interface OidcDiscovery {

@@ -6,7 +6,7 @@ export const UPLOAD_CONTENT_TYPE = "application/vnd.moyai.upload"
 export const ATTACHMENT_PROMPT = "Please inspect the attached files."
 export const Upload = z.object({ id: z.string().min(1), name: z.string(), size: z.number().int().positive() })
 export type Upload = z.infer<typeof Upload>
-export const UploadIds = z.array(z.string().uuid()).min(1).max(MAX_UPLOADS)
+export const UploadIds = z.array(z.string().guid()).min(1).max(MAX_UPLOADS)
   .refine(ids => new Set(ids).size === ids.length, "Attach each file once.").optional()
 
 export const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i

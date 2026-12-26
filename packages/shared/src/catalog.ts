@@ -22,7 +22,7 @@ export type PermissionMode = z.infer<typeof PermissionModeSchema>
 // Per-harness launch defaults. Env values apply only when neither the turn nor the runner sets them.
 export const HarnessDefaultsSchema = z.object({
   permissionMode: PermissionModeSchema.default("yolo"),
-  env: z.record(z.string()).default({}),
+  env: z.record(z.string(), z.string()).default({}),
 })
 export type HarnessDefaults = z.infer<typeof HarnessDefaultsSchema>
 
@@ -64,7 +64,7 @@ export const BlueprintSchema = z.object({
   idleTimeoutSeconds: z.number().int().min(30).default(900),
   repoUrl: z.string().nullable().default(null),
   prepareCommands: PrepareCommands.default([]),
-  env: z.record(z.string()).default({}),
+  env: z.record(z.string(), z.string()).default({}),
   entrypoint: z.array(z.string().min(1)).optional(),
   security: z.object({
     runAsRoot: z.boolean().default(false),
@@ -75,7 +75,7 @@ export const BlueprintSchema = z.object({
   placement: z.object({
     runtimeClassName: z.string().optional(),
     nodePool: z.string().optional(),
-    nodeSelector: z.record(z.string()).default({}),
+    nodeSelector: z.record(z.string(), z.string()).default({}),
     tolerations: z.array(z.object({
       key: z.string(),
       operator: z.enum(["Exists", "Equal"]).default("Equal"),

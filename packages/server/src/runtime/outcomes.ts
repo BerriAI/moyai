@@ -11,6 +11,7 @@ import {
   OutcomeStateSchema,
   mergePoints,
   outcomeWakePrompt,
+  partialUpdate,
   primaryMetric,
   type Outcome,
   type OutcomeData,
@@ -33,16 +34,16 @@ export const OutcomeCreateSchema = z.object({
   timezone: z.string().trim().min(1).default("UTC"),
 }).strict()
 
-export const OutcomeUpdateSchema = z.object({
+export const OutcomeUpdateSchema = partialUpdate(z.object({
   statement: z.string().trim().min(1).max(OUTCOME_LIMITS.statement),
   state: OutcomeStateSchema,
   cronExpression: z.string().trim().min(1),
   timezone: z.string().trim().min(1),
-}).partial().strict()
+})).strict()
 
-export const DefineMetricInput = OutcomeMetricSchema.pick({
+export const DefineMetricInput = partialUpdate(OutcomeMetricSchema.pick({
   id: true, name: true, unit: true, howComputed: true, target: true, isPrimary: true,
-}).partial({ unit: true, target: true, isPrimary: true })
+}), ["unit", "target", "isPrimary"])
 export const RecordMetricInput = z.object({ id: z.string(), points: z.array(OutcomePointSchema).min(1).max(OUTCOME_LIMITS.pointsPerMetric) })
 export const UpsertDashboardInput = z.object({
   id: OutcomeDashboardSchema.shape.id,

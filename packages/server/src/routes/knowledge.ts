@@ -21,7 +21,7 @@ const list = z.object({ ...destination, query, page: z.coerce.number().int().pos
 const content = z.string().trim().min(1).max(2000)
 const edit = z.object({ content }).strict()
 const create = edit.extend(destination).required()
-const id = z.string().uuid()
+const id = z.string().guid()
 
 function failure(error: unknown) {
   if (error instanceof AccountError) return error

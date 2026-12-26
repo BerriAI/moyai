@@ -2,10 +2,10 @@ import { z } from "zod"
 
 export const ComputerActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("open") }),
-  z.object({ action: z.literal("paste"), clientId: z.string().uuid(), text: z.string().min(1).max(20000) }),
-  z.object({ action: z.literal("release"), clientId: z.string().uuid() }),
-  z.object({ action: z.literal("confirm"), requestId: z.string().uuid(), clientId: z.string().uuid() }),
-  z.object({ action: z.literal("cancel"), requestId: z.string().uuid(), clientId: z.string().uuid() }),
+  z.object({ action: z.literal("paste"), clientId: z.string().guid(), text: z.string().min(1).max(20000) }),
+  z.object({ action: z.literal("release"), clientId: z.string().guid() }),
+  z.object({ action: z.literal("confirm"), requestId: z.string().guid(), clientId: z.string().guid() }),
+  z.object({ action: z.literal("cancel"), requestId: z.string().guid(), clientId: z.string().guid() }),
   z.object({ action: z.literal("screenshot") }),
   z.object({ action: z.literal("record") }),
   z.object({ action: z.literal("stop") }),
@@ -29,7 +29,7 @@ export interface ComputerState {
 }
 
 export const ComputerStreamSchema = z.object({
-  clientId: z.string().uuid(),
+  clientId: z.string().guid(),
   mode: z.enum(["view", "control"]),
   epoch: z.coerce.number().int().positive(),
 })

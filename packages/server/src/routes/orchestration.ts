@@ -509,7 +509,7 @@ export function registerOrchestration(
         inputSchema: {
           method: z.enum(MOYAI_API_METHODS),
           path: z.string().trim().min(1).describe("Route path starting with /api/, with any query string, e.g. /api/bots?scope=mine."),
-          body: z.record(z.unknown()).optional().describe("JSON request body for POST, PUT and PATCH."),
+          body: z.record(z.string(), z.unknown()).optional().describe("JSON request body for POST, PUT and PATCH."),
         },
       }, async ({ method, path, body }) => {
         const target = apiTarget(method, path)
@@ -593,7 +593,7 @@ export function registerOrchestration(
 
     registerTool("cancel_scheduled_task", {
       description: "Cancel a pending timer, recurring task or watch in this session. Already started work continues.",
-      inputSchema: { id: z.string().uuid() },
+      inputSchema: { id: z.string().guid() },
     }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
 
     const goals = orchestrator.goals
@@ -986,7 +986,7 @@ export function registerOrchestration(
       description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work. Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
-        fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
+        fileId: z.string().guid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
         offset: z.number().int().nonnegative().optional().describe("Byte offset to read from; pass the previous nextOffset."),
       },
     }, async ({ sessionId, fileId, offset = 0 }) => {

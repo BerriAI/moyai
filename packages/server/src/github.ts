@@ -120,7 +120,7 @@ const InstallationSchema = z.object({
   account: z.object({ login: z.string(), type: z.literal("Organization") }),
   repository_selection: z.enum(["all", "selected"]),
   suspended_at: z.string().nullable().optional(),
-  permissions: z.record(z.string()).default({}),
+  permissions: z.record(z.string(), z.string()).default({}),
 })
 type Installation = z.infer<typeof InstallationSchema>
 const AppInstallationsSchema = z.array(InstallationSchema.extend({
@@ -586,7 +586,7 @@ export class GitHubAccess {
     // A 403 can be a rate limit, so it and other failures are not cached.
     if (response.status === 404) return null
     if (!response.ok) throw new GitHubAccessError(`GitHub permission check failed (${response.status}).`, 502)
-    const parsed = z.object({ permissions: z.record(z.boolean()).optional() }).safeParse(await this.readJson(response))
+    const parsed = z.object({ permissions: z.record(z.string(), z.boolean()).optional() }).safeParse(await this.readJson(response))
     return parsed.success ? parsed.data.permissions ?? null : null
   }
 

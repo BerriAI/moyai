@@ -383,8 +383,8 @@ export function registerSettingsRoutes(
         const user = getRequestUser(request, config)!
         if (user.subject) return reply.code(403).send({ error: "Use your password account to manage a virtual key." })
         const body = z.discriminatedUnion("action", [
-          z.object({ action: z.literal("save"), accountId: z.string().min(1), revision: z.string().uuid(), token: GatewayInput.shape.token.unwrap() }).strict(),
-          z.object({ action: z.literal("remove"), accountId: z.string().min(1), revision: z.string().uuid() }).strict(),
+          z.object({ action: z.literal("save"), accountId: z.string().min(1), revision: z.string().guid(), token: GatewayInput.shape.token.unwrap() }).strict(),
+          z.object({ action: z.literal("remove"), accountId: z.string().min(1), revision: z.string().guid() }).strict(),
         ]).safeParse(request.body)
         if (!body.success) return reply.code(400).send({ error: "Check the virtual key and try again." })
         if (body.data.accountId !== user.id) return reply.code(409).send({ error: "Account changed. Reload this page." })
