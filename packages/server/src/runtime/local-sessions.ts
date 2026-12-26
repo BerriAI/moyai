@@ -272,8 +272,8 @@ export class LocalSessions {
     try {
       upstream = await this.send(sandboxId, method, path, headers, body)
     } catch (error) {
-      if (!interrupt || !(error instanceof ComputerUnavailable) || !error.retry) throw error
-      // The computer is asleep or offline. Whichever replica is waiting for it ends the turn.
+      if (!interrupt || (error instanceof ComputerUnavailable && !error.retry)) throw error
+      // The computer is asleep or offline, or its connection broke before it answered. Whichever replica is waiting for it ends the turn.
       const { computer } = await this.session(sandboxId)
       await this.store.requestLocalStop({ runId: decodeURIComponent(interrupt[1]), sandboxId, computerId: computer.id })
       return void response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}')
@@ -317,7 +317,8 @@ export class LocalSessions {
     for (;;) {
       if (closed) return void upstream?.destroy()
       if (upstream && upstream.statusCode !== 200) {
-        if (response.headersSent) {
+        // Some of this turn was seen before, so a runner that does not know it is a new one.
+        if (response.headersSent || (upstream.statusCode === 404 && seen)) {
           const lost = upstream.statusCode === 404
           upstream.destroy()
           return giveUp({ type: "error", message: lost ? appClosed : "The runner on your computer could not continue this task." })

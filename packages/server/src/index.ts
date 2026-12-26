@@ -182,7 +182,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const storage = deps.storage ?? createCheckpointStorage(config)
   const countBound = async () => store instanceof PostgresStore
     ? store.countBoundSandboxes()
-    : (await store.listSessions()).filter(session => session.sandboxId).length
+    : (await store.listSessions()).filter(session => session.sandboxId && !session.computerId).length
   const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
     ? store.warmSlots(config.internalUrl)
     : undefined
