@@ -4,6 +4,7 @@ import { once } from "node:events"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
+import { createServer as createHttpServer } from "node:http"
 import { createServer, type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -12,6 +13,8 @@ import { Readable } from "node:stream"
 import type { ReadableStream } from "node:stream/web"
 import { test, type TestContext } from "node:test"
 import { _electron } from "playwright-core"
+import { WebSocketServer } from "ws"
+import { Tunnel } from "../../shared/src/tunnel"
 import { scriptedModel } from "./scripted-model"
 
 const packageRoot = resolve(import.meta.dirname, "..")
@@ -152,6 +155,47 @@ test("says why a session cannot start", { skip, timeout: 120_000 }, async t => {
   const { session } = await api("POST", "/api/sessions", { prompt: "hi", harnessId: "claude-code", modelId: "claude-opus-latest", computer: { id: computerId, folder: join(home, "gone") } })
   assert.equal(await settled(session.id), "failed")
   assert.match(await answer(session.id), /^\/.*gone is no longer a folder on this computer\.$/)
+})
+
+test("connects as whoever is signed in", { skip, timeout: 60_000 }, async t => {
+  // Accounts need a database, so this server only looks at the cookie each connection arrives with.
+  const server = createHttpServer((_request, response) => { response.setHeader("content-type", "text/html").end("<title>Moyai</title>") })
+  const people: Record<string, string> = { "moyai_account=ann": "00000000-0000-4000-8000-00000000000a", "moyai_account=bob": "00000000-0000-4000-8000-00000000000b" }
+  const sockets = new WebSocketServer({ server })
+  sockets.on("connection", (socket, request) => {
+    const computerId = people[request.headers.cookie ?? ""]
+    if (!computerId) return socket.close(1008)
+    const tunnel = new Tunnel({ send: data => socket.send(data), close: () => socket.close() }, "server", {
+      open: (_target, stream) => { stream.destroy() }, message: () => tunnel.message({ type: "ready", computerId }),
+    })
+    socket.on("message", data => tunnel.receive(data as Buffer))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const root = await mkdtemp(join(tmpdir(), "moyai-desktop-account-"))
+  const app = await _electron.launch({
+    executablePath: electronPath, args: [...(process.platform === "linux" ? ["--no-sandbox"] : []), packageRoot],
+    env: { ...process.env as Record<string, string>, HOME: root, MOYAI_DESKTOP_USER_DATA: join(root, "app"), MOYAI_DESKTOP_URL: origin },
+  })
+  t.after(async () => {
+    await app.close().catch(() => {})
+    sockets.close()
+    server.close()
+    server.closeAllConnections()
+    await rm(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await app.evaluate(({ dialog }) => { (dialog as any).showMessageBox = async () => ({ response: 0 }) })
+  const page = await app.firstWindow()
+  await page.waitForFunction(() => Boolean((window as any).moyaiDesktop?.localSessions))
+  const connected = () => page.evaluate(() => (window as any).moyaiDesktop.localSessions.enable()).then(result => result.computerId as string | undefined)
+  const sign = (value: string) => app.evaluate(({ session }, [url, value]) => value
+    ? session.defaultSession.cookies.set({ url: url!, name: "moyai_account", value })
+    : session.defaultSession.cookies.remove(url!, "moyai_account"), [origin, value])
+  for (const name of ["ann", "", "bob"]) {
+    await sign(name)
+    for (let i = 0; await connected() !== people[`moyai_account=${name}`]; i++) { assert.ok(i < 50, `did not follow signing ${name ? `in as ${name}` : "out"}`); await delay(100) }
+  }
 })
 
 test("quits while Moyai is unreachable", { skip, timeout: 60_000 }, async t => {
