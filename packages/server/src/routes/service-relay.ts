@@ -2,6 +2,7 @@ import { pipeline, Readable } from "node:stream"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { createWebSocketStream, type WebSocket } from "ws"
 import { z } from "zod"
+import { botAllowsServices } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { actingFor, ConnectionRefused, type AgentSessions } from "../gateway/agent-sessions.js"
 import type { DelegatedGatewayLogin } from "../gateway/login.js"
@@ -33,7 +34,7 @@ export function registerServiceRelay(
       runId: stored.id, sessionId: stored.sessionId, userId: access.userId, writerEpoch: stored.writerEpoch,
       sandboxId: stored.sandboxId, expires: access.expires,
     })
-    if (!grant) return
+    if (!grant || !await botAllowsServices(store, grant.run, grant.session)) return
     const { user } = await login.account(access.userId, access.runRevision ? undefined : access.revision, "task")
     return { run: grant.run, userId: access.userId, acting: actingFor(user) }
   }

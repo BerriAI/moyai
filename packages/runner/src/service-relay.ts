@@ -153,7 +153,9 @@ function instructions({ available }: Services, databases: ReadonlyMap<string, nu
         ...(service.connectUrl ? [`  The user has not connected their own key yet. Ask them to open ${service.connectUrl}, then try again.`] : []),
       ]),
       `Put the API's name before the path, for example: curl "$MOYAI_APIS_URL/${apis[0]!.name}/path" -H "Authorization: Bearer $MOYAI_APIS_TOKEN". ` +
-      "When the user is asked first, the call waits for their answer. If it times out, send exactly the same request again.",
+      "When the user is asked first, the call waits for their answer. If it times out, send exactly the same request again. " +
+      "If nobody answers after a few tries, finish what you can and say which request was not sent. " +
+      "It can't be approved after your turn ends, so tell the user to reply here to have you send it again.",
     ] : []),
     ...(databases.size ? [
       "You can use these Postgres databases through LiteLLM. It logs in itself, so connect to the address given here, without a password and without TLS:",
