@@ -38,6 +38,6 @@ test("a goal's progress comes only from its recorded numbers, in whichever direc
 test("a bot's sidebar line puts a waiting approval ahead of running work", () => {
   assert.equal(botState([{ status: "running" }, { status: "waiting_approval" }]), "Needs you")
   assert.equal(botState([{ status: "idle" }, { status: "running" }]), "Working")
-  assert.equal(botState([{ status: "checkpointing" }]), "Working")
+  assert.equal(botState([{ status: "checkpointing" }]), undefined)
   assert.equal(botState([{ status: "idle" }]), undefined)
 })

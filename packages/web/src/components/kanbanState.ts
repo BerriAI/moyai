@@ -58,13 +58,14 @@ export interface BoardSummary {
   presentHarnessIds: string[]
 }
 
+/** The agent is on a turn. Saving the workspace afterwards ("checkpointing") is not work. */
 export function isWorkingStatus(status: Session["status"]): boolean {
-  return status === "running" || status === "allocating" || status === "checkpointing"
+  return status === "running" || status === "allocating"
 }
 
 export function canMoveToStage(session: Session, stage: ManualBoardStage): boolean {
   const { status, pullRequests } = session
-  if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval" || status === "failed") return false
+  if (status === "archived" || isWorkingStatus(status) || status === "checkpointing" || status === "waiting_approval" || status === "failed") return false
   if (stage === "in_review" && pullRequests?.length &&
     (pullRequests.every(pr => pr.status === "merged") || pullRequests.every(pr => pr.status === "closed"))) return false
   return true
@@ -136,7 +137,8 @@ export function boardTasks(
   // admitted turn and a plain child's parent-started turns do; a turn someone sent the child directly does not.
   const awaiting = new Set<string>()
   for (const session of sessions) {
-    if (session.parentSessionId && isWorkingStatus(session.status) && session.wakesParent) {
+    // A turn can be queued behind a save, so a saving child can still owe its parent a result.
+    if (session.parentSessionId && (isWorkingStatus(session.status) || session.status === "checkpointing") && session.wakesParent) {
       awaiting.add(session.parentSessionId)
     }
   }

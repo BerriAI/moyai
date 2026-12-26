@@ -53,7 +53,8 @@ test("all merged or all closed PRs prevent only a manual move to review", () => 
 test("columnForSession prioritizes every runtime status over manual stages", () => {
   assert.equal(columnForSession({ ...base, status: "running", boardStage: "done" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "allocating", boardStage: "backlog" }), "in_progress")
-  assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_progress")
+  assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_review")
+  assert.equal(columnForSession({ ...base, status: "checkpointing" }), "done")
   assert.equal(columnForSession({ ...base, status: "waiting_approval", boardStage: "done" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "idle" }), "done")
   assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "done")
