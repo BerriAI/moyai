@@ -102,7 +102,8 @@ async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promi
   }
 }
 
-async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]> {
+// Runs Git in one workspace repository as the agent, without its hooks or fsmonitor.
+async function workspaceGit(dir: Buffer, signal?: AbortSignal) {
   const cwd = dir.toString("utf8")
   // execFile only accepts a UTF-8 cwd; use an open directory descriptor for raw names.
   const handle = dir.equals(Buffer.from(cwd)) ? undefined : await open(dir)
@@ -112,11 +113,15 @@ async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]
     env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
   }
   const config = [...(agentIsolation ? ["workspace-git"] : []), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
-  const git = async (args: string[]) => {
+  const git = async (args: string[], input?: Buffer) => {
     signal?.throwIfAborted()
-    if (!agentIsolation) return execFileAsync(workspaceGitExecutable, [...config, ...args], { ...options, signal })
     // execFile cannot signal the agent UID; start Git in its own group for the isolation helper.
-    const command = execFileAsync("/usr/bin/setsid", [workspaceGitExecutable, ...config, ...args], options)
+    const command = agentIsolation
+      ? execFileAsync("/usr/bin/setsid", [workspaceGitExecutable, ...config, ...args], options)
+      : execFileAsync(workspaceGitExecutable, [...config, ...args], { ...options, signal })
+    command.child.stdin?.on("error", () => {})
+    command.child.stdin?.end(input)
+    if (!agentIsolation) return command
     const stop = () => stopIsolatedProcess(command.child.pid)
     signal?.addEventListener("abort", stop, { once: true })
     try {
@@ -126,6 +131,11 @@ async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]
       signal?.throwIfAborted()
     }
   }
+  return { git, close: () => handle?.close() }
+}
+
+async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]> {
+  const { git, close } = await workspaceGit(dir, signal)
   try {
     let files: Buffer
     try {
@@ -146,7 +156,7 @@ async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]
     signal?.throwIfAborted()
     throw error
   } finally {
-    await handle?.close()
+    await close()
   }
 }
 
@@ -387,6 +397,58 @@ export async function clearWorkspace(workspaceDir: string, rmEntry: typeof rm = 
   }
 }
 
+// A bundle never carries a working file that a secret exclusion matches, tracked or not.
+// Dotenv files stay out of a restore even when tracked.
+const dotenvNames = [".env", ".env.*"]
+const excludedTrackedPaths = [
+  ...hardExcludes.filter(name => !dotenvNames.includes(name)).flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`]),
+  ...dotenvNames.flatMap(name => [`:(exclude,glob)**/${name}`, `:(exclude,glob)**/${name}/**`]),
+]
+const RESTORE_TRACKED_TIMEOUT_MS = 30_000
+
+/**
+ * Writes back the tracked files a restore left out because a secret exclusion matched
+ * their path, such as a source directory named `credentials`. They come from the Git
+ * index the bundle already holds, so no excluded working file is ever persisted, and an
+ * edit that was never staged is not recovered. Dotenv files are never written back, nor
+ * is an intent-to-add entry, nor a file with a content filter, so no command the
+ * repository configures runs.
+ * Best effort: a restore never fails here.
+ */
+export async function restoreExcludedTrackedFiles(workspaceDir: string, signal?: AbortSignal): Promise<void> {
+  const limit = AbortSignal.timeout(RESTORE_TRACKED_TIMEOUT_MS)
+  const bounded = signal ? AbortSignal.any([signal, limit]) : limit
+  try {
+    const root = (await realpath(workspaceDir, { encoding: "buffer" })).toString("latin1")
+    for (const marker of nullPaths(await findGitMarkers(workspaceDir, bounded))) {
+      const { git, close } = await workspaceGit(Buffer.from(join(root, dirname(marker)), "latin1"), bounded)
+      try {
+        const { stdout: missing } = await git(["ls-files", "-z", "--deleted", "--", ...excludedTrackedPaths])
+        if (!missing.length) continue
+        // An intent-to-add entry has no content in the index: it is a staged add only when made visible.
+        const stagedAdds = async (ita: string) => new Set(nullPaths((await git([
+          "diff", "--cached", "--name-only", "--diff-filter=A", "-z", ita,
+          "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...excludedTrackedPaths,
+        ])).stdout))
+        const withContent = await stagedAdds("--ita-invisible-in-index")
+        const intentToAdd = new Set([...await stagedAdds("--ita-visible-in-index")].filter(path => !withContent.has(path)))
+        // check-attr -z answers with path, attribute and value for each path.
+        const { stdout: attributes } = await git(["check-attr", "-z", "--stdin", "filter"], missing)
+        const fields = [...nullPaths(attributes)]
+        const plain = fields.filter((path, i) => i % 3 === 0 && !intentToAdd.has(path) && ["unspecified", "unset"].includes(fields[i + 2]!))
+        if (plain.length) await git(["checkout-index", "-z", "--stdin"], Buffer.from(plain.map(path => `${path}\0`).join(""), "latin1"))
+      } catch {
+        // An unusable repository keeps its other files; the next repository still gets its own.
+      } finally {
+        await close()
+      }
+    }
+  } catch {
+    // Listing repositories failed or ran out of time: the restore stands as extracted.
+  }
+  signal?.throwIfAborted()
+}
+
 export async function extractWorkspaceBundle(
   workspaceDir: string,
   bundle: WorkspaceBundle,
@@ -395,10 +457,11 @@ export async function extractWorkspaceBundle(
   await mkdir(workspaceDir, { recursive: true })
   if (!agentIsolation) {
     await execFileAsync("tar", [...await fileExtractArgs(bundle.path), bundle.path, "-C", workspaceDir, "--exclude=" + nativeStateEntry])
-    return
+  } else {
+    await extractAsAgent(workspaceDir, bundle.path, ["--exclude=" + nativeStateEntry, "--mode=g+rwX"],
+      emptyWorkspace ? "--skip-old-files" : "--no-overwrite-dir")
   }
-  await extractAsAgent(workspaceDir, bundle.path, ["--exclude=" + nativeStateEntry, "--mode=g+rwX"],
-    emptyWorkspace ? "--skip-old-files" : "--no-overwrite-dir")
+  await restoreExcludedTrackedFiles(workspaceDir)
 }
 
 async function extractAsAgent(destination: string, path: string, args: string[] = [], existing = "--no-overwrite-dir") {
@@ -452,6 +515,7 @@ export async function extractWorkspaceStream(workspaceDir: string, source: Reada
   try {
     const started = performance.now()
     const bytes = await extractTar(workspaceDir, source, args, signal)
+    await restoreExcludedTrackedFiles(workspaceDir, signal)
     const extractMs = performance.now() - started
     if (!nativeStateKey) return { bytes, extractMs, nativeMs: 0, nativeRestored: false }
     const nativeStarted = performance.now()
