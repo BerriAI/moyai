@@ -1060,6 +1060,37 @@ it("retries an MCP initialize answered with a gateway error page", async t => {
   assert.deepEqual(seen.closed, [])
 })
 
+it("retries an MCP initialize answered without a body", async t => {
+  const seen = handshakeUpstream(t, 2000, call => call === 1
+    ? new Response(null, { status: 204, headers: { "mcp-session-id": "empty-session" } })
+    : Response.json(initializeResult))
+  const { send } = await mcpRelay(t)
+  const response = await send(initializeRequest)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), initializeResult)
+  assert.equal(seen.calls, 2)
+  assert.deepEqual(seen.closed, ["empty-session"])
+})
+
+it("bounds an MCP initialize attempt that does not observe its deadline", async t => {
+  let lateAnswered = false
+  const seen = handshakeUpstream(t, 60, async call => {
+    if (call === 1) {
+      await new Promise(resolve => setTimeout(resolve, 300))
+      lateAnswered = true
+    }
+    return Response.json(initializeResult, { headers: { "mcp-session-id": call === 1 ? "late-session" : "live-session" } })
+  })
+  const { send } = await mcpRelay(t)
+  const response = await send(initializeRequest)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(lateAnswered, false, "the relay does not wait for the late attempt")
+  assert.equal(seen.calls, 2)
+  while (!lateAnswered) await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(seen.closed, ["late-session"], "a session opened by the late attempt is closed")
+})
+
 it("fails an MCP initialize fast with a typed retryable error when the retry also fails", async t => {
   let dropSecond = true
   const seen = handshakeUpstream(t, 60, (call, init) => stalledReply(init, `session-${call}`, controller => {

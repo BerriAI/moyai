@@ -796,13 +796,31 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 const timer = setTimeout(() => expiry.abort(new DOMException("The MCP handshake timed out.", "TimeoutError")),
                   initializeTimeoutMs)
                 const deadline = AbortSignal.any([abort.signal, expiry.signal])
+                const expired = new Promise<never>((_resolve, reject) =>
+                  deadline.addEventListener("abort", () => reject(deadline.reason), { once: true }))
+                expired.catch(() => {})
+                // An abandoned attempt may already have opened a session.
+                const discard = (stale?: Response) => {
+                  const id = stale?.headers.get("mcp-session-id")
+                  if (id) closeUpstreamSession(id)
+                  void stale?.body?.cancel().catch(() => {})
+                }
                 let candidate: Response | undefined
                 let failure: { error: unknown; code?: string } | undefined
                 try {
-                  candidate = await dispatch(deadline)
-                  // The reply is buffered up to its JSON-RPC response so the
-                  // deadline also covers a body that stalls after headers.
-                  if (candidate.ok && candidate.body) initialized = await jsonRpcReply(candidate, handshakeId)
+                  // Work ahead of the request, such as a credential refresh,
+                  // does not take the signal, so the wait itself is bounded.
+                  const pending = dispatch(deadline)
+                  pending.then(late => { if (failure) discard(late) }, () => {})
+                  candidate = await Promise.race([pending, expired])
+                  if (candidate.ok) {
+                    // The reply is buffered up to its JSON-RPC response so the
+                    // deadline also covers a body that stalls after headers.
+                    const reading = candidate.body ? jsonRpcReply(candidate, handshakeId)
+                      : Promise.reject(new Error("Missing gateway MCP response."))
+                    reading.catch(() => {})
+                    initialized = await Promise.race([reading, expired])
+                  }
                 } catch (error) {
                   // Past the headers, any failure is a dropped or unusable reply.
                   // A caller that disconnected is never retried.
@@ -815,10 +833,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                   response = candidate
                   break
                 }
-                // An abandoned attempt may already have opened a session.
-                const stale = candidate?.headers.get("mcp-session-id")
-                if (stale) closeUpstreamSession(stale)
-                void candidate?.body?.cancel().catch(() => {})
+                discard(candidate)
                 const code = failure ? failure.code : mcpHttpErrorCode(candidate!.status)
                 if (failure && !code) throw failure.error
                 if (failure && last) return mcpFailure(code === "upstream_timeout" ? 504 : 502, code, code!, true)
