@@ -23,7 +23,7 @@ import {
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
-import { projectInstructions } from "./local-project.js"
+import { claudeRoute, projectInstructions } from "./local-project.js"
 import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
@@ -1212,6 +1212,8 @@ type LiveProcess = {
   command: string
   cwd: string
   owner?: { workspaceRoot: string; sessionId: string; writerEpoch: number }
+  /** Sent with every session request of a harness on a person's own computer. */
+  sessionMeta?: ReturnType<typeof claudeRoute>
   fingerprint: string
   directGatewayKey?: string
   connection: ClientConnection
@@ -1893,9 +1895,11 @@ export class AcpBridge {
     let git: GitHubCredentialLease | undefined
     let child: ChildProcessWithoutNullStreams
     let piAgentDirectory: string | undefined
+    let sessionMeta: ReturnType<typeof claudeRoute> | undefined
     try {
       git = gitWorkspaceRoot === undefined ? undefined : new GitHubCredentialLease(gitWorkspaceRoot)
       const env = environment(relay, git)
+      sessionMeta = claudeRoute(env)
       piAgentDirectory = generatedPiAgentDirectory(env)
       const launch = isolatedHarness(invocation.executable, invocation.args)
       child = spawn(launch.executable, launch.args, {
@@ -1915,7 +1919,8 @@ export class AcpBridge {
       .onRequest(methods.client.session.requestPermission, async ({ params }) =>
         entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
       .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-    entry = { command: invocation.executable, cwd: workspaceDir, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git, piAgentDirectory, stderrTail: "" }
+    entry = { command: invocation.executable, cwd: workspaceDir, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git, piAgentDirectory, stderrTail: "",
+      ...(this.projectDir && invocation.executable.startsWith("claude-") && { sessionMeta }) }
     // Capture a bounded tail of adapter stderr for redacted server-side diagnostics only.
     child.stderr.setEncoding("utf8")
     child.stderr.on("data", (chunk: string) => {
@@ -2676,6 +2681,7 @@ export class AcpBridge {
                 const setup = {
                   cwd, mcpServers,
                   ...productSystemPromptField(caps),
+                  ...(entry.sessionMeta && { _meta: entry.sessionMeta }),
                 }
                 let options: SessionConfigOption[] | null | undefined
                 let adoptedPreparedSession = false

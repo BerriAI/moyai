@@ -35,11 +35,16 @@ export type LocalRunnerTarget = z.infer<typeof LocalRunnerTarget>
 export const CALLBACK_TARGET = "callback"
 
 export const ComputerCommand = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("ready") }),
+  /** The id Moyai knows this computer by. It differs for each account that signs in here. */
+  z.object({ type: z.literal("ready"), computerId: ComputerId }),
   /** The session was deleted: stop its runner and remove the runner's own files. */
   z.object({ type: z.literal("release"), sandboxId: LocalRunnerTarget.shape.sandboxId }),
 ])
 export type ComputerCommand = z.infer<typeof ComputerCommand>
+
+/** The app's answer to a release, once the files are gone. Without it the server asks again after a reconnect. */
+export const ComputerReleased = z.object({ type: z.literal("released"), sandboxId: LocalRunnerTarget.shape.sandboxId })
+export type ComputerReleased = z.infer<typeof ComputerReleased>
 
 /** WebSocket close codes that tell the app to stop retrying quickly. */
 export const COMPUTER_CLOSE = { signedOut: 4401, disabled: 4403, replaced: 4409 } as const

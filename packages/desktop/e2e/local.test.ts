@@ -1,0 +1,222 @@
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
+import { existsSync } from "node:fs"
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { createRequire } from "node:module"
+import { createServer as createHttpServer } from "node:http"
+import { createServer, type AddressInfo } from "node:net"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
+import { Readable } from "node:stream"
+import type { ReadableStream } from "node:stream/web"
+import { test, type TestContext } from "node:test"
+import { _electron } from "playwright-core"
+import { WebSocketServer } from "ws"
+import { Tunnel } from "../../shared/src/tunnel"
+import { scriptedModel } from "./scripted-model"
+
+const packageRoot = resolve(import.meta.dirname, "..")
+const serverRoot = resolve(packageRoot, "../server")
+const electronPath = createRequire(import.meta.url)("electron") as unknown as string
+// The runtime is a large download, and the server needs the repository's own packages.
+const skip = !existsSync(join(packageRoot, "runtime/node_modules/.moyai-runtime")) ? "Run node runtime/prepare.mjs first"
+  : !existsSync(resolve(packageRoot, "../../node_modules/tsx")) ? "Run npm ci in the repository first" : false
+
+async function freePort() {
+  const probe = createServer().listen(0, "127.0.0.1")
+  await once(probe, "listening")
+  const { port } = probe.address() as AddressInfo
+  await new Promise(done => probe.close(done))
+  return port
+}
+
+async function setup(t: TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "moyai-desktop-local-")))
+  const home = join(root, "home")
+  await mkdir(join(home, "My Project"), { recursive: true })
+  await writeFile(join(home, "keep.txt"), "mine")
+  // People who use Claude Code elsewhere point it at another provider here.
+  await mkdir(join(home, ".claude"))
+  await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_AUTH_TOKEN: "other" } }))
+  const model = await scriptedModel()
+  const port = await freePort(), origin = `http://127.0.0.1:${port}`
+  const server = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env: {
+    PATH: process.env.PATH, HOME: root, PORT: String(port), HOST: "127.0.0.1", MOYAI_PUBLIC_URL: origin, MOYAI_INTERNAL_URL: origin,
+    MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_LOCAL_CHECKPOINT_DIR: join(root, "checkpoints"),
+    LITELLM_API_BASE: model.url, LITELLM_API_KEY: "sk-test",
+  } })
+  let log = ""
+  for (const stream of [server.stdout, server.stderr]) stream.on("data", chunk => { log = (log + chunk).slice(-20_000) })
+  t.after(async () => {
+    model.close()
+    server.kill("SIGKILL")
+    await rm(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+  for (let i = 0; !await fetch(`${origin}/api/health`).then(r => r.ok, () => false); i++) {
+    assert.ok(i < 300, `The server did not start:\n${log}`)
+    await delay(100)
+  }
+  const api = async (method: string, path: string, body?: object) => {
+    const response = await fetch(origin + path, { method, ...(body && { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) })
+    return await response.json() as any
+  }
+  const settled = async (id: string) => {
+    for (let i = 0; i < 900; i++) {
+      const { session } = await api("GET", `/api/sessions/${id}`)
+      if (["idle", "failed"].includes(session.status)) return session.status as string
+      await delay(100)
+    }
+    assert.fail(`Session ${id} did not finish:\n${log}`)
+  }
+  /** What the session's last turn answered, or why it failed. */
+  const answer = async (id: string) => {
+    // The events arrive as a stream that never ends, so read what is there.
+    const response = await fetch(`${origin}/api/sessions/${id}/events`, { signal: AbortSignal.timeout(1500) })
+    let text = ""
+    try { for await (const chunk of Readable.fromWeb(response.body as ReadableStream)) text += Buffer.from(chunk).toString("utf8") } catch { /* Timed out, as expected. */ }
+    const events = text.split("\n").filter(line => line.startsWith("data:")).map(line => JSON.parse(line.slice(5)) as { kind?: string; payload?: { text?: string; message?: string } })
+    const last = events.findLast(event => event.kind === "assistant_message" || event.kind === "error")
+    return last?.payload?.text ?? last?.payload?.message ?? text.slice(-2000)
+  }
+  const launch = async () => {
+    const app = await _electron.launch({
+      executablePath: electronPath, args: [...(process.platform === "linux" ? ["--no-sandbox"] : []), packageRoot],
+      env: { ...process.env as Record<string, string>, HOME: home, SHELL: "/bin/sh", MOYAI_DESKTOP_USER_DATA: join(root, "app"), MOYAI_DESKTOP_URL: origin },
+    })
+    t.after(() => app.close().catch(() => {}))
+    await app.evaluate(({ dialog }) => {
+      const asked: string[] = (globalThis as any).asked = [];
+      (dialog as any).showMessageBox = async (...args: any[]) => { asked.push(args.at(-1).message); return { response: (globalThis as any).answer ?? 0 } }
+    })
+    const page = await app.firstWindow()
+    await page.waitForFunction(() => Boolean((window as any).moyaiDesktop?.localSessions))
+    const enable = () => page.evaluate(() => (window as any).moyaiDesktop.localSessions.enable())
+    return { app, page, enable, asked: () => app.evaluate(() => (globalThis as any).asked as string[]) }
+  }
+  return { root, home, origin, api, settled, answer, launch, model, stopServer: () => server.kill("SIGKILL"), log: () => log }
+}
+
+test("runs Claude Code and Codex on this computer, and stops them when the app quits", { skip, timeout: 240_000 }, async t => {
+  const { home, api, settled, answer, launch, model, log } = await setup(t)
+  const first = await launch()
+  await first.app.evaluate(() => { (globalThis as any).answer = 1 })
+  assert.deepEqual(await first.enable(), { ok: false })
+  assert.deepEqual((await api("GET", "/api/computers")).computers, [])
+  await first.app.evaluate(() => { (globalThis as any).answer = 0 })
+  assert.match((await first.enable()).error, /admin has not turned on/)
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  const enabled = await first.enable()
+  assert.equal(enabled.ok, true, JSON.stringify(enabled))
+  assert.equal((await first.asked()).length, 2, "agreeing once is enough")
+
+  const start = async (harnessId: string, modelId: string, folder: string | null, command: string) =>
+    (await api("POST", "/api/sessions", { prompt: `RUN \`${command}\``, harnessId, modelId, computer: { id: enabled.computerId, folder } })).session.id as string
+  const project = join(home, "My Project")
+  const [claude, codex] = await Promise.all([
+    start("claude-code", "claude-opus-latest", null, "pwd > claude.txt; cat claude.txt"),
+    start("codex", "gpt-astra-latest", project, "pwd > codex.txt; cat codex.txt"),
+  ])
+  assert.equal(await settled(claude), "idle", `${await answer(claude)}\n${log()}`)
+  assert.equal(await settled(codex), "idle", `${await answer(codex)}\n${log()}`)
+  assert.equal((await readFile(join(home, "claude.txt"), "utf8")).trim(), home)
+  assert.equal((await readFile(join(project, "codex.txt"), "utf8")).trim(), project)
+  assert.ok(model.seen.claude >= 2 && model.seen.codex >= 2, JSON.stringify(model.seen))
+  assert.equal(await readFile(join(home, "keep.txt"), "utf8"), "mine")
+
+  const pids = await runnerPids(home)
+  assert.equal(pids.length, 2)
+  await first.app.close()
+  for (let i = 0; pids.some(alive); i++) { assert.ok(i < 100, "a runner outlived the app"); await delay(100) }
+
+  // The next launch connects by itself, and the session continues where it was.
+  const second = await launch()
+  for (let i = 0; !(await api("GET", "/api/computers")).computers[0]?.online; i++) { assert.ok(i < 100, "did not reconnect"); await delay(100) }
+  assert.deepEqual(await second.asked(), [])
+  await api("POST", `/api/sessions/${claude}/messages`, { content: "RUN `echo again > again.txt`" })
+  await delay(300)
+  assert.equal(await settled(claude), "idle", `${await answer(claude)}\n${log()}`)
+  assert.equal((await readFile(join(home, "again.txt"), "utf8")).trim(), "again")
+
+  // Deleting a session removes Moyai's folder for it and leaves the person's files.
+  const before = (await readdir(project)).sort()
+  assert.equal((await readdir(join(home, ".moyai", "sessions"))).length, 2)
+  await api("DELETE", `/api/sessions/${codex}`)
+  for (let i = 0; (await readdir(join(home, ".moyai", "sessions"))).length !== 1; i++) { assert.ok(i < 200); await delay(100) }
+  assert.deepEqual((await readdir(project)).sort(), before)
+})
+
+test("says why a session cannot start", { skip, timeout: 120_000 }, async t => {
+  const { home, api, settled, answer, launch } = await setup(t)
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  const { enable } = await launch()
+  const { computerId } = await enable()
+  const { session } = await api("POST", "/api/sessions", { prompt: "hi", harnessId: "claude-code", modelId: "claude-opus-latest", computer: { id: computerId, folder: join(home, "gone") } })
+  assert.equal(await settled(session.id), "failed")
+  assert.match(await answer(session.id), /^\/.*gone is no longer a folder on this computer\.$/)
+})
+
+test("connects as whoever is signed in", { skip, timeout: 60_000 }, async t => {
+  // Accounts need a database, so this server only looks at the cookie each connection arrives with.
+  const server = createHttpServer((_request, response) => { response.setHeader("content-type", "text/html").end("<title>Moyai</title>") })
+  const people: Record<string, string> = { "moyai_account=ann": "00000000-0000-4000-8000-00000000000a", "moyai_account=bob": "00000000-0000-4000-8000-00000000000b" }
+  const sockets = new WebSocketServer({ server })
+  sockets.on("connection", (socket, request) => {
+    const computerId = people[request.headers.cookie ?? ""]
+    if (!computerId) return socket.close(1008)
+    const tunnel = new Tunnel({ send: data => socket.send(data), close: () => socket.close() }, "server", {
+      open: (_target, stream) => { stream.destroy() }, message: () => tunnel.message({ type: "ready", computerId }),
+    })
+    socket.on("message", data => tunnel.receive(data as Buffer))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const root = await mkdtemp(join(tmpdir(), "moyai-desktop-account-"))
+  const app = await _electron.launch({
+    executablePath: electronPath, args: [...(process.platform === "linux" ? ["--no-sandbox"] : []), packageRoot],
+    env: { ...process.env as Record<string, string>, HOME: root, MOYAI_DESKTOP_USER_DATA: join(root, "app"), MOYAI_DESKTOP_URL: origin },
+  })
+  t.after(async () => {
+    await app.close().catch(() => {})
+    sockets.close()
+    server.close()
+    server.closeAllConnections()
+    await rm(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await app.evaluate(({ dialog }) => { (dialog as any).showMessageBox = async () => ({ response: 0 }) })
+  const page = await app.firstWindow()
+  await page.waitForFunction(() => Boolean((window as any).moyaiDesktop?.localSessions))
+  const connected = () => page.evaluate(() => (window as any).moyaiDesktop.localSessions.enable()).then(result => result.computerId as string | undefined)
+  const sign = (value: string) => app.evaluate(({ session }, [url, value]) => value
+    ? session.defaultSession.cookies.set({ url: url!, name: "moyai_account", value })
+    : session.defaultSession.cookies.remove(url!, "moyai_account"), [origin, value])
+  for (const name of ["ann", "", "bob"]) {
+    await sign(name)
+    for (let i = 0; await connected() !== people[`moyai_account=${name}`]; i++) { assert.ok(i < 50, `did not follow signing ${name ? `in as ${name}` : "out"}`); await delay(100) }
+  }
+})
+
+test("quits while Moyai is unreachable", { skip, timeout: 60_000 }, async t => {
+  const { api, launch, stopServer } = await setup(t)
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  const { app, enable } = await launch()
+  assert.equal((await enable()).ok, true)
+  stopServer()
+  await delay(1500)
+  await Promise.race([app.close(), delay(15_000).then(() => assert.fail("the app did not quit"))])
+})
+
+async function runnerPids(home: string) {
+  const list = spawn("ps", ["-axo", "pid=,command="], { stdio: ["ignore", "pipe", "ignore"] })
+  let output = ""
+  list.stdout.on("data", chunk => { output += chunk })
+  await once(list, "close")
+  void home
+  return output.split("\n").filter(line => line.includes("runtime/bin/../dist/runner/index.js")).map(line => Number(line.trim().split(" ")[0]))
+}
+
+function alive(pid: number) {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
