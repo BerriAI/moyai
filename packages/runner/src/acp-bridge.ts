@@ -2080,7 +2080,7 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const needsRelay = useGatewayRelay || (!turnScoped && upstreamMcp.length)
+        const needsRelay = useGatewayRelay || upstreamMcp.length > 0
         const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY)) && hasGitCredentials
 
         let isOpenAiDirect = false

@@ -10,6 +10,7 @@ import {
   buildStsBody, CliError, credentialProcessOutput, fetchIdentityToken, parseFlags, parseSubjectKeys,
   parseStsCredentials, readGrant, run, stsEndpoint, GRANT_FILE_ENV,
 } from "./oidc-cli.js"
+import { Secret } from "@moyai/shared"
 import { WorkloadIdentityLease } from "./workload-identity.js"
 
 function listen(server: Server): Promise<string> {
@@ -24,7 +25,7 @@ function listen(server: Server): Promise<string> {
 }
 
 describe("workload identity lease", () => {
-  it("installs the CLI on PATH and maintains the grant file per turn", t => {
+  it("installs the CLI on PATH and maintains the grant file per turn", async t => {
     const lease = new WorkloadIdentityLease()
     t.after(() => lease.close())
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" }
@@ -43,12 +44,13 @@ describe("workload identity lease", () => {
     const grantFile = env[GRANT_FILE_ENV]!
     assert.ok(grantFile)
     assert.equal(existsSync(grantFile), false)
-    lease.begin({ url: "https://moyai.example.test/api/internal/workload-identity/token", capability: "cap", expiresAt: 123 })
-    assert.deepEqual(readGrant({ [GRANT_FILE_ENV]: grantFile }), {
-      url: "https://moyai.example.test/api/internal/workload-identity/token", capability: "cap", expiresAt: 123,
-    })
+    await lease.begin({ url: "https://moyai.example.test/api/internal/workload-identity/token", capability: new Secret("cap"), expiresAt: 123 })
+    const written = readGrant({ [GRANT_FILE_ENV]: grantFile })
+    assert.match(written.url, /^http:\/\/127\.0\.0\.1:\d+\/$/)
+    assert.notEqual(written.capability, "cap")
+    assert.equal(written.expiresAt, 123)
     assert.equal(statSync(grantFile).mode & 0o777, 0o600)
-    lease.begin(undefined)
+    await lease.begin(undefined)
     assert.equal(existsSync(grantFile), false)
     assert.throws(() => readGrant({ [GRANT_FILE_ENV]: grantFile }), /no turn is active/)
     assert.throws(() => readGrant({}), /not enabled/)
@@ -61,12 +63,12 @@ describe("workload identity lease", () => {
     lease.install(env)
     const fetch = t.mock.fn<typeof globalThis.fetch>()
 
-    lease.begin(undefined, "not_session_owner")
+    await lease.begin(undefined, "not_session_owner")
     await assert.rejects(run(["token", "--audience", "aud"], fetch, env),
       /grant withheld.*session owner must start.*start your own session/i)
     assert.equal(fetch.mock.callCount(), 0)
 
-    lease.begin(undefined, "unavailable_for_turn")
+    await lease.begin(undefined, "unavailable_for_turn")
     assert.throws(() => readGrant(env), /no workload identity grant was issued for this turn/i)
 
     lease.end()
@@ -179,7 +181,7 @@ describe("moyai-oidc CLI", () => {
     })
     const base = await listen(stub)
     t.after(() => new Promise(resolve => stub.close(resolve)))
-    lease.begin({ url: `${base}token`, capability: "cap-1", expiresAt: Date.now() + 60_000 })
+    await lease.begin({ url: `${base}token`, capability: new Secret("cap-1"), expiresAt: Date.now() + 60_000 })
 
     const token = await run(["token", "--audience", "my-api", "--subject-keys", "user_id session_id"], fetch, env)
     assert.equal(token, "jwt-for-my-api")
@@ -204,7 +206,7 @@ describe("moyai-oidc CLI", () => {
     assert.equal(viaPath.stdout.trim(), "jwt-for-shell-api")
 
     // Denied capability surfaces the server's error.
-    lease.begin({ url: `${base}token`, capability: "cap-stale", expiresAt: Date.now() + 60_000 })
+    await lease.begin({ url: `${base}token`, capability: new Secret("cap-stale"), expiresAt: Date.now() + 60_000 })
     await assert.rejects(run(["token", "--audience", "my-api"], fetch, env), /denied/)
 
     // After the turn ends the CLI reports that no turn is active.

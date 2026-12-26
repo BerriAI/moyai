@@ -1262,8 +1262,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             }
           }
           controller.signal.throwIfAborted()
-          workloadIdentity.begin(parsed.workloadIdentity && { ...parsed.workloadIdentity, capability: reveal(parsed.workloadIdentity.capability) },
-            parsed.workloadIdentityDenial ?? "unavailable_for_turn")
+          await workloadIdentity.begin(parsed.workloadIdentity, parsed.workloadIdentityDenial ?? "unavailable_for_turn")
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken

@@ -1032,8 +1032,8 @@ describe("ACP process reuse", () => {
     const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
     const setup = lines.find(line => line.method === "session/new")
     // pi-acp does not forward ACP mcpServers, so they reach Pi through its own mcp.json.
-    assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.url, "http://127.0.0.1:9/mcp")
-    assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.headers.Authorization, "Bearer deploy-token")
+    assert.match(setup.piConfig["mcp.json"].mcpServers.deploys.url, /^http:\/\/127\.0\.0\.1:\d+\/[\w-]+\/mcp\/deploys$/)
+    assert.ok(!JSON.stringify(setup.piConfig["mcp.json"]).includes("deploy-token"), "Pi's MCP config holds no real token")
     assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.timeout, 900)
     // Pi still gets MCP guidance and reply tools even though pi-acp reports no HTTP MCP capability.
     assert.deepEqual(setup.mcpNames, [])

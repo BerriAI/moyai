@@ -13,7 +13,9 @@ import { Secret } from "@moyai/shared"
 import { previewPortKey, runnerPreviewPath } from "@moyai/shared/preview-http"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { LoopbackRelay } from "./loopback-relay.js"
+import { readGrant } from "./oidc-cli.js"
 import { registerRunnerPreview } from "./preview.js"
+import { WorkloadIdentityLease } from "./workload-identity.js"
 
 async function serve(t: TestContext, server: Server): Promise<number> {
   server.listen(0, "127.0.0.1")
@@ -107,6 +109,31 @@ test("the GitHub API relay refuses a body the server would not take", async t =>
   assert.equal(requests, 1)
 })
 
+async function identityRelay(t: TestContext, url: string) {
+  const lease = new WorkloadIdentityLease()
+  t.after(() => lease.close())
+  const env: NodeJS.ProcessEnv = {}
+  lease.install(env)
+  await lease.begin({ url, capability: new Secret("grant"), expiresAt: 1 })
+  return readGrant(env)
+}
+
+test("the workload identity relay refuses a large body and keeps serving", async t => {
+  const reached: string[] = []
+  const upstream = await serve(t, createServer(async (request, response) => {
+    let body = ""
+    for await (const chunk of request) body += chunk
+    reached.push(body)
+    response.end("{}")
+  }))
+  const local = await identityRelay(t, `http://127.0.0.1:${upstream}/token`)
+  const post = async (body: object) => (await fetch(local.url, { method: "POST", body: JSON.stringify(body) })).status
+  assert.equal(await post({ capability: local.capability, audience: "x".repeat(16 * 1024) }), 413)
+  assert.equal(await post({ capability: "guess" }), 403)
+  assert.equal(await post({ capability: local.capability, audience: "aws" }), 200)
+  assert.deepEqual(reached.map(body => JSON.parse(body)), [{ capability: "grant", audience: "aws" }])
+})
+
 test("a preview cannot open a relay's port", async t => {
   const app = Fastify()
   await app.register(websocket)
@@ -125,4 +152,5 @@ test("a preview cannot open a relay's port", async t => {
   await relay.ready
   assert.equal(await preview(Number(new URL(relay.bind(new URL("http://127.0.0.1:1/"), new Secret("grant")).url).port)), 404)
   assert.equal(await preview((await githubRelay(t, () => {})).port), 404)
+  assert.equal(await preview(Number(new URL((await identityRelay(t, "http://127.0.0.1:1/")).url).port)), 404)
 })
