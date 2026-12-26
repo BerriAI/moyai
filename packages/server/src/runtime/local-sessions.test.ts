@@ -224,6 +224,23 @@ it("continues a turn after the connection drops, without repeating or losing out
   assert.equal(await readFile(join(root, "home", "ticks.txt"), "utf8"), "1\n2\n3\n4\n5\n6\n7\n8\n")
 })
 
+it("lets a restarted server wait for a computer that is asleep", async t => {
+  const { store, server, computer, enable, start, settled, until } = await setup(t)
+  await enable()
+  await computer.connect()
+  const id = (await start("SLOW")).body.session.id as string
+  await until(async () => (await store.listEvents(id)).some(event => String(event.payload.text).includes("tick2")))
+  const { endpoint, headers } = await runnerOf(server, (await store.getSession(id))!)
+  const [run] = await store.listRuns(id)
+  await computer.drop()
+  await delay(300)
+  const resumed = fetch(`${endpoint}/turns/${run.id}/events?${new URLSearchParams({ sessionId: id, epoch: String(run.writerEpoch), after: "0" })}`, { headers })
+  assert.equal((await resumed).status, 200)
+  await computer.connect()
+  assert.match(await (await resumed).text(), /tick8[\s\S]*"type":"complete"/)
+  await settled(id)
+})
+
 it("stops a turn while the computer is away, and tells the computer when it returns", async t => {
   const { root, store, computer, api, enable, start, settled, until } = await setup(t)
   await enable()

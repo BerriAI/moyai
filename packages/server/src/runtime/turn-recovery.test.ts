@@ -166,6 +166,20 @@ it("queues a turn for a local session until its computer is back, then runs it i
   await terminalMetrics()
 })
 
+it("resumes a running local turn after a server restart without probing its computer first", { skip: !databaseUrl }, async t => {
+  const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) => respond(200, { type: "complete", text: "Done" }), {
+    sandbox: { checkActivity: async () => { throw new Error("Mac is offline") } },
+  })
+  Object.assign(sessions["config"], { openSandboxDomain: "sandboxes.example" })
+  await store.updateSession(session.id, { computerId: "computer-1" })
+  await store.markSubmitted(run.id, "scope-1", false)
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  assert.equal(requests.length, 1)
+  assert.match(requests[0], /^GET .*\/events/)
+  await terminalMetrics()
+})
+
 it("records one live connection per computer and keeps it with its owner", { skip: !databaseUrl }, async t => {
   const { store, session, isolatedUrl } = await fixture(t, () => assert.fail("Unexpected request"))
   const computer = { id: randomUUID(), userId: session.userId, name: "Mac", platform: "darwin", callbackUrl: "http://127.0.0.1:1", connectionId: "one", replicaUrl: "http://10.0.0.1:8787" }
