@@ -89,7 +89,7 @@ At 1180px and wider, the reading column reserves room for the details card so it
 
 `--ui-subtle` background with a hairline right border. Header row: New session (icon and 14px label), then new folder and collapse icons on the right. Below it, a borderless search row with a leading magnifier.
 
-Groups (Pinned, folders, Recent) use 11px muted labels with a small chevron.
+Groups (Pinned, folders, Participated, Recent) use 11px muted labels with a small chevron. Participated holds settled sessions a teammate started and this person joined, above Recent, which holds their own.
 
 One 26px filter icon sits at the right of the search row, shown only when Recent has something to separate. Its menu narrows Recent by who started a session (Anyone, Me, or Team, which opens a side menu of teammates) and where it lives (Anywhere, Slack, Web app), matching the Slack mark on the row. Pinned sessions and folder contents are left alone. An active filter turns the icon accent and names itself beside it, such as `Mine · Slack`. Search looks through everything, so the filter hides while a search is typed.
 

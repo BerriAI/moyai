@@ -324,11 +324,22 @@ test("a teammate's session names who started it", () => {
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
-  assert.match(markup, /<summary>Recent/)
+  // A settled session a teammate started sits in Participated, above this person's own Recent.
+  assert.match(markup, /<summary>Participated<small>1</)
+  assert.doesNotMatch(markup, /<summary>Recent/)
   assert.match(markup, /Started by Olivia Owner</)
   assert.match(markup, /From Slack/)
   // They can pin it for themselves. sessionLink.test.ts covers its menu.
   assert.match(markup, /Pin session: Fix billing/)
+  const own = { ...first, id: "own", title: "My own work" }
+  const busy = { ...shared, id: "busy", title: "Their running work", status: "running" as const }
+  const render = (flat?: boolean) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([own, shared, busy], new Set()), flat, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  // Their live work still leads under Working; only settled sessions split.
+  assert.match(render(), /<summary>Working<small>1<.*Their running work.*<summary>Participated<small>1<.*Fix billing.*<summary>Recent<small>1<.*My own work/s)
+  // Search keeps one ranked list.
+  assert.doesNotMatch(render(true), /<summary>Participated/)
 })
 
 test("the filter narrows Recent by the session that started each family, and leaves the rest alone", () => {
@@ -401,6 +412,17 @@ test("a collapsed family shows the unread dot for updates tucked inside", () => 
       rows: historyRows([parent, ...kids], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
     })))
   assert.match(markup, /aria-expanded="false"[^>]*>.*4 child sessions.*session-unseen/s)
+})
+
+test("a pull-request cluster never mixes this person's sessions with a teammate's", () => {
+  const pr = { repository: "o/r", prNumber: 7, branch: "b", status: "open" as const }
+  const mine = { ...first, id: "mine", title: "My fix", pullRequests: [pr], lastUserMessage: { at: later, text: "My fix" } }
+  const theirs = { ...first, id: "theirs", title: "Their review", pullRequests: [pr], sharedBy: "Olivia Owner" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([mine, theirs], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Participated<small>1<.*Their review.*<summary>Recent<small>1<.*My fix/s)
+  assert.doesNotMatch(markup, /related session/)
 })
 
 test("an older session linked to two pull-request clusters joins them into one family", () => {

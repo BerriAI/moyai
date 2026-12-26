@@ -343,7 +343,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
       children.get(parentId)!.push(row)
       continue
     }
-    const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
+    // A cluster never mixes this person's sessions with a teammate's, so each stays under Recent or Participated.
+    const owner = row.session.sharedBy ? "joined" : "own"
+    const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${owner}:${pr.repository}#${pr.prNumber}`)
     // The most recent head leads: rows arrive newest first, whatever order the pull requests are listed in.
     const heads = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
     const [headId, ...otherHeads] = heads.size ? recent.flatMap(head => heads.has(head.session.id) ? [head.session.id] : []) : []
@@ -541,11 +543,16 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
       && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
     else rest.push(row)
   }
+  // A teammate's settled session this person joined sits apart from their own. Search keeps one ranked list.
+  const joined = (row: Row) => !flat && Boolean(row.session.sharedBy)
+  const participated = rest.filter(joined)
+  const own = rest.filter(row => !joined(row))
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
     ...(asking.length ? [["Needs you", asking] as [string, Row[]]] : []),
     ...(working.length ? [["Working", working] as [string, Row[]]] : []),
-    ...(rest.length ? [["Recent", rest] as [string, Row[]]] : []),
+    ...(participated.length ? [["Participated", participated] as [string, Row[]]] : []),
+    ...(own.length ? [["Recent", own] as [string, Row[]]] : []),
     ...(archived.length ? [["Archive", archived] as [string, Row[]]] : []),
   ]
   const list = (items: Row[]) => items.map(row => {
