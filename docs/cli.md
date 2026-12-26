@@ -2,11 +2,17 @@
 
 `moyai` is Moyai in a terminal. It is a client for your existing deployment: you type in the terminal, and the session still runs in its cloud sandbox, shows up in the web UI and Slack, and keeps going if you close the terminal. Open as many terminals as you like, one session in each.
 
-It is not published yet. Run it from a checkout.
+## Install it
+
+With Node.js 22 or later:
+
+```sh
+npm install -g litellm-moyai
+```
 
 ## Run it from source
 
-With Node.js 22 or later, from the repository root:
+From the repository root:
 
 ```sh
 npm run cli

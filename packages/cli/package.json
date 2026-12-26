@@ -1,18 +1,30 @@
 {
-  "name": "@moyai/cli",
+  "name": "litellm-moyai",
   "version": "0.1.0",
-  "private": true,
   "description": "Moyai in your terminal",
   "author": "BerriAI",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BerriAI/moyai.git",
+    "directory": "packages/cli"
+  },
   "type": "module",
   "bin": {
     "moyai": "./dist/main.cjs"
+  },
+  "files": [
+    "dist/main.cjs"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
   },
   "scripts": {
     "build": "node build.mjs",
     "start": "npm run build && node dist/main.cjs",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --import tsx --test test/*.test.ts"
+    "test": "npm run build && node --import tsx --test test/*.test.ts",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
