@@ -415,6 +415,7 @@ export const api = {
     boardStage?: "backlog"
     operationKey?: string
     incognito?: boolean
+    unpersonalized?: boolean
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computers: (signal?: AbortSignal) => req<{ settings: LocalSessionSettings; computers: ComputerView[] }>("/api/computers", { signal }),
   localSessionSettings: () => req<LocalSessionSettings>("/api/admin/settings/local-sessions"),

@@ -2,7 +2,7 @@ import React from "react"
 import { Popover } from "radix-ui"
 import { BookOpen, CornerDownLeft, Target } from "lucide-react"
 import {
-  $createTextNode, $getRoot, $getSelection, $isRangeSelection, $isTextNode,
+  $createTextNode, $getRoot, $getSelection, $isRangeSelection, $isTextNode, $setSelection,
   CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, HISTORY_PUSH_TAG, KEY_DOWN_COMMAND,
 } from "lexical"
 import { LexicalComposer } from "@lexical/react/LexicalComposer"
@@ -15,7 +15,7 @@ import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
-import { $readDraft, MentionNode } from "./MentionNode"
+import { $readDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
 import { useSkillCatalog } from "./useSkillCatalog"
 
@@ -56,7 +56,7 @@ interface PromptInputProps {
   botId?: string
   ref?: React.Ref<PromptEditor>
   placement: "top" | "bottom"
-  value: string
+  value: MessageDraft
   onChange: (draft: MessageDraft) => void
   onSend: () => void
   pendingSkill?: SkillRef
@@ -68,7 +68,10 @@ interface PromptInputProps {
 
 export default function PromptInput(props: PromptInputProps) {
   return <LexicalComposer initialConfig={{
-    editorState: props.value ? () => { $getRoot().selectEnd().insertRawText(props.value) } : undefined,
+    editorState: props.value.text ? () => {
+      $writeDraft(props.value)
+      $setSelection(null) // A restored draft must not take focus.
+    } : undefined,
     namespace: "moyai-message", nodes: [MentionNode], onError: error => { throw error },
   }}>
     <HistoryPlugin />
@@ -121,10 +124,10 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   }), [editor, onChange])
 
   React.useLayoutEffect(() => {
-    if (value || !editor.getEditorState().read(() => $getRoot().getTextContent())) return
+    if (value.text || !editor.getEditorState().read(() => $getRoot().getTextContent())) return
     editor.update(() => { $getRoot().clear() }, { discrete: true })
     editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined)
-  }, [editor, value])
+  }, [editor, value.text])
 
   React.useLayoutEffect(() => {
     if (!pendingSkill) return

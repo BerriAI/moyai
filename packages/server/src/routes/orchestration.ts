@@ -281,6 +281,8 @@ export function registerOrchestration(
     // root session into exercising the owner's account permissions.
     const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
     const restricted = background || !!caller.botId || delegated
+    // The web API reads the owner's saved memory and past sessions, which an unpersonalized chat leaves out.
+    const canCallApi = !!turn && !restricted && !caller.unpersonalized
     // A child session works with the same permissions as the turn that spawned
     // it. A calling turn that holds the owner's gateway MCP grant — the
     // owner's live turn anywhere in the tree, an owner-authorized interactive
@@ -351,7 +353,7 @@ export function registerOrchestration(
         ORCHESTRATION_INSTRUCTIONS,
         caller.computerId ? "This session runs on its owner's computer. It works only when the owner writes to it, so it has no tools for timers, goals, watches, child sessions or bots." : "",
         registry.allows("watch") ? "Use watch for GitHub events." : "",
-        turn && !restricted && registry.allows("moyai_api")
+        canCallApi && registry.allows("moyai_api")
           ? "For anything else the owner can do in the Moyai web app, such as creating or editing bots, profiles or admin settings, call moyai_api_routes and then moyai_api."
           : "",
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
@@ -498,7 +500,7 @@ export function registerOrchestration(
     // The owner's own live turn may do anything the owner can do in the web
     // app. Requests replay through the same routes and permission checks the
     // UI uses, so admin settings stay admin-only.
-    if (turn && !restricted) {
+    if (canCallApi) {
       registerTool("moyai_api_routes", {
         title: "List Moyai API routes",
         description: "List the Moyai web API routes moyai_api can call: bots, profiles, sessions, automations, outcomes, skills, models, approvals and admin settings.",
