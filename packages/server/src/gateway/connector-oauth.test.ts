@@ -24,7 +24,7 @@ const login = {
 
 interface FakeGatewayCalls {
   authorize: Array<{ userId: string; serverId: string; redirectUri: string; state: string; codeChallenge: string }>
-  exchange: Array<{ userId: string; serverId: string; code: string; redirectUri: string; codeVerifier: string }>
+  exchange: Array<{ userId: string; serverId: string; code: string; redirectUri: string; codeVerifier: string; clientId?: string }>
   stored: Array<{ userId: string; serverId: string; token: McpOAuthToken }>
 }
 
@@ -32,16 +32,20 @@ function fakeGateway(options: {
   servers?: GatewayMcpServer[]
   status?: (serverId: string) => McpAuthStatus | null
   token?: McpOAuthToken
+  clientId?: string
 } = {}) {
   const calls: FakeGatewayCalls = { authorize: [], exchange: [], stored: [] }
   const gateway = {
     listMcpServers: async () => options.servers ?? [{ id: "linear-1", name: "Linear", authType: "oauth2" }],
     mcpAuthStatus: async (_userId: string, serverId: string) => options.status?.(serverId) ?? null,
-    mcpAuthorizeLocation: async (userId: string, serverId: string, params: { redirectUri: string; state: string; codeChallenge: string }) => {
-      calls.authorize.push({ userId, serverId, ...params })
-      return `https://provider.example/authorize?state=${encodeURIComponent(params.state)}`
+    mcpAuthorizeLocation: async (userId: string, serverId: string, params: {
+      redirectUri: string; sealState: (clientId?: string) => string; codeChallenge: string
+    }) => {
+      const state = params.sealState(options.clientId)
+      calls.authorize.push({ userId, serverId, redirectUri: params.redirectUri, state, codeChallenge: params.codeChallenge })
+      return `https://provider.example/authorize?state=${encodeURIComponent(state)}`
     },
-    mcpExchangeCode: async (userId: string, serverId: string, params: { code: string; redirectUri: string; codeVerifier: string }) => {
+    mcpExchangeCode: async (userId: string, serverId: string, params: { code: string; redirectUri: string; codeVerifier: string; clientId?: string }) => {
       calls.exchange.push({ userId, serverId, ...params })
       return options.token ?? { access_token: "token-1" }
     },
@@ -116,7 +120,8 @@ describe("connector OAuth", () => {
   })
 
   it("completes once per state, for the signed-in account only, and stores the credential", async () => {
-    const { gateway, calls } = fakeGateway()
+    // The gateway issued a client ID at registration; it must ride the sealed state to the exchange.
+    const { gateway, calls } = fakeGateway({ clientId: "client-1" })
     const store = new MemoryStore()
     const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
     const events: ConnectorConnected[] = []
@@ -132,6 +137,7 @@ describe("connector OAuth", () => {
       userId: "user-1", serverId: "linear-1", code: "code-1",
       redirectUri: publicUrl + flow.callbackPath,
       codeVerifier: login.open<{ verifier: string }>("mcp-oauth", state)!.verifier,
+      clientId: "client-1",
     })
     assert.equal(calls.stored.length, 1)
     assert.equal(events.length, 1)
