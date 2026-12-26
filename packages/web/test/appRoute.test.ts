@@ -23,10 +23,8 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/automations/auto%2F1?q=daily", { tab: "automations", automationId: "auto/1", q: "daily" }],
     ["/artifacts", { tab: "artifacts", artifactId: null, q: "" }],
     ["/artifacts/page%201?q=plan", { tab: "artifacts", artifactId: "page 1", q: "plan" }],
-    ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
-    ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
-    ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
-    ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: false }],
+    ["/bots", { tab: "bots", outcomeId: null }],
+    ["/bots?outcome=out_1", { tab: "bots", outcomeId: "out_1" }],
     ["/customizations/skills", { tab: "customizations", section: "skills", skillName: null, q: "" }],
     ["/customizations/skills?q=helper", { tab: "customizations", section: "skills", skillName: null, q: "helper" }],
     ["/customizations/skills/v1.0-helper%2F%E2%9C%A8", { tab: "customizations", section: "skills", skillName: "v1.0-helper/✨", q: "" }],
@@ -45,8 +43,8 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/artifacts", "?view=shared-with-me&owner=ana%40example.com&q=plan"),
     { tab: "artifacts", artifactId: null, q: "from:ana@example.com plan" })
   assert.deepEqual(parseAppRoute("/artifacts", "?view=manage"), { tab: "artifacts", artifactId: null, q: "" })
-  assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
-  assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
+  assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", outcomeId: "out_1" })
+  assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", outcomeId: null })
   for (const section of [
     "personal-credentials", "usage", "people-and-access",
     "security-privacy", "gateway", "harnesses", "session-execution", "session-preferences",
@@ -108,7 +106,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/automations?filter=paused&q=ping", "/automations?q=ping"],
     ["/customizations", "/customizations/knowledge"],
     ["/integrations", "/settings/connections"], ["/integrations?q=tickets", "/customizations/mcp?q=tickets"],
-    ["/integrations?tab=triggers&q=webhook", "/bots"], ["/settings/automation-triggers", "/bots"],
+    ["/integrations?tab=triggers&q=webhook", "/automations"], ["/settings/automation-triggers", "/automations"],
     ["/integrations?tab=connectors", "/customizations/mcp"], ["/integrations?tab=unknown", "/settings/connections"],
     ["/connectors", "/customizations/mcp"], ["/connectors?q=tickets", "/customizations/mcp?q=tickets"],
     ["/skills", "/customizations/skills"], ["/skills?q=check", "/customizations/skills?q=check"],
@@ -128,7 +126,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/settings/telemetry", "/settings/security-privacy"],
     ["/settings/runtime", "/settings/session-execution"],
     ["/settings/sandboxes", "/settings/session-execution"],
-    ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
+    ["/bots/?q=one&view=archived&outcome=out_1", "/bots?outcome=out_1"],
   ]) {
     const { pathname, search } = new URL(path, base)
     assert.equal(appRouteUrl(parseAppRoute(pathname, search)), canonical, path)
@@ -212,7 +210,7 @@ test("known settings sections fall back to profile when hidden for this account"
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?q=triage&harness=codex", "/bots?q=triage",
+    "/board?q=triage&harness=codex", "/bots?outcome=out_1",
     "/settings/harnesses", "/settings/people-and-access?tab=team-members", "/sessions/sess-123", "/customizations/skills/helper",
     "/customizations/knowledge?q=helm", "/customizations/mcp?q=tickets", "/settings/connections?provider=github&view=workspace",
   ]) {
@@ -223,7 +221,7 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
   savePendingRoute("/board?layout=list&q=triage&agent=codex", storage)
   assert.equal(consumePendingRoute("/", storage), "/board?q=triage&harness=codex")
   savePendingRoute("/integrations?tab=triggers", storage)
-  assert.equal(consumePendingRoute("/", storage), "/bots")
+  assert.equal(consumePendingRoute("/", storage), "/automations")
   savePendingRoute("/settings/cloud-access#targets", storage)
   assert.equal(consumePendingRoute("/", storage), "/settings/security-privacy#targets")
   savePendingRoute("/settings/security-privacy#onepassword", storage)

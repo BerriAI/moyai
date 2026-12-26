@@ -1,245 +1,208 @@
 import React from "react"
-import { useLocation } from "react-router"
-import { BookOpenText, CalendarClock, Pencil, Settings, Slack, Wrench } from "lucide-react"
-import { canEditBot, type Bot, type BotActivity, type Session } from "@moyai/shared"
+import { BookOpenText, ChartLine, Settings, Wrench } from "lucide-react"
+import { canEditBot, currentOutcome, type Bot, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
-import { BotAvatar } from "./BotAvatar"
-import { BotSchedules } from "./BotSchedules"
-import { BotSharing } from "./BotSharing"
+import { BotAccessSettings } from "./BotAccess"
+import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotGitHubIdentity } from "./BotGitHubIdentity"
+import { BotOutcome } from "./BotOutcome"
+import { rememberBot } from "./BotsPanel"
+import { BotSlackButton } from "./BotSlack"
 import { BotTools } from "./BotTools"
-import { BotOutputPanel, BotResults, type OpenOutput } from "./BotResults"
-import { BotDetails, BotEditor } from "./BotsPanel"
-import { BotSlack } from "./BotSlack"
 import { KnowledgePanel } from "./KnowledgeSettings"
-import { ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
+import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { useOutcomes } from "./OutcomesPanel"
 
-type BotView = "results" | "settings"
-const workPageSize = 30
-const settingsTabs = ["General", "Knowledge", "Tools", "Slack", "Triggers"] as const
-const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrench, Slack, Triggers: CalendarClock }
-function returningFromSlack(search: string) {
-  const query = new URLSearchParams(search)
-  return query.has("bot_slack") || query.has("bot_slack_error")
-}
+type BotView = "outcome" | "settings"
+const settingsTabs = ["General", "Tools", "Knowledge"] as const
+const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrench }
 
-export function useBotChatView(botId: string | undefined, revision: string, toolsEnabled: boolean) {
-  const { search } = useLocation()
+/** `running` matters because a turn is when the bot sets itself up: read its name, job and outcome again as one ends. */
+export function useBotChatView(session: Session | null, running: boolean, toolsEnabled: boolean) {
+  const botId = session?.isBotChat ? session.botId ?? undefined : undefined
   const [bot, setBot] = React.useState<Bot>()
   const [canShareWithTeam, setCanShareWithTeam] = React.useState(false)
-  const [activity, setActivity] = React.useState<BotActivity>()
-  const [error, setError] = React.useState("")
   const [botError, setBotError] = React.useState("")
-  const [loadingMore, setLoadingMore] = React.useState(false)
   const [view, setView] = React.useState<BotView | null>(null)
-  const [output, setOutput] = React.useState<OpenOutput>()
-  const interacted = React.useRef(false)
   const request = React.useRef(0)
-  const botRequest = React.useRef(0)
-  const workPages = React.useRef(1)
-  const previousWorkCount = React.useRef<number>(undefined)
-  const loadedWorkCount = React.useRef(0)
-  React.useEffect(() => {
-    if (!botId || !returningFromSlack(search)) return
-    interacted.current = true
-    setView("settings")
-  }, [botId, search])
-  const refresh = React.useCallback(async (loadMore = false) => {
-    if (!botId) return
-    if (loadMore) workPages.current++
-    const id = ++request.current
-    if (loadMore) setLoadingMore(true)
-    try {
-      const requested = workPages.current
-      const [data, ...pages] = await Promise.all(Array.from({ length: requested }, (_, page) =>
-        api.botActivity(botId, page * workPageSize, workPageSize)))
-      if (request.current !== id) return
-      const growth = previousWorkCount.current === undefined ? 0 : Math.max(0, data.workCount - previousWorkCount.current)
-      const preserve = loadedWorkCount.current + growth
-      const needed = Math.ceil(Math.min(data.workCount, preserve) / workPageSize)
-      if (needed > requested) {
-        pages.push(...await Promise.all(Array.from({ length: needed - requested }, (_, page) =>
-          api.botActivity(botId, (requested + page) * workPageSize, workPageSize))))
-        if (request.current !== id) return
-      }
-      const work = [...new Map([data, ...pages].flatMap(page => page.work).map(row => [row.id, row])).values()]
-        .slice(0, Math.max(requested * workPageSize, preserve))
-      previousWorkCount.current = data.workCount
-      loadedWorkCount.current = work.length
-      setActivity({ ...data, work })
-      if ((data.workCount || data.pendingApprovals.length) && !interacted.current) {
-        interacted.current = true
-        setView(current => current ?? "results")
-      }
-      setError("")
-    } catch (cause) { if (request.current === id) setError(errorMessage(cause)) }
-    finally { if (request.current === id) setLoadingMore(false) }
-  }, [botId])
   const loadBot = React.useCallback(async () => {
     if (!botId) return
-    const id = ++botRequest.current
+    const id = ++request.current
     try {
       const result = await api.listBots()
-      if (botRequest.current !== id) return
+      if (request.current !== id) return
       const found = result.bots.find(item => item.id === botId)
       if (!found) throw new Error("Bot not found.")
       setBot(found)
       setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
     } catch (cause) {
-      if (botRequest.current === id) {
-        setBot(undefined)
-        setBotError(errorMessage(cause))
-      }
+      if (request.current === id) setBotError(errorMessage(cause))
     }
   }, [botId])
-  const select = (next: BotView | null) => {
-    interacted.current = true
-    if (next === "settings") {
-      setBot(undefined)
-      setBotError("")
-      void loadBot()
-    }
-    setOutput(undefined)
-    setView(next)
-  }
+  const owner = !!bot && bot.ownerId === session?.userId
+  const { outcomes, reload } = useOutcomes(botId && owner ? session?.userId : undefined)
   React.useEffect(() => {
+    if (running) return
     void loadBot()
-    return () => { botRequest.current++ }
-  }, [loadBot])
-  React.useEffect(() => {
-    if (!botId) return
-    void refresh()
-    const timer = window.setInterval(() => { void refresh() }, 10000)
-    return () => { window.clearInterval(timer); request.current++ }
-  }, [botId, revision, refresh])
-  return { bot, setBot, canShareWithTeam, toolsEnabled, activity, view, select, output, setOutput, refresh, loadBot, error, setError, botError, loadingMore }
+    void reload()
+    return () => { request.current++ }
+  }, [loadBot, reload, running])
+  React.useEffect(() => { if (botId) rememberBot(botId) }, [botId])
+  const mine = outcomes?.filter(item => item.botId === botId) ?? []
+  const outcome = currentOutcome(mine) ?? mine[0]
+  return { bot, setBot, owner, canShareWithTeam, toolsEnabled, view, select: setView, loadBot, botError,
+    outcome, earlier: mine.filter(item => item !== outcome) }
 }
 
 export type BotChatView = ReturnType<typeof useBotChatView>
 
-export function BotChatControls({ model, panelObscured, onSelect }: {
-  model: BotChatView; panelObscured: boolean; onSelect: (view: BotView | null) => void
+export function BotChatControls({ model, sessionId, panelObscured, onSelect }: {
+  model: BotChatView; sessionId: string; panelObscured: boolean; onSelect: (view: BotView | null) => void
 }) {
-  // With a pull request or file open, Results goes back to the list.
-  const open = !panelObscured && model.view === "results" && !model.output
-  const waiting = model.activity?.pendingApprovals.length ?? 0
-  return <div className="bot-chat-controls">
-    <Button variant={open ? "secondary" : "ghost"} size="sm" aria-expanded={open}
-      onClick={() => onSelect(open ? null : "results")}>Results{waiting > 0 && <span className="bot-count">{waiting} need{waiting === 1 ? "s" : ""} you</span>}</Button>
-    <Button variant="ghost" size="sm" onClick={() => onSelect("settings")}><Settings />Settings</Button>
+  const { bot, owner, outcome } = model
+  const open = !panelObscured && model.view === "outcome"
+  return <div className="bot-chat-controls" data-outcome={outcome ? "" : undefined}>
+    {outcome && <Button variant={open ? "secondary" : "ghost"} size="sm" aria-expanded={open}
+      onClick={() => onSelect(open ? null : "outcome")}><ChartLine />Outcome</Button>}
+    {owner && bot?.enabled && !bot.incognito && <BotSlackButton key={bot.id} bot={bot} sessionId={sessionId} />}
+    <Button variant="ghost" size="sm" onClick={() => onSelect("settings")}><Settings /><span>Settings</span></Button>
   </div>
 }
 
-export function BotChatSurface({ model, session, sessions, onOpenSession, onReview, onOpenOutcome, expanded, onExpand, isAdmin, onOpenGatewaySettings }: {
-  model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
-  onReview: (sessionId: string, approvalId: string) => void; onOpenOutcome?: (id: string) => void
-  expanded: boolean; onExpand: (expanded: boolean) => void
+export function BotChatSurface({ model, session, onOpenAutomations, onOpenOutcome, isAdmin, onOpenGatewaySettings }: {
+  model: BotChatView; session: Session; onOpenAutomations: () => void; onOpenOutcome: (id: string) => void
   isAdmin?: boolean; onOpenGatewaySettings?: () => void
 }) {
-  if (!model.view) return null
-  if (model.view === "settings") return <BotSettings model={model} session={session} sessions={sessions} onOpenSession={onOpenSession}
-    isAdmin={isAdmin} onOpenGatewaySettings={onOpenGatewaySettings} />
-  if (model.output) return <BotOutputPanel model={model} output={model.output} sessions={sessions} expanded={expanded} onExpand={onExpand} />
-  return <BotResults model={model} session={session} sessions={sessions} onOpenSession={onOpenSession} onReview={onReview} onOpenOutcome={onOpenOutcome} />
+  if (model.view === "settings") return <BotSettings model={model} session={session} isAdmin={isAdmin} onOpenGatewaySettings={onOpenGatewaySettings} />
+  if (model.view !== "outcome" || !model.bot || !model.outcome) return null
+  return <BotOutcome bot={model.bot} outcome={model.outcome} earlier={model.earlier} onClose={() => model.select(null)}
+    onOpenAutomations={onOpenAutomations} onOpenOutcome={onOpenOutcome} />
 }
 
-function BotSettings({ model, session, sessions, onOpenSession, isAdmin, onOpenGatewaySettings }: {
-  model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
-  isAdmin?: boolean; onOpenGatewaySettings?: () => void
+type General = Pick<Bot, "name" | "description" | "avatarIcon" | "avatarColor" | "systemPrompt">
+const generalOf = ({ name, description, avatarIcon, avatarColor, systemPrompt }: General): General => ({ name, description, avatarIcon, avatarColor, systemPrompt })
+const same = (a: General, b: General) => JSON.stringify(generalOf(a)) === JSON.stringify(generalOf(b))
+
+/** Another saved version, shown so someone can compare before choosing. */
+function Version({ summary, settings }: { summary: string; settings: General }) {
+  return <details className="management-details" open>
+    <summary>{summary}</summary>
+    <dl className="bot-details">
+      <dt>Avatar</dt><dd><BotAvatar bot={settings} /></dd><dt>Name</dt><dd>{settings.name}</dd>
+      <dt>Summary</dt><dd>{settings.description || "None"}</dd>
+      <dt>Job</dt><dd className="bot-instructions-preview">{settings.systemPrompt || "None"}</dd>
+    </dl>
+  </details>
+}
+
+function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
+  model: BotChatView; session: Session; isAdmin?: boolean; onOpenGatewaySettings?: () => void
 }) {
-  const { search } = useLocation()
-  const [tab, setTab] = React.useState<typeof settingsTabs[number]>(() => returningFromSlack(search) ? "Slack" : "General")
-  const [edit, setEdit] = React.useState(false)
+  const { bot, setBot, select, owner, loadBot } = model
+  const [tab, setTab] = React.useState<typeof settingsTabs[number]>("General")
+  const [draft, setDraft] = React.useState<General>()
   const [toolDraft, setToolDraft] = React.useState<Bot["mcpAccess"]>()
-  const [confirm, setConfirm] = React.useState(false)
+  // The version the draft was started from. After someone else saves first, the latest one is shown beside it.
+  const [base, setBase] = React.useState<Bot>()
+  const [conflict, setConflict] = React.useState(false)
+  const [archiving, setArchiving] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  const { bot, setBot, select } = model
-  const owner = bot?.ownerId === session.userId
+  // The bot edits itself in chat, so read it again on opening.
+  React.useEffect(() => { void loadBot() }, [loadBot])
   const editable = bot && canEditBot(bot, session.userId)
   const theirs = owner && bot?.workspaceEdit
-  const visibleTabs = settingsTabs.filter(label => {
-    if (label === "General") return true
-    if (label === "Knowledge") return Boolean(bot?.enabled)
-    if (!owner) return false
-    return label !== "Tools" || model.toolsEnabled
-  })
+  const visibleTabs = settingsTabs.filter(label => label === "General" || (label === "Knowledge" ? bot?.enabled : owner && model.toolsEnabled))
   const activeTab = visibleTabs.includes(tab) ? tab : "General"
-  function saved(next: Bot) {
-    setBot(next)
-    window.dispatchEvent(new Event("moyai:bots-updated"))
+  const general = draft ?? (bot && generalOf(bot))
+  const changed = Boolean(bot && draft && !same(draft, base ?? bot))
+  const edit = (change: Partial<General>) => {
+    if (!bot || !general) return
+    if (!draft) setBase(bot)
+    setDraft({ ...general, ...change })
   }
-  async function update(settings: Parameters<typeof api.updateBot>[1]) {
-    if (!bot || busy) return false
-    setBusy(true); setError("")
+  async function update(settings: Parameters<typeof api.updateBot>[1], on = bot) {
+    if (!on || busy) return false
+    setBusy(true)
+    setError("")
     try {
-      saved((await api.updateBot(bot, settings)).bot)
-      if (settings.mcpAccess !== undefined) setToolDraft(undefined)
-      setConfirm(false)
+      const { bot: saved } = await api.updateBot(on, settings)
+      setBot(saved)
+      // Saving something else moves a waiting draft to the new version, unless the bot's
+      // general settings changed too. Then saving the draft must stop and show both.
+      setBase(current => current && same(current, saved) ? saved : current)
+      window.dispatchEvent(new Event("moyai:bots-updated"))
       return true
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 409) await model.loadBot()
+      if (cause instanceof ApiError && cause.status === 409) { await loadBot(); setConflict(true) }
       setError(errorMessage(cause))
       return false
     } finally { setBusy(false) }
   }
+  async function saveGeneral() {
+    if (!draft?.name.trim()) return
+    if (await update({ ...draft, name: draft.name.trim(), description: draft.description.trim() }, conflict ? bot : base)) {
+      setDraft(undefined)
+      setBase(undefined)
+      setConflict(false)
+    }
+  }
+  const saving = activeTab === "Tools" ? toolDraft !== undefined : changed
   return <>
     <ManagementDialog open wide title={bot?.name ?? session.title} icon={bot && <BotAvatar bot={bot} />}
-      titleAction={editable && <Button variant="ghost" size="icon" aria-label="Edit bot" title="Edit bot" disabled={busy || !!theirs} onClick={() => setEdit(true)}><Pencil size={16} /></Button>}
-      onOpenChange={open => { if (!open) select(null) }} footer={<>
-        <Button variant="outline" onClick={() => select(null)}>Back to bot</Button>
-        {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
-          onClick={() => void update({ mcpAccess: toolDraft })}>{busy ? "Saving…" : "Save tools"}</Button>}
-      </>}>
+      onOpenChange={open => { if (!open && !busy) select(null) }} footer={saving && activeTab !== "Knowledge" ? <>
+        <Button variant="ghost" disabled={busy} onClick={() => { setDraft(undefined); setBase(undefined); setConflict(false); setToolDraft(undefined); setError("") }}>Discard</Button>
+        <Button disabled={busy || (activeTab === "General" && !draft?.name.trim())} onClick={() => void (activeTab === "Tools"
+          ? update({ mcpAccess: toolDraft }).then(ok => { if (ok) setToolDraft(undefined) }) : saveGeneral())}>{busy ? "Saving…" : "Save"}</Button>
+      </> : <Button onClick={() => select(null)}>Done</Button>}>
       {visibleTabs.length > 1 && <div className="management-filters bot-settings-tabs" role="group" aria-label="Bot settings">
         {visibleTabs.map(label => {
           const Icon = settingsIcons[label]
           return <button key={label} aria-pressed={activeTab === label} onClick={() => setTab(label)}><Icon size={16} />{label}</button>
         })}
       </div>}
-      {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
+      {!bot || !general ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void loadBot()}>Retry</Button></ErrorNotice>
         : <p className="management-muted" role="status">Loading settings…</p>
-        : activeTab === "General" ? <div className="bot-general">
-          <BotDetails settings={bot} showInstructions={!!editable} />
-          {theirs && <>
-            <p>Workspace members edited this bot. Shared chats use their version. Your chats, tasks, Slack replies and triggers use yours, shown above, until you choose one.</p>
-            <details className="management-details" open>
-              <summary>Workspace version</summary>
-              <BotDetails identity settings={theirs} showInstructions />
-            </details>
-            <div className="management-actions">
-              <Button disabled={busy} onClick={() => { const { updatedAt: expectedWorkspaceEdit, ...settings } = theirs; void update({ ...settings, expectedWorkspaceEdit }) }}>Use the workspace version</Button>
-              <Button variant="outline" disabled={busy} onClick={() => void update({ workspaceEdit: null, expectedWorkspaceEdit: theirs.updatedAt })}>Keep my version for everyone</Button>
-            </div>
-          </>}
-          {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update}
-            refresh={async () => { setBusy(true); await model.loadBot(); setBusy(false) }} />
-            : <p className="management-muted">{editable ? "Everyone in this workspace can edit this bot’s general settings."
-              : "You have chat access. Only the owner can edit this bot."}</p>}
-          {owner && <BotGitHubIdentity bot={bot} busy={busy} update={update} />}
-          {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}
-          {editable && <div className="bot-empty-actions">
-            <Button disabled={busy || !!theirs} onClick={() => setEdit(true)}>Edit general settings</Button>
-            {owner && bot.enabled && <Button variant="outline" disabled={busy} onClick={() => setConfirm(true)}>Archive bot</Button>}
-          </div>}
-          {!bot.enabled && <p className="management-muted">This bot is archived. Restore it from All Bots.</p>}
-        </div> : activeTab === "Knowledge" ? <KnowledgePanel key={bot.id} scopedBot={{ id: bot.id, name: bot.name }}
-          isAdmin={isAdmin}
+        : activeTab === "Knowledge" ? <KnowledgePanel key={bot.id} scopedBot={{ id: bot.id, name: bot.name }} isAdmin={isAdmin}
           onOpenGatewaySettings={onOpenGatewaySettings ? () => { select(null); onOpenGatewaySettings() } : undefined} />
         : activeTab === "Tools" ? <div className="bot-general">
           <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
           {error && <ErrorNotice>{error}</ErrorNotice>}
-        </div> : activeTab === "Slack" ? bot.incognito ? <div className="bot-general"><p className="management-muted">Incognito bots don’t use Slack, because replies there are visible to other people. Turn off incognito in General to connect Slack.</p></div>
-          : <BotSlack key={bot.id} bot={bot} sessionId={session.id} />
-        : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
+        </div>
+        : <div className="bot-general">
+          {error && !archiving && <ErrorNotice>{error}</ErrorNotice>}
+          {conflict && <Version summary="Latest saved version" settings={bot} />}
+          {theirs && <>
+            <p>People in your workspace edited this bot. Their chats use that version. Your chats, Slack replies and automations use yours, below, until you choose one.</p>
+            <Version summary="Workspace version" settings={theirs} />
+            <div className="management-actions">
+              <Button size="sm" disabled={busy} onClick={() => { const { updatedAt: expectedWorkspaceEdit, ...settings } = theirs; void update({ ...settings, expectedWorkspaceEdit }) }}>Use the workspace version</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void update({ workspaceEdit: null, expectedWorkspaceEdit: theirs.updatedAt })}>Keep my version for everyone</Button>
+            </div>
+          </>}
+          {editable ? <>
+            <div className="bot-identity"><BotAvatar bot={general} />
+              <Field label="Name"><input required maxLength={80} disabled={busy || !!theirs} value={general.name} onChange={event => edit({ name: event.target.value })} /></Field></div>
+            {!theirs && <BotAvatarPicker bot={general} onChange={edit} />}
+            <Field label="Job" hint="The bot writes this from your chat. Change it here, or tell the bot."><textarea rows={6} disabled={busy || !!theirs} value={general.systemPrompt}
+              onChange={event => edit({ systemPrompt: event.target.value })} /></Field>
+            <Field label="One-line summary"><input maxLength={240} disabled={busy || !!theirs} value={general.description} onChange={event => edit({ description: event.target.value })} /></Field>
+          </> : <p className="management-muted">{bot.description || "You can chat with this bot. Only its owner can change it."}</p>}
+          {owner && <>
+            <BotAccessSettings bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} refresh={() => void loadBot()} />
+            <BotGitHubIdentity bot={bot} busy={busy} update={update} />
+            {bot.enabled ? <div><Button variant="outline" size="sm" disabled={busy} onClick={() => setArchiving(true)}>Archive bot</Button></div>
+              : <div className="management-actions"><span className="management-muted">This bot is archived.</span>
+                <Button size="sm" disabled={busy} onClick={() => void update({ enabled: true })}>Restore bot</Button></div>}
+          </>}
+        </div>}
     </ManagementDialog>
-    {edit && bot && editable && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}
-    {confirm && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setConfirm(false) }}
-      footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
-        <Button variant="destructive" disabled={busy} onClick={() => void update({ enabled: false })}>{busy ? "Archiving…" : "Archive bot"}</Button></>}>
-      <p>This stops new work. Existing sessions and the Slack app stay in place.</p>{error && <ErrorNotice>{error}</ErrorNotice>}
+    {archiving && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setArchiving(false) }}
+      footer={<><Button variant="ghost" disabled={busy} onClick={() => setArchiving(false)}>Cancel</Button>
+        <Button variant="destructive" disabled={busy} onClick={() => void update({ enabled: false }).then(ok => { if (ok) setArchiving(false) })}>{busy ? "Archiving…" : "Archive bot"}</Button></>}>
+      <p>This stops new work. Its sessions and its Slack app stay in place, and you can restore it from the bots list.</p>{error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
   </>
 }

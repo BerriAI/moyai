@@ -1,6 +1,6 @@
 import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
-import { autoArchived, historyRows, needsYou, settledStatus } from "./SessionHistory"
+import { autoArchived, historyRows, needsYou, personalSessions, settledStatus } from "./SessionHistory"
 
 // The board has no Backlog column: a saved draft is placed like any other quiet session and keeps its Start action.
 export type KanbanColumnId = Exclude<BoardStage, "backlog">
@@ -143,8 +143,8 @@ export function boardTasks(
       awaiting.add(session.parentSessionId)
     }
   }
-  // A bot chat is not a task, but one whose agent needs the user shows here as it does in the sidebar.
-  const taskSessions = sessions.filter(session => (!session.isBotChat || needsYou(session)) && !session.sharedBy)
+  // Bots and their work live under Bots, as in the sidebar. Work handed to a bot stays with the session that handed it over.
+  const taskSessions = personalSessions(sessions).filter(session => !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
     column: columnForSession(row.session, now, unseen, awaiting.has(row.session.id)),

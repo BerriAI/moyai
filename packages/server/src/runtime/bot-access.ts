@@ -1,4 +1,4 @@
-import { sharedBot, type Bot, type BotChatAccessChange } from "@moyai/shared"
+import { sharedBot, type Bot, type BotChatAccessChange, type WorkspacePerson } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import type { DirectoryUser, Store } from "../db/store.js"
 
@@ -27,6 +27,7 @@ function verifiedEmail(account: DirectoryUser) {
 
 export async function changeChatAccess(store: Store, bot: Bot, change: BotChatAccessChange) {
   const guests = bot.chatGuests ?? []
+  if ("removeEveryone" in change) return []
   if ("removeUserId" in change) return guests.filter(guest => guest.userId !== change.removeUserId)
 
   const matches = (await store.listUsers()).filter(account => verifiedEmail(account) === change.addEmail)
@@ -36,6 +37,18 @@ export async function changeChatAccess(store: Store, bot: Bot, change: BotChatAc
     ...guests.filter(guest => guest.userId !== recipient.id && guest.email !== change.addEmail),
     { userId: recipient.id, email: change.addEmail },
   ]
+}
+
+/** People an owner can share a bot with, by name or email. The same accounts changeChatAccess accepts. */
+export async function searchPeople(store: Store, ownerId: string, query: string): Promise<WorkspacePerson[]> {
+  const needle = query.trim().toLowerCase()
+  if (needle.length < 2) return []
+  const people = (await store.listUsers()).flatMap(account => {
+    const email = verifiedEmail(account)
+    return email && account.id !== ownerId && !account.grantIds.includes(ownerId) ? [{ name: account.name || email, email }] : []
+  })
+  return people.filter(person => person.name.toLowerCase().includes(needle) || person.email.includes(needle))
+    .sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8)
 }
 
 export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: string | null,

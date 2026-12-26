@@ -1,4 +1,5 @@
 import React from "react"
+import { useLocation } from "react-router"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
@@ -35,6 +36,9 @@ import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots } from "./BotsPanel"
+import { botExamples } from "./botExamples"
+import { returningFromSlack } from "./BotSlack"
+import { botSessions, personalSessions } from "./SessionHistory"
 import { BotChatControls, BotChatSurface, useBotChatView } from "./BotChat"
 import { useApprovalTarget } from "./useApprovalTarget"
 import { BotAvatar } from "./BotAvatar"
@@ -102,6 +106,7 @@ interface SessionViewProps {
   onSelectSession: (id: string, approvalId?: string) => void
   initialApprovalId?: string
   onViewBots: () => void
+  onOpenAutomations?: () => void
   /** Opens the phone menu at a group of the session list. */
   onOpenMenu?: (group: string) => void
   onOpenOutcome?: (id: string) => void
@@ -161,7 +166,7 @@ export function SessionView({
   onReconnectStream,
   onSelectSession,
   initialApprovalId,
-  onViewBots, onOpenMenu,
+  onViewBots, onOpenAutomations, onOpenMenu,
   onOpenOutcome,
   pendingSkill,
   mentionsEnabled, allowToolChoice, onOpenSlackSettings, isAdmin, onOpenGatewaySettings,
@@ -182,9 +187,9 @@ export function SessionView({
   onSendNow,
   composerDraft,
 }: SessionViewProps) {
-  const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
-    `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`, mentionsEnabled)
-  const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId, onSelectSession)
+  const { search } = useLocation()
+  const botChat = useBotChatView(session, Boolean(queued || (session && ["running", "allocating"].includes(session.status))), mentionsEnabled)
+  const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId)
   const slack = React.useContext(SlackSessions)
   // Someone else's session: read it and reply through its Slack thread. Its settings and sandbox stay with the owner.
   const shared = Boolean(session?.sharedBy)
@@ -259,7 +264,7 @@ export function SessionView({
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
-  const focusOnMount = React.useRef(Boolean(session?.isBotChat && !phone && !approvalTarget.active && botChat.view !== "settings"))
+  const focusOnMount = React.useRef(Boolean(session?.isBotChat && !phone && !approvalTarget.active && !returningFromSlack(search)))
   const focusComposer = React.useCallback((input: Pick<PromptEditor, "focus"> | null) => {
     if (!input || !focusOnMount.current) return
     focusOnMount.current = false
@@ -493,14 +498,14 @@ export function SessionView({
       {onChangeIncognito && <IncognitoControls mode={incognito} onChange={onChangeIncognito} />}
       <div className="home-content">
         {incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
-        {phone && !incognito && <HomeActivity sessions={sessions} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
+        {phone && !incognito && <HomeActivity sessions={personalSessions(sessions)} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
           <div className="session-access">
             <GitHubSessionAccess onManage={onManageRepositories} />
             {incognito !== "unpersonalized" && <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />}
           </div>
-          {!phone && !incognito && <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />}
+          {!phone && !incognito && <HomeBots sessions={sessions} onCreate={onViewBots} onOpenSession={onSelectSession} />}
         </div>
       </div>
       {incognito && <p className="incognito-footnote">This chat is saved in your sessions. Your gateway may also log it.</p>}
@@ -514,10 +519,10 @@ export function SessionView({
   const otherPullRequests = (session.pullRequests?.length ?? 0) - pullRequests.length
   const detailRows = rows ?? (phone && (latest || pullRequests.length || media.length || otherPullRequests) ? noDetailRows : null)
   const showDetails = Boolean(detailRows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
-  // A pull request, file or preview from the bot's work, open beside its chat.
-  const botOutput = session.isBotChat && botChat.view === "results" && !artifact && !panelOpen && !showDetails ? botChat.output : undefined
+  // Work the bot started runs in its own session, so say here when one is waiting for an approval.
+  const awaiting = session.isBotChat && !shared ? botSessions(session.botId ?? undefined, sessions).filter(item => item.status === "waiting_approval") : []
   // Which panel sits beside the chat, so one splitter can resize it.
-  const split = botOutput ? (panelExpanded ? undefined : "files") : computer.open ? (computer.expanded ? undefined : "computer")
+  const split = computer.open ? (computer.expanded ? undefined : "computer")
     : filesOpen || mediaOpen || pullRequestOpen ? (panelExpanded ? undefined : "files")
     : viewerOpen ? "viewer" : undefined
   function selectPanel(next: typeof panel) {
@@ -555,7 +560,7 @@ export function SessionView({
           </h1>
           {(session.incognito || botChat.bot?.incognito) && <IncognitoBadge unpersonalized={session.unpersonalized} />}
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
-          {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
+          {botChat.bot && !botChat.owner && <span className="bot-owner">Shared with you</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
           {(phone || !running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
@@ -574,7 +579,7 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
-          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={panelOpen || !!artifact || showDetails}
+          {session.isBotChat && session.botId && <BotChatControls model={botChat} sessionId={session.id} panelObscured={panelOpen || !!artifact || showDetails}
             onSelect={view => {
               selectPanel(null)
               setDetailsOpen(false)
@@ -600,7 +605,7 @@ export function SessionView({
             computer={computer} onComputer={toggleComputer} />}
         </div>
       </header>
-      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen || mediaOpen || pullRequestOpen || botOutput) && panelExpanded ? " files-expanded" : ""}${filesOpen && active || botOutput?.tab ? " artifact-split" : ""}`}
+      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen || mediaOpen || pullRequestOpen) && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
         data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
         <div className="chat" {...(shared ? {} : uploads.dropZone)}>
@@ -611,8 +616,12 @@ export function SessionView({
           {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
             ? <div className="bot-chat-welcome">
                 {botChat.bot && <BotAvatar bot={botChat.bot} />}
-                <h2>What should this bot take care of?</h2>
-                <p>It can start separate tasks and report back here.</p>
+                <h2>{botChat.owner ? `What should ${botChat.bot!.name} do?` : `Ask ${botChat.bot?.name ?? "this bot"}`}</h2>
+                {botChat.owner && !botChat.bot!.systemPrompt ? <>
+                  <p>Say it like you’d tell a teammate. It sets itself up from your message.</p>
+                  {!prompt && <div className="bot-starters">{botExamples.map(example => <button key={example.name} type="button"
+                    onClick={() => { composerDraft.setMessage({ text: example.message, mentions: [] }); (editor.current ?? promptRef.current)?.focus() }}>{example.summary}</button>)}</div>}
+                </> : botChat.bot?.description && <p>{botChat.bot.description}</p>}
               </div>
             : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
@@ -630,15 +639,16 @@ export function SessionView({
               </div>
               <p>{backlogDraft.content}</p>
             </section>}
+            {awaiting.map(item => <div key={item.id} className="bot-approval-notice"><span role="status">“{item.title.replace(/^\[Auto\] /, "")}” needs your approval.</span>
+              <Button variant="outline" size="sm" onClick={() => onSelectSession(item.id)}>Review</Button></div>)}
             {composer}
           </div>
         </div>
         {viewerOpen && artifact &&
           <ArtifactViewer key={artifact + latestEvent} id={artifact} items={timeline.artifacts.map(([id]) => id)}
             select={setArtifact} close={() => setArtifact(undefined)} />}
-        {!artifact && session.isBotChat && session.botId && (!panelOpen && !showDetails || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
-          onOpenSession={onSelectSession} onReview={approvalTarget.review} onOpenOutcome={onOpenOutcome}
-          expanded={panelExpanded} onExpand={setPanelExpanded} isAdmin={isAdmin} onOpenGatewaySettings={onOpenGatewaySettings} />}
+        {!artifact && session.isBotChat && session.botId && (!panelOpen && !showDetails || botChat.view === "settings") && <BotChatSurface model={botChat} session={session}
+          onOpenAutomations={() => onOpenAutomations?.()} onOpenOutcome={id => onOpenOutcome?.(id)} isAdmin={isAdmin} onOpenGatewaySettings={onOpenGatewaySettings} />}
         {phone && showDetails && <button type="button" className="details-shade" aria-label="Close session details" onClick={toggleDetails} />}
         {detailRows && <React.Activity mode={showDetails ? "visible" : "hidden"}>
           <SessionDetails session={session} rows={detailRows}

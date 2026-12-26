@@ -1,8 +1,12 @@
 import { z } from "zod"
 
-// An outcome is a long-running result a bot owns. The bot decides how to
-// measure it, keeps its own dashboards, and posts progress to a feed. Short,
+// An outcome is what a bot is for, tracked as one main number over time. Each
+// bot has one. The bot picks the number and keeps it current. When the bot works
+// is separate: on a schedule, on an event, or whenever someone asks. Short,
 // finish-and-stop work belongs to session goals instead.
+//
+// Dashboards and feed posts come from before outcomes were part of the bot.
+// Nothing writes them any more, but people can still read the ones they have.
 
 export const OUTCOME_LIMITS = {
   statement: 2000,
@@ -28,9 +32,9 @@ export const OutcomeSchema = z.object({
   botId: z.string(),
   statement: z.string().trim().min(1).max(OUTCOME_LIMITS.statement),
   state: OutcomeStateSchema.default("active"),
-  // The automation that wakes the bot. Null only while it is being created.
+  // Only outcomes created with a schedule have their own check-in automation.
   automationId: z.string().nullable().default(null),
-  cronExpression: z.string().trim().min(1),
+  cronExpression: z.string().trim().min(1).nullable().default(null),
   timezone: z.string().trim().min(1).default("UTC"),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -45,6 +49,8 @@ export const OutcomeMetricSchema = z.object({
   name: z.string().trim().min(1).max(200),
   unit: z.string().trim().max(40).default(""),
   howComputed: z.string().trim().min(1).max(OUTCOME_LIMITS.text),
+  // A count adds up work per day. A level is a reading, such as failing tests.
+  kind: z.enum(["count", "level"]).default("level"),
   target: z.number().finite().nullable().default(null),
   isPrimary: z.boolean().default(false),
   points: z.array(OutcomePointSchema).max(OUTCOME_LIMITS.pointsPerMetric).default([]),
@@ -129,15 +135,51 @@ export function mergePoints(existing: OutcomePoint[], incoming: OutcomePoint[]):
     .map(([date, value]) => ({ date, value }))
 }
 
-// The prompt each scheduled wake starts with. The bot has no other memory of
-// earlier wakes, so it must read its own state first.
+/** Today's date where the bot works, so a day's count follows its owner's day. */
+export function outcomeDay(timezone: string, now = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now)
+}
+
+/** The bot's current outcome: its newest active one. Some bots still have several from before each had one. */
+export function currentOutcome<T extends Pick<Outcome, "state" | "createdAt">>(outcomes: T[]): T | undefined {
+  return outcomes.filter(outcome => outcome.state === "active").sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+}
+
+const countInstruction = (metric: Pick<OutcomeMetric, "id" | "name">) =>
+  `Each time you finish a piece of work that counts toward "${metric.name}" (metric id ${metric.id}), call count_metric once, with a key that names that piece of work.`
+
+/** Added to a turn in someone else's chat with the bot. It says how to count, never what the owner is after. */
+export function sharedCountPrompt(metric?: Pick<OutcomeMetric, "id" | "name" | "kind">): string | undefined {
+  return metric?.kind === "count" ? countInstruction(metric) : undefined
+}
+
+/** Added to the owner's turns once the bot has an outcome. */
+export function outcomePrompt(outcome: Pick<Outcome, "statement">, metric?: Pick<OutcomeMetric, "id" | "name" | "kind">): string {
+  return [
+    `This bot's outcome is: "${outcome.statement}".`,
+    !metric ? "" : metric.kind === "count"
+      ? countInstruction(metric)
+      : `It is tracked as "${metric.name}" (metric id ${metric.id}). When you learn its current value while working, save it with record_metric.`,
+  ].filter(Boolean).join(" ")
+}
+
+/** Added to the owner's own turns in a bot's chat while the bot has no outcome. */
+export const missingOutcomePrompt = [
+  "This bot has no outcome yet. Work out what it is for and one number, tracked over time, that shows it doing that job:",
+  "work done per day (such as questions answered), or a level (such as failing tests).",
+  "If what the owner has said makes it clear, call set_outcome and say in one line what you are tracking.",
+  "If not, help with the request first, then ask one short question, once in this chat.",
+  "Do not assume higher is better, do not set a target unless the owner gave one, and leave it alone if they are not interested.",
+].join(" ")
+
+// The prompt a scheduled check-in starts with, for outcomes that have their own
+// schedule. The bot has no other memory of earlier check-ins, so it must read
+// its own state first.
 export function outcomeWakePrompt(outcome: Pick<Outcome, "id" | "statement">): string {
   return [
     `You own this outcome: "${outcome.statement}" (outcome id ${outcome.id}).`,
     "This is a scheduled check-in. You don't remember earlier check-ins, so start by calling outcome_state and read_feed, and search your knowledge if you have it.",
     "Decide how to measure the outcome and keep it measured: define_metric once, then record_metric each check-in. Mark exactly one metric as primary.",
-    "Keep one to three simple dashboards current with upsert_dashboard so a person can see how it's going at a glance.",
     "Then work toward the outcome. Start sessions for real work. For a concrete task that has to finish (like getting a PR merged and deployed), start a session and give it a goal with goal_create. Message people when you're blocked. Don't spam anyone.",
-    "Post to your feed with post_feed when there's something worth saying: what you did, what you're seeing, what's blocking you, or what you learned. Keep posts short and specific.",
   ].join("\n")
 }

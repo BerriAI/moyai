@@ -10,9 +10,10 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, SessionHistory, workingFamilies, type OrganizationAction } from "./SessionHistory"
+import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { BotSidebar } from "./BotsPanel"
+import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
 import type { NavTab } from "../appRoute"
@@ -39,7 +40,7 @@ function ExpandToggle({ onExpand }: { onExpand: () => void }) {
 }
 
 const destinations = [
-  ["bots", "All Bots", Bot],
+  ["bots", "Bots", Bot],
   ["automations", "Automations", CalendarClock],
 ] as const
 
@@ -59,6 +60,7 @@ interface SidebarProps {
   sessions: Session[]
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
+  onOpenBotSession: (id: string, draft?: string) => void
   onDeleteSession: (id: string) => Promise<void>
   onTogglePinSession: (session: Session) => Promise<void>
   onAcknowledgeSessions: (sessions: Session[]) => Promise<void>
@@ -106,13 +108,13 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
   </>
 }
 
-function RailButton({ label, active, onClick, children }: {
-  label: string; active?: boolean; onClick: () => void; children: React.ReactNode
+function RailButton({ label, active, attention, onClick, children }: {
+  label: string; active?: boolean; attention?: boolean; onClick: () => void; children: React.ReactNode
 }) {
   return <Tooltip.Root>
     <Tooltip.Trigger asChild>
-      <button className="rail-button" onClick={onClick} aria-label={label} aria-current={active ? "page" : undefined}>
-        {children}<span>{label}</span>
+      <button className="rail-button" onClick={onClick} aria-label={attention ? `${label}, needs you` : label} aria-current={active ? "page" : undefined}>
+        {children}<span>{label}</span>{attention && <i className="rail-attention" aria-hidden />}
       </button>
     </Tooltip.Trigger>
     <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>{label}</Tooltip.Content></Tooltip.Portal>
@@ -197,15 +199,12 @@ export function SidebarPane({ title, className, style, header, children }: {
   </nav>
 }
 
-// A session whose sidebar is its bot's pane instead of the general session list:
-// bot chats, bot tasks, and parentless bot-attributed sessions (e.g. Slack threads).
-export function showsBotPane(session: Session): boolean {
-  return Boolean(session.botId && (session.isBotChat || session.taskKey || !session.parentSessionId))
-}
+/** Bot sessions listed before "Show all". */
+const botSessionsShown = 30
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, mobileGroup, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
-  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession, onAcknowledgeSessions,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onOpenBotSession, onDeleteSession, onTogglePinSession, onAcknowledgeSessions,
   onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
@@ -221,7 +220,12 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
-  const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
+  // Bots and their work live under Bots, never in this list.
+  const personal = React.useMemo(() => personalSessions(sessions), [sessions])
+  const botAsking = React.useMemo(() => [...new Set(sessions.flatMap(session => sessionBotId(session, sessions) ?? []))]
+    .some(id => botState(id, sessions) === "Needs you"), [sessions])
+  const [allBotSessions, setAllBotSessions] = React.useState(false)
+  const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
   const results = filterHistoryRows(rows, term)
   const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
   const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias }, folders)
@@ -270,13 +274,16 @@ export function Sidebar({
   }
 
   const selected = sessions.find(item => item.id === activeSessionId)
-  const botChat = activeTab === "sessions" && selected && showsBotPane(selected) ? selected : null
+  const botChat = activeTab === "sessions" ? botSession(selected, personal) : null
+  const botId = botChat ? sessionBotId(botChat, sessions) : undefined
+  const botRows = historyRows(botSessions(botId, sessions), slack).map(row => ({ ...row, title: row.title.replace(/^\[Auto\] /, "") })).sort((a, b) => b.session.lastActiveAt.localeCompare(a.session.lastActiveAt))
+  const openRow = botRows.findIndex(row => row.session.id === activeSessionId)
   const showList = activeTab === "sessions" && !collapsed
   // The full-screen board has no side pane, so it offers nothing to collapse; its Dock button is the way back.
   const canTogglePane = activeTab === "sessions" || activeTab === "settings"
   const paneStyle = paneWidth ? { width: paneWidth } : undefined
-  const place = (label: string, Icon: typeof Bot, active: boolean, onClick: () => void) =>
-    <button key={label} type="button" onClick={onClick} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}</button>
+  const place = (label: string, Icon: typeof Bot, active: boolean, onClick: () => void, attention = false) =>
+    <button key={label} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}</button>
   const searchRow = <div className="sidebar-search-row">
     <label className="sidebar-link sidebar-search">
       <Search size={14} />
@@ -314,8 +321,16 @@ export function Sidebar({
         onToggleDefault={folder => void toggleDefaultFolder(folder)} />
     </SessionList>
   </>
-  const botPane = botChat && <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled}
-    onOpenSession={open} onManage={() => onSelectTab("bots")} />
+  const shownBotRows = allBotSessions ? botRows : botRows.slice(0, Math.max(botSessionsShown, openRow + 1))
+  const botPane = botChat && <BotSidebar botId={botId} inChat={botChat.isBotChat === true} sessions={sessions} accountId={account?.id}
+    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession}>
+    {!botRows.length ? <p role="status">None yet. Work this bot starts shows up here.</p> : <SessionList>
+      <SessionHistory flat unlabeled folders={folders} rows={shownBotRows} selected={activeSessionId} onAction={setAction} onOpen={open} onDelete={setDeleting}
+        onTogglePin={session => void onTogglePinSession(session)} onAcknowledge={sessions => void onAcknowledgeSessions(sessions)}
+        onToggleDefault={folder => void toggleDefaultFolder(folder)} />
+      {shownBotRows.length < botRows.length && <button className="session-filter-clear" onClick={() => setAllBotSessions(true)}>Show all {botRows.length}</button>}
+    </SessionList>}
+  </BotSidebar>
   const dialogs = <>
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
@@ -342,7 +357,7 @@ export function Sidebar({
             <House size={18} />
           </RailButton>
           {destinations.map(([id, label, Icon]) =>
-            <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
+            <RailButton key={id} label={label} attention={id === "bots" && botAsking} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => onSelectTab(id)}>
               <Icon size={18} />
             </RailButton>)}
@@ -357,7 +372,7 @@ export function Sidebar({
       </div>
     </Tooltip.Provider>
     {/* Full screen has no side pane: the board's own project select and filters cover scoping, so the width goes to cards. */}
-    {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
+    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
       {botPane}
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
@@ -396,7 +411,7 @@ export function Sidebar({
           {!botChat && searchRow}
           {!term && <nav aria-label="Main navigation" className="mobile-places">
             {place("New session", SquarePen, activeTab === "sessions" && !activeSessionId, () => open(null))}
-            {place("All Bots", Bot, (botChat ? "bots" : activeTab) === "bots", () => onSelectTab("bots"))}
+            {place("Bots", Bot, (botChat ? "bots" : activeTab) === "bots", () => onSelectTab("bots"), botAsking)}
             {place("Automations", CalendarClock, activeTab === "automations", () => onSelectTab("automations"))}
             {place("Board", Columns3, activeTab === "board", () => onSelectTab("board"))}
             {place("Customizations", SlidersHorizontal, activeTab === "customizations", () => onSelectTab("customizations"))}

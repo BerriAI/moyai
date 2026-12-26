@@ -57,7 +57,11 @@ Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Use uprigh
 
 ## Bot chat
 
-Lead with what the bot achieved, not the sessions it ran. The Results panel beside the chat lists, in order, what needs the user, each goal with its number and chart, work ready for review, work in progress and finished work. Each finished item says what came of it in the bot's own words, and its pull requests, files and previews open beside the chat. State progress only from recorded numbers and a target. Never estimate it. Use plain text for status and links here, without icons. A task's session stays one click away as "Full log".
+A bot is a teammate with one job. Use four words everywhere: bot, outcome, automation and session. The left bar lists bots, with the selected bot's sessions under them. A bot and its work never appear in the personal session list. When a bot needs someone, its row and the Bots icon say so.
+
+Setup asks only what a person has to choose: name, avatar, access, tools and privacy. The bot works out its job, summary, outcome and schedule from the first message. Settings are edited where they are shown.
+
+The outcome opens beside the chat only when asked for, and takes the chat's place where there is no room for both. Lead with the number, then its history. Read it only from recorded values and never call more of it better. Leave out empty sections, such as Archived with nothing in it.
 
 ## Chat
 

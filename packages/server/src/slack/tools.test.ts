@@ -3976,7 +3976,7 @@ test("ordinary sessions still post as Moyai", async t => {
   assert.ok(controls.writers.every(({ token }) => token === "example-bot"))
 })
 
-test("authorizing separately, upgrading a managed install, and joining approved channels", async t => {
+test("one approval installs the bot, then upgrades, renames and channel joins reuse it", async t => {
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
@@ -3985,7 +3985,7 @@ test("authorizing separately, upgrading a managed install, and joining approved 
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
   const managed = workspace.managed
-  const auth = await managed.start(owner, bot.id, chat.id, "authorize")
+  const auth = await managed.start(owner, bot.id, chat.id, "install")
   assert.ok("url" in auth)
   const params = new URL(auth.url).searchParams
   assert.equal(params.get("redirect_uri"), "https://moyai.example/api/integrations/slack/bots/callback")
@@ -3993,8 +3993,10 @@ test("authorizing separately, upgrading a managed install, and joining approved 
   assert.equal(params.get("user_scope"), "app_configurations:write,managed_apps:install,app_configurations:read")
   assert.ok(!params.get("scope"))
   await managed.complete(owner, "example", params.get("state")!, auth.cookie)
-  assert.equal((await managed.status(owner, bot.id)).authorized, true)
-  assert.equal(controls.manifests.length, 0)
+  const installedStatus = await managed.status(owner, bot.id)
+  assert.equal(installedStatus.authorized, true)
+  assert.equal(installedStatus.name, "Docs", "one approval authorizes and installs")
+  assert.equal(controls.manifests.length, 1)
   const key = `slack:managed:${(await workspace.current())!.installation}:${bot.id}`
   const box = new SecretBox(config.sessionSecret)
   await store.updateGatewayGrant(key, async () => box.seal(key, {
@@ -4021,7 +4023,6 @@ test("authorizing separately, upgrading a managed install, and joining approved 
     { id: "C1", name: "dev", joined: true }, { id: "C3", name: "docs", joined: false },
   ])
   assert.deepEqual((await managed.choices(owner, bot.id, "members")).map(user => user.id), ["U1", "U9"])
-  await assert.rejects(managed.join(owner, bot.id, "C3"), /Allow this channel/)
   const access = { ...(await managed.status(owner, bot.id)).access!, members: ["U3"], allowedChannels: ["C3", "C4", "C5"] }
   await assert.rejects(managed.saveAccess({ ...owner, id: "other" }, bot.id, access), /unavailable/)
   await managed.saveAccess(owner, bot.id, access)
@@ -4052,7 +4053,64 @@ test("authorizing separately, upgrading a managed install, and joining approved 
   assert.equal(updated.needsUpdate, false)
   assert.equal(updated.name, "Help Desk")
   assert.deepEqual(updated.access, revoked)
-  assert.equal(controls.manifests.length, 0)
+  assert.equal(controls.manifests.length, 1)
+})
+
+test("an older approval still counts, and is only renewed when a change needs it", async t => {
+  const { store, workspace, sessions, controls } = await fixture(t)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-af03", name: "Docs", ownerId: owner.id, createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const { managed } = workspace
+  const approve = async (started: Awaited<ReturnType<typeof managed.start>>) => {
+    assert.ok("url" in started && started.cookie)
+    await managed.complete(owner, "example", new URL(started.url).searchParams.get("state")!, started.cookie)
+  }
+  await approve(await managed.start(owner, bot.id, chat.id, "install"))
+  const key = `slack:manager:${(await workspace.current())!.installation}:${owner.id}`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async raw => box.seal(key, { ...box.open<object>(key, raw), manifestRead: false }))
+  const status = await managed.status(owner, bot.id)
+  assert.equal(status.authorized, true, "installing must not undo the approval")
+  assert.equal(status.needsUpdate, false)
+  // Renaming needs the newer permission, so it asks once and finishes the rename itself.
+  const updates = controls.manifestUpdates.length
+  await approve(await managed.start(owner, bot.id, chat.id, "install", "Docs Helper"))
+  assert.equal((await managed.status(owner, bot.id)).name, "Docs Helper")
+  assert.equal(controls.manifestUpdates.length, updates + 1)
+  // Archiving stops the bot, not its owner's say over who it is shared with.
+  await store.upsertBot({ ...bot, enabled: false })
+  const archived = await managed.status(owner, bot.id)
+  assert.deepEqual((await managed.saveAccess(owner, bot.id, { ...archived.access!, members: [] })).members, [])
+  await assert.rejects(managed.choices(owner, bot.id, "channels"), /unavailable/)
+  await assert.rejects(managed.status({ ...owner, id: "other" }, bot.id), /unavailable/)
+})
+
+test("a bot's access setting decides who can use it in Slack", async t => {
+  const { store, workspace, controls } = await fixture(t)
+  const now = new Date().toISOString()
+  const settings = (await workspace.current())!
+  await store.createUser({
+    id: "teammate", email: "sam@example.test", name: "Sam", role: "member", teamId: "team", passwordHash: "example", disabled: false,
+    sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
+  const bot = BotSchema.parse({ id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now })
+  const admit = (change: object, access?: object) => workspace.managed.admit(settings,
+    { appId: "A42", signingSecret: "x", name: "Docs", ...(access && { access: { revision: null, audience: "shared", members: [], allowedChannels: [], ...access } }) } as never,
+    { ...bot, ...change }, { userId: "teammate", teamId: "team" }, "U3")
+  controls.teammate = true
+  assert.equal(await admit({}), false, "only the owner by default")
+  assert.equal(await admit({ visibility: "organization" }), true, "everyone means everyone")
+  assert.equal(await admit({ visibility: "private", chatGuests: [{ userId: "teammate", email: "sam@example.test" }] }), true)
+  assert.equal(await admit({ visibility: "private", chatGuests: [{ userId: "someone", email: "else@example.test" }] }), false)
+  assert.equal(await admit({}, { members: ["U3"] }), true, "people added in Slack before keep access")
+  assert.equal(await admit({ visibility: "organization" }, { audience: "owner" }), false, "a Slack-only limit still holds")
+  assert.equal(await admit({ visibility: "organization", enabled: false }), false)
+  controls.user = { team_id: "T2" }
+  assert.equal(await admit({ visibility: "organization" }), false, "guests from other workspaces stay out")
 })
 
 test("managed app retries a lost manifest response and preserves revocations across live and expired claims", async t => {
@@ -4123,7 +4181,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   }
   await send({ ts: "1800.102" })
   for (let i = 0; i < 100 && !notices.length; i++) await delay(5)
-  assert.match(notices.pop()!, /share this bot/)
+  assert.match(notices.pop()!, /give you access/)
   assert.equal(turns.length, 0)
   const current = (await managed.status(owner, bot.id)).access!
   const shared = await managed.saveAccess(owner, bot.id, { ...current, members: ["U3"] })
@@ -4267,7 +4325,7 @@ test("a child turn delegated from the automation task turn posts to Slack as the
   assert.equal(sends.length, 1)
 })
 
-test("a bot automation's task turn posts through the bot's own Slack app, only where its owner allows", async t => {
+test("a bot automation's task turn posts through the bot's own Slack app, only where the bot is", async t => {
   const { store, sessions, turns, rpc, sends, workspace, notices, controls, complete, call } = await fixture(t)
   const teamId = "team-default"
   await store.createUser({
@@ -4279,14 +4337,13 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   const bot = await store.upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
-  // Install the bot's own managed Slack app and allow one channel for it.
+  // Install the bot's own managed Slack app. Nobody picks channels for it: being in one is enough.
   const owner = { id: actor.userId, teamId: actor.teamId }
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
   const auth = await workspace.managed.start(owner, bot.id, chat.id)
   assert.ok("url" in auth)
   await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
-  const access = (await workspace.managed.status(owner, bot.id)).access!
-  const saved = await workspace.managed.saveAccess(owner, bot.id, { ...access, allowedChannels: ["C1"] })
+  controls.botAbsent.add("C6")
   // Automation sessions take the deployment's team, so link the creator there.
   await workspace.handleEvent({
     type: "event_callback", team_id: "T1",
@@ -4312,31 +4369,17 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   // The post went out through the bot's app, authored as the bot, never the workspace app.
   assert.deepEqual(controls.writers.filter(write => write.method === "chat.postMessage").map(write => write.token), ["example-managed"])
   assert.equal(sends[0].username, "Docs")
-  // Channel listings show only the channels the owner allowed for the bot.
+  // Channel listings show only channels the bot, the workspace app and the owner all share.
   const listed = await call(2, "list_channels", {})
   assert.equal(listed.isError, undefined)
   assert.deepEqual(JSON.parse(listed.content[0].text).channels, [{ id: "C1", name: "dev" }])
-  // A channel the creator could reach, but one the owner has not allowed for the bot. Never a DM.
+  // A channel the creator could reach, but one the bot isn't in. Never a DM.
   assert.equal(await refused(3, "C6"), true)
   assert.equal(await refused(4, "D1"), true)
   // The bot's app must be in the channel; the workspace app cannot stand in.
   controls.botAbsent.add("C1")
   assert.equal(await refused(5, "C1"), true)
   controls.botAbsent.delete("C1")
-  // The owner can withdraw a channel mid-turn.
-  const narrowed = await workspace.managed.saveAccess(owner, bot.id, { ...saved, allowedChannels: [] })
-  assert.equal(await refused(6, "C1"), true)
-  let restored = await workspace.managed.saveAccess(owner, bot.id, { ...narrowed, allowedChannels: ["C1"] })
-  // Withdrawing the channel while the Slack membership lookups are in flight
-  // also refuses the post: the list is reread after them, right before sending.
-  controls.beforeMembers = async channel => {
-    if (channel !== "C1") return
-    controls.beforeMembers = async () => {}
-    restored = await workspace.managed.saveAccess(owner, bot.id, { ...restored, allowedChannels: [] })
-  }
-  assert.equal(await refused(7, "C1"), true)
-  controls.beforeMembers = async () => {}
-  restored = await workspace.managed.saveAccess(owner, bot.id, { ...restored, allowedChannels: ["C1"] })
   // Every call rechecks the automation behind the grant.
   await store.deleteAutomation(automation.id)
   assert.equal(await refused(8, "C1"), true)

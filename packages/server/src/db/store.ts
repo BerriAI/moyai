@@ -309,7 +309,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
@@ -336,7 +336,11 @@ export interface Store {
   deleteOutcome(id: string): Promise<boolean>
   getOutcomeData(id: string): Promise<OutcomeData | null>
   // Runs under a row lock so concurrent tool calls never drop each other's writes.
-  updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null>
+  /**
+   * Changes an outcome's data under its lock. `claim` names a piece of work: `fresh` is
+   * true only the first time that name is seen, and is saved together with the change.
+   */
+  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null>
   addOutcomePost(post: OutcomePost): Promise<OutcomePost>
   listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]>
 
@@ -410,7 +414,7 @@ function mapOutcome(row: Record<string, unknown>): Outcome {
     statement: String(row.statement),
     state: row.state as Outcome["state"],
     automationId: row.automation_id == null ? null : String(row.automation_id),
-    cronExpression: String(row.cron_expression),
+    cronExpression: row.cron_expression == null ? null : String(row.cron_expression),
     timezone: String(row.timezone),
     createdAt: isoTimestamp(row.created_at),
     updatedAt: isoTimestamp(row.updated_at),
@@ -1840,11 +1844,12 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
         payload->'uploads' AS uploads, payload->'taskOrigin' AS "taskOrigin",
         payload->'reportToParent' AS "reportToParent", payload->'background' AS background,
-        payload->'interactive' AS interactive, payload->'userAuthored' AS "userAuthored" FROM session_events
+        payload->'interactive' AS interactive, payload->'userAuthored' AS "userAuthored",
+        payload->'ownerSchedule' AS "ownerSchedule" FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -2103,11 +2108,14 @@ export class PostgresStore implements Store {
     return result.rows[0] ? OutcomeDataSchema.parse(result.rows[0].data ?? {}) : null
   }
 
-  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
     return this.db.transaction(async tx => {
       const result = await tx.execute<{ data: unknown }>(sql`SELECT data FROM outcomes WHERE id = ${id} FOR UPDATE`)
       if (!result.rows[0]) return null
-      const next = OutcomeDataSchema.parse(update(OutcomeDataSchema.parse(result.rows[0].data ?? {})))
+      const current = OutcomeDataSchema.parse(result.rows[0].data ?? {})
+      const fresh = !claim || (await tx.execute(sql`INSERT INTO outcome_counts (outcome_id, key) VALUES (${id}, ${claim(current)})
+        ON CONFLICT DO NOTHING RETURNING key`)).rows.length > 0
+      const next = OutcomeDataSchema.parse(update(current, fresh))
       await tx.execute(sql`UPDATE outcomes SET data = ${JSON.stringify(next)}::jsonb WHERE id = ${id}`)
       return next
     })
@@ -2721,6 +2729,7 @@ export class MemoryStore implements Store {
   private bots = new Map<string, Bot>()
   private outcomes = new Map<string, Outcome>()
   private outcomeData = new Map<string, OutcomeData>()
+  private readonly outcomeCounts = new Set<string>()
   private outcomePosts: OutcomePost[] = []
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
@@ -3156,7 +3165,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true, userAuthored: event.payload.userAuthored === true }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true, userAuthored: event.payload.userAuthored === true, ownerSchedule: event.payload.ownerSchedule === true }
   }
 
   async pendingTaskFollowup(sessionId: string) {
@@ -3333,10 +3342,12 @@ export class MemoryStore implements Store {
     return data ? structuredClone(data) : null
   }
 
-  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
     const data = this.outcomeData.get(id)
     if (!data) return null
-    const next = OutcomeDataSchema.parse(update(structuredClone(data)))
+    const key = claim && JSON.stringify([id, claim(data)])
+    const next = OutcomeDataSchema.parse(update(structuredClone(data), !key || !this.outcomeCounts.has(key)))
+    if (key) this.outcomeCounts.add(key)
     this.outcomeData.set(id, next)
     return structuredClone(next)
   }
