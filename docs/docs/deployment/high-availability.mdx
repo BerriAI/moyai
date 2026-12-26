@@ -1,0 +1,159 @@
+---
+title: "Run LiteLLM Commit with high availability on Kubernetes"
+sidebarTitle: "High availability"
+description: "Run two or more LiteLLM Commit replicas with autoscaling, disruption budgets, ALB readiness gates and graceful draining so node drains and upgrades stay online."
+keywords:
+  - "high availability"
+  - "replicas"
+  - "autoscaling"
+  - "pdb"
+  - "alb"
+  - "drain"
+  - "temporal"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+The chart defaults to one server replica. For a deployment that survives node drains and rolling upgrades, run two or more replicas on shared storage.
+
+## Requirements for more than one replica
+
+- `replicaCount: 2` (or autoscaling with `minReplicas: 2`)
+- Shared PostgreSQL
+- External Temporal
+- Shared checkpoint storage: `postgres` or `s3`, never `local`
+- The same session signing secret on every replica
+- OpenSandbox, not the process-local static endpoint pool
+- Two eligible nodes, preferably in separate zones
+
+Check that both replicas are Ready on different nodes before you drain either node.
+
+## Autoscaling
+
+```yaml
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 5
+```
+
+- Needs `metrics.k8s.io` and both CPU and memory requests set.
+- The disruption budget and placement rules follow the minimum replica count.
+- Leave capacity for one extra Pod during upgrades.
+- Use Helm with cluster access for autoscaling upgrades. Helm keeps the live replica count within the HPA bounds.
+
+## Disruption budget
+
+- With one replica, the PodDisruptionBudget blocks voluntary eviction, so a node drain waits instead of taking the service offline.
+- The budget does not protect against node failure or forced termination.
+- The chart needs Kubernetes 1.30 or later for the `preStop.sleep` hook. On 1.30 to 1.33, keep the `PodLifecycleSleepAction` feature gate enabled (the default).
+
+## AWS ALB
+
+<Steps>
+  <Step title="Label the namespace before creating Pods">
+    Ask the cluster operator to label it. The chart does not manage the namespace.
+
+    - EKS Auto Mode: `eks.amazonaws.com/pod-readiness-gate-inject=enabled`
+    - Self-managed AWS Load Balancer Controller: `elbv2.k8s.aws/pod-readiness-gate-inject=enabled`
+  </Step>
+  <Step title="Let the chart create the ALB">
+    Set `ingress.enabled: true` and `ingress.host`. If the target group binding does not exist yet, first install with `replicaCount: 0` and autoscaling disabled. Wait for the controller to create the IP target group binding, then upgrade with your real replica settings.
+  </Step>
+  <Step title="Verify readiness gates">
+    Check that new Pods have a target health readiness gate before you retire existing Pods.
+  </Step>
+</Steps>
+
+For an existing, externally managed ALB, keep it external and configure the same IP target type, the `/api/health` health check, and the deregistration delay there.
+
+## Graceful draining
+
+| Value | Default | Rule |
+| --- | --- | --- |
+| `rollout.preStopSeconds` | 35 | Longer than the target group's deregistration delay |
+| `rollout.drainSeconds` | 45 | Maximum wait for active HTTP requests (`MOYAI_HTTP_DRAIN_SECONDS`) |
+| `rollout.terminationGracePeriodSeconds` | 100 | Must cover both values above plus at least 10 seconds of cleanup |
+| `ingress.alb.deregistrationDelaySeconds` | 30 | Always sets the deregistration delay for a chart-managed ALB |
+
+Session event streams reconnect from their last cursor after a Pod goes away.
+
+## Turn recovery
+
+- Each server Pod runs the API and a Temporal worker together.
+- The task queue defaults to `<release namespace>-<fullname>-sessions` in Helm. Use one queue per deployment, shared across replicas.
+- Outside Helm, `MOYAI_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `MOYAI_TEMPORAL_TASK_QUEUE` to `moyai-sessions`. `MOYAI_TEMPORAL_NAMESPACE` defaults to `default`.
+- The runner retains up to 8 MiB of the current or most recent turn so a replacement worker can resume reading it.
+- Startup requires PostgreSQL and a reachable Temporal service. The worker uses plaintext gRPC, so keep it on a trusted network.

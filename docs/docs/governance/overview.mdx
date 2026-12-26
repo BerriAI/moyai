@@ -1,0 +1,78 @@
+---
+title: "Governance in LiteLLM Commit: who can do what, and where"
+sidebarTitle: "Overview"
+description: "How LiteLLM Commit splits control across its user directory, your identity provider, LiteLLM gateway and Kubernetes cluster, and where each setting lives."
+keywords:
+  - "governance"
+  - "rbac"
+  - "roles"
+  - "teams"
+  - "access control"
+  - "security"
+---
+
+<NavStyle />
+
+LiteLLM Commit splits governance across four layers. Each control lives in exactly one of them, so you always know where to change it.
+
+| Layer | Controls | Where |
+| --- | --- | --- |
+| LiteLLM Commit | Who can sign in, admin or member role, which agents are enabled, session defaults | **Settings** |
+| Identity provider | SSO, group membership, which team a user lands in | Okta or another OIDC provider |
+| LiteLLM gateway | Teams, model access, MCP tool access, keys, budgets and spend | LiteLLM dashboard |
+| Kubernetes | Sandbox isolation, size, egress, image, node placement | Helm values and cluster policy |
+
+<Columns cols={2}>
+  <Card title="Sign-in modes" icon="right-to-bracket" href="/docs/governance/sign-in">
+    Passwords, OIDC single sign-on, or sign in with LiteLLM.
+  </Card>
+
+  <Card title="Users and teams" icon="users" href="/docs/governance/users-and-teams">
+    Onboard in waves with Okta groups and LiteLLM teams.
+  </Card>
+
+  <Card title="Roles" icon="user-shield" href="/docs/governance/roles">
+    What admins and members can do.
+  </Card>
+
+  <Card title="Agent and model controls" icon="sliders" href="/docs/governance/agent-and-model-controls">
+    Turn agents on or off, set defaults, limit models per team.
+  </Card>
+
+  <Card title="Sandbox security" icon="lock" href="/docs/governance/sandbox-security">
+    Isolation, egress, runner binding and credentials.
+  </Card>
+
+  <Card title="Usage attribution" icon="chart-line" href="/docs/governance/usage-attribution">
+    Trace every model call to a user, team, session and agent.
+  </Card>
+</Columns>
+
+## Defaults worth knowing
+
+- At least one active admin always exists.
+- Roles come only from LiteLLM Commit's user directory, in every sign-in mode.
+- Each team has separate sessions and automations.
+- Web chats are private to their owner, including sessions started in Slack.
+- Agents in a session see only the sessions their user can already see.
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

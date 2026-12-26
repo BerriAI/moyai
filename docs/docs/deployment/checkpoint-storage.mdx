@@ -1,0 +1,165 @@
+---
+title: "Choose and migrate LiteLLM Commit checkpoint storage"
+sidebarTitle: "Checkpoint storage"
+description: "Store LiteLLM Commit workspace checkpoints in S3, PostgreSQL or local disk, understand limits and retention, and migrate local checkpoints to PostgreSQL safely."
+keywords:
+  - "checkpoint"
+  - "s3"
+  - "postgres"
+  - "storage"
+  - "migration"
+  - "retention"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Runners upload and download workspace checkpoints with short-lived signed URLs. A checkpoint holds the workspace files and the agent's native conversation state, so a session can resume in a new sandbox.
+
+Choose the backend with `storage.backend` in Helm, or `MOYAI_CHECKPOINT_STORAGE` outside Helm.
+
+| Backend | Default when | Use for |
+| --- | --- | --- |
+| `s3` | `MOYAI_S3_BUCKET` is set | Production. Direct presigned URLs, no size limit from LiteLLM Commit. |
+| `postgres` | Server with no bucket; Helm with a database and no bucket | Production without object storage. |
+| `local` | Explicit setting; Helm with neither bucket nor database | Single-process development only. |
+
+## S3
+
+```yaml
+storage:
+  backend: s3
+  s3Bucket: my-checkpoints
+  s3Region: us-east-1
+  # s3Endpoint: https://minio.example.com   # for S3-compatible storage
+```
+
+- The server needs credentials for the bucket.
+- For S3-compatible storage, the endpoint must be reachable from runners.
+
+## PostgreSQL
+
+- Archives are stored as a manifest plus ordered 1 MiB `bytea` chunks in `checkpoint_archives` and `checkpoint_chunks`, created at startup.
+- An upload becomes visible only after every byte commits. A failed, oversized or disconnected upload publishes nothing.
+- Requires `database.existingSecret` or `database.url`, and `auth.mode` set to `proxy`, `litellm` or `accounts`.
+
+| Limit | Value |
+| --- | --- |
+| Archive size cap | 1 GiB (lower it with `MOYAI_CHECKPOINT_MAX_BYTES`) |
+| Transfer duration | 5 minutes |
+| Concurrent transfers per server | 4 (extra requests get `503` with retry) |
+| Extra connections per replica | About 5, on a separate small pool |
+
+## Local
+
+- Files under `MOYAI_LOCAL_CHECKPOINT_DIR`, 64 MiB per archive.
+- The server never falls back to local storage.
+- Helm rejects `local` with more than one replica and uses the `Recreate` strategy, so updates cause downtime.
+- Local checkpoints do not survive Pod replacement.
+
+## Retention
+
+Every 10 minutes, each server removes up to 250 archives that no session references and that were uploaded more than 24 hours ago. Archives are never removed because a session is old or deleted.
+
+<Warning>
+  Transfer URLs are bearer credentials. Keep them out of logs.
+</Warning>
+
+## Migrate from local to PostgreSQL
+
+Checkpoints are not copied between backends automatically.
+
+<Steps>
+  <Step title="Stop writers">
+    Drain active turns and stop every session, checkpoint and destination archive writer.
+  </Step>
+  <Step title="Stage the source">
+    Before Helm replaces the source Pod, copy its `MOYAI_LOCAL_CHECKPOINT_DIR` to a read-only location, keeping each archive's full relative key.
+  </Step>
+  <Step title="Run the migration">
+    From a built checkout, with `DATABASE_URL` set to the session database:
+
+    ```bash
+    node packages/server/dist/runtime/checkpoint-migrate-local.js /path/to/staged-checkpoints
+    ```
+
+    Set `MOYAI_CHECKPOINT_MAX_BYTES` first if the destination uses a smaller cap.
+  </Step>
+  <Step title="Switch the backend">
+    Change `storage.backend` only after the command succeeds. It copies referenced archives under their existing keys and verifies length and SHA-256.
+  </Step>
+</Steps>
+
+- On failure, keep the source and do not cut over. Fix the issue and rerun; matching copies are verified, not overwritten.
+- Keep writers stopped until the cutover completes.

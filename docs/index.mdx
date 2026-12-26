@@ -1,0 +1,807 @@
+---
+title: "LiteLLM Commit: coding agents that open pull requests"
+sidebarTitle: "Home"
+description: "Hand coding tasks to AI agents like Claude Code and Codex and get pull requests back. LiteLLM Commit runs every task in its own sandbox on your Kubernetes cluster, with every model call going through your LiteLLM gateway."
+keywords:
+  - "coding agents"
+  - "self-hosted"
+  - "claude code"
+  - "codex"
+  - "kubernetes"
+  - "litellm"
+  - "moyai"
+icon: "house"
+mode: "custom"
+hidden: true
+---
+
+<Landing />
+
+<Visibility for="agents">
+  # LiteLLM Commit
+
+  Hand coding tasks to AI agents and get pull requests back. LiteLLM Commit runs agents like Claude Code, Codex and Hermes in isolated sandboxes on your own Kubernetes cluster. Every model call goes through your LiteLLM gateway.
+
+  - **Any coding agent:** Claude Code, Codex, Hermes, Antigravity, or your own ACP v1 harness.
+  - **Isolated sandboxes:** each session runs in its own Pod or Firecracker microVM on your cluster.
+  - **One gateway:** models, keys, budgets and MCP access come from LiteLLM.
+  - **Start from anywhere:** the browser, Slack, saved bots, schedules and webhooks.
+  - **Pull requests:** the agent commits on a task branch, and you open the pull request from the session as your linked GitHub user.
+
+  Install for evaluation on an existing Kubernetes cluster:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres
+  ```
+
+  Docs start at [Introduction](/docs). Install steps are in the [Quickstart](/docs/quickstart).
+</Visibility>
+
+export const Landing = () => {
+  const CSS = `/* hallmark 2.0.0, theme: custom from the LiteLLM Commit app tokens (packages/web/ui/theme.css), genre: modern-minimal, job: install, signature: a replayed Commit session going from prompt to pull request */
+/* critique: one idea per screen, the product shown working instead of described; waive 62 (Mintlify widgets need scripting; the agents-only Markdown copy carries the content) */
+html, body { overflow-x: clip; }
+.lcl {
+  --paper: #ffffff; --ink: #272b37; --muted: #5b6780; --line: #dfe1ec; --soft: #f6f6f6; --raise: #ffffff; --tint: #e0e2f7;
+  --accent: #0117be; --accent-2: #1a30d6; --link: #0117be; --on-accent: #ffffff; --select: #e0e2f7; --hover: #eef0fb;
+  --deep: #0a0f32; --peri: #919be3; --mint: #8fe6b0;
+  --ok: #147858; --warn: #995408; --bad: #b43034; --add: rgb(20 120 88 / .10); --del: rgb(180 48 52 / .10);
+  --shadow: 0 30px 80px -30px rgb(1 23 190 / .35), 0 1px 4px rgb(10 15 50 / .08);
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --r-s: 8px; --r-m: 12px; --r-l: 18px;
+  box-sizing: border-box; color: var(--ink); width: 100%; max-width: 1200px; margin-inline: auto;
+  padding: 56px clamp(20px, 5vw, 48px) 40px; font-size: 16px; line-height: 1.6;
+}
+.dark .lcl {
+  --paper: #0f1438; --ink: #f4f5fb; --muted: #aab0d6; --line: rgb(145 155 227 / .22); --soft: #0a0f32; --raise: #151b48; --tint: rgb(145 155 227 / .14);
+  --accent: #1a30d6; --accent-2: #3346e6; --link: #b4bbf0; --on-accent: #ffffff; --select: rgb(145 155 227 / .2); --hover: rgb(145 155 227 / .12);
+  --ok: #8fe6b0; --warn: #f0bc6c; --bad: #ff9d94; --add: rgb(143 230 176 / .12); --del: rgb(255 157 148 / .12);
+  --shadow: 0 30px 90px -30px rgb(1 23 190 / .55), 0 1px 4px rgb(0 0 0 / .4);
+}
+.lcl * { box-sizing: border-box; }
+.lcl h1, .lcl h2, .lcl h3, .lcl p { margin: 0; }
+.lcl a { color: inherit; text-decoration: none; }
+.lcl :is(a, button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.lcl button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.lcl-top-area { position: relative; isolation: isolate; }
+.lcl-glow { position: absolute; z-index: -1; inset: -120px -10% auto -10%; height: 640px; pointer-events: none; background: radial-gradient(40% 50% at 22% 30%, rgb(1 23 190 / .16), transparent 70%), radial-gradient(35% 45% at 70% 18%, rgb(145 155 227 / .22), transparent 70%), radial-gradient(30% 40% at 55% 70%, rgb(143 230 176 / .10), transparent 70%); filter: blur(10px); animation: lcl-drift 18s ease-in-out infinite alternate; }
+.dark .lcl-glow { background: radial-gradient(40% 50% at 22% 30%, rgb(26 48 214 / .38), transparent 70%), radial-gradient(35% 45% at 70% 18%, rgb(145 155 227 / .22), transparent 70%), radial-gradient(30% 40% at 55% 70%, rgb(143 230 176 / .08), transparent 70%); }
+@keyframes lcl-drift { from { transform: translate3d(-2%, 0, 0) scale(1); } to { transform: translate3d(3%, 2%, 0) scale(1.06); } }
+.lcl-grid { position: absolute; z-index: -1; inset: -56px -48px auto; height: 620px; pointer-events: none; background-image: radial-gradient(rgb(1 23 190 / .16) 1px, transparent 1.2px); background-size: 22px 22px; -webkit-mask-image: radial-gradient(60% 70% at 40% 20%, #000, transparent 75%); mask-image: radial-gradient(60% 70% at 40% 20%, #000, transparent 75%); }
+.dark .lcl-grid { background-image: radial-gradient(rgb(145 155 227 / .2) 1px, transparent 1.2px); }
+.lcl-nw { white-space: nowrap; }
+.lcl-hero { display: grid; gap: 20px; max-width: 760px; }
+.lcl-hero h1 .lcl-w { display: inline-block; opacity: 0; transform: translateY(.45em); animation: lcl-rise 800ms var(--ease) forwards; animation-delay: calc(var(--i) * 70ms + 80ms); }
+.lcl-hero .lcl-lede, .lcl-hero .lcl-actions { opacity: 0; animation: lcl-rise 800ms var(--ease) forwards; }
+.lcl-hero .lcl-lede { animation-delay: 520ms; } .lcl-hero .lcl-actions { animation-delay: 640ms; }
+.lcl-demo { opacity: 0; animation: lcl-rise 1000ms var(--ease) 760ms forwards; }
+@keyframes lcl-rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+.lcl-js [data-r] { opacity: 0; transform: translateY(28px); transition: opacity 800ms var(--ease), transform 800ms var(--ease); transition-delay: calc(var(--d, 0) * 90ms); }
+.lcl-js [data-r="zoom"] { transform: translateY(24px) scale(.97); }
+.lcl-js [data-r].lcl-in { opacity: 1; transform: none; }
+.lcl-marquee { margin-top: 56px; overflow: hidden; -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent); mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent); }
+.lcl-marquee p { text-align: center; font-size: 14px; color: var(--muted); margin-bottom: 14px !important; }
+.lcl-track { display: flex; gap: 10px; width: max-content; animation: lcl-scroll 38s linear infinite; }
+.lcl-marquee:hover .lcl-track { animation-play-state: paused; }
+.lcl-pill { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; padding: 8px 16px 8px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--paper); font-size: 14px; font-weight: 520; color: var(--ink); }
+@keyframes lcl-scroll { to { transform: translateX(-50%); } }
+.lcl-demo { perspective: 1600px; }
+.lcl-tilt { transform-origin: 50% 0; transform: rotateX(calc((1 - var(--p, 1)) * 16deg)) scale(calc(.9 + var(--p, 1) * .1)); will-change: transform; }
+.lcl-say-big { padding-top: 140px; }
+.lcl-say-big p { font-size: clamp(28px, 3.8vw, 46px); line-height: 1.15; font-weight: 600; letter-spacing: -.035em; max-width: 26ch; color: var(--ink); }
+.lcl-say-big em { font-style: normal; color: var(--accent); }
+.dark .lcl-say-big em { color: var(--mint); }
+@media (max-width: 960px) { .lcl-tilt { transform: none !important; } }
+
+.lcl-hero h1 { font-size: clamp(40px, 5.4vw, 64px); line-height: 1.04; font-weight: 600; letter-spacing: -.045em; overflow-wrap: break-word; min-width: 0; }
+.lcl-lede { font-size: 19px; line-height: 1.55; color: var(--muted); max-width: 34ch; }
+.lcl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px; margin-top: 4px; }
+.lcl-btn { display: inline-flex; align-items: center; min-height: 46px; padding: 0 22px; border-radius: var(--r-m); background: linear-gradient(180deg, var(--accent-2), var(--accent)); color: #fff !important; font-weight: 600; font-size: 15px; box-shadow: 0 8px 24px -10px rgb(1 23 190 / .7), inset 0 1px 0 rgb(255 255 255 / .18); transition: transform 180ms var(--ease), box-shadow 180ms var(--ease); }
+.lcl-btn:hover { transform: translateY(-1px); box-shadow: 0 14px 30px -12px rgb(1 23 190 / .8), inset 0 1px 0 rgb(255 255 255 / .18); }
+.lcl-link { font-weight: 550; font-size: 15px; color: var(--link) !important; text-underline-offset: 4px; }
+.lcl-link:hover { text-decoration: underline !important; }
+.lcl-demo { margin-top: 48px; }
+.lcl-frame { display: grid; grid-template-columns: 56px 232px minmax(0, 1fr); height: 560px; border: 1px solid var(--line); border-radius: var(--r-l); overflow: hidden; background: var(--paper); box-shadow: var(--shadow); font-size: 14px; line-height: 1.5; letter-spacing: -.012em; }
+.lcl-rail { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 14px 0; color: var(--muted); }
+.lcl-rail img { width: 26px; height: 26px; margin-bottom: 10px; }
+.lcl-rail span { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; }
+.lcl-rail span[data-on] { color: var(--accent); background: var(--select); }
+.lcl-rail .lcl-gap { flex: 1; }
+.lcl-pane { background: var(--soft); padding: 14px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.lcl-pane-row { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 10px; border-radius: var(--r-s); color: var(--muted); }
+.lcl-pane-row[data-on] { background: var(--select); color: var(--ink); font-weight: 510; }
+.lcl-pane-row[data-on] svg { color: var(--accent); }
+.lcl-day { padding: 14px 10px 4px; font-size: 12px; font-weight: 520; color: var(--muted); }
+.lcl-sess { padding: 8px 10px; border-radius: var(--r-s); min-width: 0; }
+.lcl-sess[data-on] { background: var(--select); }
+.lcl-sess-by { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.lcl-sess-by time { margin-left: auto; }
+.lcl-sess-title { font-weight: 525; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lcl-state[data-s="Running"], .lcl-state[data-s="Starting"] { color: var(--ok); }
+.lcl-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.lcl-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; min-height: 58px; }
+.lcl-top h3 { font-size: 15px; font-weight: 550; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.lcl-status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 450; color: var(--muted); flex: none; }
+.lcl-status[data-s="Running"], .lcl-status[data-s="Starting"] { color: var(--ok); }
+.lcl-status[data-s="Running"] svg, .lcl-status[data-s="Starting"] svg { animation: lcl-spin 1s linear infinite; }
+@keyframes lcl-spin { to { transform: rotate(360deg); } }
+.lcl-git { display: flex; align-items: center; gap: 8px; flex: none; font-size: 12.5px; }
+.lcl-branch { font-family: var(--mono); font-size: 12px; color: var(--muted); padding: 3px 8px; border: 1px solid var(--line); border-radius: 7px; max-width: 230px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lcl-pr { padding: 5px 11px; border-radius: 8px; font-weight: 560; background: var(--accent); color: var(--on-accent); }
+.lcl-pr[data-busy] { outline: 2px solid var(--accent); outline-offset: 2px; }
+.lcl-pr[data-done] { background: var(--soft); color: var(--ok); border: 1px solid var(--line); }
+.lcl-transcript { flex: 1; min-height: 0; overflow: auto; padding: 18px clamp(16px, 4vw, 44px) 12px; display: flex; flex-direction: column; gap: 12px; scrollbar-width: thin; }
+.lcl-user { align-self: flex-end; max-width: 82%; padding: 10px 16px; background: var(--soft); border-radius: 17px; }
+.lcl-act { color: var(--muted); font-size: 13px; }
+.lcl-act summary, .lcl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; min-height: 26px; list-style: none; cursor: default; }
+.lcl-row code, .lcl-act summary code { overflow-wrap: anywhere; }
+.lcl-act summary { cursor: pointer; width: fit-content; }
+.lcl-act summary::-webkit-details-marker { display: none; }
+.lcl-act summary:hover { color: var(--ink); }
+.lcl-act code, .lcl-code { font-family: var(--mono); font-size: 12px; color: var(--ink); }
+.lcl-plus { color: var(--ok); } .lcl-minus { color: var(--bad); }
+.lcl-diff { margin: 6px 0 4px 20px; border: 1px solid var(--line); border-radius: var(--r-s); overflow: hidden; font-family: var(--mono); font-size: 12px; line-height: 1.65; }
+.lcl-diff div { padding: 0 12px; white-space: pre; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+.lcl-diff [data-k="+"] { background: var(--add); } .lcl-diff [data-k="-"] { background: var(--del); }
+.lcl-out { margin-left: 20px; font-family: var(--mono); font-size: 12px; color: var(--ok); }
+.lcl-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 0 20px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.lcl-none { padding: 6px 10px; font-size: 13px; color: var(--muted); }
+.lcl-prcard[data-review] { border-color: var(--accent); }
+.lcl-confirm { justify-self: start; margin-top: 8px; padding: 5px 12px; border-radius: 8px; background: var(--accent); color: var(--on-accent) !important; font-weight: 560; font-size: 13px !important; }
+.lcl-under-note { color: var(--muted); font-size: 14px; }
+.lcl-say { font-size: 14.5px; line-height: 1.65; }
+.lcl-prcard { display: grid; gap: 2px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-m); max-width: 460px; }
+.lcl-prcard strong { font-weight: 560; }
+.lcl-prcard span { font-size: 12.5px; color: var(--muted); }
+.lcl-working { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); }
+.lcl-working svg { animation: lcl-spin 1s linear infinite; }
+.lcl-composer { margin: 8px clamp(16px, 4vw, 44px) 16px; border-radius: var(--r-l); background: var(--soft); padding: 12px 14px 10px 16px; }
+.lcl-composer[data-big] { margin: 0; padding: 16px 16px 12px 20px; min-height: 150px; display: flex; flex-direction: column; justify-content: space-between; }
+.lcl-type { color: var(--ink); min-height: 24px; white-space: pre-wrap; }
+.lcl-type[data-empty] { color: var(--muted); }
+.lcl-caret { display: inline-block; width: 1.5px; height: 1.05em; margin-left: 1px; vertical-align: -2px; background: var(--accent); animation: lcl-blink 1s steps(1) infinite; }
+@keyframes lcl-blink { 50% { opacity: 0; } }
+.lcl-tools { display: flex; align-items: center; justify-content: flex-end; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 13px; }
+.lcl-tools b { font-weight: 500; color: var(--ink); display: inline-flex; align-items: center; gap: 6px; }
+.lcl-tools b, .lcl-tools span { white-space: nowrap; }
+.lcl-send { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: var(--muted); color: var(--paper); opacity: .6; }
+.lcl-send[data-ready] { background: var(--accent); color: var(--on-accent); opacity: 1; }
+.lcl-home { flex: 1; display: grid; align-content: center; gap: 20px; padding: 24px clamp(20px, 6vw, 72px); }
+.lcl-home h2 { font-size: clamp(24px, 2.6vw, 32px); font-weight: 600; letter-spacing: -.042em; }
+.lcl-under { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; }
+.lcl-under p { color: var(--muted); font-size: 14px; }
+.lcl-ctrl { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.lcl-chip { min-height: 36px; padding: 0 14px !important; white-space: nowrap; line-height: 1; border-radius: 999px; font-size: 13.5px !important; color: var(--muted); border: 1px solid var(--line) !important; transition: background-color 140ms, color 140ms; }
+.lcl-chip:hover { color: var(--ink); background: var(--soft); }
+.lcl-chip[aria-pressed="true"] { color: var(--ink); background: var(--select); border-color: transparent !important; }
+.lcl-play { min-height: 36px; padding: 0 16px !important; white-space: nowrap; line-height: 1; border-radius: 999px; font-size: 13.5px !important; font-weight: 560; background: var(--ink) !important; color: var(--paper) !important; }
+.lcl-sec { padding-top: 112px; }
+.lcl-sec h2 { font-size: clamp(30px, 3.4vw, 40px); line-height: 1.12; font-weight: 600; letter-spacing: -.035em; max-width: 20ch; overflow-wrap: break-word; min-width: 0; }
+.lcl-sec .lcl-copy { margin-top: 14px; font-size: 17px; color: var(--muted); max-width: 46ch; }
+.lcl-mk { width: 18px; height: 18px; flex: none; color: var(--ink); }
+.lcl-mk-img { width: 18px; height: 18px; flex: none; border-radius: 4px; display: block; }
+.lcl-shot .lcl-dark { display: none; }
+.dark .lcl-shot .lcl-light { display: none; }
+.dark .lcl-shot .lcl-dark { display: block; }
+.lcl-copybtn { font-size: 13.5px !important; line-height: 1 !important; }
+.lcl-slack { border: 1px solid var(--line); border-radius: var(--r-l); background: var(--raise); box-shadow: var(--shadow); overflow: hidden; display: grid; grid-template-rows: auto 1fr auto; min-height: 470px; }
+.lcl-sl-top { display: flex; align-items: center; gap: 10px; padding: 12px 18px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.lcl-sl-ch { font-weight: 600; color: var(--ink); }
+.lcl-sl-th { color: var(--muted); }
+.lcl-sl-body { padding: 14px 18px; display: grid; align-content: start; gap: 14px; }
+.lcl-sl-msg { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 10px; animation: lcl-rise 420ms var(--ease) both; }
+.lcl-sl-av { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; font-size: 14px; font-weight: 600; color: #fff; background: #5b6780; object-fit: cover; }
+.lcl-sl-av[data-tone="a"] { background: #7a4fd0; }
+.lcl-sl-av[data-tone="b"] { background: #1d7a63; }
+img.lcl-sl-av { background: transparent; padding: 0; }
+.lcl-sl-head { display: flex; align-items: baseline; gap: 6px; font-size: 14px; }
+.lcl-sl-head b { font-weight: 650; color: var(--ink); }
+.lcl-sl-app { font-size: 10.5px; font-weight: 600; padding: 1px 4px; border-radius: 3px; background: var(--tint); color: var(--muted); }
+.lcl-sl-time { font-size: 12px; color: var(--muted); }
+.lcl-sl-main p { font-size: 14.5px; line-height: 1.5; color: var(--ink); margin-top: 2px !important; }
+.lcl-sl-main code { font-family: var(--mono); font-size: 12.5px; padding: 1px 5px; border-radius: 5px; background: var(--soft); border: 1px solid var(--line); }
+.lcl-sl-at { color: var(--link); background: var(--tint); border-radius: 4px; padding: 0 3px; font-weight: 520; }
+.lcl-sl-link { color: var(--link); }
+.lcl-sl-pr { display: flex; gap: 10px; align-items: flex-start; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--ok); border-radius: 8px; max-width: 380px; color: var(--muted); }
+.lcl-sl-pr div { display: grid; gap: 2px; min-width: 0; }
+.lcl-sl-pr strong { font-family: var(--mono); font-size: 12.5px; font-weight: 560; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lcl-sl-pr span { font-size: 12.5px; }
+.lcl-sl-typing { display: flex; gap: 4px; padding: 4px 0 0 44px; }
+.lcl-sl-typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: lcl-blink 1s infinite; }
+.lcl-sl-typing i:nth-child(2) { animation-delay: .2s; } .lcl-sl-typing i:nth-child(3) { animation-delay: .4s; }
+.lcl-sl-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 18px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
+.lcl-sl-replay { flex: none; padding: 4px 12px !important; border-radius: 999px; border: 1px solid var(--line) !important; font-size: 12.5px !important; color: var(--ink); }
+.lcl-flow { position: relative; margin-top: 112px; height: 400vh; }
+.lcl-flow-pin { position: sticky; top: 72px; min-height: calc(100vh - 96px); display: grid; align-content: center; gap: 24px; padding: 48px clamp(20px, 4vw, 56px); border-radius: 28px; background: #0a0f32; color: #f4f5fb; overflow: hidden; isolation: isolate; }
+.lcl-flow-pin::before { content: ""; position: absolute; z-index: -1; inset: -30% auto auto -10%; width: 60%; height: 120%; background: radial-gradient(closest-side, rgb(26 48 214 / .45), transparent); }
+.lcl-flow-head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 16px; }
+.lcl-flow-head h2 { font-size: clamp(28px, 3.2vw, 38px); line-height: 1.12; font-weight: 600; letter-spacing: -.035em; color: #f4f5fb; }
+.lcl-flow-dots { display: flex; gap: 6px; list-style: none; margin: 0 !important; padding: 0 !important; }
+.lcl-flow-dots li { width: 28px; height: 4px; border-radius: 4px; background: rgb(145 155 227 / .25); transition: background 400ms var(--ease); margin: 0 !important; }
+.lcl-flow-dots li[data-on] { background: #8fe6b0; }
+.lcl-flow-svg { width: 100%; height: auto; display: block; }
+.lcl-fz { fill: rgb(145 155 227 / .05); stroke: rgb(145 155 227 / .45); stroke-width: 1.5; stroke-dasharray: 6 6; }
+.lcl-fz-label { fill: #aab0d6; font-size: 14px; font-weight: 500; }
+.lcl-fn rect { fill: #121848; stroke: rgb(145 155 227 / .3); stroke-width: 1.2; transition: stroke 400ms var(--ease), fill 400ms var(--ease); }
+.lcl-fn text { transition: fill 400ms var(--ease); }
+.lcl-fn-t { fill: #c3c8ea; font-size: 16px; font-weight: 600; }
+.lcl-fn-s { fill: #7f87b8; font-size: 12.5px; }
+.lcl-fn[data-on] rect { fill: #1a2263; stroke: #8fe6b0; }
+.lcl-fn[data-on] .lcl-fn-t { fill: #ffffff; }
+.lcl-fn[data-on] .lcl-fn-s { fill: #aab0d6; }
+.lcl-fe path { fill: none; stroke-width: 2; }
+.lcl-fe-base { stroke: rgb(145 155 227 / .28); stroke-dasharray: 4 5; }
+.lcl-fe-live { stroke: #8fe6b0; color: #8fe6b0; stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0; }
+.lcl-fe[data-on] .lcl-fe-live { opacity: 1; animation: lcl-draw 900ms var(--ease) forwards; }
+@keyframes lcl-draw { to { stroke-dashoffset: 0; } }
+.lcl-flow-cap { display: flex; align-items: baseline; gap: 14px; min-height: 3.2em; font-size: clamp(17px, 1.6vw, 20px); line-height: 1.45; color: #e7e9f7; max-width: 60ch; animation: lcl-rise 420ms var(--ease) both; }
+.lcl-flow-cap b, .lcl-flow-list b { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: rgb(143 230 176 / .15); color: #8fe6b0; font-size: 14px; font-weight: 600; }
+.lcl-flow-list { display: none; list-style: none; margin: 0 !important; padding: 0 !important; gap: 14px; }
+.lcl-flow-list li { display: flex; gap: 12px; align-items: baseline; color: #e7e9f7; font-size: 16px; line-height: 1.5; margin: 0 !important; }
+.lcl-split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; }
+.lcl-split[data-flip] { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+.lcl-split[data-flip] > :first-child { order: 2; }
+.lcl-shot { border: 1px solid var(--line); border-radius: var(--r-l); overflow: hidden; background: var(--soft); }
+.lcl-shot img { display: block; width: 100%; height: auto; }
+.lcl-split .lcl-link { display: inline-block; margin-top: 18px; }
+.lcl-install { position: relative; overflow: hidden; isolation: isolate; margin-top: 112px; padding: 64px clamp(20px, 5vw, 64px); border-radius: 28px; background: #0a0f32; color: #f4f5fb; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+.lcl-install > * { min-width: 0; }
+.lcl-install::before { content: ""; position: absolute; z-index: -1; inset: -40% -20% auto auto; width: 70%; height: 140%; background: radial-gradient(closest-side, rgb(26 48 214 / .55), transparent); }
+.lcl-install .lcl-copy { color: #c3c8ea !important; }
+.lcl-install .lcl-link { color: #b4bbf0 !important; }
+.lcl-install .lcl-term { background: rgb(255 255 255 / .06); border-color: rgb(145 155 227 / .28); color: #f4f5fb; }
+.lcl-install .lcl-term code span { color: #8fe6b0; }
+.lcl-install .lcl-copybtn { color: #f4f5fb; border-color: rgb(145 155 227 / .35) !important; }
+.lcl-install .lcl-copybtn:hover { background: rgb(255 255 255 / .08); }
+.lcl-install h2 { font-size: clamp(30px, 3.4vw, 40px); line-height: 1.12; font-weight: 600; letter-spacing: -.035em; }
+.lcl-term { display: flex; align-items: center; gap: 12px; max-width: 760px; padding: 10px 10px 10px 18px; border-radius: var(--r-m); background: var(--raise); border: 1px solid var(--line); }
+.lcl-term code { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; font-family: var(--mono); font-size: 14px; -webkit-mask-image: linear-gradient(to right, #000 88%, transparent); mask-image: linear-gradient(to right, #000 88%, transparent); }
+.lcl-term code span { color: var(--accent); }
+.lcl-copybtn { flex: none; min-height: 36px; padding: 0 14px; border-radius: var(--r-s); border: 1px solid var(--line) !important; font-size: 13.5px; font-weight: 560; }
+.lcl-copybtn:hover { background: var(--hover); }
+.lcl-foot { margin-top: 72px; padding-top: 28px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 32px; font-size: 14px; color: var(--muted); }
+.lcl-foot nav { display: flex; flex-wrap: wrap; gap: 20px; }
+.lcl-foot a:hover { color: var(--ink); }
+.lcl-foot p { max-width: 52ch; }
+.lcl-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+@media (max-width: 960px) {
+  .lcl-flow { height: auto; }
+  .lcl-flow-pin { position: static; min-height: 0; }
+  .lcl-flow-svg, .lcl-flow-cap, .lcl-flow-dots { display: none; }
+  .lcl-flow-list { display: grid; }
+  .lcl-slack { min-height: 0; }
+  .lcl-frame { grid-template-columns: minmax(0, 1fr); height: 520px; }
+  .lcl-rail, .lcl-pane { display: none; }
+  .lcl-branch { display: none; }
+          .lcl-split, .lcl-split[data-flip] { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .lcl-split[data-flip] > :first-child { order: 0; }
+}
+@media (max-width: 560px) {
+  .lcl { padding-top: 36px; }
+  .lcl-tools { gap: 10px; font-size: 12.5px; }
+    .lcl-install { padding: 44px 22px; border-radius: 22px; }
+  .lcl-glow { height: 460px; }
+  .lcl-sec { padding-top: 80px; }
+  .lcl-top { padding: 10px 14px; }
+  .lcl-under { flex-direction: column; align-items: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lcl-fe[data-on] .lcl-fe-live { stroke-dashoffset: 0; }
+  .lcl-tilt { transform: none !important; }
+  .lcl *, .lcl *::before, .lcl *::after { animation: none !important; transition: none !important; }
+  .lcl-hero h1 .lcl-w, .lcl-hero .lcl-lede, .lcl-hero .lcl-actions, .lcl-demo, .lcl-js [data-r] { opacity: 1 !important; transform: none !important; }
+  .lcl-track { flex-wrap: wrap; justify-content: center; width: auto; }
+}`;
+
+  const HEAD = "Self-hosted coding agents for your whole team";
+    const AGENTS = [
+    { name: "Claude Code", m: "claude" },
+    { name: "Codex", m: "openai" },
+    { name: "Hermes", m: "hermes" },
+    { name: "Antigravity", m: "antigravity" },
+    { name: "Your own ACP agent", m: "acp" },
+    { name: "GitHub", m: "github" },
+    { name: "Slack", m: "slack" },
+    { name: "Okta", m: "okta" },
+    { name: "Kubernetes", m: "k8s" },
+    { name: "LiteLLM gateway", m: "litellm" },
+  ];
+  const Mark = ({ m }) => {
+    if (m === "litellm") return <img className="lcl-mk-img" src="/images/brand/litellm-mark.png" alt="" aria-hidden="true" />;
+    const fills = {
+      claude: <path fill="currentColor" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z" />,
+      openai: <path fill="currentColor" d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.073zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.0615v5.5826a4.504 4.504 0 0 1-4.4945 4.4849zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.8956zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654 2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6115-1.4997Z" />,
+      hermes: <path fill="currentColor" fillRule="evenodd" d="M0.2 23.4C0.1 23.0 0.0 17.7 0.1 11.5L0.2 0.2L12.0 0.2L23.8 0.2L23.8 12.0L23.8 23.8L18.6 23.9C15.8 24.0 13.5 23.8 13.5 23.6C13.5 22.6 15.9 21.0 17.4 21.0C18.3 21.0 18.9 21.2 18.8 21.4C18.6 21.7 18.8 22.2 19.2 22.5C20.7 23.7 23.6 20.4 22.8 18.4C22.7 18.0 22.6 18.2 22.5 18.8C22.5 19.4 22.3 20.1 22.1 20.2C21.9 20.3 21.8 19.7 21.9 18.8C22.1 17.1 19.3 5.6 18.5 4.8C18.2 4.5 18.0 4.5 18.0 4.9C18.0 5.2 17.7 5.5 17.2 5.5C16.4 5.5 16.2 4.7 17.0 4.2C18.6 3.3 15.2 1.0 12.2 1.0C10.7 1.1 10.5 1.1 11.3 1.5C11.9 1.7 12.9 2.6 13.6 3.4C14.3 4.2 15.0 4.9 15.3 5.1C15.6 5.2 15.5 5.7 14.9 6.2C14.0 7.1 14.0 7.1 13.3 5.4C11.7 1.6 8.5 0.7 5.3 3.2C3.8 4.3 3.6 4.7 4.0 5.3C4.4 5.7 4.9 5.8 5.2 5.6C5.5 5.4 6.5 5.3 7.5 5.3C8.5 5.2 9.8 4.9 10.4 4.6C11.8 3.8 12.4 4.2 11.5 5.2C11.1 5.7 9.9 6.0 8.1 6.1C4.0 6.1 2.3 6.6 2.1 7.7C1.8 9.2 2.5 10.9 3.5 11.3C4.5 11.6 4.5 11.8 4.2 14.4C3.9 17.2 2.6 19.5 2.1 18.1C1.7 17.0 0.9 17.5 1.3 18.6C1.8 20.3 4.4 22.7 5.2 22.3C6.1 22.0 6.2 22.6 5.4 23.4C4.6 24.2 0.5 24.2 0.2 23.4ZM10.0 23.6C10.0 23.0 13.9 20.8 14.3 21.1C14.3 21.2 14.0 21.7 13.5 22.3C12.5 23.6 10.0 24.4 10.0 23.6ZM10.1 21.3C9.6 20.8 9.7 20.5 10.2 20.0C11.4 19.0 10.1 17.5 8.1 17.5C6.9 17.5 6.4 17.2 5.8 16.0C4.8 14.2 4.8 12.2 5.6 11.9C6.1 11.7 6.1 11.5 5.6 10.9C5.0 10.2 5.1 10.0 6.1 9.7C6.9 9.5 7.4 9.7 8.1 10.5C8.8 11.3 9.2 11.5 9.9 11.1C10.6 10.6 10.6 10.5 9.4 10.2C7.5 9.8 8.1 9.2 10.2 9.4C12.3 9.6 12.4 10.1 11.4 15.4C10.9 18.4 11.0 18.6 12.0 19.7C13.1 20.9 13.1 20.9 12.1 21.5C10.8 22.1 10.7 22.1 10.1 21.3ZM4.0 21.3C4.0 21.2 4.3 21.0 4.8 20.8C5.2 20.6 5.4 20.7 5.2 21.0C5.0 21.5 4.0 21.7 4.0 21.3ZM2.5 19.8C2.5 19.7 3.0 19.5 3.5 19.4C4.1 19.2 4.4 19.3 4.2 19.5C4.0 20.0 2.5 20.2 2.5 19.8ZM20.0 18.8C20.1 17.8 20.9 16.2 21.0 17.0C21.0 17.4 20.8 18.1 20.5 18.5C20.2 18.9 20.0 19.0 20.0 18.8ZM13.0 18.0C13.0 17.7 13.2 17.5 13.5 17.5C13.8 17.5 14.0 17.7 14.0 18.0C14.0 18.3 13.8 18.5 13.5 18.5C13.2 18.5 13.0 18.3 13.0 18.0ZM13.0 16.6C13.0 16.3 13.2 15.9 13.5 15.8C13.8 15.6 14.0 15.7 14.0 15.9C14.0 16.2 13.8 16.6 13.5 16.8C13.2 16.9 13.0 16.8 13.0 16.6Z" />,
+      antigravity: <path fill="currentColor" d="M 20.93,21.67 C 22.16,22.59 24.00,21.97 22.32,20.29 C 17.25,15.37 18.32,1.86 12.03,1.86 C 5.73,1.86 6.81,15.37 1.74,20.29 C -0.09,22.13 1.90,22.59 3.12,21.67 C 7.88,18.44 7.58,12.76 12.03,12.76 C 16.48,12.76 16.17,18.44 20.93,21.67" />,
+      okta: <path fill="currentColor" d="M12 0C5.389 0 0 5.35 0 12s5.35 12 12 12 12-5.35 12-12S18.611 0 12 0zm0 18c-3.325 0-6-2.675-6-6s2.675-6 6-6 6 2.675 6 6-2.675 6-6 6z" />,
+      k8s: <path fill="currentColor" d="M10.204 14.35l.007.01-.999 2.413a5.171 5.171 0 0 1-2.075-2.597l2.578-.437.004.005a.44.44 0 0 1 .484.606zm-.833-2.129a.44.44 0 0 0 .173-.756l.002-.011L7.585 9.7a5.143 5.143 0 0 0-.73 3.255l2.514-.725.002-.009zm1.145-1.98a.44.44 0 0 0 .699-.337l.01-.005.15-2.62a5.144 5.144 0 0 0-3.01 1.442l2.147 1.523.004-.002zm.76 2.75l.723.349.722-.347.18-.78-.5-.623h-.804l-.5.623.179.779zm1.5-3.095a.44.44 0 0 0 .7.336l.008.003 2.134-1.513a5.188 5.188 0 0 0-2.992-1.442l.148 2.615.002.001zm10.876 5.97l-5.773 7.181a1.6 1.6 0 0 1-1.248.594l-9.261.003a1.6 1.6 0 0 1-1.247-.596l-5.776-7.18a1.583 1.583 0 0 1-.307-1.34L2.1 5.573c.108-.47.425-.864.863-1.073L11.305.513a1.606 1.606 0 0 1 1.385 0l8.345 3.985c.438.209.755.604.863 1.073l2.062 8.955c.108.47-.005.963-.308 1.34zm-3.289-2.057c-.042-.01-.103-.026-.145-.034-.174-.033-.315-.025-.479-.038-.35-.037-.638-.067-.895-.148-.105-.04-.18-.165-.216-.216l-.201-.059a6.45 6.45 0 0 0-.105-2.332 6.465 6.465 0 0 0-.936-2.163c.052-.047.15-.133.177-.159.008-.09.001-.183.094-.282.197-.185.444-.338.743-.522.142-.084.273-.137.415-.242.032-.024.076-.062.11-.089.24-.191.295-.52.123-.736-.172-.216-.506-.236-.745-.045-.034.027-.08.062-.111.088-.134.116-.217.23-.33.35-.246.25-.45.458-.673.609-.097.056-.239.037-.303.033l-.19.135a6.545 6.545 0 0 0-4.146-2.003l-.012-.223c-.065-.062-.143-.115-.163-.25-.022-.268.015-.557.057-.905.023-.163.061-.298.068-.475.001-.04-.001-.099-.001-.142 0-.306-.224-.555-.5-.555-.275 0-.499.249-.499.555l.001.014c0 .041-.002.092 0 .128.006.177.044.312.067.475.042.348.078.637.056.906a.545.545 0 0 1-.162.258l-.012.211a6.424 6.424 0 0 0-4.166 2.003 8.373 8.373 0 0 1-.18-.128c-.09.012-.18.04-.297-.029-.223-.15-.427-.358-.673-.608-.113-.12-.195-.234-.329-.349-.03-.026-.077-.062-.111-.088a.594.594 0 0 0-.348-.132.481.481 0 0 0-.398.176c-.172.216-.117.546.123.737l.007.005.104.083c.142.105.272.159.414.242.299.185.546.338.743.522.076.082.09.226.1.288l.16.143a6.462 6.462 0 0 0-1.02 4.506l-.208.06c-.055.072-.133.184-.215.217-.257.081-.546.11-.895.147-.164.014-.305.006-.48.039-.037.007-.09.02-.133.03l-.004.002-.007.002c-.295.071-.484.342-.423.608.061.267.349.429.645.365l.007-.001.01-.003.129-.029c.17-.046.294-.113.448-.172.33-.118.604-.217.87-.256.112-.009.23.069.288.101l.217-.037a6.5 6.5 0 0 0 2.88 3.596l-.09.218c.033.084.069.199.044.282-.097.252-.263.517-.452.813-.091.136-.185.242-.268.399-.02.037-.045.095-.064.134-.128.275-.034.591.213.71.248.12.556-.007.69-.282v-.002c.02-.039.046-.09.062-.127.07-.162.094-.301.144-.458.132-.332.205-.68.387-.897.05-.06.13-.082.215-.105l.113-.205a6.453 6.453 0 0 0 4.609.012l.106.192c.086.028.18.042.256.155.136.232.229.507.342.84.05.156.074.295.145.457.016.037.043.09.062.129.133.276.442.402.69.282.247-.118.341-.435.213-.71-.02-.039-.045-.096-.065-.134-.083-.156-.177-.261-.268-.398-.19-.296-.346-.541-.443-.793-.04-.13.007-.21.038-.294-.018-.022-.059-.144-.083-.202a6.499 6.499 0 0 0 2.88-3.622c.064.01.176.03.213.038.075-.05.144-.114.28-.104.266.039.54.138.87.256.154.06.277.128.448.173.036.01.088.019.13.028l.009.003.007.001c.297.064.584-.098.645-.365.06-.266-.128-.537-.423-.608zM16.4 9.701l-1.95 1.746v.005a.44.44 0 0 0 .173.757l.003.01 2.526.728a5.199 5.199 0 0 0-.108-1.674A5.208 5.208 0 0 0 16.4 9.7zm-4.013 5.325a.437.437 0 0 0-.404-.232.44.44 0 0 0-.372.233h-.002l-1.268 2.292a5.164 5.164 0 0 0 3.326.003l-1.27-2.296h-.01zm1.888-1.293a.44.44 0 0 0-.27.036.44.44 0 0 0-.214.572l-.003.004 1.01 2.438a5.15 5.15 0 0 0 2.081-2.615l-2.6-.44-.004.005z" />,
+    };
+    const strokes = {
+      acp: <g><rect x="3" y="3" width="18" height="18" rx="2" /><path d="m7 11 2-2-2-2" /><path d="M11 13h4" /></g>,
+      github: <g><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" /><path d="M9 18c-4.51 2-5-2-7-2" /></g>,
+      slack: <g><rect width="3" height="8" x="13" y="2" rx="1.5" /><path d="M19 8.5V10h1.5A1.5 1.5 0 1 0 19 8.5" /><rect width="3" height="8" x="8" y="14" rx="1.5" /><path d="M5 15.5V14H3.5A1.5 1.5 0 1 0 5 15.5" /><rect width="8" height="3" x="14" y="13" rx="1.5" /><path d="M15.5 19H14v1.5a1.5 1.5 0 1 0 1.5-1.5" /><rect width="8" height="3" x="2" y="8" rx="1.5" /><path d="M8.5 5H10V3.5A1.5 1.5 0 1 0 8.5 5" /></g>,
+    };
+    if (fills[m]) return <svg className="lcl-mk" viewBox="0 0 24 24" aria-hidden="true">{fills[m]}</svg>;
+    return <svg className="lcl-mk" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{strokes[m]}</svg>;
+  };
+  const FLOW = [
+    { cap: "Start from the web app, a Slack thread, a bot or a schedule.", on: ["web", "slack", "sched", "commit"], e: ["e1a", "e1b", "e1c"] },
+    { cap: "Commit starts a sandbox for the task from a warm pool, with your sandbox image and egress rules.", on: ["commit", "pod"], e: ["e2"] },
+    { cap: "The agent's model calls go through your LiteLLM gateway. Keys, spend limits and model access stay there.", on: ["pod", "gw", "models"], e: ["e3", "e4"] },
+    { cap: "The agent commits on a branch in your repository. You review the change and open the pull request.", on: ["pod", "git"], e: ["e5"] },
+  ];
+  const THREAD = [
+    { who: "Priya", init: "P", tone: "a", time: "10:42", text: [["at", "@Commit"], ["t", " signup accepts emails without a domain. Add validation and a test in acme/web."]] },
+    { who: "Commit", bot: true, time: "10:42", text: [["t", "On it with Claude Code and claude-sonnet-4-5."]], link: true },
+    { who: "Commit", bot: true, time: "10:47", text: [["t", "Added an email check in "], ["c", "src/lib/validate.ts"], ["t", " and two tests. The signup tests pass."]], pr: true, link: true },
+    { who: "Dev", init: "D", tone: "b", time: "10:49", text: [["t", "can you also trim whitespace before validating?"]] },
+    { who: "Commit", bot: true, time: "10:51", text: [["t", "Done. Pushed one more commit to the same branch, and the tests still pass."]], link: true },
+  ];
+  const PROMPT = "Add email validation to the signup form, run the tests, and commit on a new branch.";
+  const INSTALL = "curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres";
+  const EVENTS = [
+    { t: "status", s: "Starting", d: 500 },
+    { t: "status", s: "Running", d: 900 },
+    { t: "act", icon: "read", verb: "Read", target: "src/pages/Signup.tsx", d: 900 },
+    { t: "act", icon: "search", verb: "Searched for", target: "isRequired", d: 900 },
+    { t: "edit", target: "src/lib/validate.ts", add: 3, del: 0, d: 1400, diff: [
+      [" ", "export const isRequired = (v: string) => v.trim().length > 0;"],
+      ["+", "export const isValidEmail = (v: string) =>"],
+      ["+", "  /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(v.trim());"],
+      ["+", ""],
+    ] },
+    { t: "edit", target: "src/pages/Signup.tsx", add: 4, del: 1, d: 1400, diff: [
+      ["-", "import { isRequired } from \"../lib/validate\";"],
+      ["+", "import { isRequired, isValidEmail } from \"../lib/validate\";"],
+      ["+", "  const emailOk = isValidEmail(email);"],
+      ["+", "  {email && !emailOk && <FieldError>Enter a valid email</FieldError>}"],
+      ["+", "  <Button disabled={!isRequired(name) || !emailOk}>Sign up</Button>"],
+    ] },
+    { t: "cmd", target: "npm test -- signup", out: "PASS  src/pages/Signup.test.tsx", d: 1500 },
+    { t: "act", icon: "commit", verb: "Committed on", target: "commit/signup-email-validation", d: 900 },
+    { t: "msg", text: "Added an email check to the signup form. An invalid address shows an inline error, and Sign up stays disabled until the email is valid. The signup tests pass, and the change is committed on its own branch.", d: 1400 },
+    { t: "status", s: "Ready", d: 500 },
+    { t: "git", s: "ready", d: 1300 },
+    { t: "git", s: "review", d: 1900 },
+    { t: "git", s: "opened", d: 0 },
+  ];
+  const STEPS = [
+    { label: "Describe the task", at: -1 },
+    { label: "Agent works", at: 9 },
+    { label: "Pull request", at: EVENTS.length },
+  ];
+  const [typed, setTyped] = useState(0);
+  const [idx, setIdx] = useState(-1);
+  const [playing, setPlaying] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [openDiffs, setOpenDiffs] = useState({ 4: true });
+  const scroller = useRef(null);
+  const pinned = useRef(true);
+  const root = useRef(null);
+  const demoRef = useRef(null);
+  const [flow, setFlow] = useState(0);
+  const [chat, setChat] = useState(0);
+  const [typing, setTyping] = useState(false);
+  const flowRef = useRef(null);
+  const chatRef = useRef(null);
+  const tiltRef = useRef(null);
+
+  useEffect(() => {
+    const reduce = typeof window !== "undefined" && window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduce) { setTyped(PROMPT.length); setIdx(EVENTS.length); return; }
+    const el = demoRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") { const t = setTimeout(() => setPlaying(true), 1400); return () => clearTimeout(t); }
+    let t;
+    const io = new IntersectionObserver((es) => { if (es[0].isIntersecting) { t = setTimeout(() => setPlaying(true), 900); io.disconnect(); } }, { threshold: 0.35 });
+    io.observe(el);
+    return () => { io.disconnect(); clearTimeout(t); };
+  }, []);
+
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    const items = [...el.querySelectorAll("[data-r]")];
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduce || typeof IntersectionObserver === "undefined") return;
+    el.classList.add("lcl-js");
+    const io = new IntersectionObserver((es) => es.forEach((e) => { if (e.isIntersecting) { e.target.classList.add("lcl-in"); io.unobserve(e.target); } }), { threshold: 0.12, rootMargin: "0px 0px -8% 0px" });
+    items.forEach((n) => io.observe(n));
+    let raf = 0;
+    const onScroll = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const vh = window.innerHeight || 800;
+        const t = tiltRef.current;
+        if (t) { const r = t.getBoundingClientRect(); const p = Math.min(1, Math.max(0, (vh - r.top) / (vh * 0.75))); t.style.setProperty("--p", p.toFixed(3)); }
+        const f = flowRef.current;
+        if (f) { const r = f.getBoundingClientRect(); const span = r.height - vh; const p = span > 0 ? Math.min(0.999, Math.max(0, -r.top / span)) : 0; setFlow(Math.floor(p * FLOW.length)); }
+      });
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => { io.disconnect(); window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); if (raf) cancelAnimationFrame(raf); };
+  }, []);
+
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const st = document.createElement("style");
+    st.id = "lc-nav";
+    st.textContent = css;
+    document.head.appendChild(st);
+  }, []);
+
+  useEffect(() => {
+    const el = chatRef.current;
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduce || !el || typeof IntersectionObserver === "undefined") { setChat(THREAD.length); return; }
+    const io = new IntersectionObserver((es) => { if (es[0].isIntersecting) { setChat((c) => (c === 0 ? 1 : c)); io.disconnect(); } }, { threshold: 0.4 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (chat < 1 || chat >= THREAD.length) { setTyping(false); return; }
+    const next = THREAD[chat];
+    let t1, t2;
+    if (next.bot) {
+      t1 = setTimeout(() => setTyping(true), 500);
+      t2 = setTimeout(() => { setTyping(false); setChat(chat + 1); }, 1900);
+    } else {
+      t2 = setTimeout(() => setChat(chat + 1), 1700);
+    }
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, [chat]);
+
+  useEffect(() => {
+    if (!playing) return;
+    let t;
+    if (idx === -1) {
+      if (typed < PROMPT.length) t = setTimeout(() => setTyped(typed + 1), 26);
+      else t = setTimeout(() => setIdx(0), 650);
+    } else if (idx < EVENTS.length) {
+      t = setTimeout(() => setIdx(idx + 1), EVENTS[idx].d);
+    } else {
+      setPlaying(false);
+    }
+    return () => clearTimeout(t);
+  }, [playing, typed, idx]);
+
+  useEffect(() => {
+    const el = scroller.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [idx]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(t);
+  }, [copied]);
+
+  const shown = idx < 0 ? [] : EVENTS.slice(0, idx);
+  const last = (type) => { for (let i = shown.length - 1; i >= 0; i--) if (shown[i].t === type) return shown[i].s; return null; };
+  const status = last("status") || "Starting";
+  const git = last("git");
+  const done = idx >= EVENTS.length;
+  const activeStep = idx < 0 ? 0 : idx >= EVENTS.length ? 2 : 1;
+
+  const jump = (at) => { pinned.current = true; setPlaying(false); setTyped(PROMPT.length); setIdx(at); };
+  const onScroll = (e) => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; };
+  const toggle = () => {
+    if (done) { pinned.current = true; setTyped(0); setIdx(-1); setPlaying(true); return; }
+    setPlaying(!playing);
+  };
+  const copy = () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(INSTALL).then(() => setCopied(true)).catch(() => {});
+  };
+
+  const I = ({ n, s }) => {
+    const p = {
+      home: <g><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" /><path d="M3 10a2 2 0 0 1 .7-1.5l7-6a2 2 0 0 1 2.6 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></g>,
+      bot: <g><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2M20 14h2M15 13v2M9 13v2" /></g>,
+      clock: <g><circle cx="12" cy="12" r="10" /><path d="M12 6v6l4 2" /></g>,
+      plug: <g><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" /></g>,
+      gear: <g><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></g>,
+      pen: <g><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z" /></g>,
+      search: <g><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></g>,
+      read: <g><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></g>,
+      edit: <g><path d="M12 20h9" /><path d="M16.4 3.6a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z" /></g>,
+      term: <g><path d="m4 17 6-6-6-6" /><path d="M12 19h8" /></g>,
+      chev: <path d="m9 18 6-6-6-6" />,
+      commit: <g><circle cx="12" cy="12" r="3" /><path d="M3 12h6M15 12h6" /></g>,
+      down: <path d="m6 9 6 6 6-6" />,
+      up: <g><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></g>,
+      spin: <path d="M21 12a9 9 0 1 1-6.2-8.6" />,
+      check: <path d="M20 6 9 17l-5-5" />,
+      pr: <g><circle cx="18" cy="18" r="3" /><circle cx="6" cy="6" r="3" /><path d="M13 6h3a2 2 0 0 1 2 2v7M6 9v12" /></g>,
+      spark: <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9 4.9 19.1" />,
+    }[n];
+    return <svg width={s || 16} height={s || 16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{p}</svg>;
+  };
+
+  const composerTools = (ready) => (
+    <div className="lcl-tools">
+      <b><I n="spark" s={14} />Claude Code<I n="down" s={13} /></b>
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>team-default<I n="down" s={13} /></span>
+      <span className="lcl-send" data-ready={ready ? "" : undefined}><I n="up" s={16} /></span>
+    </div>
+  );
+
+  const renderEvent = (e, i) => {
+    if (e.t === "act") return <div key={i} className="lcl-act"><div className="lcl-row"><I n={e.icon} s={14} />{e.verb} <code>{e.target}</code></div></div>;
+    if (e.t === "edit") return (
+      <details key={i} className="lcl-act" open={!!openDiffs[i]} onToggle={(ev) => { const o = ev.currentTarget.open; if (!!openDiffs[i] !== o) setOpenDiffs({ ...openDiffs, [i]: o }); }}>
+        <summary><I n="edit" s={14} />Edited <code>{e.target}</code> <span className="lcl-plus">+{e.add}</span> <span className="lcl-minus">−{e.del}</span><I n="chev" s={13} /></summary>
+        <div className="lcl-diff">{e.diff.map(([k, line], j) => <div key={j} data-k={k}>{(k === " " ? "  " : k + " ") + line}</div>)}</div>
+      </details>
+    );
+    if (e.t === "cmd") return <div key={i} className="lcl-act"><div className="lcl-row"><I n="term" s={14} />Ran <code>{e.target}</code></div><div className="lcl-out">{e.out}</div></div>;
+    if (e.t === "msg") return <p key={i} className="lcl-say">{e.text}</p>;
+    if (e.t === "git" && e.s === "review") return (
+      <div key={i} className="lcl-prcard" data-review="">
+        <span>You choose Open PR and review it</span>
+        <strong>Add email validation to the signup form</strong>
+        <span>example/web, main from commit/signup-email-validation</span>
+        <span className="lcl-confirm">Open pull request</span>
+      </div>
+    );
+    if (e.t === "git" && e.s === "opened") return (
+      <div key={i} className="lcl-prcard">
+        <strong>Pull request opened on example/web</strong>
+        <span>2 files changed, <b className="lcl-plus">+7</b> <b className="lcl-minus">−1</b>, opened as your linked GitHub user</span>
+      </div>
+    );
+    return null;
+  };
+
+  return (
+    <div className="lcl not-prose" ref={root}>
+      <style>{CSS}</style>
+
+      <div className="lcl-top-area">
+      <div className="lcl-glow" aria-hidden="true" />
+      <div className="lcl-grid" aria-hidden="true" />
+      <section className="lcl-hero">
+        <h1>{HEAD.split(" ").map((w, i) => <span key={i}><span className="lcl-w" style={{ "--i": i }}>{w}</span>{" "}</span>)}</h1>
+        <p className="lcl-lede">Claude Code and Codex run in sandboxes on your cluster, through LiteLLM.</p>
+        <div className="lcl-actions">
+          <a className="lcl-btn" href="/docs/quickstart">Install on your cluster</a>
+          <a className="lcl-link" href="/docs">Read the docs</a>
+        </div>
+      </section>
+
+      <section className="lcl-demo" ref={demoRef} aria-label="Example LiteLLM Commit session">
+        <div className="lcl-tilt" ref={tiltRef}>
+        <div className="lcl-frame">
+          <div className="lcl-rail" aria-hidden="true">
+            <img src="/favicon.svg" alt="" />
+            <span data-on=""><I n="home" s={18} /></span>
+            <span><I n="bot" s={18} /></span>
+            <span><I n="clock" s={18} /></span>
+            <span><I n="plug" s={18} /></span>
+            <span className="lcl-gap" />
+            <span><I n="gear" s={18} /></span>
+          </div>
+          <div className="lcl-pane" aria-hidden="true">
+            <div className="lcl-pane-row" data-on={idx < 0 ? "" : undefined}><I n="pen" s={16} />New session</div>
+            <div className="lcl-pane-row"><I n="search" s={16} />Search sessions</div>
+            <div className="lcl-day">Today</div>
+            {idx < 0 && <p className="lcl-none">No sessions yet</p>}
+            {idx >= 0 && (
+              <div className="lcl-sess" data-on="">
+                <div className="lcl-sess-by"><span className="lcl-state" data-s={status}>{status}</span><time>now</time></div>
+                <div className="lcl-sess-title">Add email validation to signup</div>
+              </div>
+            )}
+          </div>
+          <div className="lcl-main">
+            {idx < 0 ? (
+              <div className="lcl-home">
+                <h2>What are we building?</h2>
+                <div className="lcl-composer" data-big="">
+                  <div className="lcl-type" data-empty={typed === 0 ? "" : undefined}>
+                    {typed === 0 ? "Describe a task or ask a question…" : PROMPT.slice(0, typed)}
+                    {typed > 0 && <span className="lcl-caret" />}
+                  </div>
+                  {composerTools(typed >= PROMPT.length)}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="lcl-top">
+                  <h3><span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>Add email validation to signup</span><span className="lcl-status" data-s={status}><I n={status === "Ready" ? "check" : "spin"} s={13} />{status}</span></h3>
+                  <div className="lcl-git">
+                    {git && <span className="lcl-branch">commit/signup-email-validation</span>}
+                    {(git === "ready" || git === "review") && <span className="lcl-pr" data-busy={git === "review" ? "" : undefined}>Open PR</span>}
+                    {git === "opened" && <span className="lcl-pr" data-done="">PR open</span>}
+                  </div>
+                </div>
+                <div className="lcl-meta"><span>Sandbox: its own Pod on your cluster</span><span>Model: team-default through your LiteLLM gateway</span></div>
+                <div className="lcl-transcript" ref={scroller} onScroll={onScroll} aria-live="polite">
+                  <div className="lcl-user">{PROMPT}</div>
+                  {shown.map(renderEvent)}
+                  {status !== "Ready" && <div className="lcl-working"><I n="spin" s={14} />Working…</div>}
+                </div>
+                <div className="lcl-composer">
+                  <div className="lcl-type" data-empty="">Reply to steer the agent…</div>
+                  {composerTools(false)}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+        </div>
+        <div className="lcl-under">
+          {done ? (
+            <div className="lcl-ctrl">
+              <a className="lcl-btn" href="/docs/quickstart">Run this on your cluster</a>
+              <span className="lcl-under-note">An illustrative example, sped up. Nothing runs in your browser.</span>
+            </div>
+          ) : (
+            <p>An illustrative example, sped up. Nothing runs in your browser.</p>
+          )}
+          <div className="lcl-ctrl">
+            {STEPS.map((s, i) => (
+              <button key={s.label} type="button" className="lcl-chip" aria-pressed={activeStep === i} onClick={() => jump(s.at)}>{s.label}</button>
+            ))}
+            <button type="button" className="lcl-play" onClick={toggle}>{done ? "Replay" : playing ? "Pause" : "Play"}</button>
+          </div>
+        </div>
+      </section>
+      </div>
+
+      <section className="lcl-marquee" data-r="" aria-label="Works with">
+        <p>Works with the agents and tools your team already uses</p>
+        <div className="lcl-track">{[...AGENTS, ...AGENTS].map((a, i) => <span key={i} className="lcl-pill" aria-hidden={i >= AGENTS.length ? "true" : undefined}><Mark m={a.m} />{a.name}</span>)}</div>
+      </section>
+
+      <section className="lcl-say-big" data-r="" aria-label="What LiteLLM Commit does">
+        <p>Every task runs in a sandbox on <em>your Kubernetes cluster</em>, and every model call goes through <em>your LiteLLM gateway</em>.</p>
+      </section>
+
+      <section className="lcl-sec">
+        <div className="lcl-split">
+          <div data-r="">
+            <h2>Start a task from a Slack thread</h2>
+            <p className="lcl-copy">Mention the bot with the task. Teammates can follow up in the thread without a mention, and each reply links to the session in Commit.</p>
+            <a className="lcl-link" href="/docs/features/slack">Work from Slack</a>
+          </div>
+          <div className="lcl-slack" ref={chatRef} data-r="zoom" style={{ "--d": 1 }}>
+            <div className="lcl-sl-top"><span className="lcl-sl-ch"># web-team</span><span className="lcl-sl-th">Thread</span></div>
+            <div className="lcl-sl-body" aria-live="polite">
+              {THREAD.slice(0, chat).map((m, i) => (
+                <div key={i} className="lcl-sl-msg">
+                  {m.bot ? <img className="lcl-sl-av" src="/favicon.svg" alt="" aria-hidden="true" /> : <span className="lcl-sl-av" data-tone={m.tone} aria-hidden="true">{m.init}</span>}
+                  <div className="lcl-sl-main">
+                    <div className="lcl-sl-head"><b>{m.who}</b>{m.bot ? <span className="lcl-sl-app">App</span> : null}<span className="lcl-sl-time">{m.time}</span></div>
+                    <p>{m.text.map(([k, v], j) => k === "at" ? <span key={j} className="lcl-sl-at">{v}</span> : k === "c" ? <code key={j}>{v}</code> : <span key={j}>{v}</span>)}{m.link ? <span className="lcl-sl-link"> [↗︎]</span> : null}</p>
+                    {m.pr ? <div className="lcl-sl-pr"><I n="commit" s={15} /><div><strong>commit/signup-email-validation</strong><span>Branch ready for review · 3 files changed</span></div></div> : null}
+                  </div>
+                </div>
+              ))}
+              {typing ? <div className="lcl-sl-typing" aria-label="Commit is replying"><i /><i /><i /></div> : null}
+            </div>
+            <div className="lcl-sl-foot">
+              <span>An illustrative example. The bot's name is set when you install the Slack app.</span>
+              {chat >= THREAD.length ? <button type="button" className="lcl-sl-replay" onClick={() => setChat(1)}>Replay</button> : null}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="lcl-flow" ref={flowRef} aria-label="What happens when you start a task">
+        <div className="lcl-flow-pin">
+          <div className="lcl-flow-head">
+            <h2>What happens when you start a task</h2>
+            <ol className="lcl-flow-dots" aria-hidden="true">{FLOW.map((_, i) => <li key={i} data-on={i <= flow ? "" : undefined} />)}</ol>
+          </div>
+          <svg className="lcl-flow-svg" viewBox="0 0 1000 440" role="img" aria-label="Diagram: the web app, Slack and schedules send tasks to Commit inside your infrastructure. Commit starts a sandbox pod. The pod calls models through your LiteLLM gateway and commits to GitHub.">
+            <defs>
+              <marker id="lcl-ah" viewBox="0 0 10 10" refX="10" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M0 1 10 5 0 9z" fill="#8fe6b0" /></marker>
+            </defs>
+            <rect className="lcl-fz" x="220" y="30" width="560" height="380" rx="22" />
+            <text className="lcl-fz-label" x="244" y="62">Your infrastructure</text>
+            {[
+              ["e1a", "M170 116 C 202 116, 202 222, 234 222 L 250 222"],
+              ["e1b", "M170 222 L 250 222"],
+              ["e1c", "M170 328 C 202 328, 202 222, 234 222 L 250 222"],
+              ["e2", "M400 222 C 418 222, 414 142, 432 142 L 446 142"],
+              ["e3", "M530 174 L 530 270"],
+              ["e4", "M616 302 L 826 302"],
+              ["e5", "M616 142 L 826 142"],
+            ].map(([id, d]) => {
+              const on = FLOW[flow].e.includes(id);
+              return <g key={id} className="lcl-fe" data-on={on ? "" : undefined}><path className="lcl-fe-base" d={d} /><path key={on ? "on" + flow : "off"} className="lcl-fe-live" d={d} pathLength="1" markerEnd="url(#lcl-ah)" /></g>;
+            })}
+            {[
+              ["web", 20, 90, 150, "Web app", ""],
+              ["slack", 20, 196, 150, "Slack thread", ""],
+              ["sched", 20, 302, 150, "Bot or schedule", ""],
+              ["commit", 250, 190, 150, "Commit", "Control plane"],
+              ["pod", 446, 110, 170, "Sandbox pod", "Agent and your repo"],
+              ["gw", 446, 270, 170, "LiteLLM gateway", "Keys, budgets, access"],
+              ["git", 826, 110, 154, "GitHub", "Branch for review"],
+              ["models", 826, 270, 154, "Model providers", "Through the gateway"],
+            ].map(([id, x, y, w, t, sub]) => {
+              const h = sub ? 64 : 52;
+              const on = FLOW[flow].on.includes(id);
+              return (
+                <g key={id} className="lcl-fn" data-on={on ? "" : undefined}>
+                  <rect x={x} y={y} width={w} height={h} rx="12" />
+                  <text x={x + 16} y={y + (sub ? 28 : 31)} className="lcl-fn-t">{t}</text>
+                  {sub ? <text x={x + 16} y={y + 48} className="lcl-fn-s">{sub}</text> : null}
+                </g>
+              );
+            })}
+          </svg>
+          <p className="lcl-flow-cap" key={flow}><b>{flow + 1}</b>{FLOW[flow].cap}</p>
+          <ol className="lcl-flow-list">
+            {FLOW.map((f, i) => <li key={i}><b>{i + 1}</b><span>{f.cap}</span></li>)}
+          </ol>
+        </div>
+      </section>
+
+      <section className="lcl-sec">
+        <div className="lcl-split">
+          <div data-r="">
+            <h2>Claude Code, Codex, Hermes or your own agent</h2>
+            <p className="lcl-copy">Pick the agent and the model for each task. Admins choose what each team can use.</p>
+            <a className="lcl-link" href="/docs/features/agents-and-models">Agents and models</a>
+          </div>
+          <div className="lcl-shot" data-r="zoom" style={{ "--d": 1 }}>
+            <img className="lcl-light" src="/images/cards/agents.png" alt="The agent picker in LiteLLM Commit, listing Claude Code, Codex, Hermes and Antigravity" />
+            <img className="lcl-dark" src="/images/dark/cards/agents.png" alt="The agent picker in LiteLLM Commit, listing Claude Code, Codex, Hermes and Antigravity" />
+          </div>
+        </div>
+      </section>
+
+      <section className="lcl-sec">
+        <div className="lcl-split" data-flip="">
+          <div data-r="">
+            <h2>Access and spend stay in LiteLLM</h2>
+            <p className="lcl-copy">Sign in with SSO, give people roles, and track usage per user in the gateway you already run.</p>
+            <a className="lcl-link" href="/docs/governance/overview">Governance</a>
+          </div>
+          <div className="lcl-shot" data-r="zoom" style={{ "--d": 1 }}>
+            <img className="lcl-light" src="/images/cards/governance.png" alt="Roles and permissions settings in LiteLLM Commit" />
+            <img className="lcl-dark" src="/images/dark/cards/governance.png" alt="Roles and permissions settings in LiteLLM Commit" />
+          </div>
+        </div>
+      </section>
+
+      <section className="lcl-install" data-r="">
+        <h2>Install it on your cluster</h2>
+        <p className="lcl-copy" style={{ marginTop: 0 }}>One script, an existing Kubernetes cluster and your LiteLLM gateway. Add <span className="lcl-nw">--dry-run</span> to see the plan first.</p>
+        <div className="lcl-term">
+          <code><span>$ </span>{INSTALL}</code>
+          <button type="button" className="lcl-copybtn" onClick={copy}>{copied ? "Copied" : "Copy"}</button>
+        </div>
+        <div className="lcl-actions">
+          <a className="lcl-btn" href="/docs/quickstart">Open the quickstart</a>
+          <a className="lcl-link" href="/docs">Read the docs</a>
+        </div>
+      </section>
+
+      <footer className="lcl-foot">
+        <nav aria-label="Footer">
+          <a href="/docs">Docs</a>
+          <a href="/docs/quickstart">Quickstart</a>
+          <a href="https://github.com/BerriAI/commit">GitHub</a>
+          <a href="https://docs.litellm.ai">LiteLLM docs</a>
+        </nav>
+      </footer>
+    </div>
+  );
+};

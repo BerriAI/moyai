@@ -1,0 +1,172 @@
+---
+title: "Connect GitHub to LiteLLM Commit"
+sidebarTitle: "GitHub"
+description: "Connect an existing GitHub App to LiteLLM Commit so agents can clone repositories, push branches and open pull requests as each linked user."
+keywords:
+  - "github"
+  - "github app"
+  - "pull requests"
+  - "repositories"
+  - "oauth"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+LiteLLM Commit uses your own GitHub App to reach repositories. An admin connects the app once per organization. Each user then links their GitHub account so agents push and open pull requests as them.
+
+<Info>
+  Supports GitHub.com organizations. Personal repository installations and GitHub Enterprise Server are not supported. LiteLLM Commit never creates a GitHub App.
+</Info>
+
+## App permissions
+
+| Permission | Needed for |
+| --- | --- |
+| Metadata: read | Always |
+| Contents: read | Cloning |
+| Contents: read and write | Pushing branches |
+| Pull requests: read and write | Opening pull requests |
+
+LiteLLM Commit does not use the app's webhooks.
+
+## Connect your organization
+
+<Steps>
+  <Step title="Set the app's URLs">
+    In your GitHub App settings:
+
+    | Field | Value |
+    | --- | --- |
+    | Callback URL | `https://commit.example.com/api/github/oauth/callback` |
+    | Setup URL (post-installation) | `https://commit.example.com/api/github/install/callback` |
+    | Request user authorization (OAuth) during installation | Unchecked |
+  </Step>
+  <Step title="Save the credentials">
+    Open **Settings → GitHub → Configure existing GitHub App**. Enter the **Client ID**, **Client secret** and **Private key** (the PEM file contents), then choose **Save credentials**.
+
+    <Frame>
+      <img
+        className="block dark:hidden"
+        alt="Configure existing GitHub App dialog with callback URL, setup URL, client ID, client secret and private key"
+        src="/images/github-app-dialog.png"
+      />
+      <img
+        className="hidden dark:block"
+        alt="Configure existing GitHub App dialog with callback URL, setup URL, client ID, client secret and private key"
+        src="/images/dark/github-app-dialog.png"
+      />
+    </Frame>
+  </Step>
+  <Step title="Install the app">
+    If the app is already installed, LiteLLM Commit detects it. Otherwise choose **Install GitHub App**, pick the organization, and choose **All repositories** or **Only select repositories**. If GitHub offers **Request** instead of **Install**, an organization owner must approve it.
+  </Step>
+  <Step title="Confirm">
+    You return to **Settings → GitHub** with the organization connected. Use **Connect another organization** to repeat, or **Update credentials** after rotating the secret or key.
+  </Step>
+</Steps>
+
+## Link your GitHub account
+
+1. In **Settings → GitHub**, choose **Link account** and authorize on GitHub.
+2. Confirm your GitHub username and choose **View repositories**.
+
+You see repositories that are both granted to the app and accessible to your GitHub user. Without a linked account, agents act as the GitHub App and reach every repository its installations grant.
+
+## Verify
+
+Start a session and ask for a checkout and README summary of a repository. This checks runner network access, Git authentication and Contents permissions.
+
+```text
+Clone github.com/acme/api and summarize its README.
+```
+
+## Network
+
+The server and runners need `api.github.com` and `github.com`. The runner image includes Git, Claude Code and Codex. The GitHub CLI is not required.
+
+## Disconnect
+
+- **Disconnect** in Settings removes your account link. Revoke the authorization on GitHub to remove it there too.
+- Use **Manage access** or the organization's **Settings → GitHub Apps** to change repository grants or uninstall.
+- Removing a grant does not erase source already cloned into a sandbox or saved in a checkpoint.
+
+## Optional deployment overrides
+
+Leave the Helm `github` values empty to configure the app in Settings. Existing deployments can keep these:
+
+| Environment variables | Helm values | Behavior |
+| --- | --- | --- |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_ORGANIZATION` | `github.appId`, `github.appSlug`, `github.existingSecret`, `github.organization` | Legacy shared organization access |
+| `GITHUB_USER_APP_CLIENT_ID`, `GITHUB_USER_APP_CLIENT_SECRET` | `github.userAppExistingSecret` | Existing OAuth client for per-user links |

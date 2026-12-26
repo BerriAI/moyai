@@ -1,0 +1,136 @@
+---
+title: "LiteLLM Commit Helm chart values"
+sidebarTitle: "Helm values"
+description: "Key values for the LiteLLM Commit Helm chart: replicas, rollout, image, ingress, OpenSandbox, database, Temporal, gateway, storage and auth."
+keywords:
+  - "helm"
+  - "values.yaml"
+  - "chart"
+  - "configuration"
+icon: "file-code"
+---
+
+<NavStyle />
+
+The chart is `oci://ghcr.io/berriai/charts/moyai` (chart 2.2.0, app 2.0.0, Kubernetes 1.30 or later). The tables below list the main values and their defaults. The full file is [`charts/moyai/values.yaml`](https://github.com/BerriAI/commit/blob/main/charts/moyai/values.yaml).
+
+<Warning>
+  `auth.mode` defaults to `dev`. Set it to `accounts`, `litellm` or `proxy` for any shared deployment.
+</Warning>
+
+## Replicas and rollout
+
+| Value | Default |
+| --- | --- |
+| `replicaCount` | `1` |
+| `autoscaling.enabled` | `false` |
+| `autoscaling.minReplicas` / `maxReplicas` | `2` / `5` |
+| `autoscaling.targetCPUUtilizationPercentage` | `70` |
+| `autoscaling.targetMemoryUtilizationPercentage` | `80` |
+| `autoscaling.scaleDownStabilizationSeconds` | `300` |
+| `rollout.minReadySeconds` | `10` |
+| `rollout.preStopSeconds` | `35` |
+| `rollout.drainSeconds` | `45` |
+| `rollout.terminationGracePeriodSeconds` | `100` |
+| `resources.requests` | `250m` CPU, `512Mi` |
+| `resources.limits` | `1` CPU, `1Gi` |
+
+## Image, service and ingress
+
+| Value | Default |
+| --- | --- |
+| `image.repository` | `ghcr.io/berriai/moyai` |
+| `image.tag` | `2.0.0` |
+| `service.port` | `8787` |
+| `publicUrl` | `""` |
+| `ingress.enabled` | `false` |
+| `ingress.className` | `alb` |
+| `ingress.host` | `""` |
+| `ingress.alb.deregistrationDelaySeconds` | `30` |
+| `runtimeProfile` | `portable` |
+
+## OpenSandbox
+
+| Value | Default |
+| --- | --- |
+| `opensandbox.domain` | `""` |
+| `opensandbox.protocol` | `http` |
+| `opensandbox.apiKeyExistingSecret` | `""` |
+| `opensandbox.sandboxImage` | `""` (follows `image`) |
+| `opensandbox.readyTimeoutSeconds` | `180` |
+| `opensandbox.requireRunnerSandboxId` | `false` |
+| `opensandbox.warmPoolMin` / `warmPoolMax` | unset (2 / 10) |
+| `opensandbox.warmPoolMaxConcurrentCreates` | `3` |
+| `opensandbox.readyReserve` | unset |
+| `opensandbox.blueprintResources` | `{}` |
+| `opensandbox.blueprintPrepareCommands` | `{}` |
+| `opensandbox.blueprintIdleTimeouts` | `{}` |
+| `runnerBind.existingSecret` / `secretKey` | `""` |
+| `sandboxImagePrepull.enabled` | `false` |
+| `sandboxImagePrepull.startupTaintKey` | `""` |
+| `sandboxImagePrepull.extraImages` | `[]` |
+
+## Database and Temporal
+
+| Value | Default |
+| --- | --- |
+| `database.existingSecret` | `""` |
+| `database.secretKey` | `DATABASE_URL` |
+| `database.url` | `""` |
+| `database.poolMax` | `10` |
+| `database.caSecretName` / `caSecretKey` | `""` / `ca.pem` |
+| `temporal.address` | `""` (empty disables the worker) |
+| `temporal.namespace` | `default` |
+| `temporal.taskQueue` | `""` (derived from release) |
+| `temporal.commandSequenceEnabled` | `false` |
+
+## Gateway, storage and auth
+
+| Value | Default |
+| --- | --- |
+| `gateway.apiBase` | `""` |
+| `gateway.defaultModel` | set your own |
+| `gateway.requestTagsEnabled` | `true` |
+| `gateway.extraRequestTags` | `[]` |
+| `gateway.existingSecret` | `""` |
+| `storage.backend` | `""` (derived) |
+| `storage.s3Bucket` / `s3Region` / `s3Endpoint` | `""` / `us-west-1` / `""` |
+| `auth.mode` | `dev` |
+| `auth.sessionSecretExistingSecret` | `""` |
+| `auth.proxy.existingSecret` | `""` |
+| `auth.sso.issuer` / `clientId` | `""` |
+| `auth.sso.clientSecretExistingSecret` | `""` |
+| `auth.sso.clientSecretKey` | `MOYAI_SSO_CLIENT_SECRET` |
+
+## Integrations and observability
+
+| Value | Default |
+| --- | --- |
+| `github.*` | empty (configure in Settings) |
+| `hooks.slackSigningSecretExistingSecret` | `""` |
+| `hooks.webhookSecretExistingSecret` | `""` |
+| `hindsight.existingSecret` | `""` |
+| `otel.endpoint` | `http://grafana-alloy.grafana-alloy.svc.cluster.local:4318` |
+| `otel.serviceName` | `moyai-server` |
+| `networkPolicy.enabled` | `false` |
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

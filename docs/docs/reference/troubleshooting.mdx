@@ -1,0 +1,162 @@
+---
+title: "Troubleshoot LiteLLM Commit"
+sidebarTitle: "Troubleshooting"
+description: "Fixes for common LiteLLM Commit problems: no models, missing Computer button, empty Slack menus, missing skills, GitHub access, stuck turns and checkpoint errors."
+keywords:
+  - "troubleshooting"
+  - "errors"
+  - "faq"
+  - "debug"
+icon: "life-ring"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+<Callout icon="wand-magic-sparkles" className="!rounded-2xl !border !border-[#203bc1]/20 !bg-[#203bc1]/5 dark:!border-[#a4baff]/20 dark:!bg-[#a4baff]/10">
+  Using a coding agent? It can run a read-only health check for you. [Copy the troubleshooting prompt](/docs/ai-agents#troubleshoot-an-install)
+</Callout>
+
+## Check the server
+
+```bash
+curl https://commit.example.com/api/health
+```
+
+```json
+{"status":"ok","version":"2.0.0","runtimeProfile":"portable"}
+```
+
+```bash
+kubectl -n moyai rollout status deployment/moyai
+kubectl -n moyai logs deployment/moyai
+```
+
+## Common problems
+
+<AccordionGroup>
+  <Accordion title="No models are available">
+    The composer shows "No models are available. Ask an admin to check the AI Gateway settings."
+
+    - Open **Settings → AI Gateway** and choose **Test saved connection**.
+    - Confirm the key or team has model access in LiteLLM.
+    - With token exchange, sign in with SSO before testing.
+  </Accordion>
+
+  <Accordion title="The Computer button is missing">
+    Check the selected agent (Claude Code or Codex), that the session has an active sandbox, the runner image, and that every replica uses the same session secret.
+  </Accordion>
+
+  <Accordion title="Slack menus are empty or Save fails">
+    - Empty menus: check the **Options Load URL** (`/hooks/slack/interactive`).
+    - **Save** fails: check the **Request URL** (`/hooks/slack/interactive`).
+    - Slack must POST to the hook URLs without interactive sign-in.
+  </Accordion>
+
+  <Accordion title="Slack cannot verify the events URL">
+    Save the app credentials in LiteLLM Commit first, then retry verification in **Event Subscriptions**.
+  </Accordion>
+
+  <Accordion title="A skill or connector is missing">
+    - Check access for your current LiteLLM team.
+    - Confirm the skill has a downloadable `SKILL.md`, then choose **Refresh**.
+    - Check that runners can reach the server at `MOYAI_PUBLIC_URL`.
+  </Accordion>
+
+  <Accordion title="GitHub shows Request instead of Install">
+    An organization owner must approve the GitHub App installation.
+  </Accordion>
+
+  <Accordion title="The agent cannot clone or push">
+    - Server and runners need `github.com` and `api.github.com`.
+    - The app needs Contents read (and write to push) on that repository.
+    - To open a PR, you need a linked account with write access.
+  </Accordion>
+
+  <Accordion title="A turn reports an uncertain outcome">
+    The runner or its cursor was lost. Check the workspace and any external actions (pushed branches, posted messages) before sending the turn again.
+  </Accordion>
+
+  <Accordion title="New runners refuse checkpoint transfers">
+    Upgrade the OpenSandbox provider before switching the runner image so new runners get their checkpoint origins.
+  </Accordion>
+
+  <Accordion title="A drain is blocked">
+    With one replica, the disruption budget blocks voluntary eviction on purpose. Run two replicas on shared storage to drain without downtime. See [High availability](/docs/deployment/high-availability).
+  </Accordion>
+
+  <Accordion title="Sign-in redirects to the identity provider and I need the password form">
+    Open `/?local`.
+  </Accordion>
+</AccordionGroup>

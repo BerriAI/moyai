@@ -1,0 +1,247 @@
+---
+title: "Deploy LiteLLM Commit on Kubernetes with Helm"
+sidebarTitle: "Helm install"
+description: "Install Temporal, OpenSandbox and the LiteLLM Commit chart as separate Helm releases against your own PostgreSQL, then create the first admin account."
+keywords:
+  - "helm"
+  - "kubernetes"
+  - "production"
+  - "temporal"
+  - "opensandbox"
+  - "oci chart"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Follow these steps if you manage Helm releases yourself. They are the same steps [the install script](/docs/deployment/install-script) runs: Temporal, then OpenSandbox, then LiteLLM Commit.
+
+**You need**
+
+- Kubernetes 1.30 or later, Helm, kubectl, and sandbox node capacity
+- A DNS name and HTTPS ingress
+- External PostgreSQL with three databases: `moyai` (owned by a user that can create tables), plus `temporal` and `temporal_visibility` (owned by the Temporal user)
+- A LiteLLM gateway
+
+## 1. Install Temporal
+
+```bash
+TEMPORAL_DB_ADDR=postgres.example.com:5432
+TEMPORAL_DB_USER=temporal
+kubectl create namespace temporal
+read -rsp 'Temporal database password: ' TEMPORAL_DB_PASSWORD; printf '\n'
+printf '%s' "$TEMPORAL_DB_PASSWORD" | kubectl -n temporal create secret generic temporal-db --from-file=password=/dev/stdin
+unset TEMPORAL_DB_PASSWORD
+
+helm upgrade --install temporal temporal --repo https://temporalio.github.io/helm-charts \
+  --version 1.9.0 -n temporal --wait --timeout 10m -f - <<EOF
+server:
+  config:
+    persistence:
+      numHistoryShards: 512
+      datastores:
+        default:
+          sql: &postgres
+            pluginName: postgres12
+            driverName: postgres12
+            databaseName: temporal
+            connectAddr: "$TEMPORAL_DB_ADDR"
+            connectProtocol: tcp
+            user: "$TEMPORAL_DB_USER"
+            existingSecret: temporal-db
+            manageSchema: true
+        visibility:
+          sql:
+            <<: *postgres
+            databaseName: temporal_visibility
+    namespaces:
+      create: true
+      namespace:
+        - name: moyai
+          retention: 3d
+EOF
+```
+
+- The chart initializes the schemas and registers a Temporal namespace named `moyai`.
+- LiteLLM Commit connects to `temporal-frontend.temporal.svc.cluster.local:7233` over plain gRPC. Keep the frontend on a trusted network.
+- If PostgreSQL requires TLS, configure it in [both Temporal datastores](https://github.com/temporalio/helm-charts/blob/temporal-1.9.0/charts/temporal/values.yaml).
+
+## 2. Install OpenSandbox
+
+Installs the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) and puts the same generated API key in both namespaces that need it.
+
+```bash
+git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
+helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
+
+kubectl create namespace opensandbox-system
+kubectl create namespace opensandbox
+kubectl create namespace moyai
+OPENSANDBOX_API_KEY=$(openssl rand -hex 32)
+printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n opensandbox-system create secret generic opensandbox-api-key --from-file=OPENSANDBOX_API_KEY=/dev/stdin
+printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n moyai create secret generic moyai-opensandbox --from-file=OPENSANDBOX_API_KEY=/dev/stdin
+unset OPENSANDBOX_API_KEY
+
+helm upgrade --install opensandbox ../opensandbox-v1.3.1/manifests/charts/opensandbox \
+  -n opensandbox-system --wait --timeout 10m -f - <<'EOF'
+base:
+  fastSandbox:
+    namespaces:
+      createSystem: false
+opensandbox-server:
+  server:
+    env:
+      - name: OPENSANDBOX_SERVER_API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: opensandbox-api-key
+            key: OPENSANDBOX_API_KEY
+EOF
+```
+
+Network requirements:
+
+- LiteLLM Commit reaches `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Keep it internal and use the default Kubernetes runtime.
+- LiteLLM Commit reaches runner Pods in `opensandbox` on TCP `8788`. Runners reach the LiteLLM Commit Service.
+- Server and sandbox Pods pull the published image from `ghcr.io`.
+
+To restrict sandbox egress, see [Sandbox security](/docs/governance/sandbox-security).
+
+## 3. Install LiteLLM Commit
+
+<Steps>
+  <Step title="Create the Secrets">
+    In the `moyai` namespace:
+
+    | Secret | Key | Value |
+    | --- | --- | --- |
+    | `moyai-db` | `DATABASE_URL` | PostgreSQL connection URL |
+    | `moyai-session` | `MOYAI_SESSION_SECRET` | Persistent random value, 32+ characters (`openssl rand -hex 32`) |
+  </Step>
+  <Step title="Write your values">
+    Save as `moyai-values.yaml`. Replace the public URL, gateway URL and model.
+
+    ```yaml moyai-values.yaml
+    publicUrl: https://commit.example.com
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 5
+    database:
+      existingSecret: moyai-db
+      poolMax: 10
+    storage:
+      backend: postgres
+    opensandbox:
+      domain: opensandbox-server.opensandbox-system.svc.cluster.local:80
+      protocol: http
+      apiKeyExistingSecret: moyai-opensandbox
+      warmPoolMin: 2
+      warmPoolMax: 10
+    sandboxImagePrepull:
+      enabled: true
+    temporal:
+      address: temporal-frontend.temporal.svc.cluster.local:7233
+      namespace: moyai
+    auth:
+      mode: accounts
+      sessionSecretExistingSecret: moyai-session
+    gateway:
+      apiBase: https://gateway.example.com
+      defaultModel: my-model
+    ```
+
+    - Shared PostgreSQL checkpoints and two to five server replicas.
+    - Autoscaling needs at least two eligible server nodes and the resource metrics API (usually Metrics Server).
+    - Leave the image settings alone so the server and runners use the image the chart selects.
+  </Step>
+  <Step title="Install the chart">
+    ```bash
+    helm upgrade --install moyai oci://ghcr.io/berriai/charts/moyai \
+      -n moyai -f moyai-values.yaml
+    kubectl -n moyai rollout status deployment/moyai
+    ```
+
+    Route your public hostname over HTTPS to the `moyai` Service on port `8787`. Stream SSE without buffering and allow WebSocket upgrades. Restrict visitor access until you create the first admin.
+  </Step>
+  <Step title="Create the first admin">
+    Open your URL. On **Set up Commit**, enter your name, email and a password of at least 12 characters, then choose **Create admin account**.
+  </Step>
+</Steps>
+
+## Next
+
+- [Connect LiteLLM](/docs/deployment/connect-litellm), [Okta](/docs/deployment/connect-okta), [GitHub](/docs/deployment/connect-github) and [Slack](/docs/deployment/connect-slack)
+- [Add users and teams](/docs/governance/users-and-teams)
+- Start with one team. Test a real coding session and a backup restore before you add more.
