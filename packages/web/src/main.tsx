@@ -23,6 +23,7 @@ import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
+import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
@@ -121,15 +122,21 @@ function App({ account, onAccountChange }: {
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   const activeSessionIdRef = React.useRef(activeSessionId)
+  const composerDrafts = useComposerDrafts()
   const creationGeneration = React.useRef(0)
+  // Counts the times the person left a composer, so a send can tell whether they are still there.
+  const composerExits = React.useRef(0)
   const prevTabRef = React.useRef(route.tab)
   if (activeSessionIdRef.current !== activeSessionId) {
     creationGeneration.current++
+    composerExits.current++
     activeSessionIdRef.current = activeSessionId
   }
   if (prevTabRef.current === "sessions" && route.tab !== "sessions") {
     creationGeneration.current++
+    composerExits.current++
   }
+  const composerVisit = composerExits.current
   prevTabRef.current = route.tab
   React.useLayoutEffect(() => {
     if (route.tab === "sessions") {
@@ -803,7 +810,9 @@ function App({ account, onAccountChange }: {
         folderId: homeFolderId,
         ...(incognito && { incognito: true }),
         operationKey: `op-${crypto.randomUUID()}`,
-      }, uploads), () => activeSessionIdRef.current, (detail) => {
+      }, uploads),
+      // This send may have waited for uploads. Don't open its session over a page the person has since moved to.
+      () => composerExits.current === composerVisit ? activeSessionIdRef.current : undefined, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
         if (detail.events.length) {
           const session = { ...detail.session, status: "allocating" } satisfies Session
@@ -921,6 +930,7 @@ function App({ account, onAccountChange }: {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
+            composerDrafts.drop(id)
             if (activeSessionIdRef.current === id) navigateSession(null, { replace: true })
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
@@ -960,6 +970,7 @@ function App({ account, onAccountChange }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
+            composerDraft={composerDrafts.open(activeSessionId)}
             slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}
