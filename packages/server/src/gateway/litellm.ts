@@ -49,6 +49,11 @@ export const McpOAuthTokenSchema = z.object({
 })
 export type McpOAuthToken = z.infer<typeof McpOAuthTokenSchema>
 
+/** How long a turn waits for model metadata before going ahead without it. */
+const METADATA_WAIT_MS = 1000
+/** Deadline for the gateway's /model/info lookup itself. */
+const METADATA_FETCH_MS = 5_000
+
 const chatModes = new Set(["chat", "responses"])
 const chatEndpoints = new Set(["chat/completions", "responses", "messages"])
 const nonChatModes = new Set([
@@ -238,7 +243,7 @@ export class LiteLLMGateway {
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     if (userId === null) {
-      if (policyModelId) void this.modelMetadata(null, undefined, false).catch(() => {})
+      if (policyModelId) void this.modelMetadata(null, undefined, 0).catch(() => {})
       return {
         gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
         gatewayApiKey: login.seal("run", { userId: "", revision: "", runId, traceparent, service: true, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }),
@@ -257,7 +262,7 @@ export class LiteLLMGateway {
     const perUser = this.config.authMode === "accounts" && (user.subject
       ? connection?.method === "token-exchange"
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
-    if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
+    if (policyModelId) void this.modelMetadata(userId, revision, 0).catch(() => {})
     const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
@@ -296,7 +301,7 @@ export class LiteLLMGateway {
     return fetch(base + path, { ...init, headers, redirect: "error" })
   }
 
-  private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void, metadataTimeoutMs = 1000) {
+  private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void, metadataTimeoutMs = METADATA_FETCH_MS) {
     const metadata = path === "/model/info"
     const signal = metadata ? undefined : AbortSignal.timeout(4000)
     const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
@@ -315,7 +320,20 @@ export class LiteLLMGateway {
     return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
   }
 
-  private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
+  /**
+   * The gateway lookup always gets the full fetch deadline, whoever starts it,
+   * so a catalog slower than one caller's patience still fills the cache.
+   * `waitMs` only bounds how long this caller waits; 0 warms in the background.
+   */
+  private async modelMetadata(userId?: string | null, revision?: string, waitMs = METADATA_WAIT_MS) {
+    const waitForMetadata = waitMs > 0
+    const wait = (result: Promise<Map<string, ModelCapabilities> | null>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), waitMs)
+      })
+      return Promise.race([result, timeout]).finally(() => clearTimeout(timer))
+    }
     const service = userId === null
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
@@ -324,16 +342,10 @@ export class LiteLLMGateway {
     const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
     const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
     const now = Date.now()
-    const timeoutMs = waitForMetadata ? 1000 : 5_000
     const cached = this.metadata.get(key)
     if (cached && cached.until > now) {
       if (!cached.pending) return cached.result
-      if (!waitForMetadata) return new Map<string, ModelCapabilities>()
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const timeout = new Promise<null>(resolve => {
-        timer = setTimeout(() => resolve(null), timeoutMs)
-      })
-      return Promise.race([cached.result, timeout]).finally(() => clearTimeout(timer))
+      return waitForMetadata ? wait(cached.result) : new Map<string, ModelCapabilities>()
     }
     if (cached) this.metadata.delete(key)
     if (this.metadata.size >= 256) {
@@ -345,8 +357,8 @@ export class LiteLLMGateway {
     }
     if (!waitForMetadata && this.metadata.size >= 256) return new Map<string, ModelCapabilities>()
     const request = service
-      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(timeoutMs) })
-      : this.catalog(userId, "/model/info", revision, undefined, timeoutMs)
+      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(METADATA_FETCH_MS) })
+      : this.catalog(userId, "/model/info", revision, undefined, METADATA_FETCH_MS)
     const result = request.then(async response => {
       if (!response.ok) {
         await response.body?.cancel()
@@ -354,7 +366,7 @@ export class LiteLLMGateway {
       }
       return modelCapabilities(await response.json())
     }).catch(() => null)
-    if (this.metadata.size >= 256) return result
+    if (this.metadata.size >= 256) return wait(result)
     const entry = { until: now + 5 * 60_000, pending: true, result }
     this.metadata.set(key, entry)
     void result.then(models => {
@@ -366,20 +378,24 @@ export class LiteLLMGateway {
       entry.pending = false
       entry.until = Date.now() + 5 * 60_000
     })
-    return waitForMetadata ? result : new Map<string, ModelCapabilities>()
+    return waitForMetadata ? wait(result) : new Map<string, ModelCapabilities>()
   }
 
   async modelPolicy(
     modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null,
     { waitForMetadata = true } = {},
   ): Promise<ModelPolicy | undefined> {
-    return policyFor((await this.modelMetadata(userId, revision, waitForMetadata))?.get(modelId), effort)
+    return policyFor((await this.modelMetadata(userId, revision, waitForMetadata ? METADATA_WAIT_MS : 0))?.get(modelId), effort)
   }
 
-  /** An empty list means a known model has no levels. Undefined means no metadata. */
+  /**
+   * An empty list means a known model has no levels. Undefined means no metadata.
+   * A picker asks once and hides itself on an empty answer, so this waits out
+   * the whole lookup rather than the short budget a turn can spare.
+   */
   async supportedEfforts(modelId: string, userId?: string | null, revision?: string): Promise<ReasoningEffort[] | undefined> {
     const account = this.login && userId ? await this.login.account(userId, revision) : undefined
-    const model = (await this.modelMetadata(userId, account?.revision ?? revision))?.get(modelId)
+    const model = (await this.modelMetadata(userId, account?.revision ?? revision, METADATA_FETCH_MS))?.get(modelId)
     if (!model) return undefined
     return model.chat === false ? [] : model.supportedEfforts ?? []
   }
