@@ -45,9 +45,23 @@ export const SECRET_EXCLUDE_PATTERNS = [
   "node_modules",
 ]
 
+/**
+ * Package-manager download caches excluded from durable workspace bundles: they are
+ * re-downloadable, and an agent home inside the workspace otherwise fills the bundle
+ * with cached tarballs until archiving exceeds its deadline and the size cap.
+ */
+export const CACHE_EXCLUDE_PATTERNS = [
+  ".npm/_cacache",
+  ".cache/pip",
+  ".cache/uv",
+  ".cache/yarn",
+  ".cache/pnpm",
+  ".bun/install/cache",
+]
+
 const ambiguousNames = ["*credentials*", "*secret*"]
 // The server rewrites the sender's saved memories every turn; checkpoints must not keep them.
-const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp", ".moyai/memories", workspacePreparationState, `${workspacePreparationState}.*`]
+const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ...CACHE_EXCLUDE_PATTERNS, ".codex/.tmp", ".moyai/memories", workspacePreparationState, `${workspacePreparationState}.*`]
 const hardExcludeMatchers = hardExcludes.map(pattern => new RegExp(
   "(?:^|/)" + pattern.split("*").map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "(?:/|$)",
 ))
@@ -222,7 +236,6 @@ const zstdMagic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 let zstdAvailable: boolean | undefined
 
 function archiveArgs() {
-  if (process.env.MOYAI_CHECKPOINT_COMPRESSION !== "zstd") return ["-czf"]
   if (zstdAvailable === undefined) {
     try {
       execFileSync("zstd", ["--version"], { stdio: "ignore" })
