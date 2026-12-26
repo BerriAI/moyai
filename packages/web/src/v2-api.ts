@@ -122,6 +122,8 @@ export interface PostHogSettingsView {
 export interface SessionDefaults {
   harnessId: string
   modelId: string
+  /** Set by a personal default: new sessions on `modelId` start at this effort. */
+  reasoningEffort?: ReasoningEffort | null
 }
 
 export interface SessionDefaultsView {
@@ -352,7 +354,7 @@ export const api = {
   deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setDefaultFolder: (id: string, isDefault: boolean) => req<{ ok: true }>(
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
-  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
+  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null } | { acknowledge: string }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
@@ -397,7 +399,6 @@ export const api = {
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  openDot: () => req<{ id: string }>("/api/dot", { method: "POST", body: "{}" }),
   createSession: (body: {
     title?: string
     prompt?: string
@@ -409,6 +410,7 @@ export const api = {
     folderId?: string | null
     boardStage?: "backlog"
     operationKey?: string
+    incognito?: boolean
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
@@ -521,6 +523,8 @@ export const api = {
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
   }>("/api/automations", { signal }),
+  automationRuns: (id: string, signal?: AbortSignal) =>
+    req<{ statuses: Record<string, Run["status"]> }>(`/api/automations/${encodeURIComponent(id)}/runs`, { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
@@ -570,6 +574,8 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) }).then(slackChanged),
   slackChannel: (id: string, signal: AbortSignal) =>
     req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
+  slackUser: (id: string, signal: AbortSignal) =>
+    req<{ name?: string }>(`/api/integrations/slack/users/${encodeURIComponent(id)}`, { signal }),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)

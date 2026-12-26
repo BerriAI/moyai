@@ -56,13 +56,12 @@ test("useAppRoute derives route state from React Router and supports back/forwar
   try {
     assert.deepEqual(harness.nav.route, { tab: "sessions", sessionId: "sess-1" })
 
-    act(() => harness.nav.navigate({ tab: "board", scope: { kind: "project", folderId: "proj-1" }, layout: "list", q: "bug", harnessId: "codex" }))
+    act(() => harness.nav.navigate({ tab: "board", scope: { kind: "project", folderId: "proj-1" }, q: "bug", harnessId: "codex" }))
     assert.equal(harness.nav.pathname, "/board")
-    assert.equal(harness.nav.search, "?project=proj-1&layout=list&q=bug&harness=codex")
+    assert.equal(harness.nav.search, "?project=proj-1&q=bug&harness=codex")
     assert.deepEqual(harness.nav.route, {
       tab: "board",
       scope: { kind: "project", folderId: "proj-1" },
-      layout: "list",
       q: "bug",
       harnessId: "codex",
     })
@@ -73,7 +72,7 @@ test("useAppRoute derives route state from React Router and supports back/forwar
 
     act(() => harness.rawNavigate(-1))
     assert.equal(harness.nav.pathname, "/board")
-    assert.equal(harness.nav.search, "?project=proj-1&layout=list&q=bug&harness=codex")
+    assert.equal(harness.nav.search, "?project=proj-1&q=bug&harness=codex")
 
     act(() => harness.rawNavigate(-1))
     assert.equal(harness.nav.pathname, "/sessions/sess-1")
@@ -89,10 +88,10 @@ test("useAppRoute derives route state from React Router and supports back/forwar
 test("useAppRoute replaces a legacy Board filter URL with its canonical harness URL", () => {
   const harness = mountWithRouter(["/board?layout=list&agent=codex#top"])
   try {
-    assert.equal(harness.nav.search, "?layout=list&harness=codex")
+    assert.equal(harness.nav.search, "?harness=codex")
     assert.equal(harness.nav.hash, "#top")
     assert.deepEqual(harness.nav.route, {
-      tab: "board", scope: { kind: "all" }, layout: "list", q: "", harnessId: "codex",
+      tab: "board", scope: { kind: "all" }, q: "", harnessId: "codex",
     })
   } finally {
     harness.unmount()
@@ -210,7 +209,6 @@ test("legacy Integrations and automation links replace their history entries", (
     ["/integrations?tab=connectors&q=tickets", "/customizations/mcp", "?q=tickets"],
     ["/integrations?tab=triggers", "/bots", ""],
     ["/settings/automation-triggers", "/bots", ""],
-    ["/automations", "/bots", ""],
   ]) {
     const harness = mountWithRouter(["/board", legacy + "#top"], true)
     try {

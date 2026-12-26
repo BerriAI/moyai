@@ -84,6 +84,21 @@ describe("verified proxy authentication", () => {
     } finally { await app.close() }
   })
 
+  it("lets the gh CLI relay authenticate its own run grant instead of a browser identity", async t => {
+    const { app, close } = await createServer({
+      config: { ...proxyConfig(), checkpointStorage: "local" as const, temporalEnabled: false }, store: new MemoryStore(),
+    })
+    t.after(() => close())
+    for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"] as const) {
+      const sealed = await app.inject({
+        method, url: "/api/internal/github/api/", headers: { authorization: "Bearer not-a-run-grant", "x-moyai-github-path": "/repos/example-org/repo-1" },
+      })
+      assert.equal(sealed.statusCode, 403, `${method} ${sealed.body}`)
+      assert.deepEqual(sealed.json(), { message: "Forbidden" })
+      assert.equal((await app.inject({ method, url: "/api/internal/github/api/repos/example-org/repo-1" })).statusCode, 401)
+    }
+  })
+
   it("requires the exact proxy secret and a valid asserted email", async () => {
     const app = await proxyApp()
     try {

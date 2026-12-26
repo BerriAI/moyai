@@ -11,7 +11,9 @@
     "build": "node build.mjs",
     "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --import tsx --test test/*.test.ts",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:e2e": "install-electron && npm run build && node --import tsx --test e2e/*.test.ts",
+    "test:package": "CSC_IDENTITY_AUTO_DISCOVERY=false npm run package -- --mac dir --arm64 && node --import tsx --test e2e/packaged.ts",
     "package": "npm run build && electron-builder --publish never"
   },
   "dependencies": {

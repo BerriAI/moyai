@@ -146,6 +146,8 @@ export const BotSchema = z.object({
   // own version. A member's save never changes the bot's own fields, so nothing
   // that runs as the owner reads a member's text or loses to a member's save.
   workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
+  // Only the owner can use it, and every session it starts is incognito.
+  incognito: z.boolean().optional(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
@@ -186,6 +188,7 @@ export const AutomationRunStatusSchema = z.enum([
   "failed",
   "auth_required",
   "skipped_concurrency",
+  "condition_not_met",
 ])
 export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
 
@@ -227,6 +230,9 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
+  // Runs in the session sandbox before the harness starts. Exit 0 continues
+  // the run; any other exit skips it without an LLM call.
+  conditionScript: z.string().max(8192).nullable().default(null),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),

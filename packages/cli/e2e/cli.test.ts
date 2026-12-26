@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { test, type TestContext } from "node:test"
-import { fakeServer } from "./fake-server"
+import { fakeServer } from "../test/fake-server"
 
 const bin = resolve(import.meta.dirname, "../dist/main.cjs")
 

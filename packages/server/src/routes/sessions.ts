@@ -37,7 +37,7 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { isDotSession, WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
+import { WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
 import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
@@ -182,7 +182,8 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
-    if (session && isDotSession(session) && (actingUser(request) || session.userId !== user.id)) {
+    // An agent acting as the owner uses the session tools, which know which session is asking.
+    if (session && session.incognito && (actingUser(request) || session.userId !== user.id)) {
       return reply.status(404).send({ error: "Session not found" })
     }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
@@ -254,6 +255,7 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ acknowledge: z.string().min(1) }).strict(),
       z.object({ permissionMode: PermissionModeSchema }).strict(),
       z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
@@ -269,6 +271,8 @@ export function registerSessionRoutes(
       const session = await store.updateSession(id, "boardStage" in input ? { ...input, needsYou: null } : input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
+    } else if ("acknowledge" in input) {
+      await store.acknowledgeAsk(id, input.acknowledge)
     } else if (!await store.moveSession(user.id, id, input.folderId)) {
       return reply.code(404).send({ error: "Session or project not found" })
     }
@@ -281,7 +285,8 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id)))))
+    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
+      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -389,25 +394,16 @@ export function registerSessionRoutes(
     return reply
   })
 
-  app.post("/api/dot", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    if (actingUser(request)) return reply.code(403).send({ error: "Open your Dot in the web app" })
-    const first = user.name.trim().split(/[\s@]+/)[0]?.toLowerCase()
-    const session = await orchestrator.createSession({
-      conversation: { key: `dot:${JSON.stringify([user.id, user.teamId])}` },
-      userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
-      title: first ? `${first}-dot` : "My Dot", titleEdited: true,
-    })
-    return { id: session.id }
-  })
-
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
     if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
       return reply.code(404).send({ error: "Bot not found" })
+    }
+    const parent = input.parentSessionId ? await store.getSession(input.parentSessionId) : undefined
+    if (parent && parent.userId !== user.id) {
+      return reply.code(404).send({ error: "Parent session not found" })
     }
     const uploads = input.uploadIds
     // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
@@ -442,6 +438,8 @@ export function registerSessionRoutes(
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
       parentSessionId: input.parentSessionId,
       botId: input.botId,
+      incognito: input.incognito || undefined,
+      acting: Boolean(actingUser(request)),
     })
 
     const started = !backlog && input.prompt?.trim()
@@ -882,10 +880,9 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    // Other sessions acting as the owner must not read a Dot's approvals.
     const acting = actingUser(request)
     const owned = new Set((await store.listSessions(user.id))
-      .filter((session) => !acting || !isDotSession(session)).map((session) => session.id))
+      .filter((session) => !acting || !session.incognito).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

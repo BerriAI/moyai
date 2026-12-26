@@ -20,6 +20,17 @@ OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static r
 
 In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.”
 
+## Incognito chats and bots
+
+Select **Incognito** at the top right of Home before you send the first message. Only you can open an incognito chat, and your other sessions and bots can't find, read or message it. A crossed-out eye marks it in the session list. A chat stays incognito.
+
+To make a whole bot incognito, set **Privacy** to **Incognito** under **Instructions and settings** when you create it, or in its general settings later. The bot becomes personal, stops answering in Slack, and its past sessions are hidden too. Setting Privacy back to **Standard** affects new sessions only.
+
+- An incognito chat can reach the sessions it starts, and they are incognito too. An incognito bot can search all of its own sessions.
+- An incognito bot saves to its own memory as usual. An incognito chat saves only when you ask, because your other sessions can read your saved knowledge.
+- An automation runs in its own sessions. They are incognito only if the automation belongs to an incognito bot.
+- Incognito covers Moyai only. Your gateway's settings decide what it logs.
+
 ## Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
@@ -27,6 +38,7 @@ Open **Bots → Chat** to resume your private conversation with a bot. Moyai kee
 - **Run in background** starts a separate session with its own workspace. Give it the context it needs. ACP adapters that advertise HTTP MCP can also call `delegate_task` during a bot chat. The runner must be able to reach `MOYAI_PUBLIC_URL`.
 - The chat receives the task link and its first turn’s result. Open a task to continue working in its session.
 - Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped.
+- An automation can set a **condition script**: a bash script that runs in the run’s sandbox before the agent starts. Exit 0 starts the agent; any other exit (or a script that cannot run) ends the run as *condition not met* without a model call. The script runs in the workspace with the sandbox’s non-secret environment, so it can poll HTTP endpoints or inspect checked-out files, but turn credentials are withheld. It needs `MOYAI_RUNNER_BIND_PRIVATE_KEY`, like workspace preparation.
 
 With Temporal enabled, Moyai reconciles cron automations into Temporal Schedules on startup and after edits. Grant the worker permission to manage schedules. Use the same timezone, task queue and signing secret across replicas. Replace all process-local schedulers together during an upgrade to avoid duplicate runs. Single-process mode uses Croner locally.
 

@@ -29,6 +29,7 @@ import {
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
+  automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
   toolFirstProgressMessage,
@@ -54,7 +55,7 @@ import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { harnessSettingsWrites } from "./harness-settings.js"
-import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
+import { prepareWorkspace, runAutomationCondition, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { replaceWorkspaceFile, resolveProject, RUNNER_ACCESS_KEY_HEADER, validAccessKey, WORKSPACE_MARKER } from "./local-project.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
@@ -382,7 +383,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
-      ...(publicKey && { supportsWorkspacePreparation: true }),
+      ...(publicKey && { supportsWorkspacePreparation: true, supportsConditionScripts: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
@@ -964,6 +965,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/turns", async (request, reply) => {
+    const runnerStartedAt = performance.now()
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     if (projectDir && parsed.restoreUrl) return reply.code(409).send({ error: noCheckpoints })
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
@@ -996,6 +998,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           !verify(null, workspacePreparationPayload(parsed, scope, preparation.commands, preparation.expiresAt),
             publicKey, Buffer.from(preparation.signature, "base64url"))) {
         return reply.code(401).send({ error: "Invalid workspace preparation authorization" })
+      }
+    }
+    const condition = parsed.condition
+    if (condition) {
+      const now = Date.now()
+      if (!publicKey || !scoped || typeof scope !== "string" ||
+          condition.expiresAt <= now || condition.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
+          !verify(null, automationConditionPayload(parsed, scope, condition.script, condition.expiresAt),
+            publicKey, Buffer.from(condition.signature, "base64url"))) {
+        return reply.code(401).send({ error: "Invalid automation condition authorization" })
       }
     }
     const admission = admissions.get(parsed.runId)
@@ -1057,6 +1069,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     let hasVisiblePersonalMessage = false
     let reportedLongWait = false
     let toolFirst = false
+    let setupStartedAt: number | undefined
+    let promptStartedAt: number | undefined
+    let sentDelta = false
+    let activeModelRequests = 0
+    let modelActiveSince: number | undefined
+    let modelActiveMs = 0
     let progressTimer: NodeJS.Timeout | undefined
     const reportLongWait = (message: string) => {
       if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
@@ -1095,6 +1113,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         terminal = event
         clearTimeout(progressTimer)
       } else {
+        if (event.type === "delta" && !sentDelta) {
+          sentDelta = true
+          if (setupStartedAt !== undefined && promptStartedAt !== undefined) {
+            const now = performance.now()
+            const elapsed = (at: number) => Math.round(at - runnerStartedAt)
+            const promptMs = elapsed(now) - elapsed(promptStartedAt)
+            event = { ...event, ttfr: {
+              preparationMs: elapsed(setupStartedAt),
+              setupMs: elapsed(promptStartedAt) - elapsed(setupStartedAt),
+              promptMs,
+              modelMs: modelActiveSince === undefined ? undefined
+                : Math.min(promptMs, Math.round(modelActiveMs + (activeModelRequests ? now - modelActiveSince : 0))),
+            } }
+          }
+        }
         stream.emit(event, secrets)
         if (event.type === "tool_call") reportToolProgress(event)
       }
@@ -1225,6 +1258,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const preparationNotice = projectDir ? undefined : await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
+          const conditionOutcome = await runAutomationCondition(parsed, wsRoot, controller.signal, options.preparationTimeoutMs)
+          if (conditionOutcome?.notMet) {
+            const detail = redactRunnerText(conditionOutcome.detail, secrets)
+            emit({
+              type: "complete", conditionNotMet: true,
+              text: `Condition not met (${detail.split("\n", 1)[0] || "non-zero exit"}); skipped this run without starting the agent.`
+                + (detail.includes("\n") ? `\n\nCondition output:\n${detail.slice(detail.indexOf("\n") + 1)}` : ""),
+            })
+            return
+          }
+          controller.signal.throwIfAborted()
           // After preparation so the settings land in the directory the
           // harness will actually start in (a lone repository checkout once
           // cloned, otherwise the workspace root). Runs even without a
@@ -1289,8 +1333,20 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
             onApprovalExpiry: stream.trackApprovalExpiry.bind(stream),
+            onPromptStart: () => { promptStartedAt ??= performance.now() },
+            onModelRequest: () => {
+              if (promptStartedAt === undefined || sentDelta) return
+              if (!activeModelRequests++) modelActiveSince = performance.now()
+              let finished = false
+              return () => {
+                if (finished) return
+                finished = true
+                if (!--activeModelRequests && modelActiveSince !== undefined) modelActiveMs += performance.now() - modelActiveSince
+              }
+            },
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
           if (preparingResume) await preparingResume
+          setupStartedAt = performance.now()
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),

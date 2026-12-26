@@ -4,7 +4,9 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { trace } from "@opentelemetry/api"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, GitHubToolGuidanceError, githubAppPermissionError, githubAppPermissionLabel, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
+import type { Store } from "../db/store.js"
+import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
 const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
@@ -129,17 +131,6 @@ export function githubToolErrorResult(action: GitHubToolAction, reason: string, 
   return { isError: true, content: [toolErrorContent(errorClass, `${operation}: ${reason}.${hint ? ` ${hint}` : ""}`)] }
 }
 
-function formatAcceptedPermissions(header: string | null): string | undefined {
-  const alternatives = (header ?? "").split(";").flatMap(group => {
-    const labels = group.split(",").map(entry => {
-      const match = /^([a-z_]+)\s*=\s*([a-z]+)$/.exec(entry.trim())
-      return match && githubAppPermissionLabel(match[1]!, match[2]!)
-    })
-    return labels.every(Boolean) ? [labels.join(" and ")] : []
-  })
-  return alternatives.join(" or ") || undefined
-}
-
 // GitHub words its 403s differently for a missing App permission, a user without access and
 // a policy block. The wording travels with the error, so only the denial that fails the tool
 // reaches the span, as one matching pair and with anything shaped like a credential removed.
@@ -152,7 +143,8 @@ function recordUpstreamDenial(error: unknown) {
   span.setAttribute("moyai.github.upstream_403_detail", denial.detail
     .replace(/\b(?:gh[pousr]_|github_pat_)\w+|\bBearer\s+\S+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi, "[redacted]")
     .replace(/\s+/g, " ").trim().slice(0, 200))
-  if (denial.accepted) span.setAttribute("moyai.github.accepted_permissions", denial.accepted.slice(0, 200))
+  const permission = formatAcceptedPermissions(denial.accepted)
+  if (permission) span.setAttribute("moyai.github.permission", permission)
 }
 
 export async function readApiJson<T = unknown>(response: Response, requiredPermission?: string): Promise<T> {
@@ -169,7 +161,7 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       : text.slice(0, 300) || `HTTP ${response.status}`
     const failureStatus = githubHttpFailureStatus(response, detail)
     const accepted = response.headers.get("x-accepted-github-permissions")
-    const error = response.status === 403 && failureStatus === 403 && /resource not accessible by integration/i.test(detail)
+    const error = isGitHubAppPermissionResponse(response, detail)
       ? githubAppPermissionError(formatAcceptedPermissions(accepted) ?? requiredPermission, { errorClass: "http", statusCode: 403 })
       : new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
         response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
@@ -179,11 +171,17 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
   return parsed as T
 }
 
+const checkPermissions = ["Checks: read", "Commit statuses: read"] as const
+
 async function fetchChecksSnapshot(github: GitHubAccess, userId: string, repository: string, ref: string, signal?: AbortSignal) {
   const base = repoPath(repository)
   const [runsRes, statusRes] = await Promise.all([
-    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`, { repository, signal }),
-    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/status`, { repository, signal }),
+    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`, {
+      repository, signal, permission: checkPermissions[0],
+    }),
+    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/status`, {
+      repository, signal, permission: checkPermissions[1],
+    }),
   ])
   const [runs, status] = await Promise.all([
     readApiJson<{ check_runs: Array<Record<string, unknown>> }>(runsRes, "Checks: read"),
@@ -305,7 +303,7 @@ async function reviewThreadPage(
         }
       }
     }
-  }`, { ...splitRepo(repository), number: prNumber, after, includeComments }, repository)
+  }`, { ...splitRepo(repository), number: prNumber, after, includeComments }, repository, undefined, "Pull requests: read")
   const page = data.repository?.pullRequest?.reviewThreads
   if (!Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean" ||
       (page.pageInfo.hasNextPage && !page.pageInfo.endCursor)) {
@@ -374,27 +372,38 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   }
   return new Proxy(github, {
     get(target, property, receiver) {
-      return property === "apiRequest" ? apiRequest : Reflect.get(target, property, receiver)
+      if (property === "apiRequest") return apiRequest
+      if (property === "assertGitHubPermissions") {
+        return (_userId: string, repository: string, permissions: readonly string[]) => github.assertGitHubPermissions(undefined, repository, permissions)
+      }
+      return Reflect.get(target, property, receiver)
     },
   })
 }
 
 export function registerGitHubTools(
-  server: McpServer, github: GitHubAccess, userId: string, repositories: string[], draining?: AbortSignal,
+  server: McpServer, github: GitHubAccess, userId: string, repositories: string[],
+  run: { store: Store; id: string }, draining?: AbortSignal,
 ): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
   const register = <T extends z.ZodRawShape>(action: Exclude<GitHubToolAction, "open_pull_request">,
     config: { description: string; inputSchema: T }, fn: (input: z.output<z.ZodObject<T>>) => Promise<unknown>) =>
     server.registerTool<never, z.ZodRawShape>(`github_${action}`, config, async input => {
-      try {
-        if ("repository" in input && (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
-          throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
+      const subAction = action === "workflow_runs" && typeof input.action === "string" ? `${action}.${input.action}` : action
+      return withGitHubPermissionDenials(run.store, run.id, subAction, async () => {
+        try {
+          if ("repository" in input && (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
+            throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
+          }
+          return ok(await fn(input as z.output<z.ZodObject<T>>))
+        } catch (error) {
+          if (error instanceof GitHubAppPermissionDenial) {
+            return ok(reportGitHubPermissionDenial(error.denial, error.message))
+          }
+          recordUpstreamDenial(error)
+          return githubToolFailure(action, error)
         }
-        return ok(await fn(input as z.output<z.ZodObject<T>>))
-      } catch (error) {
-        recordUpstreamDenial(error)
-        return githubToolFailure(action, error)
-      }
+      })
     })
 
   // --- Repositories & Metadata ---
@@ -454,7 +463,9 @@ export function registerGitHubTools(
       const repo = await readApiJson<{ default_branch: string }>(repoRes)
       target = repo.default_branch
     }
-    const res = await github.apiRequest(userId, `${repoPath(repository)}/branches/${encodeURIComponent(target)}/protection`, { repository })
+    const res = await github.apiRequest(userId, `${repoPath(repository)}/branches/${encodeURIComponent(target)}/protection`, {
+      repository, preservePermission403: true,
+    })
     if (res.status === 404) return { repository, branch: target, protected: false }
     if (res.status === 403) return { repository, branch: target, protected: "unknown", note: "Branch protection requires Administration: read permission on the GitHub App or user admin access." }
     return { repository, branch: target, protected: true, rules: await readApiJson(res) }
@@ -469,7 +480,9 @@ export function registerGitHubTools(
   }, async ({ repository, ref }) => {
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ""
     for (const templatePath of PR_TEMPLATE_PATHS) {
-      const res = await github.apiRequest(userId, `${repoPath(repository)}/contents/${templatePath}${query}`, { repository })
+      const res = await github.apiRequest(userId, `${repoPath(repository)}/contents/${templatePath}${query}`, {
+        repository, preservePermission403: true,
+      })
       if (!res.ok) continue
       const data = await res.json() as { content?: string; encoding?: string; path?: string }
       if (data.content && data.encoding === "base64") {
@@ -525,7 +538,7 @@ export function registerGitHubTools(
     description: "Inspect a pull request, including CI checks and up to 50 review threads with GraphQL IDs. Failed optional lookups return null and are listed in unavailable. When reviewThreadsPageInfo.hasNextPage is true, pass its endCursor as threadsAfter for the next page.",
     inputSchema: {
       repository: GitHubRepoName,
-      prNumber: z.number().int().positive(),
+      prNumber: z.number().int().positive().describe("Pull request number (positive integer)"),
       includeChecks: z.boolean().optional().default(true),
       includeThreads: z.boolean().optional().default(true),
       threadsAfter: z.string().min(1).optional(),
@@ -546,7 +559,7 @@ export function registerGitHubTools(
     }
     const [comments, reviews, checks, threadPage] = await Promise.all([
       optional("comments", async () => {
-        const res = await github.apiRequest(userId, `${base}/issues/${prNumber}/comments?per_page=50`, { repository })
+        const res = await github.apiRequest(userId, `${base}/issues/${prNumber}/comments?per_page=50`, { repository, permission: "Issues: read" })
         const items = await readApiJson<Array<Record<string, unknown>>>(res)
         return items.map(c => ({ id: c.id, author: (c.user as { login?: string } | null)?.login, body: c.body, createdAt: c.created_at }))
       }),
@@ -557,6 +570,7 @@ export function registerGitHubTools(
       }),
       includeChecks ? optional("checks", async () => {
         if (!headSha) throw new GitHubAccessError("GitHub returned no head commit.")
+        await github.assertGitHubPermissions(userId, repository, checkPermissions)
         return fetchChecksSnapshot(github, userId, repository, headSha)
       }) : null,
       includeThreads ? optional("reviewThreads", () => reviewThreadPage(github, userId, repository, prNumber, threadsAfter)) : null,
@@ -607,7 +621,9 @@ export function registerGitHubTools(
       : kind === "reviews" ? `pulls/${prNumber}/reviews`
       : kind === "commits" ? `pulls/${prNumber}/commits`
       : `pulls/${prNumber}/files`
-    const res = await github.apiRequest(userId, `${base}/${suffix}?per_page=${perPage}&page=${page}`, { repository })
+    const res = await github.apiRequest(userId, `${base}/${suffix}?per_page=${perPage}&page=${page}`, {
+      repository, permission: kind === "issue_comments" ? "Issues: read" : "Pull requests: read",
+    })
     return readApiJson(res)
   })
 
@@ -871,7 +887,7 @@ export function registerGitHubTools(
         out.comment = { id: c.id, htmlUrl: c.html_url, kind: "review_comment" }
       } else {
         const res = await github.apiRequest(userId, `${base}/issues/${prNumber}/comments`, {
-          repository, method: "POST", body: JSON.stringify({ body }),
+          repository, method: "POST", body: JSON.stringify({ body }), permission: "Pull requests: write",
         })
         const c = await readApiJson<{ id: number; html_url: string }>(res)
         out.comment = { id: c.id, htmlUrl: c.html_url, kind: "issue_comment" }
@@ -979,6 +995,7 @@ export function registerGitHubTools(
     },
   }, async ({ repository, prNumber, wait, timeoutSeconds, pollIntervalSeconds }) => {
     const deadline = checksDeadline(timeoutSeconds)
+    await github.assertGitHubPermissions(userId, repository, checkPermissions)
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ head: { sha: string } }>(prRes, "Pull requests: read")
     return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds, draining)
@@ -993,8 +1010,10 @@ export function registerGitHubTools(
       timeoutSeconds: z.number().int().min(1).max(600).optional().default(180),
       pollIntervalSeconds: z.number().int().min(2).max(60).optional().default(15),
     },
-  }, async ({ repository, ref, wait, timeoutSeconds, pollIntervalSeconds }) =>
-    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds, draining))
+  }, async ({ repository, ref, wait, timeoutSeconds, pollIntervalSeconds }) => {
+    await github.assertGitHubPermissions(userId, repository, checkPermissions)
+    return pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds, draining)
+  })
 
   register("ci_job_logs", {
     description: "Fetch plain-text logs for a GitHub Actions job by jobId.",
@@ -1028,7 +1047,9 @@ export function registerGitHubTools(
     if (action === "list") {
       const params = new URLSearchParams({ per_page: String(perPage) })
       if (branch) params.set("branch", branch)
-      const res = await github.apiRequest(userId, `${base}/actions/runs?${params}`, { repository })
+      const res = await github.apiRequest(userId, `${base}/actions/runs?${params}`, {
+        repository, permission: "Actions: read",
+      })
       const data = await readApiJson<{ workflow_runs?: Array<Record<string, unknown>> }>(res, "Actions: read")
       return (data.workflow_runs ?? []).map(r => ({
         id: r.id, name: r.name, status: r.status, conclusion: r.conclusion,
@@ -1038,7 +1059,9 @@ export function registerGitHubTools(
     if (action === "rerun" || action === "rerun_failed") {
       if (!runId) throw new GitHubToolGuidanceError("runId is required to rerun a workflow.", 400)
       const suffix = action === "rerun_failed" ? "rerun-failed-jobs" : "rerun"
-      const res = await github.apiRequest(userId, `${base}/actions/runs/${runId}/${suffix}`, { repository, method: "POST" })
+      const res = await github.apiRequest(userId, `${base}/actions/runs/${runId}/${suffix}`, {
+        repository, method: "POST",
+      })
       if (!res.ok) await readApiJson(res, "Actions: write")
       return { ok: true, action, runId }
     }
@@ -1087,11 +1110,11 @@ export function registerGitHubTools(
     inputSchema: { repository: GitHubRepoName, issueNumber: z.number().int().positive() },
   }, async ({ repository, issueNumber }) => {
     const base = repoPath(repository)
-    const [issueRes, commentsRes] = await Promise.all([
-      github.apiRequest(userId, `${base}/issues/${issueNumber}`, { repository }),
-      github.apiRequest(userId, `${base}/issues/${issueNumber}/comments?per_page=100`, { repository }),
-    ])
+    const issueRes = await github.apiRequest(userId, `${base}/issues/${issueNumber}`, { repository })
     const i = await readApiJson<Record<string, unknown>>(issueRes)
+    const commentsRes = await github.apiRequest(userId, `${base}/issues/${issueNumber}/comments?per_page=100`, {
+      repository, permission: "Issues: read", preservePermission403: true,
+    })
     const comments = commentsRes.ok ? await commentsRes.json() as Array<Record<string, unknown>> : []
     return {
       number: i.number,
@@ -1161,7 +1184,7 @@ export function registerGitHubTools(
     },
   }, async ({ repository, issueNumber, body }) => {
     const res = await github.apiRequest(userId, `${repoPath(repository)}/issues/${issueNumber}/comments`, {
-      repository, method: "POST", body: JSON.stringify({ body }),
+      repository, method: "POST", body: JSON.stringify({ body }), permission: "Issues: write",
     })
     const c = await readApiJson<{ id: number; html_url: string }>(res, "Issues: write")
     return { id: c.id, htmlUrl: c.html_url }

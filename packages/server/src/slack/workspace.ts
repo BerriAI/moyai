@@ -764,6 +764,16 @@ export class SlackWorkspace extends AgentChatSurface {
       .then(room => room.name, () => undefined)
   }
 
+  /** The name of a person mentioned in a message, for a linked viewer. */
+  async mentionedUserName(viewer: Pick<AuthUser, "id" | "teamId">, slackUserId: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !/^[UW][A-Z0-9]+$/.test(slackUserId)) return undefined
+    const { installation } = settings
+    if (!await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })) return undefined
+    const token = await this.activeBotToken(installation)
+    return token ? (await lookupSlackUser(token, slackUserId)).displayName : undefined
+  }
+
   async attachmentSource(viewer: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
     const missing = () => new WorkspaceError("Slack attachment not found.", 404)
     const binding = async () => {
@@ -1624,7 +1634,7 @@ export class SlackWorkspace extends AgentChatSurface {
       const id = request.managedBotId
       const bot = await this.store.getBot(id)
       const app = await this.managed.get(installation, id)
-      if (!bot?.enabled || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
+      if (!bot?.enabled || bot.incognito || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
         return slackDecision(event, "ignored", "managed_app_unavailable")
       }
       const token = app.botToken

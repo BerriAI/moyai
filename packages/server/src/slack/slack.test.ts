@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createHmac, randomUUID } from "node:crypto"
+import { Readable } from "node:stream"
 import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
@@ -334,8 +335,8 @@ async function webChat(t: import("node:test").TestContext) {
   const url = `/api/integrations/slack/threads/${session.id}/sync`
   const preview = async () => (await app.inject({ method: "GET", url, headers })).json()
   const sync = (channel: string) => app.inject({ method: "POST", url, headers, payload: { channel } })
-  const submit = (content: string, id = session.id) => app.inject({
-    method: "POST", url: `/api/sessions/${id}/messages`, headers, payload: { content, operationKey: content },
+  const submit = (content: string, id = session.id, uploadIds?: string[]) => app.inject({
+    method: "POST", url: `/api/sessions/${id}/messages`, headers, payload: { content, operationKey: content, uploadIds },
   })
   assert.deepEqual(await preview(), { state: "link" })
   await link((await send(slackEvent("link")))!.split("`")[1], false)
@@ -344,7 +345,7 @@ async function webChat(t: import("node:test").TestContext) {
   const posts: Record<string, unknown>[] = []
   const controls = {
     offline: false, member: true, gone: false, limited: false, lost: false,
-    missingCustomize: false, userLookupFails: false,
+    missingCustomize: false, userLookupFails: false, missingFiles: false, filesLimited: false,
     posting: undefined as (() => Promise<unknown>) | undefined,
   }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
@@ -376,6 +377,15 @@ async function webChat(t: import("node:test").TestContext) {
     }
     if (method === "conversations.members") return { ok: true, members: body.channel === "C3" || !controls.member ? [] : ["U2"] }
     if (method === "reactions.add") return { ok: true }
+    if (method === "files.getUploadURLExternal") {
+      if (controls.missingFiles) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+      if (controls.filesLimited) throw new WebAPIRateLimitedError(5)
+      return { ok: true, file_id: `F-${body.filename}`, upload_url: `https://files.slack.com/upload/${body.filename}` }
+    }
+    if (method === "files.completeUploadExternal") {
+      posts.push(body)
+      return { ok: true }
+    }
     assert.equal(method, "chat.postMessage")
     if (controls.limited) throw new WebAPIRateLimitedError(5)
     if (controls.missingCustomize && (body.username || body.icon_url)) {
@@ -558,8 +568,6 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   await queue("channel deleted")
   await workspace.recover()
   controls.gone = false
-  await queue(ATTACHMENT_PROMPT, session.id, undefined, [{ id: "upload" }])
-  await workspace.recover()
   await queue("archived before it was sent")
   await store.updateSession(session.id, { status: "archived" })
   await workspace.recover()
@@ -617,6 +625,109 @@ for (const dm of [false, true]) {
     assert.equal(await workspace.webMessage({ id, userId: user.id, teamId: user.teamId }), undefined)
   })
 }
+
+for (const dm of [false, true]) {
+  test(`files on a web message are posted in the Slack ${dm ? "DM" : "channel thread"} the session started in`, async t => {
+    const { workspace, replica, store, send, starts, submit, posts, kept, controls } = await webChat(t)
+    const received: Record<string, string> = {}
+    let transferStatus = 200
+    t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+      received[url.pathname] = await new Response(init.body, { headers: {} }).text()
+      return new Response(null, { status: transferStatus })
+    })
+    const attach = async (name: string, content: string) => {
+      const id = randomUUID()
+      await store.attachments.draft(user, { id, name, size: content.length },
+        { size: content.length, signal: new AbortController().signal, read: async () => Readable.from([Buffer.from(content)]) })
+      return id
+    }
+    await send(slackEvent("started in Slack", dm ? "im" : "channel", "U2", { ts: "1700.5" }))
+    const id = starts.at(-1)!.sessionId
+    const finish = async () => {
+      for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+    }
+    const deliver = async (content: string, files: string[]) => {
+      await finish()
+      const res = await submit(content, id, files)
+      assert.equal(res.statusCode, 202, res.body)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      await finish()
+      await Promise.all([workspace.recover(), replica.recover()])
+    }
+    const thread = { channel_id: dm ? "D1" : "C1", thread_ts: "1700.5" }
+    const before = posts.length
+
+    await deliver("look at these", [await attach("shot.png", "image bytes"), await attach("notes.md", "note bytes")])
+    assert.equal(posts[before].text, "look at these")
+    assert.deepEqual(posts.slice(before + 1), [{ ...thread, files: [
+      { id: "F-shot.png", title: "shot.png" }, { id: "F-notes.md", title: "notes.md" },
+    ] }])
+    assert.deepEqual(received, { "/upload/shot.png": "image bytes", "/upload/notes.md": "note bytes" })
+    const hidden = (await store.listEvents(id)).filter(e => e.payload.mirrored).map(e => e.payload.ts ?? e.payload.fileId)
+    assert.deepEqual(hidden, [`1700.10${before + 1}`, "F-shot.png"])
+
+    // The composer's stand-in text is not posted. The files say whose they are instead.
+    await deliver(ATTACHMENT_PROMPT, [await attach("only.png", "alone")])
+    assert.deepEqual(posts.slice(before + 2), [
+      { ...thread, files: [{ id: "F-only.png", title: "only.png" }], initial_comment: "Files from Member" },
+    ])
+    assert.deepEqual(await kept(id), [])
+
+    // The text is posted once while the files wait out Slack's rate limit.
+    controls.filesLimited = true
+    await deliver("rate limited", [await attach("later.png", "later")])
+    controls.filesLimited = false
+    const now = Date.now()
+    const later = t.mock.method(Date, "now", () => now + 6000)
+    await workspace.recover()
+    later.mock.restore()
+    assert.deepEqual(posts.slice(before + 3).map(post => post.text ?? post.files), ["rate limited", [{ id: "F-later.png", title: "later.png" }]])
+
+    // Files Slack refuses are not posted, and the owner is told.
+    controls.missingFiles = true
+    await deliver("no file scope", [await attach("scope.png", "scope")])
+    controls.missingFiles = false
+    transferStatus = 500
+    await deliver("failed transfer", [await attach("broken.png", "broken")])
+    assert.deepEqual(posts.slice(before + 5).map(post => post.text), ["no file scope", "failed transfer"])
+    assert.equal((await kept(id)).filter(note => /files on your web message/.test(note)).length, 2)
+    assert.deepEqual((await store.listGatewayGrants("slack:turn:")).filter(grant => grant.key.endsWith(":watch")), [])
+  })
+}
+
+test("files stay in Moyai when the owner leaves the channel during the transfer", async t => {
+  const { workspace, store, session, sync, queue, posts, kept, controls } = await webChat(t)
+  await sync("C1")
+  t.mock.method(globalThis, "fetch", async () => {
+    controls.member = false
+    return new Response()
+  })
+  t.mock.method(store.attachments, "read", async () => ({ head: Buffer.from("x"), body: Readable.from([Buffer.from("x")]) }))
+  await queue("private soon", session.id, undefined, [{ id: "upload", name: "a.png", size: 1 }])
+  await workspace.recover()
+  assert.deepEqual(posts.slice(1).map(post => post.text), ["private soon"])
+  assert.match((await kept())[0], /files on your web message/)
+})
+
+test("files stay in Moyai when Slack is reconnected during the transfer", async t => {
+  const { workspace, store, session, sync, queue, posts, kept } = await webChat(t)
+  await sync("C1")
+  const current = workspace.current.bind(workspace)
+  let reconnected = false
+  t.mock.method(workspace, "current", async () => {
+    const settings = await current()
+    return settings && reconnected ? { ...settings, installation: "another" } : settings
+  })
+  t.mock.method(globalThis, "fetch", async () => {
+    reconnected = true
+    return new Response()
+  })
+  t.mock.method(store.attachments, "read", async () => ({ head: Buffer.from("x"), body: Readable.from([Buffer.from("x")]) }))
+  await queue("old connection", session.id, undefined, [{ id: "upload", name: "a.png", size: 1 }])
+  await workspace.recover()
+  assert.deepEqual(posts.slice(1).map(post => post.text), ["old connection"])
+  assert.match((await kept())[0], /files on your web message/)
+})
 
 test("web messages post with the owner's Slack profile without a header, and fall back when customize scope or profile lookup is unavailable", async t => {
   const { workspace, sync, queue, posts, controls } = await webChat(t)
@@ -899,11 +1010,12 @@ test("Slack model picks affect only that session and new sessions use the availa
     return (await store.getSession(starts.at(-1)!.sessionId))?.modelId
   }
   assert.equal(await opened(), config.defaultModel)
-  await writeSessionPreference(store, user.subject, { kind: "model", id: modelId })
+  await writeSessionPreference(store, user.subject, { kind: "model", id: modelId, reasoningEffort: "high" })
   const root = "1700.110"
   await send(slackEvent("start", "channel", "U2", { ts: root }))
   const sessionId = starts.at(-1)!.sessionId
   assert.equal((await store.getSession(sessionId))?.modelId, modelId)
+  assert.equal((await store.getSession(sessionId))?.reasoningEffort, "high")
   assert.match((await send(slackEvent(`!model ${other}`, "channel", "U2", { threadTs: root, ts: "1700.111" })))!, /Switching to/)
   assert.equal((await store.getSession(sessionId))?.modelId, other)
   assert.equal(await opened(), modelId)
@@ -912,6 +1024,8 @@ test("Slack model picks affect only that session and new sessions use the availa
   assert.equal(await opened(), modelId)
   offered = [config.defaultModel, other]
   assert.equal(await opened(), config.defaultModel)
+  // The effort belongs to the Settings default: a session that falls back to the workspace default starts without it.
+  assert.equal((await store.getSession(starts.at(-1)!.sessionId))?.reasoningEffort, null)
 })
 
 test("new Slack threads use the linked person's profile unless it is unavailable or the message chooses settings", async () => {
@@ -5631,7 +5745,7 @@ async function sharedWeb(t: import("node:test").TestContext) {
     for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10))
     assert.ok(check())
   }
-  return { ...ctx, app, id, posts, slack, until, owner: as(user), guest: as(teammate),
+  return { ...ctx, app, config, id, posts, slack, until, owner: as(user), guest: as(teammate),
     stranger: as({ id: "stranger", subject: "stranger", teamId: user.teamId }) }
 }
 
@@ -5658,6 +5772,16 @@ test("a channel member opens a teammate's session but cannot change it", async t
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
+})
+
+test("a channel member cannot open an incognito session", async t => {
+  const { app, config, store, workspace, teammate, id } = await sharedWeb(t)
+  t.mock.method(workspace, "participant", async () => ({}))
+  const authorization = `Bearer ${signSessionToken({ ...teammate, name: "guest", email: "guest@example.test", role: "member" }, config.sessionSecret)}`
+  const open = (session: string) => app.inject({ url: `/api/sessions/${session}`, headers: { authorization } })
+  const secret = await store.createSession({ ...(await store.getSession(id))!, id: "sess-secret", incognito: true })
+  assert.equal((await open(id)).statusCode, 200)
+  assert.equal((await open(secret.id)).statusCode, 404)
 })
 
 test("a channel participant can read the transcript but not the owner's local handoff", async t => {
@@ -6079,4 +6203,21 @@ test("a mentioned channel is named for linked viewers, and a private one only fo
   assert.equal(await name("CGROUPDM"), undefined)
   assert.equal(await name("../users"), undefined)
   assert.equal(await name("CPUBLIC", { ...user, id: "unlinked" }), undefined)
+})
+
+test("a mentioned person is named only for linked viewers", async t => {
+  const { send, signIn, link, workspace } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    assert.equal(method, "users.info")
+    if (body.user === "UGONE") throw new Error("user_not_found")
+    return { ok: true, user: { id: body.user, name: "taylor", profile: { real_name: "Taylor Reed" } } }
+  })
+  const name = (id: string, viewer = user) => workspace.mentionedUserName(viewer, id)
+  assert.equal(await name("U3"), "Taylor Reed")
+  assert.equal(await name("UGONE"), undefined)
+  assert.equal(await name("../channels"), undefined)
+  assert.equal(await name("U3", { ...user, id: "unlinked" }), undefined)
 })
