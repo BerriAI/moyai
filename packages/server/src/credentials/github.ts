@@ -5,13 +5,12 @@ import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GitHubAccess, GitHubWriteMode, RepositoryWorkspaceContext } from "../github.js"
-import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import type { SecretBox } from "../workspace/messages.js"
 import { GitHubProvider } from "../git-providers/github.js"
 import { GitProviderRegistry, type RepoRoute } from "../git-providers/registry.js"
 import { emptyWorkspace, repositoryWorkspace } from "../git-providers/workspace.js"
 import { relayGraphql } from "./github-graphql.js"
-import { activeCredentialGrant, githubPrincipal, humanRunPrincipal, inheritedTaskScope, runPrincipal, type CredentialGrant } from "./grants.js"
+import { activeCredentialGrant, githubPrincipal, humanRunPrincipal, inheritedTaskScope, runPrincipal, turnGrantExpiry, type CredentialGrant } from "./grants.js"
 
 const receivePackProbe = Buffer.from("0000")
 
@@ -77,7 +76,7 @@ export class GitHubCredentials {
     if (!allowed.length) return
     const grant: CredentialGrant & { repositories: string[] } = {
       runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
-      writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
+      writerEpoch: session.writerEpoch, ...turnGrantExpiry(), repositories: allowed,
     }
     return {
       baseUrl: new URL("/api/internal/github/api/", this.config.internalUrl || this.config.publicUrl).toString(),
@@ -147,7 +146,7 @@ export class GitHubCredentials {
     if (!allowed.length) return
     const grant: CredentialGrant & { repositories: string[] } = {
       runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
-      writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
+      writerEpoch: session.writerEpoch, ...turnGrantExpiry(), repositories: allowed,
     }
     const hosts = [...new Set(parsed.flatMap(repository => repository.provider.id === "github" ? [] : [repository.repo.host]))]
     return {
@@ -184,9 +183,10 @@ export class GitHubCredentials {
     const anonymous = !grant.repositories?.includes(repository.toLowerCase())
     if (anonymous && (!grant.runId || push || parsed.provider.id !== "github")) return
     const active = async (store: Store) => {
-      if (grant.expires <= Date.now() || !grant.sandboxId
+      if (!grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
       if (grant.runId) return !!await activeCredentialGrant(store, { ...grant, runId: grant.runId })
+      if (grant.expires <= Date.now()) return false
       const session = await store.getSession(grant.sessionId)
       return !!session && session.userId === grant.userId && session.sandboxId === grant.sandboxId
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)

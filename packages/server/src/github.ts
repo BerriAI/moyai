@@ -8,7 +8,7 @@ import { usesDirectory, type AuthUser } from "./auth/auth.js"
 import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
-import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
+import { turnGrantExpiry, unexpiredGrant } from "./credentials/grants.js"
 import { RepositoryPageCache } from "./repository-page-cache.js"
 import { cachedGitHubPermission, githubPermissionDenialsActive, saveGitHubPermissionDenial, verifyGitHubPermission, type AppPermissionScope, type GitHubPermissionDenial } from "./github-permission-denials.js"
 
@@ -1239,15 +1239,15 @@ export class GitHubAccess {
   turnRefresh(binding: TurnBinding, grant: RefreshGrant) {
     if (!this.turnCredentials || !Object.keys(grant.scopes).length) return undefined
     return {
-      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, expires: this.now() + RUN_CREDENTIAL_TTL_MS }),
+      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, ...turnGrantExpiry(this.now()) }),
       expiresAt: grant.expiresAt,
       repositories: Object.keys(grant.scopes),
     }
   }
 
   async refreshTurnCredential(capability: string, repository: string) {
-    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number }>(refreshPurpose, capability)
-    if (!access || access.expires <= this.now() || !Object.hasOwn(access.scopes, repository)) return null
+    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number; renews?: true }>(refreshPurpose, capability)
+    if (!access || !Object.hasOwn(access.scopes, repository)) return null
     const scope = access.scopes[repository]!
     const active = async () => {
       const run = await this.store.getRun(access.runId)
@@ -1255,7 +1255,7 @@ export class GitHubAccess {
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
         session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && run.initiatorUserId === access.userId &&
-        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && access.expires > this.now()
+        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && await unexpiredGrant(this.store, access, this.now())
     }
     if (!await active()) return null
     const currentApp = async () => {

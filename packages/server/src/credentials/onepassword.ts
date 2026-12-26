@@ -6,9 +6,8 @@ import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { assertWorkspaceEncryptionSecret, type SecretBox } from "../workspace/messages.js"
-import { activeCredentialGrant, runPrincipal, type CredentialGrant } from "./grants.js"
+import { activeCredentialGrant, turnGrantExpiry, runPrincipal, type CredentialGrant } from "./grants.js"
 
 const connectionKey = "organization:onepassword"
 const grantPurpose = "onepassword-turn"
@@ -107,7 +106,7 @@ export class OnePasswordSecrets {
     if (!connection) return
     const grant: Grant = {
       connectionId: connection.id, runId: run.id, userId, sessionId: session.id,
-      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, ...turnGrantExpiry(),
     }
     return this.box.seal(grantPurpose, grant)
   }
