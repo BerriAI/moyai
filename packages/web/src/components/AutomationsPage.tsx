@@ -68,7 +68,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
   const openList = (options?: { replace?: boolean }) => navigate({ ...route, automationId: null }, options)
   const nextLabel = (item: Automation) => !item.enabled ? "Paused" : nextRuns[item.id] ? relativeTime(nextRuns[item.id]!) : ""
 
-  const nextOf = (item: Automation) => nextLabel(item) || (item.triggerType === "webhook" ? "When triggered" : automations.isFetching ? "Updating…" : "Not scheduled")
+  const nextOf = (item: Automation) => nextLabel(item) || (item.triggerType === "webhook" ? "When triggered" : automations.isFetching ? "Updating…" : automations.isError ? "Unavailable" : "Not scheduled")
 
   // Show the write at once, then refetch. The refetch also replaces a list request that started before the write.
   // Only the server works out the next run, so the old one goes until it answers.
@@ -82,13 +82,8 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
     mutationFn: async ({ item, kind }: { item: Automation; kind: "run" | "toggle" }) => {
       if (kind === "run") {
         const { sessionId } = await api.runAutomation(item.id)
-        if (!sessionId) {
-          // The automation records why when its own previous run is in the way.
-          const { automations: latest } = await api.listAutomations()
-          const current = latest.find(value => value.id === item.id)
-          throw new Error(current?.lastRunStatus === "skipped_concurrency" && current.lastRunError
-            ? current.lastRunError : "Task limit reached. Try again when a session finishes.")
-        }
+        // The server does not say which limit held it back.
+        if (!sessionId) throw new Error("Not started. A previous run is still active or the bot is at its task limit. Try again when one finishes.")
         onRunStarted()
         setNotice(`${item.name} is running.`)
         return
@@ -188,11 +183,20 @@ function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error
 }) {
   const [all, setAll] = React.useState(false)
   const runs = sessions.filter(session => session.automationId === item.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-  // The key follows each session's status, so a run that finishes is read again at once.
-  const statuses = useQuery({
-    queryKey: ["automation-runs", item.id, runs.map(session => `${session.id}:${session.status}`).join()], enabled: runs.length > 0,
-    queryFn: ({ signal }) => api.automationRuns(item.id, signal), placeholderData: previous => previous, refetchInterval: 30_000,
-  }).data?.statuses
+  const outcomes = useQuery({
+    queryKey: ["automation-runs", item.id], enabled: runs.length > 0,
+    queryFn: ({ signal }) => api.automationRuns(item.id, signal), refetchInterval: 30_000,
+  })
+  const statuses = outcomes.data?.statuses
+  // Read the outcomes again as soon as a run starts or ends. A failed read keeps the ones already shown.
+  const version = runs.map(session => `${session.id}:${session.status}`).join()
+  const readVersion = React.useRef(version)
+  const { refetch } = outcomes
+  React.useEffect(() => {
+    if (readVersion.current === version) return
+    readVersion.current = version
+    if (version) void refetch()
+  }, [version, refetch])
   const problem = error || item.lastStartError || (item.lastRunStatus === "failed" || item.lastRunStatus === "auth_required" ? item.lastRunError : "")
   return <>
     <PanelHeader title={item.name}>{actions}</PanelHeader>

@@ -3,7 +3,7 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { AutomationSchema, BotSchema, SessionSchema, type Automation } from "@moyai/shared"
+import { AutomationSchema, BotSchema, SessionSchema, type Automation, type Session } from "@moyai/shared"
 import { createServer } from "vite"
 import type { AutomationRoute } from "../src/appRoute"
 
@@ -24,17 +24,16 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
   let automations = options.automations
+  let failures = 0
+  let setSessions!: (sessions: Session[]) => void
   const requests: { method: string; path: string; body?: Record<string, unknown> }[] = []
   const fetchStub = async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET"
     if (method !== "GET") requests.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined })
     if (path.startsWith("/api/bots")) return Response.json({ bots: [bot] })
-    if (options.fail?.()) return Response.json({ error: "List unavailable" }, { status: 500 })
-    const id = path.split("/")[3]
+    if (options.fail?.()) { failures++; return Response.json({ error: "List unavailable" }, { status: 500 }) }
     if (path.endsWith("/runs")) return Response.json({ statuses: { "sess-1": "failed" } })
-    if (path.endsWith("/run") && automations.find(item => item.id === id)?.maxConcurrency === 2) {
-      automations = automations.map(item => ({ ...item, lastRunStatus: "skipped_concurrency" as const, lastRunError: "Skipped because a previous run is still active." }))
-    }
+    const id = path.split("/")[3]
     if (path.endsWith("/run")) return Response.json({ ok: false, sessionId: null })
     if (method === "POST") {
       automations = [make({ ...JSON.parse(String(init!.body)), id: "made" }), ...automations]
@@ -69,8 +68,10 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
   let route: AutomationRoute = { tab: "automations", automationId: null, q: "", ...options.route }
   function Host() {
     const [current, setCurrent] = React.useState(route)
+    const [sessions, updateSessions] = React.useState([run])
     route = current
-    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions: [run], ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
+    setSessions = updateSessions
+    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
   }
   await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Host))))
   const page = () => document.body.textContent ?? ""
@@ -85,7 +86,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     button.click()
   })
   await until(() => !page().includes("Loading automation"))
-  return { page, click, until, requests, opened, route: () => route }
+  return { page, click, until, requests, opened, route: () => route, failures: () => failures, setSessions: (sessions: Session[]) => act(async () => setSessions(sessions)) }
 }
 
 const nightly = make({ id: "nightly", name: "Check the build", botId: "bot-1", lastRunAt: stamp, lastRunStatus: "failed", lastRunSessionId: "sess-1", lastRunError: "Could not clone" })
@@ -113,19 +114,26 @@ test("search matches the bot's name", { timeout: 20000 }, async t => {
 test("a refused run explains itself until the next action, and pausing saves", { timeout: 20000 }, async t => {
   const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
   await view.click("Run now")
-  await view.until(() => view.page().includes("Task limit reached"))
+  await view.until(() => view.page().includes("Not started."))
   await view.click("Pause")
   await view.until(() => view.page().includes("Resume"))
   assert.deepEqual(view.requests.at(-1), { method: "PATCH", path: "/api/automations/inbox", body: { enabled: false } })
-  assert.doesNotMatch(view.page(), /Task limit reached/)
+  assert.doesNotMatch(view.page(), /Not started/)
 })
 
-test("a run held back by the previous one says so", { timeout: 20000 }, async t => {
-  const view = await mount(t, { automations: [make({ maxConcurrency: 2 })], route: { automationId: "inbox" } })
+test("a failed refresh keeps known run outcomes and does not call a schedule unscheduled", { timeout: 20000 }, async t => {
+  let failing = false
+  const view = await mount(t, { automations: [nightly], route: { automationId: "nightly" }, fail: () => failing })
+  const row = () => document.querySelector(".automation-runs li")?.textContent ?? ""
+  await view.until(() => /Failed.*Nightly run/.test(row()))
   assert.match(view.page(), /Next run.*Not scheduled/)
+  failing = true
+  await view.setSessions([{ ...run, status: "idle" }])
+  await view.until(() => view.failures() > 0)
+  assert.match(row(), /Failed/)
   await view.click("Run now")
-  await view.until(() => view.page().includes("a previous run is still active"))
-  assert.doesNotMatch(view.page(), /Task limit reached/)
+  await view.until(() => view.page().includes("List unavailable"))
+  assert.match(view.page(), /Next run.*Unavailable/)
 })
 
 test("a new automation runs with Moyai by default and opens once saved", { timeout: 20000 }, async t => {
