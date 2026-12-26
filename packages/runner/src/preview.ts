@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { PreviewPort } from "@moyai/shared"
 import { previewHeaders, previewPortKey, proxyPreviewHttp, runnerPreviewPath } from "@moyai/shared/preview-http"
 import { WebSocket } from "ws"
-import { isAcpRelayPort } from "./acp-relay.js"
+import { isRelayPort } from "./loopback-relay.js"
 
 export function registerRunnerPreview(app: FastifyInstance, ownsWorkspace: (id: string, epoch: number) => boolean) {
   let binding: { id: string; epoch: number; key: string } | undefined
@@ -11,7 +11,7 @@ export function registerRunnerPreview(app: FastifyInstance, ownsWorkspace: (id: 
   const resolve = (request: FastifyRequest) => {
     const port = PreviewPort.safeParse(Number(request.headers["x-moyai-preview-port"]))
     const supplied = request.headers["x-moyai-preview-key"]
-    if (!port.success || isAcpRelayPort(port.data) || !binding || !available(binding) || typeof supplied !== "string") return
+    if (!port.success || isRelayPort(port.data) || !binding || !available(binding) || typeof supplied !== "string") return
     const key = Buffer.from(previewPortKey(binding.key, port.data))
     const received = Buffer.from(supplied)
     if (received.length !== key.length || !timingSafeEqual(received, key)) return

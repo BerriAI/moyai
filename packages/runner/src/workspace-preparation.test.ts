@@ -102,18 +102,20 @@ it("runs signed preparation before the agent and versions the result in the boun
 
   const relayUrl = "https://moyai.example/api/internal/git/"
   const relayToken = randomUUID()
+  // Git reaches the relay through a loopback address, and the header it sends is not the grant.
+  const rewritten = (url: string) => `$(git ls-remote --get-url ${url})`
   const withRelay = await submit([
-    `test "$(git config --get url.${relayUrl}.insteadOf)" = https://github.com/ || exit 1`,
+    `case "${rewritten("https://github.com/acme/demo.git")}" in http://127.0.0.1:*/acme/demo.git) ;; *) exit 1 ;; esac`,
     'test -z "$MOYAI_GIT_READ_RELAY" || exit 1',
-    `git config --get http.${relayUrl}.extraHeader`,
+    `git config --get-urlmatch http.extraheader "${rewritten("https://github.com/acme/demo.git")}"`,
   ], false, { MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: relayUrl, token: relayToken }) })
   assert.ok(events(withRelay.body).some(event => event.type === "status" && /Workspace preparation completed/.test(event.message)))
   assert.ok(!withRelay.body.includes(relayToken))
 
   // GitLab hosts are rewritten into the same relay, keeping the host as the first path segment.
   const withGitLab = await submit([
-    `test "$(git config --get url.${relayUrl}.insteadOf)" = https://github.com/ || exit 1`,
-    `test "$(git config --get url.${relayUrl}gitlab.example.com/.insteadOf)" = https://gitlab.example.com/ || exit 1`,
+    `case "${rewritten("https://github.com/acme/demo.git")}" in http://127.0.0.1:*/acme/demo.git) ;; *) exit 1 ;; esac`,
+    `case "${rewritten("https://gitlab.example.com/acme/demo.git")}" in http://127.0.0.1:*/gitlab.example.com/acme/demo.git) ;; *) exit 1 ;; esac`,
   ], false, { MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: relayUrl, token: relayToken, hosts: ["gitlab.example.com"] }) })
   assert.ok(events(withGitLab.body).some(event => event.type === "status" && /Workspace preparation completed/.test(event.message)))
 })
