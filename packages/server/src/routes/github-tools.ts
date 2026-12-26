@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { trace } from "@opentelemetry/api"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRejectedFields, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
 import type { Store } from "../db/store.js"
 import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 
@@ -121,7 +121,13 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
   // Only GitHubToolGuidanceError messages are agent-safe by construction. Other error
   // messages can embed upstream GitHub response text (GitHubApiError) or runner git
   // output (push failures), so those fall back to the static per-reason guidance.
-  const hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  let hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  // GitHub's structured validation errors name the rejected fields with
+  // identifier-like codes; pass them on so the caller can fix the arguments
+  // instead of retrying the same call.
+  if (error instanceof GitHubApiError && error.rejectedFields && (reason === "invalid_arguments" || reason === "validation_failed")) {
+    hint = `${hint ?? ""} Rejected: ${error.rejectedFields}.`.trimStart()
+  }
   return githubToolErrorResult(action, reason, status, hint)
 }
 
@@ -165,6 +171,7 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       ? githubAppPermissionError(formatAcceptedPermissions(accepted) ?? requiredPermission, { errorClass: "http", statusCode: 403 })
       : new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
         response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
+    if (error instanceof GitHubApiError) error.rejectedFields = githubRejectedFields(parsed)
     if (response.status === 403) upstreamDenials.set(error, { detail, accepted })
     throw error
   }

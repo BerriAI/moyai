@@ -9,11 +9,24 @@ import {
 import { z } from "zod"
 import { attachmentErrorMessage, openAttachment, type ReadCapture } from "./attachments.js"
 import { configuredServer } from "./relay.js"
+import { failedTool, type PublicationErrorClass } from "./tool-errors.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 
 export const publicationsPath = "/publications/mcp"
 
-const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
+const result = (text: string) => ({ content: [{ type: "text" as const, text }], isError: false })
+
+// Splits what the caller can fix (validation), what the grant refused (auth)
+// and what Moyai chat did not store (delivery), per publish HTTP status.
+function publishFailure(status: number | "network"): { errorClass: PublicationErrorClass; message: string } {
+  if (status === 401 || status === 403) {
+    return { errorClass: "publication.auth_failed", message: "Moyai chat refused this turn's publication grant. Start a fresh turn and try again." }
+  }
+  if (status !== "network" && status < 500 && status !== 409) {
+    return { errorClass: "publication.rejected", message: "Moyai did not accept this publication. Check the path and caption before retrying." }
+  }
+  return { errorClass: "publication.delivery_unconfirmed", message: "Delivery to the Moyai chat is unconfirmed. Check the chat before retrying." }
+}
 
 export type ShareMediaFailureReason =
   | "unreadable" | "unsupported_type" | "too_large" | "invalid_metadata" | "delivery_unconfirmed" | "transfer_failed"
@@ -88,33 +101,43 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
       abort.addEventListener("abort", () => { if (current?.endpoint === endpoint) current = undefined }, { once: true })
       return mcp.begin(abort, signal => {
         const server = new McpServer({ name: "publications", version: "1.0.0" })
-        const publish = async (data: object, toolSignal: AbortSignal) => {
-          const response = await fetch(endpoint, {
-            method: "POST", redirect: "error", signal: AbortSignal.any([signal, toolSignal, AbortSignal.timeout(15000)]),
-            headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },
-            body: JSON.stringify({ ...data, writerEpoch: turn.writerEpoch }),
-          })
-          await response.body?.cancel()
-          return response.ok
+        const publish = async (data: object, toolSignal: AbortSignal): Promise<number | "network"> => {
+          try {
+            const response = await fetch(endpoint, {
+              method: "POST", redirect: "error", signal: AbortSignal.any([signal, toolSignal, AbortSignal.timeout(15000)]),
+              headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },
+              body: JSON.stringify({ ...data, writerEpoch: turn.writerEpoch }),
+            })
+            await response.body?.cancel()
+            return response.status
+          } catch { return "network" }
         }
         server.registerTool("attach_file", {
           description: "Attach a copy of a text, code or document file from the workspace to the Moyai chat side panel so the user can open it. To show an image or video inline in the chat, use send_file instead. Never attach secrets. Files must be at most 2 MiB.",
           inputSchema: { path: z.string().min(1).max(4096) },
         }, async ({ path }, extra) => {
+          let local: string
           try {
-            const local = ArtifactPath.parse(relative(workspace, resolve(workspace, path)))
-            const { handle, size } = await openAttachment(workspace, path)
-            let bytes: Buffer
-            try {
-              if (size > MAX_ARTIFACT_BYTES) return result("Choose a workspace file up to 2 MiB.", true)
-              bytes = Buffer.alloc(size + 1)
-              if ((await handle.read(bytes, 0, bytes.length, 0)).bytesRead !== size) {
-                return result("The file changed while it was being read.", true)
-              }
-            } finally { await handle.close() }
-            const ok = await publish({ kind: "artifact", path: local, content: bytes.subarray(0, size).toString("base64") }, extra.signal)
-            return ok ? result("Attached to chat.") : result("Moyai did not accept this attachment.", true)
-          } catch { return result("Could not attach the workspace file.", true) }
+            local = ArtifactPath.parse(relative(workspace, resolve(workspace, path)))
+          } catch { return failedTool("publication.invalid_path", "Choose a file inside the workspace.") }
+          let file
+          try {
+            file = await openAttachment(workspace, path)
+          } catch (err) { return failedTool("publication.unreadable", attachmentErrorMessage(err)) }
+          const { handle, size } = file
+          let bytes: Buffer
+          try {
+            if (size > MAX_ARTIFACT_BYTES) return failedTool("publication.too_large", "Choose a workspace file up to 2 MiB.")
+            bytes = Buffer.alloc(size + 1)
+            if ((await handle.read(bytes, 0, bytes.length, 0)).bytesRead !== size) {
+              return failedTool("publication.file_changed", "The file changed while it was being read. Try again.")
+            }
+          } catch { return failedTool("publication.unreadable", "Could not read the workspace file.")
+          } finally { await handle.close() }
+          const status = await publish({ kind: "artifact", path: local, content: bytes.subarray(0, size).toString("base64") }, extra.signal)
+          if (typeof status === "number" && status >= 200 && status < 300) return result("Attached to chat.")
+          const { errorClass, message } = publishFailure(status)
+          return failedTool(errorClass, message)
         })
         // In a Slack-linked turn, Slack's send_file already shows media in both places. One tool name per job.
         if (!options.slackFiles) server.registerTool("send_file", {
@@ -122,17 +145,18 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
           inputSchema: { path: z.string().min(1).max(4096), text: SharedFile.shape.text },
         }, async ({ path, text }, extra) => {
           const shared = await shareMedia(path, String(extra.requestId), text, AbortSignal.any([signal, extra.signal]))
-          return shared.ok ? result(`Shown inline in the Moyai chat as ${shared.kind === "video" ? "a video" : "an image"}.`) : result(shared.message, true)
+          if (shared.ok) return result(`Shown inline in the Moyai chat as ${shared.kind === "video" ? "a video" : "an image"}.`)
+          return failedTool(`publication.${shared.reason ?? "transfer_failed"}`, shared.message)
         })
         if (grant.previewsEnabled) server.registerTool("publish_preview", {
           description: "Post an Open preview card for a running HTTP app. Specify port, or ports ordered with the main app first. Reuse the same name to update the app without changing the main preview URL.",
           inputSchema: { name: PreviewName, port: PreviewPort.optional(), ports: PreviewPorts.optional() },
         }, async ({ name, port, ports }, extra) => {
-          try {
-            if ((port === undefined) === (ports === undefined)) return result("Specify either port or ports.", true)
-            const ok = await publish({ kind: "preview", name, port, ports }, extra.signal)
-            return ok ? result("Published an Open preview card in chat.") : result("Moyai did not accept the preview.", true)
-          } catch { return result("Could not publish the preview.", true) }
+          if ((port === undefined) === (ports === undefined)) return failedTool("publication.invalid_metadata", "Specify either port or ports.")
+          const status = await publish({ kind: "preview", name, port, ports }, extra.signal)
+          if (typeof status === "number" && status >= 200 && status < 300) return result("Published an Open preview card in chat.")
+          const { errorClass, message } = publishFailure(status)
+          return failedTool(errorClass, message)
         })
         return server
       })

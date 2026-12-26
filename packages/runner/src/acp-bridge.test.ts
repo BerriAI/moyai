@@ -3788,6 +3788,9 @@ describe("ACP process reuse", () => {
       ["Search", "Invalid arguments: No such tool available: Search", "invalid_arguments", "invalid arguments"],
       ["Search", "Request aborted", "cancelled", "request cancelled"],
       ["Search", "", "tool_failed", "tool call failed"],
+      // A 400 keeps the sanitized first-line detail so the caller can change
+      // the arguments instead of retrying the same call.
+      ["grafana-query_prometheus", "400: start must come before end", "http_error", "HTTP 400", 400],
     ] as const
     const outcomes = cases.map(([tool, text, , , , laterText]) => ({
       name: "mcp__litellm__" + (tool.startsWith("grafana-") ? tool : "linear-" + tool),
@@ -3807,6 +3810,8 @@ describe("ACP process reuse", () => {
       assert.equal(span.attributes["http.response.status_code"], status, text)
       assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message }, text)
     }
+    const rejection = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + (cases.length - 1))
+    assert.equal(rejection?.attributes["moyai.tool.error.detail"], "start must come before end")
     assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
   })
 

@@ -438,6 +438,31 @@ function mcpHttpFailure(httpStatus: number) {
   return { reason, type: "mcp." + code, httpStatus }
 }
 
+// A 400 or 422 means the upstream rejected these exact arguments, so keep the
+// validation detail that survives the shared sanitizer. Free-text bodies can
+// carry user data; only a schema-rejection field list or a single clean line
+// is exported.
+function mcpClientRejectionDetail(text: string) {
+  const fields = invalidArgumentFields(text)
+  if (fields) return fields
+  const stripped = text.trimStart().replace(/^Error:\s*/i, "").replace(/^[45]\d{2}(?::\s*|\s+)/, "")
+  const detail = safeManagementErrorDetail(stripped)
+  // A bare status phrase adds nothing beyond the status itself.
+  if (!detail || /^(?:bad request|unprocessable entity)$/i.test(detail)) return
+  return redactRunnerText(detail)
+}
+
+function mcpClientRejectionFailure(httpStatus: number, text: string) {
+  const failure = mcpHttpFailure(httpStatus)
+  if (httpStatus !== 400 && httpStatus !== 422) return failure
+  const detail = mcpClientRejectionDetail(text)
+  return {
+    ...failure,
+    ...(detail && { detail }),
+    output: `HTTP ${httpStatus}: the server rejected this request${detail ? ` (${detail})` : ""}. Change the arguments before retrying; repeating the same call cannot succeed.`,
+  }
+}
+
 function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
   const attributes: Record<string, string> = {}
   const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
@@ -516,6 +541,8 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
         if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status, browser }
       }
     }
+    // An oversized read only recovers through a narrower request.
+    if (errorClass === "read.too_large") return { reason: errorClass, type: errorClass, detail: "retry with a bounded read (offset and limit)" }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
     if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
     if (errorClass === "onepassword.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
@@ -558,7 +585,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
       output: pi.detail ? "Invalid arguments: " + pi.detail : "Invalid arguments" }
     const prefixStatus = MCP_FAILURE_STATUS_PREFIX.exec(head)?.[1]
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
-    if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
+    if (httpStatus) return mcpCall ? mcpClientRejectionFailure(Number(httpStatus), nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1)) : { reason: `HTTP ${httpStatus}` }
     if (mcpCall && /^(?:Error:\s*)?query parse error\b/i.test(head.trimStart())) return failure("invalid arguments", "invalid_arguments")
     // The connector answered, but its reply was over the size it will relay.
     // The caller has to narrow the request; retrying the same call cannot work.
@@ -2481,6 +2508,9 @@ export class AcpBridge {
                   const { reason, type, httpStatus, detail, output, browser } = toolCallFailure(update, tool, denial)
                   validationOutput = output
                   if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
+                  // The path a failed read or search resolved, so telemetry can
+                  // link a missing file to its source (such as restore exclusions).
+                  if (tool.details?.path) tool.span.setAttribute("moyai.tool.path", tool.details.path)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   if (detail) tool.span.setAttribute("moyai.tool.error.detail", detail)
                   if (browser) tool.span.setAttributes({

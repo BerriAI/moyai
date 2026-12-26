@@ -513,11 +513,18 @@ export function registerOrchestration(
         },
       }, async ({ method, path, body }) => {
         const target = apiTarget(method, path)
-        if ("error" in target) return textResult({ error: target.error }, "orchestration.scope_denied")
+        if ("error" in target) {
+          return textResult({ error: target.error, cause: "invalid_route", allowed: "Call moyai_api_routes to list the routes this tool can reach." }, "orchestration.scope_denied")
+        }
         const matched: { pattern?: string } = {}
         try {
           const user = await actingAs(store, config, caller)
-          if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
+          if (!user) {
+            return textResult({
+              error: "The session owner's account is unavailable.", cause: "owner_account_unavailable",
+              allowed: "Ask the owner to sign in to Moyai again; this tool acts with their account.",
+            }, "orchestration.scope_denied")
+          }
           const denialKey = apiDenialKey(runId, method, target.url, body)
           const denied = await store.getMoyaiApiDenial(runId, denialKey)
           if (denied) return apiDenialResult(method, denied, user.role, true)
@@ -679,7 +686,15 @@ export function registerOrchestration(
         if (caller.botId) {
           const bot = await store.getBot(caller.botId)
           if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
-            return textResult({ error: "This turn cannot start background tasks." }, "orchestration.scope_denied")
+            // Name the capability that is missing so the caller can pick the
+            // allowed path instead of retrying the same denied call.
+            const cause = !bot?.enabled || bot.ownerId !== caller.userId ? "bot_unavailable"
+              : !bot.maxChildSessions ? "bot_child_sessions_disabled" : "followup_turn"
+            const allowed = cause === "bot_child_sessions_disabled"
+              ? "Ask the owner to raise the bot's child session limit, or do the work inline in this turn."
+              : cause === "followup_turn" ? "An automatic follow-up turn cannot start new background tasks. Do the work inline in this turn."
+              : "The bot behind this session is disabled or owned by another account. Do the work inline in this turn."
+            return textResult({ error: "This turn cannot start background tasks.", cause, allowed }, "orchestration.scope_denied")
           }
           if (!prompt) {
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
