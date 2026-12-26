@@ -776,19 +776,42 @@ export class LiteLLMGateway {
   // The browser must visit the gateway itself to receive its OAuth state cookie.
   async mcpAuthorizeLocation(userId: string, serverId: string, params: {
     redirectUri: string
-    state: string
+    sealState: (clientId?: string) => string
     codeChallenge: string
   }): Promise<string> {
     const query = new URLSearchParams({
       redirect_uri: params.redirectUri,
-      state: params.state,
       code_challenge: params.codeChallenge,
       code_challenge_method: "S256",
       response_type: "code",
     })
     const root = await this.gatewayUiRoot()
     if (!root || !await this.mcpAuthStatus(userId, serverId)) throw new SignInRequired()
-    return `${root}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    const path = `/v1/mcp/server/oauth/${encodeURIComponent(serverId)}`
+    // Let LiteLLM reuse a configured client or dynamically register a public one.
+    const registration = await this.connectorRequest(userId, path + "/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Moyai",
+        redirect_uris: [params.redirectUri],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!registration.ok) {
+      await registration.body?.cancel()
+      throw new Error("Connector OAuth client registration failed")
+    }
+    // LiteLLM returns the server ID as a placeholder for gateway-managed clients.
+    // Carry only a newly issued public ID in case the gateway has no persistent store.
+    const result = z.object({ client_id: z.string().min(1) }).parse(await registration.json())
+    const clientId = result.client_id === serverId ? undefined : result.client_id
+    if (clientId) query.set("client_id", clientId)
+    query.set("state", params.sealState(clientId))
+    return `${root}${path}/authorize?${query}`
   }
 
   /** Exchanges the authorization code at the gateway's MCP token endpoint. */
@@ -796,6 +819,7 @@ export class LiteLLMGateway {
     code: string
     redirectUri: string
     codeVerifier: string
+    clientId?: string
   }): Promise<McpOAuthToken> {
     const path = `/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/token`
     const response = await this.connectorRequest(userId, path, {
@@ -806,6 +830,7 @@ export class LiteLLMGateway {
         code: params.code,
         redirect_uri: params.redirectUri,
         code_verifier: params.codeVerifier,
+        ...(params.clientId ? { client_id: params.clientId } : {}),
       }).toString(),
       signal: AbortSignal.timeout(15_000),
     })

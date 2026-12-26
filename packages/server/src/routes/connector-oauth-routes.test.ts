@@ -63,6 +63,9 @@ function fakeGateway() {
       assert.equal(url.searchParams.get("deployment_mode"), "remote")
       return send(200, state.catalog)
     }
+    if (url.pathname === "/v1/mcp/server/oauth/linear-1/register" && request.method === "POST") {
+      return send(200, { client_id: "issued-id" })
+    }
     if (url.pathname === "/v1/mcp/server/linear-1/oauth-user-credential/status") {
       return send(200, { server_id: "linear-1", has_credential: state.connected, is_expired: false })
     }
@@ -266,6 +269,8 @@ describe("connector OAuth routes", () => {
     assert.match(callback.body, /href="https:\/\/moyai\.example\.test\/connectors">Back to Connectors/)
     assert.equal(state.exchanges[0]?.get("code"), "code-1")
     assert.equal(state.exchanges[0]?.get("grant_type"), "authorization_code")
+    assert.equal(authorize.searchParams.get("client_id"), "issued-id")
+    assert.equal(state.exchanges[0]?.get("client_id"), "issued-id")
     assert.ok(state.exchanges[0]?.get("code_verifier"))
     assert.equal(state.stored.length, 1)
 

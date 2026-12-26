@@ -42,6 +42,7 @@ interface OAuthState {
   userId: string
   serverId: string
   verifier: string
+  clientId?: string
   nonce: string
   expires: number
 }
@@ -141,7 +142,7 @@ export class ConnectorOAuth {
     }
     return this.gateway.mcpAuthorizeLocation(userId, serverId, {
       redirectUri: this.publicUrl + this.callbackPath,
-      state: this.login.seal(statePurpose, state),
+      sealState: clientId => this.login.seal(statePurpose, { ...state, clientId }),
       codeChallenge: pkceChallenge(verifier),
     })
   }
@@ -162,7 +163,7 @@ export class ConnectorOAuth {
       throw new ConnectorOAuthError("This connector sign-in link was already used. Start again from the Connect button.")
     }
     const token = await this.gateway.mcpExchangeCode(userId, state.serverId, {
-      code, redirectUri: this.publicUrl + this.callbackPath, codeVerifier: state.verifier,
+      code, redirectUri: this.publicUrl + this.callbackPath, codeVerifier: state.verifier, clientId: state.clientId,
     })
     if (token.litellm_credential_stored !== true) {
       await this.gateway.mcpStoreCredential(userId, state.serverId, token)
