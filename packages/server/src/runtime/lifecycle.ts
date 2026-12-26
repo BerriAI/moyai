@@ -2419,6 +2419,7 @@ export class SessionOrchestrator {
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.gatewayScriptToken) secrets.push(access.gatewayScriptToken)
+    if (access.gatewayServices) secrets.push(access.gatewayServices.token)
     if (access.skills) secrets.push(access.skills.token)
     if (access.skills?.management) secrets.push(access.skills.management)
     const toolBinding = session.sandboxId && userId ? {
@@ -2660,6 +2661,11 @@ export class SessionOrchestrator {
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     await store.expirePendingApprovals(run.id)
+    // LiteLLM ends a session this misses when its time runs out.
+    const endAgentSession = () => void this.gateway.agentSessions?.end(run.id)
+      .catch((error: unknown) => console.warn(`[moyai-gateway] run=${run.id}`, error instanceof Error ? error.message : "agent session end failed"))
+    if (store instanceof PostgresStore) store.afterCommit(endAgentSession)
+    else endAgentSession()
     // The next turn may run in a fresh native session that sees only the unanswered prompt, so tell it this turn died.
     // Skip it when a later turn already completed, e.g. an older workflow's failure landing late.
     const superseded = failed && submitted && (await store.listRuns(sessionId)).some(other =>

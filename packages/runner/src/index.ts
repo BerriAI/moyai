@@ -65,6 +65,7 @@ import { startMemoryMonitor } from "./memory-monitor.js"
 import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
+import { ServiceRelay } from "./service-relay.js"
 import { UserSecretRelay } from "./user-secret-relay.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, exportLocalHandoff, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
@@ -221,6 +222,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workloadIdentity = new WorkloadIdentityLease()
   workloadIdentity.install(process.env)
   const userSecrets = new UserSecretRelay()
+  const services = new ServiceRelay()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const secretSources = registerSecretSources(app, userSecrets)
@@ -281,6 +283,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     await bridge.close()
     workloadIdentity.close()
     userSecrets.close()
+    services.close()
   })
 
   app.setErrorHandler((err, _req, reply) => {
@@ -1244,6 +1247,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           await workloadIdentity.begin(parsed.workloadIdentity, parsed.workloadIdentityDenial ?? "unavailable_for_turn")
           const relayedSecrets = await userSecrets.begin(parsed.relayedSecrets)
           delete parsed.relayedSecrets
+          const callable = await services.begin(parsed.gatewayServices, controller.signal)
+          delete parsed.gatewayServices
+          const placeholders = [relayedSecrets, callable].filter(held => held !== undefined)
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
@@ -1258,7 +1264,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           secrets.push(...tokens)
           if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
-          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, userSecrets: relayedSecrets, steering: input,
+          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
+            userSecrets: placeholders.length ? {
+              env: Object.assign({}, ...placeholders.map(({ env }) => env)) as Record<string, string>,
+              instructions: placeholders.map(({ instructions }) => instructions).join("\n\n"),
+            } : undefined,
+            onAskPerson: services.askWith.bind(services),
             onApprovalExpiry: stream.trackApprovalExpiry.bind(stream),
             onPromptStart: () => { promptStartedAt ??= performance.now() },
             onModelRequest: () => {
@@ -1294,6 +1305,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => secretSources.end())
       .finally(() => workloadIdentity.end())
       .finally(() => userSecrets.end())
+      .finally(() => services.end())
       .finally(() => waits.end())
       .finally(async () => {
         const nativeId = stream.nativeSessionId()

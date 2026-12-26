@@ -26,6 +26,7 @@ import { backgroundWaitInstructions } from "./background-wait.js"
 import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
+import type { AskPerson } from "./service-relay.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
@@ -798,6 +799,8 @@ type AcpTurn = RunnerTurnRequest & {
   additionalServers?: Record<string, LocalServer>
   /** Placeholders for the secrets that have a host, and how to use them. */
   userSecrets?: { env: Record<string, string>; instructions: string }
+  /** Gets the way to ask the person about an API call, for as long as the turn runs. */
+  onAskPerson?: (ask: AskPerson) => void
 }
 type RestoredTurn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "modelId">
 
@@ -2296,6 +2299,21 @@ export class AcpBridge {
             if (requestTimer) requestTimer.refresh()
             else requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
           }
+          req.onAskPerson?.(AsyncLocalStorage.bind(async question => {
+            if (signal.aborted) return undefined
+            const approvalId = randomUUID()
+            pending.add(approvalId)
+            pausePromptTimeout()
+            try {
+              const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
+              emit({ type: "approval_request", approvalId, ...question })
+              await decision
+              return signal.aborted ? undefined : approvalId
+            } finally {
+              pending.delete(approvalId)
+              if (pending.size === 0) resetPromptTimeout()
+            }
+          }))
           entry.handlers = withRedactedSecrets(relaySecrets, () => ({
             update: AsyncLocalStorage.bind((params: SessionNotification) => {
               // session/load may replay history before the current prompt starts.

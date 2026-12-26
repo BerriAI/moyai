@@ -121,6 +121,51 @@ for (const serviceAccount of [true, false]) {
   })
 }
 
+it("sends a run's model and MCP calls with its agent session, never with the shared key", async t => {
+  const options = { ...config, authMode: "accounts" as const, gatewayLoginRegistration: undefined, litellmApiUrl: undefined,
+    litellmSeedBase: issuer, litellmAgentKey: "platform-key", litellmAgentTeam: "team-a" }
+  const store = new MemoryStore()
+  const server = await createServer({ config: options, store })
+  t.after(() => server.close())
+  const settings = new GatewaySettings(options, store)
+  const login = new AccountLogin(options, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+  const user = await new Accounts(options, store).setup({ name: "Alice", email: "alice@example.test", password: "<TEST_PASSWORD>" })
+  const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  await store.updateSession(session.id, { sandboxId: "session-sandbox" })
+  const run = await store.createRun({
+    id: "session-run", sessionId: session.id, operationKey: "session", status: "running", prompt: "", initiatorUserId: user.id,
+    initiatorSource: "web", harnessId: session.harnessId, modelId: "team-model", sandboxId: "session-sandbox",
+    writerEpoch: session.writerEpoch, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await new LiteLLMGateway(options, login, settings).runnerAccess(user.id, run.id, "trace", true, undefined, undefined, undefined, run.modelId)
+
+  const fetchActual = globalThis.fetch
+  const used: string[] = []
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = String(input)
+    if (!url.startsWith(issuer)) return fetchActual(input, init)
+    const path = url.slice(issuer.length)
+    if (path === "/v1/agent_sessions") {
+      return Response.json({ id: "as-1", token: "session-token", expires_at: new Date(Date.now() + 3_600_000) }, { status: 201 })
+    }
+    if (path.startsWith("/v1/services")) return Response.json({ services: [] })
+    if (path === "/v1/mcp/server") return Response.json([])
+    // Moyai looks up its model catalog for itself, not for the run.
+    if (path === "/model/info") return Response.json({ data: [] })
+    used.push(`${path} ${new Headers(init?.headers).get("authorization")}`)
+    return Response.json(path === "/mcp" ? { jsonrpc: "2.0", id: 1, result: { tools: [] } } : {})
+  })
+  const serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 })
+  const post = (path: string, token: string, body: object) => fetchActual(`${serverUrl}/api/internal/gateway${path}`, {
+    method: "POST", headers: { "x-api-key": token, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify(body),
+  })
+  const model = await post("/v1/messages", access.gatewayApiKey, { model: "team-model", max_tokens: 1, messages: [] })
+  assert.equal(model.status, 200, await model.text())
+  const tools = await post("/mcp", access.gatewayMcpToken!, { jsonrpc: "2.0", id: 1, method: "tools/list" })
+  assert.equal(tools.status, 200, await tools.text())
+  assert.deepEqual(used, ["/v1/messages Bearer session-token", "/mcp Bearer session-token"])
+})
+
 it("denies inline MCP for all service turns and applies the service model policy", async t => {
   const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
   process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "30"
