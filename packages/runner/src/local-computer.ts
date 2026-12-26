@@ -40,6 +40,9 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
   /** Set while this session has the screen, or is asking for it. */
   let held: Promise<boolean> | undefined
   let turn = false, actions = 0
+  const running = new Set<Promise<unknown>>()
+  /** Actions a stopped turn left behind. The next turn must not click or type at the same time. */
+  let leftover: Promise<unknown> = Promise.resolve()
   let setup: ChildProcess | undefined
 
   const connect = () => connection ??= (async () => {
@@ -72,13 +75,16 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
       signal.throwIfAborted()
       actions++
       try {
+        await leftover
         if (!await (held ??= lock.acquire())) {
           held = undefined
           return { isError: true, content: [{ type: "text", text: IN_USE }] }
         }
         // The turn may have ended while it waited.
         signal.throwIfAborted()
-        const result = await client.callTool(params, undefined, { timeout: CALL_TIMEOUT_MS }) as CallToolResult
+        const action = client.callTool(params, undefined, { timeout: CALL_TIMEOUT_MS }) as Promise<CallToolResult>
+        running.add(action)
+        const result = await action.finally(() => running.delete(action))
         const [first] = result.content
         if (first?.type !== "text" || !/^(Accessibility|Screen Recording) permission is required/.test(first.text)) return result
         // It answers with a command to run, which the person does not have. Run it for them. It opens a window with the switches.
@@ -116,6 +122,7 @@ export function registerLocalComputer(app: FastifyInstance, command: string, loc
     async end() {
       mcp.end()
       turn = false
+      leftover = Promise.allSettled([leftover, ...running])
       await release()
     },
   }

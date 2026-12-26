@@ -87,6 +87,20 @@ test("keeps the screen until the last action has landed, even after Stop", async
   assert.equal(await b.click(), 'click {"app":"Notes"}')
 })
 
+test("a new turn waits for the action a stopped turn left behind", async t => {
+  const { session, owner } = await setup(t)
+  const { computer, begin } = await session()
+  const stopped = (await begin())!
+  const started = Date.now()
+  void stopped.drag(600).catch(() => {})
+  while (!owner()) await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setTimeout(resolve, 100))
+  stopped.stop()
+  await computer.end()
+  assert.equal(await (await begin())!.click(), 'click {"app":"Notes"}')
+  assert.ok(Date.now() - started >= 600)
+})
+
 test("opens the setup window when macOS permission is missing", async t => {
   const { session, command } = await setup(t)
   const { app, begin } = await session()
