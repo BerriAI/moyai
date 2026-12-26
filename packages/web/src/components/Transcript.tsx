@@ -12,7 +12,7 @@ import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
-import { hasOtherSpeakers, transcriptRows, type TranscriptRow, type WorkRow } from "./transcriptRows"
+import { hasOtherSpeakers, stoppedReplies, transcriptRows, type TranscriptRow, type WorkRow } from "./transcriptRows"
 import { ErrorNotice } from "./ManagementUI"
 import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
@@ -33,6 +33,18 @@ function CopyResponse({ text }: { text: string }) {
   }}>{result === "copied" ? <Check size={15} /> : <Copy size={15} />}
     <span role="status" className={result === "error" ? "" : "sr-only"}>{result && label}</span>
   </button>
+}
+
+/** When a message was sent, shown on hover. Its space is always reserved, so it never moves the text. */
+function MessageTime({ at }: { at: string }) {
+  const date = new Date(at)
+  if (Number.isNaN(date.valueOf())) return null
+  const now = new Date()
+  const day: Intl.DateTimeFormatOptions = date.toDateString() === now.toDateString() ? {}
+    : { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" }
+  return <time className="message-time" dateTime={date.toISOString()}>
+    {date.toLocaleString([], { ...day, hour: "numeric", minute: "2-digit" })}
+  </time>
 }
 
 // Avoid parsing the entire Markdown history on every streaming update.
@@ -128,6 +140,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
   const rows = React.useMemo(() => transcriptRows(timeline, { shared, activeRunId: running && !queued ? activeRunId : undefined }),
     [timeline, shared, running, queued, activeRunId])
+  const stopped = React.useMemo(() => stoppedReplies(timeline), [timeline])
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -216,7 +229,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       const queuedRunId = event.runId
       const author = session.sharedBy
       const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
-      return <article key={id} className={author ? "message shared-message" : "message user-message"} aria-label={author ?? "You"}>
+      return <article key={id} className={author ? "message shared-message" : "message user-message"} aria-label={author ?? "You"} tabIndex={0}>
         {author && <strong>{author}</strong>}
         <MessageText text={text} mentions={payload.mentions} />
         {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
@@ -228,6 +241,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             aria-label="Send now"
           >Send now</button>}
         </span>}
+        {queuePos < 0 && <MessageTime at={event.createdAt} />}
       </article>
     }
     if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {
@@ -236,10 +250,12 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       return <article key={id} className="message assistant-message" aria-label={name}>
         {agentId !== session.harnessId && <small>{name}</small>}
         <ResponseText sessionId={session.id} media={media} text={text} />
-        {text && <CopyResponse text={text} />}
         {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
           {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
         </span>}
+        {(kind === "assistant_message" || stopped.has(id)) && text && <div className="response-actions">
+          <CopyResponse text={text} /><MessageTime at={event.createdAt} />
+        </div>}
       </article>
     }
     if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
