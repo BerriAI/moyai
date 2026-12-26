@@ -11,5 +11,5 @@
     "isolatedModules": true,
     "paths": { "zod": ["./node_modules/zod"] }
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "e2e/**/*.ts"]
 }

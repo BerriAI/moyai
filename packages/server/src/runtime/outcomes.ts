@@ -163,13 +163,12 @@ export class OutcomeService {
     return this.automations.runNow(ownerId, outcome.automationId, teamId)
   }
 
-  async detail(ownerId: string, id: string): Promise<OutcomeDetail> {
+  async detail(ownerId: string, id: string, sessions: Session[]): Promise<OutcomeDetail> {
     const outcome = await this.owned(ownerId, id)
-    const [data, feed, bot, sessions, automation] = await Promise.all([
+    const [data, feed, bot, automation] = await Promise.all([
       this.store.getOutcomeData(id),
       this.store.listOutcomePosts(id, 100),
       this.store.getBot(outcome.botId),
-      this.store.listSessions(ownerId),
       outcome.automationId ? this.store.getAutomation(outcome.automationId) : null,
     ])
     return {

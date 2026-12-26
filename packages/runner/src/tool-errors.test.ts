@@ -29,6 +29,11 @@ it("reads upstream error classes only for the matching MCP tool", () => {
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.sessions_id.404"],
     ["orchestration: moyai_api", "orchestration.moyai_api.post.bots.400"],
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.bots.failed"],
+    ["mcp__orchestration__moyai_api", "orchestration.moyai_api.post.bots_id_slack_channels.slack_channel_not_allowed.403"],
+    ["orchestration: moyai_api", `orchestration.moyai_api.delete.${"a".repeat(64)}.slack_channel_not_allowed.403`],
+    ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.unknown.route_not_found.404"],
+    ["orchestration: moyai_api", `orchestration.moyai_api.delete.${"a".repeat(64)}.parent_session_not_found.404`],
+    ["orchestration: read_feed", "orchestration.not_found_or_inaccessible"],
     ["mcp__slack_files__send_file", "slack.file_invalid_metadata"],
     ["slack_files: send_file", "slack.file_invalid_destination"],
     ["mcp__slack_files__send_file", "slack.file_invalid_framing"],
@@ -110,4 +115,43 @@ it("names the rejected fields of an MCP input-schema failure without repeating a
   assert.equal(invalidArgumentFields(prefix + "Required at rows[0].key9private"), "rows[0].*: required")
   assert.equal(invalidArgumentFields(prefix + "Required at rows[0].meta.private"), "rows[0].meta.*: required")
   assert.equal(invalidArgumentFields(prefix + "Required at grid[1][2].value"), "grid[1][2].value: required")
+})
+
+it("names fields and expected constraints from Pi schema errors", () => {
+  const prefix = 'Validation failed for tool "mcp__moyai__github_view_pr":\n'
+  const details = (issues: string[]) => invalidArgumentFields(prefix + issues.map(issue => "  - " + issue).join("\n"))
+  assert.equal(details([
+    "repository: missing", "prNumber: expected integer, got string", "state: expected one of [\"open\",\"closed\",\"all\"]",
+    "page: missing",
+  ]), "repository: required; prNumber: expected integer; state: invalid enum")
+  assert.equal(details([
+    "repository: expected to match ^owner/repo$", "prNumber: expected > 0", "perPage: expected <= 100",
+  ]), "repository: invalid format; prNumber: expected > 0; perPage: expected <= 100")
+  assert.equal(details(["root: must have required property 'repository'", "prNumber: must be integer",
+    "state: must be equal to one of the allowed values",
+  ]), "repository: required; prNumber: expected integer; state: invalid enum")
+  assert.equal(details(["repository: must match pattern \"owner/repo\"", "page: must be >= 1",
+    "root: must NOT have additional properties",
+  ]), "repository: invalid format; page: expected >= 1; arguments: unexpected field")
+  assert.equal(details(["root: expected object, got array"]), "arguments: expected object")
+  assert.equal(invalidArgumentFields(prefix), undefined)
+})
+
+it("keeps caller-controlled text out of Pi validation details", () => {
+  const prefix = 'Validation failed for tool "mcp__moyai__github_list_prs":\n'
+  assert.equal(invalidArgumentFields(prefix + [
+    "  - labels.privateKey: expected string, got number",
+    "  - rows.0.value: missing",
+    "  - extra.privateKey: unknown field",
+    "",
+    "Received arguments:",
+    "  - privateKey: missing",
+  ].join("\n")), "labels.*: expected string; rows[0].value: required; arguments: unexpected field")
+  assert.equal(invalidArgumentFields(prefix + "  - custom: expected \"private value\""), "custom: invalid")
+  assert.equal(invalidArgumentFields(prefix + "  - repository: missing\n\nReceived arguments:\n  - privateKey: missing"),
+    "repository: required")
+  assert.equal(invalidArgumentFields('Invalid arguments for tool "mcp__moyai__github_list_prs": ' +
+    'Unexpected token, "private value"... is not valid JSON\n\nReceived arguments:\nprivate value'), "arguments: invalid JSON")
+  assert.equal(invalidArgumentFields('Invalid arguments for tool "mcp__moyai__github_list_prs": ' +
+    "Tool arguments must be a JSON object\n\nReceived arguments:\n[]"), "arguments: expected object")
 })

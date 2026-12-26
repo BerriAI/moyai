@@ -10,7 +10,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { metrics, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -265,6 +265,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   let reattachRun: string | undefined
   let fallbackRun: string | undefined
   let warmFollowUp: string | undefined
+  let unobservedModel = false
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (reattachRun) {
       assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
@@ -288,7 +289,11 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
       { type: "tool_result", callId: "compact", output: "", isError: false },
     ] : []
-    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked" }]
+    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked",
+      ...(fallbackRun || reattachRun ? {} : {
+        ttfr: { preparationMs: 1, setupMs: 2, promptMs: 3, ...(unobservedModel ? {} : { modelMs: 2 }) },
+      }) }]
+    if (!fallbackRun && !reattachRun && !warmFollowUp) await delay(10)
     return new Response([...compaction, ...output, { type: "complete", text: "Warm turn worked" }]
       .map(event => JSON.stringify(event) + "\n").join(""))
   })
@@ -376,11 +381,19 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       assert.ok(span, name)
       assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
       const firstTokenMs = span.attributes["moyai.run.first_token_ms"]
+      const stages = ["pre_admission", "admission", "runner_transport", "runner_preparation", "harness_setup",
+        "model_stream_active", "harness_prompt_other", "runner_unresolved"].map(stage => span.attributes[`moyai.run.ttfr.${stage}_ms`])
       if (count) {
         assert.ok(typeof firstTokenMs === "number" && firstTokenMs >= 0)
+        assert.ok(stages.every(stage => typeof stage === "number" && stage >= 0), "missing TTFR stages")
+        assert.equal(stages.reduce<number>((sum, stage) => sum + Number(stage), 0), firstTokenMs)
+        assert.deepEqual(stages.slice(3, 7), id === run.id ? [1, 2, 2, 1] : [0, 0, 0, 0])
+        if (id === run.id) assert.equal(stages[7], 0)
+        else assert.equal(stages[2], 0, "legacy runner has no phase timings")
         firstTokenTimes.push(firstTokenMs)
       } else {
         assert.equal(firstTokenMs, undefined)
+        assert.deepEqual(stages, Array(8).fill(undefined))
       }
       if (id === fallback.id) {
         assert.deepEqual(span.events.filter(event => event.name === "runner_first_output" || event.name === "first_token")
@@ -401,6 +414,22 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       mode: point.attributes.stream_mode,
       count: typeof point.value === "object" && "count" in point.value ? point.value.count : undefined,
     })), [{ mode, count }])
+  }
+  fallbackRun = undefined
+  unobservedModel = true
+  const { run: bypass } = await sessions.startTurn({
+    sessionId: session.id, userId: session.userId, prompt: "Bypass relay", initiator: principal,
+  })
+  await execute(bypass.id)
+  for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+    const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === bypass.id)
+    assert.ok(span, name)
+    const attributes = span.attributes
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_unobserved_ms"], 3)
+    assert.equal(attributes["moyai.run.ttfr.model_stream_active_ms"], undefined)
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_other_ms"], undefined)
+    const stages = Object.entries(attributes).filter(([key]) => key.startsWith("moyai.run.ttfr."))
+    assert.equal(stages.reduce((sum, [, value]) => sum + Number(value), 0), attributes["moyai.run.first_token_ms"])
   }
 })
 
@@ -1016,3 +1045,85 @@ it(failure === "fresh-prompt-disconnect"
   if (failure !== "delete-rejection") assert.equal(released, false)
 })
 }
+
+// A bot session runs the same gateway MCP handshake as any other first turn, so it
+// must start that handshake before the turn is submitted. With an empty tool
+// selection the turn carries no gateway MCP token, and the early attach must match.
+for (const noMcpTools of [false, true]) it(noMcpTools
+  ? "leaves the gateway out of a bot session's early MCP attach when the bot selects no MCP tools"
+  : "attaches prepared MCP early for a bot session", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const endpoint = "http://runner.bot-early-attach-test"
+  const admissionScope = "bot-attach-scope"
+  const sandboxes: SandboxProvider = {
+    allocate: async () => ({ sandboxId: "bot-early-attach-sandbox", endpoint, fromWarmPool: false, profile: "portable" }),
+    release: async () => {},
+    checkActivity: async () => ({
+      activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: admissionScope,
+      supportsPreparedMcpAttach: true,
+    }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }
+  const github = new GitHubAccess(config)
+  const githubGate = deferred<void>()
+  t.mock.method(github, "workspaceContext", async () => {
+    await githubGate.promise
+    throw new Error("GitHub unavailable")
+  })
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const slackToken = randomUUID()
+  const gatewayMcpToken = randomUUID()
+  const workspaceTools: WorkspaceTools = async () => (noMcpTools ? { slackToken, instructions: "" } : undefined)
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway, github, workspaceTools)
+  const forTurn = sessions.credentials.gateway.forTurn.bind(sessions.credentials.gateway)
+  t.mock.method(sessions.credentials.gateway, "forTurn", async (...args: Parameters<typeof forTurn>) =>
+    ({ ...await forTurn(...args), gatewayMcpToken }))
+  const ownerId = `bot-early-attach-${randomUUID()}`
+  const botId = `bot-${randomUUID()}`
+  const now = new Date().toISOString()
+  await store.upsertBot(BotSchema.parse({
+    id: botId, name: botId, ownerId, visibility: "organization", createdAt: now, updatedAt: now,
+    ...(noMcpTools && { mcpAccess: [] }),
+  }))
+  const session = await sessions.createSession({ userId: ownerId, botId })
+  t.after(async () => {
+    const cleanup = new PostgresStore(databaseUrl!)
+    try {
+      await cleanup.deleteSession(session.id)
+      await cleanup.deleteBot(botId)
+    } finally { await cleanup.close() }
+  })
+  assert.equal((await store.getSession(session.id))?.botId, botId)
+  const attached = deferred<Record<string, unknown>>()
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    const u = new URL(url)
+    if (u.host === new URL(endpoint).host && u.pathname === "/acp/prepared-mcp-attach") {
+      if ((options?.method ?? "POST").toUpperCase() === "DELETE") return Response.json({ disposed: true })
+      attached.resolve(JSON.parse(String(options?.body)))
+      return Response.json({ attached: true, servers: ["litellm"] })
+    }
+    return Response.json({})
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test",
+    initiator: { source: "web", userId: session.userId } })
+  const executing = sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  void executing.catch(() => {})
+  t.after(() => githubGate.resolve())
+  const body = await Promise.race([
+    attached.promise,
+    delay(3_000, undefined, { ref: false }).then(() => { throw new Error("early attach POST did not arrive") }),
+  ])
+  assert.equal(body.runId, run.id)
+  assert.equal(body.admissionScope, admissionScope)
+  assert.equal(body.gatewayMcpToken, noMcpTools ? undefined : gatewayMcpToken)
+  assert.equal(body.slackToken, noMcpTools ? slackToken : undefined)
+  githubGate.resolve()
+  await executing
+  assert.equal((await store.getRun(run.id))?.status, "failed")
+})

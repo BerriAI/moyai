@@ -1,12 +1,15 @@
 import { z } from "zod"
 import { looksLikeAutoRouterModel, preferredHarness } from "./catalog.js"
+import { ReasoningEffortSchema, type ReasoningEffort } from "./model-policy.js"
 import { profileHarnessPattern, profileModelPattern, profileNamePattern, SessionProfileSchema, type SessionProfiles } from "./profiles.js"
 
+// A default that names its model (a model, a preset or a harness and model pair) can carry the reasoning effort new sessions start at.
+const effort = { reasoningEffort: ReasoningEffortSchema.optional() }
 export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("harness"), id: z.string().regex(profileHarnessPattern) }).strict(),
-  z.object({ kind: z.literal("model"), id: z.string().regex(profileModelPattern) }).strict(),
-  z.object({ kind: z.literal("profile"), id: z.string().regex(profileNamePattern) }).strict(),
-  SessionProfileSchema.extend({ kind: z.literal("pair") }).strict(),
+  z.object({ kind: z.literal("model"), id: z.string().regex(profileModelPattern), ...effort }).strict(),
+  z.object({ kind: z.literal("profile"), id: z.string().regex(profileNamePattern), ...effort }).strict(),
+  SessionProfileSchema.extend({ kind: z.literal("pair"), ...effort }).strict(),
 ])
 
 export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
@@ -31,18 +34,20 @@ export function resolveSessionPreference(
   harnessAvailable: (id: string) => boolean,
   models: readonly { id: string; isAutoRouter?: boolean }[],
   profiles?: SessionProfiles,
-) {
+): { harnessId: string; modelId: string; reasoningEffort?: ReasoningEffort } | undefined {
   const offered = (id: string) => models.some(model => model.id === id)
+  const withEffort = (resolved: { harnessId: string; modelId: string }, reasoningEffort?: ReasoningEffort) =>
+    reasoningEffort ? { ...resolved, reasoningEffort } : resolved
   switch (choice?.kind) {
     case "profile": {
       const profile = profiles && Object.hasOwn(profiles, choice.id) ? profiles[choice.id] : undefined
-      return profile && harnessAvailable(profile.harnessId) && offered(profile.modelId) ? profile : undefined
+      return profile && harnessAvailable(profile.harnessId) && offered(profile.modelId) ? withEffort(profile, choice.reasoningEffort) : undefined
     }
     case "pair":
       return harnessAvailable(choice.harnessId) && offered(choice.modelId)
-        ? { harnessId: choice.harnessId, modelId: choice.modelId } : undefined
+        ? withEffort({ harnessId: choice.harnessId, modelId: choice.modelId }, choice.reasoningEffort) : undefined
     case "model":
-      return offered(choice.id) ? { ...defaults, modelId: choice.id } : undefined
+      return offered(choice.id) ? withEffort({ ...defaults, modelId: choice.id }, choice.reasoningEffort) : undefined
     case "harness": {
       if (!harnessAvailable(choice.id)) return undefined
       const isRouter = (model: typeof models[number]) => model.isAutoRouter || looksLikeAutoRouterModel(model.id)

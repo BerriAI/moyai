@@ -11,6 +11,60 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`reads an automation's run outcomes from each session's first turn (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const [id, automationId, taskKey] = [randomUUID(), randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM runs WHERE session_id = $1", [id])
+        await pool?.query("DELETE FROM sessions WHERE id = $1", [id])
+      } finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    await store.createSession(SessionSchema.parse({
+      id, title: "Run", userId: randomUUID(), automationId, taskKey, status: "paused", harnessId: "h", blueprintId: "b", modelId: "m",
+      createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    for (const [operationKey, status] of [[taskKey, "failed"], [randomUUID(), "completed"]] as const) await store.createRun(RunSchema.parse({
+      id: randomUUID(), sessionId: id, operationKey, status, prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, startedAt: now,
+    }))
+    assert.deepEqual(await store.automationRunStatuses(automationId), { [id]: "failed" })
+    assert.deepEqual(await store.automationRunStatuses(randomUUID()), {})
+  })
+
+  it(`shares Moyai API denials across store readers and clears them when the run ends (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const reader = pool ? new PostgresStore(pool) : store
+    const id = randomUUID()
+    t.after(async () => {
+      try { await pool?.query("DELETE FROM runs WHERE id = $1", [id]) } finally { await store.close() }
+    })
+    await store.init()
+    await store.createRun(RunSchema.parse({
+      id, sessionId: randomUUID(), operationKey: randomUUID(), status: "running", prompt: "work",
+      harnessId: "codex", modelId: "m", writerEpoch: 1, startedAt: new Date().toISOString(),
+    }))
+
+    const denial = { route: "/api/bots", reason: "Permission denied.", errorClass: "orchestration.moyai_api.post.bots.403" } as const
+    assert.equal(await reader.getMoyaiApiDenial(id, "request"), undefined)
+    await store.recordMoyaiApiDenial(id, "request", denial)
+    assert.deepEqual(await reader.getMoyaiApiDenial(id, "request"), denial)
+    await reader.recordMoyaiApiDenial(id, "request", { ...denial, reason: "Different denial." })
+    assert.deepEqual(await store.getMoyaiApiDenial(id, "request"), denial)
+    assert.ok(!Object.hasOwn((await reader.getRun(id))!, "moyaiApiDenials"))
+
+    await reader.clearMoyaiApiDenials(id)
+    assert.equal(await store.getMoyaiApiDenial(id, "request"), undefined)
+    await store.recordMoyaiApiDenial(id, "request", denial)
+
+    await reader.updateRun(id, { status: "completed", finishedAt: new Date().toISOString() })
+    await store.recordMoyaiApiDenial(id, "request", denial)
+    assert.equal(await reader.getMoyaiApiDenial(id, "request"), undefined)
+  })
+
   it(`serializes concurrent updates to an unset setting (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
@@ -69,6 +123,10 @@ for (const backend of ["memory", "postgres"]) {
     const cleared = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, rescheduled)
     assert.equal(cleared?.closeCheckAt, null)
     assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, rescheduled), null)
+    // Unfinished rows come due again once they have gone unchecked for a while, after any pending close.
+    const quiet = await due(new Date(Date.now() + 7 * 60 * 60_000).toISOString())
+    assert.equal(quiet[0].prNumber, 2)
+    assert.deepEqual(quiet.map(row => row.prNumber).sort(), [1, 2, 4])
     // A publish finishing after the close webhook must leave verification queued for the new head.
     const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
     assert.equal(next.closeCheckAt, first)

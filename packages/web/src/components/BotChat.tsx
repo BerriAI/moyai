@@ -216,7 +216,7 @@ function BotSettings({ model, session, sessions, onOpenSession, isAdmin, onOpenG
           </>}
           {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update}
             refresh={async () => { setBusy(true); await model.loadBot(); setBusy(false) }} />
-            : <p className="management-muted">{editable ? "Everyone in this workspace can edit this public bot’s general settings."
+            : <p className="management-muted">{editable ? "Everyone in this workspace can edit this bot’s general settings."
               : "You have chat access. Only the owner can edit this bot."}</p>}
           {owner && <BotGitHubIdentity bot={bot} busy={busy} update={update} />}
           {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}
@@ -231,7 +231,8 @@ function BotSettings({ model, session, sessions, onOpenSession, isAdmin, onOpenG
         : activeTab === "Tools" ? <div className="bot-general">
           <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
           {error && <ErrorNotice>{error}</ErrorNotice>}
-        </div> : activeTab === "Slack" ? <BotSlack key={bot.id} bot={bot} sessionId={session.id} />
+        </div> : activeTab === "Slack" ? bot.incognito ? <div className="bot-general"><p className="management-muted">Incognito bots don’t use Slack, because replies there are visible to other people. Turn off incognito in General to connect Slack.</p></div>
+          : <BotSlack key={bot.id} bot={bot} sessionId={session.id} />
         : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>
     {edit && bot && editable && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}

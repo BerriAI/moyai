@@ -14,8 +14,8 @@ const item = (id: string, owner: string, fields: object = {}) => ({
   owner_user_id: owner, owner_user_email: owner + "@example.com", shared_via: null, shared_with: [], ...fields,
 })
 
-async function mountLibrary(t: TestContext, { wide = true, list }: { wide?: boolean; list: (params: URLSearchParams) => unknown }) {
-  const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/artifacts" })
+async function mountLibrary(t: TestContext, { wide = true, path = "/artifacts", list }: { wide?: boolean; path?: string; list: (params: URLSearchParams) => unknown }) {
+  const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost" + path })
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
   const observer = (entry: object) => class {
@@ -135,4 +135,39 @@ test("a page without matches moves on to the next one, and a narrow screen opens
   await type("y")
   assert.match(container.textContent!, /Loading artifacts/, "the last search's empty result does not answer this one")
   await settle(() => rows()[0]?.dataset.artifact === "y")
+})
+
+for (const wide of [true, false]) test(`a link to one page opens it without the list on a ${wide ? "wide" : "narrow"} screen`, async t => {
+  let loads = 0
+  const { window, container, settle, rows, search } = await mountLibrary(t, { wide, path: "/artifacts/b", list: () => {
+    loads++
+    return { artifacts: [item("a", "ana"), item("b", "ana")], next_offset: null }
+  } })
+  const button = (label: string) => container.querySelector<HTMLElement>(`[aria-label="${label}"]`)
+  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body b")
+  assert.ok(!search(), "the list stays out of the way")
+  assert.ok(!button("Next artifact"), "one page has nothing to step through")
+  assert.equal(loads, 0, "the list is not fetched until it is shown")
+
+  await act(async () => button(wide ? "Show list" : "All artifacts")!.click())
+  await settle(() => rows().length === 2)
+  assert.equal(window.location.pathname, wide ? "/artifacts/b" : "/artifacts")
+  await act(async () => rows()[0].click())
+  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body a")
+  assert.equal(rows().length, 2, "a page picked from the list keeps the list")
+})
+
+test("going back to the list after reloading a page keeps the list for the next pick", async t => {
+  const { window, container, settle, rows } = await mountLibrary(t, { path: "/artifacts/b", list: () => ({
+    artifacts: [item("a", "ana"), item("b", "ana")], next_offset: null,
+  }) })
+  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body b")
+  await act(async () => {
+    window.history.replaceState(null, "", "/artifacts")
+    window.dispatchEvent(new window.PopStateEvent("popstate"))
+  })
+  await settle(() => rows().length === 2)
+  await act(async () => rows()[1].click())
+  await settle(() => window.location.pathname === "/artifacts/b")
+  assert.equal(rows().length, 2)
 })

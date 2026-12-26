@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -24,6 +24,7 @@ import {
   type SandboxPlugin,
   type UserRole,
   type Run,
+  type RunStatus,
   type Session,
   type SessionEvent,
   type SessionEventKind,
@@ -51,6 +52,13 @@ const unstartedTaskFollowup = sql`(starts_with(r.operation_key, ${taskFollowupPr
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null, store: Store) => Promise<string | null>
+
+export type MoyaiApiDenial = {
+  route: string
+  reason: string
+  errorClass: `orchestration.moyai_api.${string}`
+}
+const MAX_RUN_API_DENIALS = 128
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -98,6 +106,8 @@ export interface SessionPullRequest {
 export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "sessionIds" | "updatedAt">>
 type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status" | "closeCheckAt">
 const CLOSE_CHECK_BATCH_SIZE = 25
+// A missed webhook would otherwise leave a finished pull request open forever.
+const OPEN_CHECK_INTERVAL_MS = 6 * 60 * 60_000
 
 export class CheckpointArchiveGone extends Error {
   statusCode = 409
@@ -227,9 +237,13 @@ export interface Store {
   pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Makes a bot's past sessions for this user, and the sessions those started, incognito. */
+  hideBotSessions(botId: string, userId: string): Promise<void>
   /** Newest first, excluding non-conversation events. */
   conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
+  /** Clears what the agent asked for, unless it has since asked for something else. */
+  acknowledgeAsk(id: string, ask: string): Promise<void>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
 
@@ -244,6 +258,8 @@ export interface Store {
   withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
   findTask(key: string): Promise<Session | null>
   countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
+  /** How each of an automation's runs went, by session. Later messages in that session do not change it. */
+  automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>>
   noteAutomationRun(id: string): Promise<void>
   nextAutomationAttempt(): Promise<number>
   recordAutomationOutcome(id: string, outcome: AutomationOutcome): Promise<void>
@@ -251,6 +267,11 @@ export interface Store {
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
+  githubPermissionDenials(runId: string): Promise<Record<string, string>>
+  recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
+  getMoyaiApiDenial(runId: string, key: string): Promise<MoyaiApiDenial | undefined>
+  recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial): Promise<void>
+  clearMoyaiApiDenials(runId: string): Promise<void>
   claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
@@ -560,6 +581,13 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
+  async automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>> {
+    const rows = await this.db.select({ sessionId: runsTable.sessionId, status: runsTable.status }).from(sessionsTable)
+      .innerJoin(runsTable, and(eq(runsTable.sessionId, sessionsTable.id), eq(runsTable.operationKey, sessionsTable.taskKey)))
+      .where(eq(sessionsTable.automationId, automationId))
+    return Object.fromEntries(rows.map(row => [row.sessionId, row.status as RunStatus]))
+  }
+
   async noteAutomationRun(id: string) {
     await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
   }
@@ -857,7 +885,7 @@ export class PostgresStore implements Store {
         if (!locked.rows.length) return
         const { rows } = await tx.execute<Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">>(sql`
           UPDATE runs r
-          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
+          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now(), moyai_api_denials = '{}'::jsonb
           WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
           RETURNING r.id, r.session_id AS "sessionId", r.harness_id AS "harnessId", r.model_id AS "modelId", r.trace_id AS "traceId"
         `)
@@ -1421,6 +1449,15 @@ export class PostgresStore implements Store {
     return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
   }
 
+  async hideBotSessions(botId: string, userId: string): Promise<void> {
+    await this.db.execute(sql`WITH RECURSIVE hidden AS (
+        SELECT id FROM sessions WHERE bot_id = ${botId} AND user_id = ${userId}
+        UNION SELECT child.id FROM sessions child
+          JOIN hidden ON hidden.id IN (child.parent_session_id, child.linked_from_session_id) AND child.user_id = ${userId}
+      ) UPDATE sessions SET incognito = TRUE WHERE id IN (SELECT id FROM hidden)`)
+    await this.notifyUserSessions(this.db, userId)
+  }
+
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
@@ -1440,6 +1477,12 @@ export class PostgresStore implements Store {
       if (!archive.rows.length) throw new CheckpointArchiveGone(key)
       return update(tx)
     })
+  }
+
+  async acknowledgeAsk(id: string, ask: string): Promise<void> {
+    const [row] = await this.db.update(sessionsTable).set({ needsYou: null, updatedAt: new Date() })
+      .where(and(eq(sessionsTable.id, id), eq(sessionsTable.needsYou, ask))).returning({ userId: sessionsTable.userId })
+    if (row) await this.notifyUserSessions(this.db, row.userId)
   }
 
   async deleteSession(id: string): Promise<boolean> {
@@ -1517,6 +1560,35 @@ export class PostgresStore implements Store {
   async getRun(id: string): Promise<Run | null> {
     const [row] = await this.db.select().from(runsTable).where(eq(runsTable.id, id))
     return row ? mapRun(row) : null
+  }
+
+  async githubPermissionDenials(runId: string) {
+    const [row] = await this.db.select({ denials: runsTable.githubPermissionDenials }).from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denials ?? {}
+  }
+
+  async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
+    await this.db.update(runsTable)
+      .set({ githubPermissionDenials: sql`${runsTable.githubPermissionDenials} || jsonb_build_object(${key}::text, ${permission}::text)` })
+      .where(eq(runsTable.id, runId))
+  }
+
+  async getMoyaiApiDenial(runId: string, key: string) {
+    const [row] = await this.db.select({ denial: sql<MoyaiApiDenial | null>`${runsTable.moyaiApiDenials} -> ${key}::text` })
+      .from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denial ?? undefined
+  }
+
+  async recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial) {
+    const denials = runsTable.moyaiApiDenials
+    await this.db.update(runsTable)
+      .set({ moyaiApiDenials: sql`${denials} || jsonb_build_object(${key}::text, ${JSON.stringify(denial)}::jsonb)` })
+      .where(and(eq(runsTable.id, runId), isNull(runsTable.finishedAt),
+        sql`NOT (${denials} ? ${key}::text) AND (SELECT count(*) FROM jsonb_object_keys(${denials})) < ${MAX_RUN_API_DENIALS}`))
+  }
+
+  async clearMoyaiApiDenials(runId: string) {
+    await this.db.update(runsTable).set({ moyaiApiDenials: {} }).where(eq(runsTable.id, runId))
   }
 
   async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
@@ -1623,7 +1695,10 @@ export class PostgresStore implements Store {
     const values: Record<string, unknown> = { ...patch }
     delete values.initiatorUserId
     delete values.initiatorSource
-    if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
+    if (patch.finishedAt) {
+      values.finishedAt = new Date(patch.finishedAt)
+      values.moyaiApiDenials = {}
+    }
     // The first attempt to execute wins; requeued attempts keep the original.
     if (patch.executingAt) values.executingAt = sql`COALESCE(${runsTable.executingAt}, ${new Date(patch.executingAt)})`
     if (patch.startedAt) delete values.startedAt
@@ -1988,6 +2063,7 @@ export class PostgresStore implements Store {
           visibility: b.visibility ?? "private",
           chatGuests: b.chatGuests ?? [],
           workspaceEdit: b.workspaceEdit ?? null,
+          incognito: b.incognito ?? false,
           mcpAccess: b.mcpAccess ?? "all",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
@@ -2288,8 +2364,10 @@ export class PostgresStore implements Store {
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const pr = sessionPullRequestsTable
     const rows = await this.db.select().from(pr)
-      .where(and(lte(pr.closeCheckAt, new Date(now)), ne(pr.status, "merged")))
-      .orderBy(asc(pr.closeCheckAt), asc(pr.repository), asc(pr.prNumber))
+      .where(or(and(lte(pr.closeCheckAt, new Date(now)), ne(pr.status, "merged")),
+        and(isNull(pr.closeCheckAt), inArray(pr.status, ["open", "clean"]),
+          lte(pr.updatedAt, new Date(Date.parse(now) - OPEN_CHECK_INTERVAL_MS)))))
+      .orderBy(asc(pr.closeCheckAt), asc(pr.updatedAt), asc(pr.repository), asc(pr.prNumber))
       .limit(CLOSE_CHECK_BATCH_SIZE)
     return rows.map(mapSessionPullRequest)
   }
@@ -2666,6 +2744,13 @@ export class MemoryStore implements Store {
     }).length
   }
 
+  async automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>> {
+    return Object.fromEntries([...this.runs.values()].filter(run => {
+      const session = this.sessions.get(run.sessionId)
+      return session?.automationId === automationId && run.operationKey === session.taskKey
+    }).map(run => [run.sessionId, run.status]))
+  }
+
   async noteAutomationRun(id: string) {
     const auto = this.automations.get(id)
     if (auto) auto.lastRunAt = new Date().toISOString()
@@ -2702,6 +2787,8 @@ export class MemoryStore implements Store {
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
   private runTimings = new Map<string, Set<string>>()
+  private runGitHubDenials = new Map<string, Record<string, string>>()
+  private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
   /** Pins on other people's sessions, by user and then session. */
   private memberPins = new Map<string, Map<string, boolean>>()
@@ -2880,6 +2967,16 @@ export class MemoryStore implements Store {
     }
     return results
   }
+  async hideBotSessions(botId: string, userId: string): Promise<void> {
+    const owned = [...this.sessions.values()].filter(session => session.userId === userId)
+    const pending = owned.filter(session => session.botId === botId)
+    for (const session of pending) {
+      session.incognito = true
+      pending.push(...owned.filter(child => !pending.includes(child)
+        && (child.parentSessionId === session.id || child.linkedFromSessionId === session.id)))
+    }
+    this.notifyUserSessions(userId)
+  }
   async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
     const existing = this.sessions.get(id)
     if (!existing) return null
@@ -2887,6 +2984,9 @@ export class MemoryStore implements Store {
     this.sessions.set(id, next)
     this.notifyUserSessions(next.userId)
     return { ...next }
+  }
+  async acknowledgeAsk(id: string, ask: string): Promise<void> {
+    if (this.sessions.get(id)?.needsYou === ask) await this.updateSession(id, { needsYou: null })
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
@@ -2947,6 +3047,25 @@ export class MemoryStore implements Store {
   async getRun(id: string): Promise<Run | null> {
     const r = this.runs.get(id)
     return r ? { ...r } : null
+  }
+  async githubPermissionDenials(runId: string) {
+    return this.runGitHubDenials.get(runId) ?? {}
+  }
+  async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
+    if (this.runs.has(runId)) this.runGitHubDenials.set(runId, { ...this.runGitHubDenials.get(runId), [key]: permission })
+  }
+  async getMoyaiApiDenial(runId: string, key: string) {
+    return this.runApiDenials.get(runId)?.get(key)
+  }
+  async recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial) {
+    const run = this.runs.get(runId)
+    if (!run || run.finishedAt) return
+    let denials = this.runApiDenials.get(runId)
+    if (!denials) this.runApiDenials.set(runId, denials = new Map())
+    if (denials.size < MAX_RUN_API_DENIALS && !denials.has(key)) denials.set(key, denial)
+  }
+  async clearMoyaiApiDenials(runId: string) {
+    this.runApiDenials.delete(runId)
   }
   async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
     if (!this.runs.has(id)) return false
@@ -3029,6 +3148,7 @@ export class MemoryStore implements Store {
       executingAt: existing.executingAt ?? patch.executingAt ?? null,
     }
     this.runs.set(id, next)
+    if (patch.finishedAt) this.runApiDenials.delete(id)
     return { ...next }
   }
 
@@ -3407,9 +3527,12 @@ export class MemoryStore implements Store {
   }
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const cutoff = new Date(now).toISOString()
+    const stale = new Date(Date.parse(now) - OPEN_CHECK_INTERVAL_MS).toISOString()
     return [...this.pullRequests.values()]
-      .filter(pr => pr.status !== "merged" && pr.closeCheckAt && pr.closeCheckAt <= cutoff)
-      .sort((a, b) => a.closeCheckAt!.localeCompare(b.closeCheckAt!) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
+      .filter(pr => pr.closeCheckAt ? pr.status !== "merged" && pr.closeCheckAt <= cutoff
+        : (pr.status === "open" || pr.status === "clean") && pr.updatedAt <= stale)
+      // Postgres sorts missing times last, so pending closes go first here too.
+      .sort((a, b) => (a.closeCheckAt ?? "9999").localeCompare(b.closeCheckAt ?? "9999") || a.updatedAt.localeCompare(b.updatedAt) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
       .slice(0, CLOSE_CHECK_BATCH_SIZE)
       .map(pr => ({ ...pr }))
   }
@@ -3630,7 +3753,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
-  const { ttfrObservations: _ttfrObservations, ...run } = r
+  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
   return {
     ...run,
     status: r.status as Run["status"],

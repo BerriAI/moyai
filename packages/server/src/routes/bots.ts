@@ -11,8 +11,9 @@ import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
 import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
+import { requestSessions } from "../runtime/incognito.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { getRequestUser, type AuthUser } from "../auth/auth.js"
+import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { Email } from "./auth.js"
@@ -33,6 +34,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   githubIdentity: true,
   enabled: true,
   visibility: true,
+  incognito: true,
   mcpAccess: true,
 }).partial()).extend({
   expectedUpdatedAt: z.string().optional(),
@@ -85,8 +87,7 @@ async function workOutputs(store: Store, sessionIds: string[]) {
   return outputs
 }
 
-async function botActivity(store: Store, userId: string, botId: string, offset: number, limit: number): Promise<BotActivity> {
-  const sessions = await store.listSessions(userId)
+async function botActivity(store: Store, sessions: Session[], botId: string, offset: number, limit: number): Promise<BotActivity> {
   const children = new Map<string, Session[]>()
   // Roots include externally initiated sessions (e.g. Slack threads): bot-attributed
   // sessions without a parent, but not parented sessions lacking a task key.
@@ -161,7 +162,7 @@ export function registerBotRoutes(
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const bots = await store.listBots()
+    const bots = (await store.listBots()).filter(bot => !bot.incognito || !actingUser(request))
     if ((request.query as { scope?: string }).scope === "mine") return { bots: bots.filter(bot => bot.ownerId === user.id) }
     let account: ReturnType<typeof findDirectoryUser> | undefined
     const viewer = () => account ??= findDirectoryUser(store, user.id)
@@ -187,7 +188,7 @@ export function registerBotRoutes(
       limit: z.coerce.number().int().min(1).max(100).default(30),
     }).safeParse(request.query)
     if (!query.success) return reply.status(400).send({ error: "Invalid work page." })
-    return botActivity(store, user.id, request.params.id, query.data.offset, query.data.limit)
+    return botActivity(store, await requestSessions(store, user.id, Boolean(actingUser(request))), request.params.id, query.data.offset, query.data.limit)
   })
 
   app.post("/api/bots", async (request, reply) => {
@@ -207,7 +208,8 @@ export function registerBotRoutes(
       avatarIcon: body.avatarIcon,
       avatarColor: body.avatarColor,
       ownerId: user.id,
-      visibility: "private",
+      visibility: body.incognito === true ? "private" : body.visibility ?? "private",
+      ...(body.incognito !== undefined && { incognito: body.incognito }),
       mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
@@ -221,6 +223,9 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    if (bot.visibility === "team" && !await canShareWithTeam(user)) {
+      return reply.status(400).send({ error: "My team is not an available visibility option." })
+    }
     await orchestrator.sandboxRegistry?.refreshIfStale()
     try {
       orchestrator.getBlueprint(bot.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
@@ -264,8 +269,14 @@ export function registerBotRoutes(
       if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
         throw taskError(400, "My team is not an available visibility option.")
       }
+      const incognito = patch.incognito ?? existing.incognito ?? false
+      if (incognito) {
+        if (chatAccess || (patch.visibility && patch.visibility !== "private")) throw taskError(400, "Only you can use an incognito bot. Change Privacy to Standard to share it.")
+        patch.visibility = "private"
+        if (!existing.incognito) await tx.hideBotSessions(id, existing.ownerId)
+      }
       const visibility = patch.visibility ?? existing.visibility ?? "private"
-      let chatGuests = visibility === "private" ? existing.chatGuests ?? [] : []
+      let chatGuests = visibility === "private" && !incognito ? existing.chatGuests ?? [] : []
       if (chatAccess) {
         if (visibility !== "private") throw taskError(400, "Individual chat access requires a private bot.")
         const guests = await changeChatAccess(tx, existing, chatAccess)
@@ -288,7 +299,9 @@ export function registerBotRoutes(
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const settings = chatSettings(bot.ownerId === user.id ? bot : sharedBot(bot))
-    const session = await orchestrator.createSession({ ...settings, userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
+    const session = await orchestrator.createSession({
+      ...settings, userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin", acting: Boolean(actingUser(request)),
+    })
     return { session }
   })
 
