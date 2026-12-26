@@ -65,6 +65,8 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
+/** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */
+const takesSkills = (session: Session) => !session.unpersonalized && (!session.botId || Boolean(session.botPersonalTools))
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 const defaultBoardScope: BoardScope = { kind: "all" }
 
@@ -170,13 +172,15 @@ function App({ account, onAccountChange }: {
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
-    const targetId = selected ? (selected.botId && !selected.botPersonalTools ? null : selected.id) : (sessionLoadError ? null : activeSessionId)
+    const targetId = selected ? (takesSkills(selected) ? selected.id : null) : (sessionLoadError ? null : activeSessionId)
     navigateSession(targetId, { pendingSkill: skill })
   }
   React.useEffect(() => {
-    if (pendingSkill && activeSession?.id === activeSessionId && activeSession.botId && !activeSession.botPersonalTools) {
+    if (pendingSkill && activeSession?.id === activeSessionId && !takesSkills(activeSession)) {
       navigateSession(null, { pendingSkill })
     }
+    // Choosing a skill for a new unpersonalized chat makes it a personalized one.
+    if (pendingSkill && !activeSessionId) setIncognito(mode => mode && "personalized")
   }, [pendingSkill, activeSession, activeSessionId, navigateSession])
   const [timeline, setTimeline] = React.useState(emptyTimeline)
   const [runs, setRuns] = React.useState<Run[]>([])
@@ -996,7 +1000,7 @@ function App({ account, onAccountChange }: {
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
-            mentionsEnabled={Boolean(account?.skillsEnabled && !(activeSessionId ? activeSession?.unpersonalized : incognito === "unpersonalized") && !activeSession?.sharedBy && (!activeSession?.botId || activeSession.botPersonalTools))}
+            mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (activeSession ? takesSkills(activeSession) : Boolean(activeSessionId) || incognito !== "unpersonalized"))}
             onOpenSlackSettings={openSlackSettings}
             isAdmin={account?.role === "admin"}
             onOpenGatewaySettings={() => openSettings("gateway")}

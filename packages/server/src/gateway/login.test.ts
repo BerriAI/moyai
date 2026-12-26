@@ -541,7 +541,7 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   it("leaves an unpersonalized chat without its owner's memory, preferences and connections", async t => {
-    const { store, orchestrator, userId, task } = await taskMcpFixture(t)
+    const { app, store, orchestrator, userId, task } = await taskMcpFixture(t)
     await writeResponsePreference(store, userId, "Answer in haiku")
     await writeOrganizationInstructions(store, "Cite sources")
     const slack = t.mock.method(orchestrator.credentials.slack, "forTurn", async () => ({ slackToken: "slack" }))
@@ -564,6 +564,15 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(clean[key], undefined, key)
     }
     assert.deepEqual([slack.mock.callCount(), vault.mock.callCount()], calls)
+    // Connectors declared inline in a model request are off too, for the harness and for scripts.
+    const infer = (key: string | undefined, path: string, tools?: object[]) => app.inject({
+      method: "POST", url: `/api/internal/gateway${path}`, headers: { authorization: `Bearer ${key}` }, payload: { model: "test", input: "hi", tools },
+    })
+    const inline = [{ type: "mcp", server_url: "litellm_proxy" }]
+    assert.equal((await infer(usual.gatewayApiKey, "/v1/responses", inline)).statusCode, 200)
+    assert.match((await infer(clean.gatewayApiKey, "/v1/responses", inline)).body, /Connectors are off/)
+    assert.match((await infer(clean.gatewayScriptToken, "/scripts/v1/responses", inline)).body, /Connectors are off/)
+    assert.equal((await infer(clean.gatewayApiKey, "/v1/responses")).statusCode, 200)
     // It can still work: models, the computer and child sessions stay.
     assert.ok(clean.gatewayApiKey && clean.computerKey && clean.orchestration)
   })
