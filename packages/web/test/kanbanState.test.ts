@@ -57,9 +57,9 @@ test("columnForSession prioritizes every runtime status over manual stages", () 
   assert.equal(columnForSession({ ...base, status: "checkpointing" }), "done")
   // A failed run stays failed while its workspace is saved, whatever its timers still say.
   const saving = { ...base, status: "checkpointing" as const, checkInAt: new Date(Date.now() + 60_000).toISOString() }
-  assert.equal(columnForSession({ ...saving, lastRunFailed: true }), "done")
+  assert.equal(columnForSession({ ...saving, checkpointAfterFailure: true }), "done")
   assert.equal(columnForSession(saving), "in_progress")
-  assert.equal(cardNote({ column: "done", session: { ...saving, lastRunFailed: true } }), "The run failed")
+  assert.equal(cardNote({ column: "done", session: { ...saving, checkpointAfterFailure: true } }), "The run failed")
   assert.equal(columnForSession({ ...base, status: "waiting_approval", boardStage: "done" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "idle" }), "done")
   assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "done")

@@ -88,9 +88,6 @@ export const SessionSchema = z.object({
   // Whether the parent session is waiting on an unfinished turn of this child: its result will wake the parent.
   // Computed on authenticated session list responses. Never accepted as input.
   wakesParent: z.boolean().optional(),
-  // Set while the workspace is saved after the last run to finish failed, when the status no longer says it failed.
-  // Computed on authenticated session list responses. Never accepted as input.
-  lastRunFailed: z.boolean().optional(),
   // The owner's name, for a viewer who reached this session through its Slack channel.
   // Computed on authenticated responses. Never accepted as input.
   sharedBy: z.string().optional(),
@@ -117,6 +114,8 @@ export const SessionSchema = z.object({
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   checkpointStartedAt: z.string().nullable().optional(),
+  // Whether the session was failed when its latest checkpoint started, since "checkpointing" hides that.
+  checkpointAfterFailure: z.boolean().optional(),
   // Backoff after a failed idle checkpoint, shared by every server replica. It applies only while the
   // session keeps this sandbox and has not been active since.
   idleCheckpointRetry: z.object({

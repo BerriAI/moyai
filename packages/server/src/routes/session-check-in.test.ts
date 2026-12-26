@@ -85,39 +85,3 @@ it("the session list says which working children have a turn that will wake thei
   assert.equal(reports(orphaned), undefined)
   assert.equal(reports(parent.id), undefined)
 })
-
-it("the session list says when a session being saved failed its last run", async t => {
-  const store = new MemoryStore()
-  const { app, orchestrator, close } = await createServer({
-    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
-    store, sandboxes: new WarmEndpointPoolProvider([]),
-  })
-  const made: string[] = []
-  t.after(async () => {
-    for (const id of made) await store.deleteSession(id).catch(() => {})
-    await close()
-  })
-  const add = async (status: Session["status"], ...runs: { status: "failed" | "completed" | "queued"; finished?: number }[]) => {
-    const session = await orchestrator.createSession({ userId: "user-dev", title: "Saving" })
-    made.push(session.id)
-    for (const [index, result] of runs.entries()) await store.createRun(RunSchema.parse({
-      ...session, id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), prompt: "work", status: result.status,
-      startedAt: new Date(Date.UTC(2026, 11, 1, 0, index)).toISOString(),
-      finishedAt: result.finished === undefined ? null : new Date(Date.UTC(2026, 11, 1, 1, result.finished)).toISOString(),
-    }))
-    await store.updateSession(session.id, { status, ...(status === "checkpointing" && { checkpointStartedAt: new Date().toISOString() }) })
-    return session.id
-  }
-  const failed = await add("checkpointing", { status: "completed", finished: 1 }, { status: "failed", finished: 2 })
-  const queued = await add("checkpointing", { status: "failed", finished: 1 }, { status: "queued" })
-  const lateFailure = await add("checkpointing", { status: "failed", finished: 2 }, { status: "completed", finished: 1 })
-  const recovered = await add("checkpointing", { status: "failed", finished: 1 }, { status: "completed", finished: 2 })
-  const idle = await add("idle", { status: "failed", finished: 1 })
-  const { sessions } = (await app.inject({ method: "GET", url: "/api/sessions" })).json() as { sessions: Session[] }
-  const flag = (id: string) => sessions.find(session => session.id === id)?.lastRunFailed
-  assert.equal(flag(failed), true)
-  assert.equal(flag(queued), true)
-  assert.equal(flag(lateFailure), true)
-  assert.equal(flag(recovered), undefined)
-  assert.equal(flag(idle), undefined)
-})

@@ -92,10 +92,10 @@ export function needsYou(session: Session): boolean {
 }
 
 /** Saving the workspace happens after the agent is done, and can be retried for days, so a saving session
-    reads as the state it was in before: failed if its last run failed, otherwise idle. */
-export function settledStatus({ status, lastRunFailed }: Pick<Session, "status" | "lastRunFailed">): Session["status"] {
+    reads as the state it was in before: failed or idle. */
+export function settledStatus({ status, checkpointAfterFailure }: Pick<Session, "status" | "checkpointAfterFailure">): Session["status"] {
   if (status !== "checkpointing") return status
-  return lastRunFailed ? "failed" : "idle"
+  return checkpointAfterFailure ? "failed" : "idle"
 }
 
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */

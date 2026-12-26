@@ -41,6 +41,7 @@ export const sessionsTable = pgTable("sessions", {
   workspaceRestartNotice: text("workspace_restart_notice"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
   checkpointStartedAt: timestamp("checkpoint_started_at", { withTimezone: true }),
+  checkpointAfterFailure: boolean("checkpoint_after_failure").notNull().default(false),
   idleCheckpointRetry: jsonb("idle_checkpoint_retry").$type<NonNullable<Session["idleCheckpointRetry"]>>(),
   latestCheckpointKey: text("latest_checkpoint_key"),
   checkpointNativeSessionId: text("checkpoint_native_session_id"),
@@ -324,6 +325,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_started_at TIMESTAMPTZ`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_after_failure BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE OR REPLACE FUNCTION clear_session_checkpoint_start() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.checkpoint_started_at := NULL;
