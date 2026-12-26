@@ -24,6 +24,8 @@ LiteLLM finds the person by their verified email, so each person needs a LiteLLM
 
 The agent can also call the APIs an admin added as LiteLLM services. LiteLLM adds the key. When a call needs approval, Moyai asks the person in the chat, and only the person the run works for can approve it. When they have not connected their own key, the agent gives them the link.
 
+When a service is a Postgres database, the agent gets a local address for it and connects with any Postgres client, without a password. LiteLLM logs in with the account the admin set, and that account decides what the agent can read and change, so give it only the rights it needs. Connections close when the turn ends.
+
 Images and additional models in scripts use the session too, so password users can use them. A script can call the models that both the agent and the person may use, up to 200. This includes making, checking, and downloading videos. LiteLLM sessions do not reach provider pass-through routes, such as fal, so scripts cannot use those.
 
 The Skills Hub and Moyai's own model catalog still use the connection from **Settings → AI Gateway**.

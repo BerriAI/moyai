@@ -112,7 +112,7 @@ async function probe(t: { after: (fn: () => Promise<void>) => void }, gatewayPat
     relayedSecrets: { STRIPE_KEY: { host: "api.example.test", value: secrets["relayedSecrets.*.value"] } },
     gatewayServices: {
       url: `${serverUrl}/api/internal/gateway/apis/`, token: secrets["gatewayServices.token"],
-      available: [{ name: "stripe", url: "https://api.example.test", howToUse: "", allow: [{ methods: ["GET"], paths: ["/*"], asks: false }] }],
+      available: [{ name: "stripe", type: "http", url: "https://api.example.test", howToUse: "", allow: [{ methods: ["GET"], paths: ["/*"], asks: false }] }],
     },
     computerKey: secrets.computerKey, steeringKey: secrets.steeringKey,
     gitRelay: { baseUrl: `${serverUrl}/api/internal/git/`, token: secrets["gitRelay.token"] },

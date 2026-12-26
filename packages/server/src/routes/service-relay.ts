@@ -1,8 +1,9 @@
-import { Readable } from "node:stream"
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import { pipeline, Readable } from "node:stream"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import { createWebSocketStream, type WebSocket } from "ws"
 import { z } from "zod"
 import { activeCredentialGrant } from "../credentials/grants.js"
-import { actingFor, type AgentSessions } from "../gateway/agent-sessions.js"
+import { actingFor, ConnectionRefused, type AgentSessions } from "../gateway/agent-sessions.js"
 import type { DelegatedGatewayLogin } from "../gateway/login.js"
 import type { Store } from "../db/store.js"
 import type { RunAccess } from "./gateway-relay.js"
@@ -15,9 +16,11 @@ const ownHeaders = new Set([
   "upgrade", "proxy-authorization", "proxy-connection", "expect", "accept-encoding",
 ])
 const bodyHeaders = new Set(["connection", "keep-alive", "content-length", "content-encoding", "transfer-encoding", "set-cookie"])
+const databasePath = /^\/apis\/[a-z0-9_-]+\/connect$/
+const CHECK_MS = 15_000
 const Answer = z.object({ approvalId: z.string().min(1), requestId: z.string().min(1) })
 
-/** Passes a run's API calls on to LiteLLM, which checks them and adds the key. */
+/** Passes a run's API calls and database connections on to LiteLLM, which checks them and adds the key. */
 export function registerServiceRelay(
   app: FastifyInstance, login: Pick<DelegatedGatewayLogin, "open" | "account">, store: Store, sessions: AgentSessions,
 ) {
@@ -53,7 +56,7 @@ export function registerServiceRelay(
   void app.register(async scope => {
     scope.removeAllContentTypeParsers()
     scope.addContentTypeParser("*", (_request, payload, done) => done(null, payload))
-    scope.all<{ Body?: Readable }>(`${servicesPath}/*`, async (request, reply) => {
+    const passOn = async (request: FastifyRequest<{ Body?: Readable }>, reply: FastifyReply) => {
       reply.header("cache-control", "no-store")
       const active = await activeRun(request)
       if (!active) return reply.code(403).send({ error: "This run is no longer active." })
@@ -76,6 +79,58 @@ export function registerServiceRelay(
       // The app shares this origin, so an API's page must never run here.
       reply.header("x-content-type-options", "nosniff").header("content-security-policy", "default-src 'none'; sandbox")
       return response.body ? reply.send(Readable.fromWeb(response.body)) : reply.send()
+    }
+    const methods = scope.supportedMethods.filter(method => method !== "GET")
+    scope.route<{ Body?: Readable }>({ method: methods, url: `${servicesPath}/*`, handler: passOn })
+
+    // LiteLLM is asked before the connection is accepted, so the sandbox sees its refusal as an HTTP status.
+    const opened = new WeakMap<FastifyRequest["raw"], WebSocket>()
+    scope.route<{ Body?: Readable }>({
+      method: "GET", url: `${servicesPath}/*`, handler: passOn,
+      preValidation: async (request, reply) => {
+        if (!request.ws) return
+        const active = await activeRun(request)
+        const path = (request.raw.url ?? "").slice("/api/internal/gateway".length)
+        if (!active || !databasePath.test(path)) return reply.code(403).send({ error: "This run can't open this connection." })
+        try {
+          const remote = await sessions.connect(active.run, active.acting, path)
+          opened.set(request.raw, remote)
+          request.raw.socket.once("close", () => remote.terminate())
+          if (request.raw.socket.destroyed) remote.terminate()
+        } catch (error) {
+          if (!(error instanceof ConnectionRefused)) throw error
+          return reply.code(error.statusCode).header("x-litellm-error", error.code).send({ error: error.message })
+        }
+      },
+      wsHandler: (socket, request) => carry(socket, opened.get(request.raw)!, async () => {
+        const active = await activeRun(request)
+        if (active) await sessions.keep(active.run, active.acting)
+        return !!active
+      }),
     })
   })
+}
+
+/** Passes both ways until either side leaves, or the run is over. */
+function carry(sandbox: WebSocket, litellm: WebSocket, allowed: () => Promise<boolean>): void {
+  const close = () => {
+    clearInterval(checking)
+    sandbox.terminate()
+    litellm.terminate()
+  }
+  let answered = true
+  sandbox.on("pong", () => { answered = true })
+  const checking = setInterval(() => {
+    if (!answered) return close()
+    answered = false
+    sandbox.ping()
+    allowed().then(still => { if (!still) close() }, close)
+  }, CHECK_MS)
+  // Closing sends what is still on its way first, so the database hears that the client left.
+  sandbox.once("close", () => {
+    clearInterval(checking)
+    litellm.close()
+  })
+  const [near, far] = [createWebSocketStream(sandbox), createWebSocketStream(litellm)]
+  pipeline(near, far, near, error => { if (error) close() })
 }

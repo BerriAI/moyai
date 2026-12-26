@@ -175,12 +175,13 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: secretOrEmpty().optional(),
   gatewayMcpScope: z.string().optional(),
-  // APIs the agent can call through LiteLLM, which holds their keys. `url` is a relay on the Moyai server.
+  // APIs and databases the agent can use through LiteLLM, which holds their keys. `url` is a relay on the Moyai server.
   gatewayServices: z.object({
     url: z.string().min(1),
     token: secret(),
     available: z.array(z.object({
       name: z.string().min(1),
+      type: z.enum(["http", "postgres"]).default("http"),
       url: z.string(),
       howToUse: z.string(),
       connectUrl: z.string().optional(),

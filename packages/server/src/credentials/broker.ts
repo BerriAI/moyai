@@ -60,8 +60,8 @@ export class CredentialBroker {
         gatewayServices: gateway.gatewayServices && {
           url: gateway.gatewayServices.url,
           token: new Secret(gateway.gatewayServices.token),
-          available: gateway.gatewayServices.available.map(({ name, url, allow, how_to_use, connect_url }) => ({
-            name, url, howToUse: how_to_use, connectUrl: connect_url ?? undefined,
+          available: gateway.gatewayServices.available.map(({ name, type, url, allow, how_to_use, connect_url }) => ({
+            name, type, url, howToUse: how_to_use, connectUrl: connect_url ?? undefined,
             allow: allow.map(({ methods, paths, approval }) => ({ methods, paths, asks: approval === "required" })),
           })),
         },

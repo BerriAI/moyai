@@ -4,6 +4,7 @@ import { request as httpsRequest } from "node:https"
 import { pipeline } from "node:stream"
 import { GATEWAY_REQUEST_BYTES, reveal, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { z } from "zod"
+import { DatabaseRelay } from "./database-relay.js"
 import { listenOnLoopback, newPlaceholder, plainPath, readRequestBody } from "./loopback-relay.js"
 
 type Services = NonNullable<RunnerTurnRequest["gatewayServices"]>
@@ -15,7 +16,7 @@ const NeedsApproval = z.object({ error: z.object({ approval_id: z.string().min(1
 const SHOWN_BODY_CHARS = 4000
 
 /**
- * Lets the agent call the APIs LiteLLM holds the keys for. The agent sends a placeholder, the relay
+ * Lets the agent use the APIs and databases LiteLLM holds the keys for. The agent sends a placeholder, the relay
  * sends the turn's grant to the Moyai server, and LiteLLM adds the key. When LiteLLM wants a person
  * to agree first, the relay asks them the way Moyai asks about a tool, and then sends the call again.
  */
@@ -23,6 +24,7 @@ export class ServiceRelay {
   private grant?: { services: Services; placeholder: string; turn: AbortSignal; ask?: AskPerson }
   /** One question per LiteLLM request ID, so a call the agent repeats while it waits asks nobody twice. */
   private readonly asked = new Map<string, Promise<void>>()
+  private readonly databases = new DatabaseRelay()
   private readonly server = createServer((incoming, outgoing) => {
     this.handle(incoming, outgoing).catch(() => {
       if (!outgoing.headersSent) outgoing.writeHead(502, { "content-type": "text/plain" })
@@ -43,7 +45,7 @@ export class ServiceRelay {
     this.grant = { services, placeholder, turn }
     return {
       env: { MOYAI_APIS_URL: `http://127.0.0.1:${port}`, MOYAI_APIS_TOKEN: placeholder },
-      instructions: instructions(services),
+      instructions: instructions(services, await this.databases.begin(services)),
     }
   }
 
@@ -54,10 +56,12 @@ export class ServiceRelay {
   end(): void {
     this.grant = undefined
     this.asked.clear()
+    this.databases.end()
   }
 
   close(): void {
     this.end()
+    this.databases.close()
     this.server.close()
     this.server.closeAllConnections()
   }
@@ -136,17 +140,26 @@ function passOn(response: IncomingMessage, head: Buffer | undefined, outgoing: S
   else pipeline(response, outgoing, () => {})
 }
 
-function instructions({ available }: Services): string {
-  const [first] = available
+function instructions({ available }: Services, databases: ReadonlyMap<string, number>): string {
+  const apis = available.filter(({ type }) => type === "http")
+  const described = (service: Services["available"][number], text: string) =>
+    [`- ${service.name}, which is ${service.url}. ${text}`, service.howToUse && `  ${service.howToUse}`].filter(Boolean)
   return [
-    "You can call these APIs through LiteLLM. It adds the key itself, so never ask for one:",
-    ...available.map(({ name, url, howToUse, connectUrl, allow }) => [
-      `- ${name}, which is ${url}. Allowed: ${allow.map(({ methods, paths, asks }) =>
-        `${methods.join(", ")} ${paths.join(" ")}${asks ? " (the user is asked first)" : ""}`).join("; ")}.`,
-      howToUse && `  ${howToUse}`,
-      connectUrl && `  The user has not connected their own key yet. Ask them to open ${connectUrl}, then try again.`,
-    ].filter(Boolean).join("\n")),
-    `Put the API's name before the path, for example: curl "$MOYAI_APIS_URL/${first!.name}/path" -H "Authorization: Bearer $MOYAI_APIS_TOKEN". ` +
-    "When the user is asked first, the call waits for their answer. If it times out, send exactly the same request again.",
+    ...(apis.length ? [
+      "You can call these APIs through LiteLLM. It adds the key itself, so never ask for one:",
+      ...apis.flatMap(service => [
+        ...described(service, `Allowed: ${service.allow.map(({ methods, paths, asks }) =>
+          `${methods.join(", ")} ${paths.join(" ")}${asks ? " (the user is asked first)" : ""}`).join("; ")}.`),
+        ...(service.connectUrl ? [`  The user has not connected their own key yet. Ask them to open ${service.connectUrl}, then try again.`] : []),
+      ]),
+      `Put the API's name before the path, for example: curl "$MOYAI_APIS_URL/${apis[0]!.name}/path" -H "Authorization: Bearer $MOYAI_APIS_TOKEN". ` +
+      "When the user is asked first, the call waits for their answer. If it times out, send exactly the same request again.",
+    ] : []),
+    ...(databases.size ? [
+      "You can use these Postgres databases through LiteLLM. It logs in itself, so connect to the address given here, without a password and without TLS:",
+      ...available.filter(({ type }) => type === "postgres").flatMap(service =>
+        described(service, `Connect to postgres://agent@127.0.0.1:${databases.get(service.name)}/${new URL(service.url).pathname.slice(1)}`)),
+      "What you may do there is up to the database account. Connections close when your turn ends.",
+    ] : []),
   ].join("\n")
 }

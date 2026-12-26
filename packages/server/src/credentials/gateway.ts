@@ -42,7 +42,7 @@ export class GatewayCredentials {
     }
   }
 
-  /** The APIs this turn can call through LiteLLM. A bot only gets the tools its owner picked, and these are not among them. */
+  /** The APIs and databases this turn can use through LiteLLM. A bot only gets the tools its owner picked, and these are not among them. */
   private async services(run: Run, session: Session, userId: string | null, access: RunnerAccess) {
     const { agentSessions, login } = this.gateway
     if (!agentSessions || !login || !userId || !access.gatewayServiceToken || session.botId) return undefined
