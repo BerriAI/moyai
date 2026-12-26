@@ -117,3 +117,51 @@ test("shows the session title under the input, sharing the row with the model", 
   screen.label = "Fix the retry count in the billing worker's backoff loop"
   assert.equal(footer(), "  Fix the retry count in the… claude-code · anthropic/claud…")
 })
+
+test("Option+Backspace deletes the word before the cursor, stopping at punctuation", async t => {
+  const stdin = Object.assign(new PassThrough(), { setRawMode: () => stdin }) as unknown as NodeJS.ReadStream
+  const stdout = { columns: 80, write: () => true, on() {}, off() {} } as unknown as NodeJS.WriteStream
+  const screen = new Screen(stdin, stdout, plain, { submit() {}, interrupt() {}, exit() {}, commands: () => [] })
+  screen.start()
+  t.after(() => screen.close())
+  const press = async (keys: string) => {
+    stdin.push(keys)
+    await new Promise(setImmediate)
+    return screen.input
+  }
+
+  await press("resume session 6dd4b0ea-efaa-45b0-9878-2d1aa6b42b1e and take")
+  for (const step of [
+    "resume session 6dd4b0ea-efaa-45b0-9878-2d1aa6b42b1e and ",
+    "resume session 6dd4b0ea-efaa-45b0-9878-2d1aa6b42b1e ",
+    "resume session 6dd4b0ea-efaa-45b0-9878-",
+    "resume session 6dd4b0ea-efaa-45b0-9878",
+    "resume session 6dd4b0ea-efaa-45b0-",
+    "resume session 6dd4b0ea-efaa-45b0",
+    "resume session 6dd4b0ea-efaa-",
+    "resume session 6dd4b0ea-efaa",
+    "resume session 6dd4b0ea-",
+    "resume session 6dd4b0ea",
+    "resume session ",
+    "resume ",
+    "",
+  ]) assert.equal(await press("\x1b\x7f"), step)
+
+  await press("fix the bug")
+  assert.equal(await press("\x1b[D\x1b[D\x1b[D\x1b\x7f"), "fix bug", "only the text before the cursor is deleted")
+  assert.equal(await press("\x7f"), "fixbug", "a plain Backspace still deletes one character")
+
+  screen.input = ""
+  screen.cursor = 0
+  assert.equal(await press("un cafe\u0301\x1b\x7f"), "un ", "a combining accent goes with its word")
+  assert.equal(await press("ok =\u0338\x1b\x7f"), "un ok ", "and with the symbol it marks")
+  assert.equal(await press("\x1b\x7f"), "un ")
+
+  const long = "a".repeat(50_000)
+  screen.input = `${long}!`
+  screen.cursor = screen.input.length
+  const started = Date.now()
+  assert.equal(await press("\x1b\x7f"), long)
+  assert.equal(await press("\x1b\x7f"), "")
+  assert.ok(Date.now() - started < 2_000, "a long pasted word is deleted without stalling")
+})

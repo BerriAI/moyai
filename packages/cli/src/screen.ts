@@ -282,6 +282,24 @@ export class Screen {
     if (name === "right") return this.edit(input, cursor + 1)
     if (name === "home" || (key.ctrl && name === "a")) return this.edit(input, 0)
     if (name === "end" || (key.ctrl && name === "e")) return this.edit(input, input.length)
+    if (name === "backspace" && key.meta) {
+      // Option+Backspace: the word before the cursor, or the run of punctuation, with any spaces after it.
+      const before = Array.from(input.slice(0, cursor))
+      const kind = (character: string) => /\s/u.test(character) ? "space" : /[\p{L}\p{N}_]/u.test(character) ? "word" : "other"
+      /** Where the character ending at `end` starts, counting combining marks as part of the character they follow. */
+      const base = (end: number) => {
+        let at = end - 1
+        while (at > 0 && /\p{M}/u.test(before[at]!)) at--
+        return at
+      }
+      let end = before.length
+      while (end && kind(before[end - 1]!) === "space") end--
+      const run = end ? kind(before[base(end)]!) : ""
+      while (end && kind(before[base(end)]!) === run) end = base(end)
+      before.length = end
+      const kept = before.join("")
+      return this.edit(kept + input.slice(cursor), kept.length)
+    }
     if (name === "backspace") return cursor ? this.edit(input.slice(0, cursor - 1) + input.slice(cursor), cursor - 1) : undefined
     if (name === "delete") return this.edit(input.slice(0, cursor) + input.slice(cursor + 1), cursor)
     if (key.ctrl && name === "u") return this.edit(input.slice(cursor), 0)
