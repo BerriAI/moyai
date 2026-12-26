@@ -933,9 +933,10 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
       if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
       const turn = request.body as RunnerTurnRequest
-      runnerRequests.set(turn.prompt, turn)
+      const message = turn.prompt.split("User request:\n").at(-1)!
+      runnerRequests.set(message, turn)
       turn.harness.command = "fixture-gateway-direct"
-      const stream = runnerStreams.get(turn.prompt)
+      const stream = runnerStreams.get(message)
       if (stream) return reply.type("application/x-ndjson").send(stream.map(event => JSON.stringify(event) + "\n").join(""))
     })
     runner.endpoint = await runner.app.listen({ port: 0, host: "127.0.0.1" })
@@ -1182,7 +1183,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const { createSource, prompts } = await harnessSwitchFixture(t)
     await createSource("Use the fake gateway")
-    assert.deepEqual(prompts, ["Use the fake gateway"])
+    assert.deepEqual(prompts, ["User request:\nUse the fake gateway"])
   })
 
   it("checkpoints and releases a zero-idle-timeout sandbox when its turn finishes", async t => {
@@ -2415,7 +2416,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal((await server.store.getRun(linkedRun2))?.status, "completed")
       const turn2Prompt = capturedPrompts.find(prompt => prompt.runId === linkedRun2)
       assert.ok(turn2Prompt)
-      assert.equal(turn2Prompt.user, "Second turn without handoff")
+      assert.equal(turn2Prompt.user, "User request:\nSecond turn without handoff")
       assert.ok(turn2Prompt.messages.some(m => m.role === "user" && m.content.includes(context)))
       assert.ok(
         turn2Prompt.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),
@@ -3006,9 +3007,18 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }))
     const prompt = "Make local-only changes"
     await createSource(prompt)
-    const submitted = runnerRequests.get(`${catalogPrompt}\n\n${prompt}`)
+    const submitted = runnerRequests.get(prompt)
     assert.ok(submitted?.delegation)
     assert.match(submitted.workspaceInstructions ?? "", /export_local_handoff.*exact base commit and full HEAD SHA/)
+  })
+
+  it("marks where the person's message starts after Moyai's own instructions", async t => {
+    const { server, runnerRequests, createSource } = await harnessSwitchFixture(t)
+    t.mock.method(server.orchestrator.credentials.github, "context", async () => ({
+      promptPrefix: "Repository instructions.", workspaceFiles: {}, env: {},
+    }))
+    await createSource("Print the date")
+    assert.equal(runnerRequests.get("Print the date")?.prompt, "Repository instructions.\n\nUser request:\nPrint the date")
   })
 
   it("offers PR handoff to a linked participant without a repository catalog", async t => {

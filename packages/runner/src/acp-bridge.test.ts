@@ -4866,19 +4866,25 @@ describe("ACP process reuse", () => {
       ],
       prompt: "continue after reclaim",
     }
+    // A newer server already marks the message.
+    const markedByServer = `User request:\n${req.prompt}`
     const events: RunnerStreamEvent[] = []
     await assert.rejects(bridge.runTurn({ ...req, prompt: "stop before recovery completes" }, root,
       new AbortController().signal, event => events.push(event)), /ACP stopped with max_tokens/)
     assert.ok(!events.some(event => event.type === "native_session"))
 
-    for (const restoreUrl of [null, req.restoreUrl]) {
+    for (const { restoreUrl, prompt } of [
+      { restoreUrl: null, prompt: req.prompt }, { restoreUrl: req.restoreUrl, prompt: req.prompt },
+      { restoreUrl: req.restoreUrl, prompt: markedByServer },
+    ]) {
       events.length = 0
-      await bridge.runTurn({ ...req, restoreUrl }, root, new AbortController().signal, event => events.push(event))
+      await bridge.runTurn({ ...req, restoreUrl, prompt }, root, new AbortController().signal, event => events.push(event))
       const rpc = (await messages()).slice(-4)
       assert.deepEqual(rpc.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
       const complete = events.at(-1)
       assert.ok(complete?.type === "complete")
-      assert.match(complete.text, /Prior conversation history:[\s\S]*earlier question[\s\S]*earlier answer[\s\S]*Current request:[\s\S]*continue after reclaim/)
+      assert.match(complete.text, /Prior conversation history:[\s\S]*earlier question[\s\S]*earlier answer/)
+      assert.equal(complete.text.split("earlier answer").at(-1), `\n\nCurrent request:\n\n${prompt}`)
       const nativeEvent = events.filter(event => event.type !== "message").at(-2)
       assert.ok(nativeEvent?.type === "native_session")
       await turn(bridge, { ...req, runId: "after-recovery", nativeSessionId: nativeEvent.nativeSessionId, restoreUrl: null, prompt: "continue normally" })

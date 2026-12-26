@@ -158,6 +158,10 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.notEqual(second?.skillServer?.token, local.token)
   assert.equal((await probe()).statusCode, 403)
   await skills.end()
+  // A newer server already marks the message.
+  const marked = await skills.begin({ ...selected, prompt: "User request:\nPrepare a handoff" }, new AbortController().signal)
+  assert.match(marked!.prompt, /Use notes\.txt\n\n(User request:\n)+Prepare a handoff$/)
+  await skills.end()
   offline = true
   const warnings: string[] = []
   const failed = await skills.begin(selected, new AbortController().signal, message => warnings.push(message))

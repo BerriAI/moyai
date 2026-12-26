@@ -4280,7 +4280,7 @@ export class SessionOrchestrator {
       : session.linkedFromSessionId && !await this.store.hasCompletedRun(session.id)
         ? await this.store.getSession(session.linkedFromSessionId) : undefined
     if (!source) {
-      return { prompt: run.prompt, workspaceFiles: {} }
+      return { prompt: `User request:\n${run.prompt}`, workspaceFiles: {} }
     }
 
     const sourceHarness = this.harnesses.get(source.harnessId)
