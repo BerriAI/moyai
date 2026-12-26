@@ -56,7 +56,7 @@ import {
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
-  currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric,
+  currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
@@ -2244,8 +2244,7 @@ export class SessionOrchestrator {
     const outcome = currentOutcome(outcomes)
     if (outcome) {
       const metric = primaryMetric(await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] })
-      // Someone else's chat can add to a count, but only the owner's sessions record readings.
-      return outcomePrompt(outcome, bot.ownerId === session.userId || metric?.kind === "count" ? metric : undefined)
+      return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
     }
     // A paused or finished outcome was the owner's choice, so don't ask again.
     return !outcomes.length && ownerChat && session.isBotChat

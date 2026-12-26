@@ -16,7 +16,6 @@ export const OUTCOME_LIMITS = {
   panelsPerDashboard: 24,
   tableRows: 100,
   postChars: 4000,
-  countedKeys: 500,
   text: 8000,
 } as const
 
@@ -55,8 +54,6 @@ export const OutcomeMetricSchema = z.object({
   target: z.number().finite().nullable().default(null),
   isPrimary: z.boolean().default(false),
   points: z.array(OutcomePointSchema).max(OUTCOME_LIMITS.pointsPerMetric).default([]),
-  // Work already counted, newest last, so a retried call never counts twice.
-  counted: z.array(z.string()).max(OUTCOME_LIMITS.countedKeys).default([]),
   updatedAt: z.string(),
 })
 export type OutcomeMetric = z.infer<typeof OutcomeMetricSchema>
@@ -148,12 +145,20 @@ export function currentOutcome<T extends Pick<Outcome, "state" | "createdAt">>(o
   return outcomes.filter(outcome => outcome.state === "active").sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
 }
 
-/** Added to a bot's turn once it has an outcome. */
+const countInstruction = (metric: Pick<OutcomeMetric, "id" | "name">) =>
+  `Each time you finish a piece of work that counts toward "${metric.name}" (metric id ${metric.id}), call count_metric once, with a key that names that piece of work.`
+
+/** Added to a turn in someone else's chat with the bot. It says how to count, never what the owner is after. */
+export function sharedCountPrompt(metric?: Pick<OutcomeMetric, "id" | "name" | "kind">): string | undefined {
+  return metric?.kind === "count" ? countInstruction(metric) : undefined
+}
+
+/** Added to the owner's turns once the bot has an outcome. */
 export function outcomePrompt(outcome: Pick<Outcome, "statement">, metric?: Pick<OutcomeMetric, "id" | "name" | "kind">): string {
   return [
     `This bot's outcome is: "${outcome.statement}".`,
     !metric ? "" : metric.kind === "count"
-      ? `It is tracked as "${metric.name}" (metric id ${metric.id}). Each time you finish a piece of work that counts, call count_metric once, with a key that names that piece of work.`
+      ? countInstruction(metric)
       : `It is tracked as "${metric.name}" (metric id ${metric.id}). When you learn its current value while working, save it with record_metric.`,
   ].filter(Boolean).join(" ")
 }

@@ -98,12 +98,13 @@ test("a hand-set review placement and an unread update survive the auto-archive 
   assert.equal(columnForSession({ ...stale, checkInAt: new Date(justQuiet + 3600_000).toISOString() }, justQuiet), "in_progress")
 })
 
-test("boardTasks excludes bot DM chats, preserves delegated bot tasks, and attaches project names", () => {
+test("boardTasks leaves out bots and their own work, preserves work handed to a bot, and attaches project names", () => {
   const folders = [{ id: "f-api", name: "API Platform" }]
   const sessions = [
     { ...base, id: "t-1", folderId: "f-api", status: "running" as const },
     { ...base, id: "bot-dm", isBotChat: true, botId: "b-1", title: "Chat with Bot" },
-    { ...base, id: "bot-task", botId: "b-1", taskKey: "tk-1", title: "Nightly check", status: "idle" as const },
+    { ...base, id: "bot-task", botId: "b-1", taskKey: "tk-1", parentSessionId: "t-1", title: "Nightly check", status: "idle" as const },
+    { ...base, id: "bot-own", botId: "b-1", taskKey: "tk-2", parentSessionId: "bot-dm", title: "Bot's own work" },
     { ...base, id: "orphan", folderId: "deleted-folder", status: "failed" as const },
   ]
   const tasks = boardTasks(sessions, folders, new Set())

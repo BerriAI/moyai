@@ -277,10 +277,18 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual((await store.listOutcomes(ownerId)).map(o => o.id), [id])
     assert.deepEqual(await store.getOutcomeData(id), { metrics: [], dashboards: [] })
 
-    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", kind: "level" as const, counted: [], target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
+    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", kind: "level" as const, target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
     await Promise.all([1, 2, 3].map(n => store.updateOutcomeData(id, data => ({ ...data, metrics: [...data.metrics, { ...metric, id: `m${n}` }] }))))
     assert.deepEqual((await store.getOutcomeData(id))?.metrics.map(m => m.id).sort(), ["m1", "m2", "m3"])
     assert.equal(await store.updateOutcomeData(`missing-${randomUUID()}`, data => data), null)
+    const seen: boolean[] = []
+    const claim = (key: string) => store.updateOutcomeData(id, (data, fresh) => { seen.push(fresh); return data }, () => key)
+    await Promise.all([claim("pr-1"), claim("pr-1"), claim("pr-2")])
+    assert.deepEqual(seen.sort(), [false, true, true], "each piece of work is new once")
+    await assert.rejects(store.updateOutcomeData(id, () => { throw new Error("no") }, () => "pr-3"))
+    seen.length = 0
+    await claim("pr-3")
+    assert.deepEqual(seen, [true], "a failed change does not use the name up")
 
     for (let n = 0; n < 5; n++) {
       await store.addOutcomePost({ id: `${id}-p${n}`, outcomeId: id, kind: "update", text: `post ${n}`, metricId: n ? null : "m1", sessionId: null, createdAt: `2026-11-2${n}T09:00:00.000Z` })

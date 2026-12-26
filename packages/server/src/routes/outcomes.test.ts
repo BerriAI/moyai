@@ -234,19 +234,40 @@ describe("outcomes", () => {
     assert.deepEqual([again.counted, again.today], [false, 3], "a retry never counts twice")
     assert.equal((await use("run-guest", "outcome_state", { outcomeId: outcome.id }))?.isError, true)
     assert.equal((await use("run-guest", "record_metric", { id: "answered", points: [{ date: "2026-12-01", value: 99 }] }))?.isError, true)
+    // A turn from Slack is checked by Slack's rules as it counts, not by how it started. Here Slack admits nobody.
+    const thread = await orchestrator.createSession({ userId: "sam", botId: "bot-growth", title: "Slack thread" })
+    await activeRun(store, thread.id, "run-thread")
+    await store.appendEvent(thread.id, "run-thread", "user_message", { text: "help", source: { kind: "slack", senderId: "U3", linkId: "l", channel: "C1" } })
+    assert.equal((await use("run-thread", "count_metric", { key: "thread-9" }))?.isError, true)
     // Losing access to the bot ends it.
     await store.upsertBot(bot({ visibility: "private" }))
     assert.equal((await use("run-guest", "count_metric", { key: "thread-4" }))?.isError, true)
 
     const detail = (await app.inject({ method: "GET", url: `/api/outcomes/${outcome.id}` })).json() as OutcomeDetail
     assert.deepEqual(detail.data.metrics[0].points.map(p => p.value), [3])
-    assert.deepEqual(detail.data.metrics[0].counted, [], "what was counted stays on the server")
+    assert.doesNotMatch(JSON.stringify(detail), /thread-1/, "what was counted stays on the server")
     // A reading is recorded, never added up.
     await use("run-chat", "set_outcome", { statement: "Failing tests, down to 0", metric: { id: "failing", name: "failing tests", kind: "level", howComputed: "CI on main", target: 0 } })
     assert.equal((await use("run-chat", "count_metric", { key: "x" }))?.isError, true)
     // A second outcome is refused rather than added.
     const extra = await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement: "Another", botId: "bot-growth" } })
     assert.equal(extra.statusCode, 409)
+  })
+
+  it("never counts old work again, however much came after, and two requests create one outcome", async t => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    await store.upsertBot(bot())
+    const create = (statement: string) => app.inject({ method: "POST", url: "/api/outcomes", payload: { statement, botId: "bot-growth" } })
+    assert.deepEqual((await Promise.all([create("One"), create("Two")])).map(response => response.statusCode).sort(), [201, 409])
+    assert.equal((await store.listOutcomes(OWNER)).length, 1)
+    const chat = await orchestrator.createSession({ userId: OWNER, botId: "bot-growth", isBotChat: true, title: "Growth" })
+    await activeRun(store, chat.id, "run-chat")
+    const call = mcp(app, config, store)
+    const use = async (name: string, args: Record<string, unknown>) => json((await call("run-chat", "tools/call", { name, arguments: args })).result)
+    await use("set_outcome", { statement: "PRs merged per day", metric: { id: "merged", name: "PRs merged", kind: "count", howComputed: "merged PRs" } })
+    for (let n = 0; n < 520; n++) await use("count_metric", { key: `pr-${n}` })
+    assert.deepEqual((({ counted, today }) => [counted, today])(await use("count_metric", { key: "pr-0" })), [false, 520])
   })
 
   it("lets the owner's bot chat manage only that bot's automations", async t => {
@@ -267,7 +288,9 @@ describe("outcomes", () => {
     const schedule = { name: "Morning check", prompt: "Check mobile", cronExpression: "0 9 * * *", timezone: "UTC" }
     const { automation } = json(await use("run-chat", "create_automation", schedule))
     assert.equal(automation.botId, "bot-growth", "the schedule belongs to this bot")
+    assert.equal(json(await use("run-chat", "create_automation", { ...schedule, botId: null })).automation.botId, "bot-growth")
     assert.equal((await use("run-chat", "create_automation", { ...schedule, botId: "bot-other" }))?.isError, true)
+    assert.equal((await use("run-chat", "update_automation", { id: automation.id, botId: null }))?.isError, true, "it can't hand its schedule to Moyai")
     assert.equal((await use("run-chat", "update_automation", { id: automation.id, botId: "bot-other" }))?.isError, true)
     assert.equal(json(await use("run-chat", "update_automation", { id: automation.id, name: "Daily check" })).automation.name, "Daily check")
     const mine = (await app.inject({ method: "POST", url: "/api/automations", payload: schedule })).json().automation

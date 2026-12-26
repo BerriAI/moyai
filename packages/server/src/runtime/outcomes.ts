@@ -95,7 +95,6 @@ export class OutcomeService {
     const bot = await this.store.getBot(parsed.data.botId)
     if (!bot || bot.ownerId !== ownerId) throw serviceError(404, "Bot not found")
     if (!bot.enabled) throw serviceError(400, "Choose an available bot.")
-    if (await this.forBot(ownerId, bot.id)) throw serviceError(409, "This bot already has an outcome. Change it in the bot's chat.")
     const now = new Date().toISOString()
     const outcome = OutcomeSchema.parse({
       id: `outcome-${randomUUID()}`,
@@ -109,23 +108,33 @@ export class OutcomeService {
       createdAt: now,
       updatedAt: now,
     })
-    if (!outcome.cronExpression) return this.store.upsertOutcome(outcome)
-    // The automation validates the schedule, so create it before the outcome.
-    const automation = await this.automations.create(ownerId, {
-      name: `Outcome: ${outcome.statement.slice(0, 80)}`,
-      botId: bot.id,
-      triggerType: "cron",
-      cronExpression: outcome.cronExpression,
-      timezone: outcome.timezone,
-      prompt: outcomeWakePrompt(outcome),
-      harnessId: bot.harnessId,
-      blueprintId: bot.blueprintId,
-      enabled: true,
+    // One bot, one outcome: checked and saved under the lock set() takes, so two requests can't both create one.
+    await this.store.withTaskLock(bot.id, null, async tx => {
+      if (currentOutcome((await tx.listOutcomes(ownerId)).filter(o => o.botId === bot.id))) {
+        throw serviceError(409, "This bot already has an outcome. Change it in the bot's chat.")
+      }
+      return tx.upsertOutcome(outcome)
     })
+    if (!outcome.cronExpression) return outcome
     try {
-      return await this.store.upsertOutcome({ ...outcome, automationId: automation.id })
+      const automation = await this.automations.create(ownerId, {
+        name: `Outcome: ${outcome.statement.slice(0, 80)}`,
+        botId: bot.id,
+        triggerType: "cron",
+        cronExpression: outcome.cronExpression,
+        timezone: outcome.timezone,
+        prompt: outcomeWakePrompt(outcome),
+        harnessId: bot.harnessId,
+        blueprintId: bot.blueprintId,
+        enabled: true,
+      })
+      return await this.store.upsertOutcome({ ...outcome, automationId: automation.id }).catch(async error => {
+        await this.automations.remove(ownerId, automation.id).catch(() => undefined)
+        throw error
+      })
     } catch (error) {
-      await this.automations.remove(ownerId, automation.id).catch(() => undefined)
+      // The automation checks the schedule, so a bad one leaves no outcome behind.
+      await this.store.deleteOutcome(outcome.id)
       throw error
     }
   }
@@ -174,8 +183,7 @@ export class OutcomeService {
     return {
       outcome,
       botName: bot?.name ?? null,
-      // What was counted can name other people's threads, and the page only needs the numbers.
-      data: { dashboards: data?.dashboards ?? [], metrics: (data?.metrics ?? []).map(metric => ({ ...metric, counted: [] })) },
+      data: data ?? { metrics: [], dashboards: [] },
       feed,
       sessions: outcomeSessions(outcome, sessions),
       nextRunAt: automation && outcome.state === "active" ? this.automations.nextRun(automation) : null,
@@ -224,19 +232,20 @@ export class OutcomeService {
   async count(outcome: Outcome, { key, id, amount = 1 }: z.infer<typeof CountMetricInput>) {
     const day = outcomeDay(outcome.timezone)
     let result = { counted: false, day, today: 0 }
-    const data = await this.store.updateOutcomeData(outcome.id, data => {
+    const target = (data: OutcomeData) => {
       const metric = id ? data.metrics.find(m => m.id === id) : primaryMetric(data)
       if (!metric) throw serviceError(400, id ? `Define metric "${id}" first with define_metric.` : "This outcome has no number yet.")
       if (metric.kind !== "count") throw serviceError(400, `"${metric.id}" is a reading, not a count. Save its current value with record_metric.`)
-      const today = metric.points.find(point => point.date === day)?.value ?? 0
-      result = { counted: !metric.counted.includes(key), day, today: today + (metric.counted.includes(key) ? 0 : amount) }
-      if (!result.counted) return data
-      const next = {
-        ...metric, points: mergePoints(metric.points, [{ date: day, value: result.today }]),
-        counted: [...metric.counted, key].slice(-OUTCOME_LIMITS.countedKeys), updatedAt: new Date().toISOString(),
-      }
+      return metric
+    }
+    const data = await this.store.updateOutcomeData(outcome.id, (data, fresh) => {
+      const metric = target(data)
+      const today = (metric.points.find(point => point.date === day)?.value ?? 0) + (fresh ? amount : 0)
+      result = { counted: fresh, day, today }
+      if (!fresh) return data
+      const next = { ...metric, points: mergePoints(metric.points, [{ date: day, value: today }]), updatedAt: new Date().toISOString() }
       return withData(data, { metrics: data.metrics.map(m => m.id === metric.id ? next : m) })
-    })
+    }, data => `${target(data).id}:${key}`)
     return data ? result : null
   }
 
@@ -245,7 +254,7 @@ export class OutcomeService {
     return {
       outcome: { id: outcome.id, statement: outcome.statement, state: outcome.state, createdAt: outcome.createdAt },
       today: outcomeDay(outcome.timezone),
-      metrics: data.metrics.map(({ points, counted: _, ...metric }) => ({ ...metric, pointCount: points.length, recentPoints: points.slice(-recent) })),
+      metrics: data.metrics.map(({ points, ...metric }) => ({ ...metric, pointCount: points.length, recentPoints: points.slice(-recent) })),
     }
   }
 
@@ -254,7 +263,7 @@ export class OutcomeService {
     return this.store.updateOutcomeData(outcome.id, data => {
       const current = data.metrics.find(m => m.id === input.id)
       if (!current && data.metrics.length >= OUTCOME_LIMITS.metrics) throw serviceError(400, `An outcome can have at most ${OUTCOME_LIMITS.metrics} metrics.`)
-      const metric = OutcomeMetricSchema.parse({ ...current, ...input, points: current?.points ?? [], counted: current?.counted ?? [], updatedAt: now })
+      const metric = OutcomeMetricSchema.parse({ ...current, ...input, points: current?.points ?? [], updatedAt: now })
       const metrics = data.metrics.filter(m => m.id !== input.id)
         // Exactly one primary metric keeps the headline number unambiguous.
         .map(m => metric.isPrimary ? { ...m, isPrimary: false } : m)

@@ -250,6 +250,8 @@ export function registerOrchestration(
   orchestrator: SessionOrchestrator,
   automations?: AutomationService,
   outcomes?: OutcomeService,
+  /** Whether the person behind a bot's Slack thread may still use it. */
+  slackAccess?: (session: Session, source: Record<string, string>) => Promise<boolean>,
 ) {
   const apiRoute = new AsyncLocalStorage<{ pattern?: string }>()
   app.addHook("onSend", async (request, _reply, payload) => {
@@ -444,7 +446,8 @@ export function registerOrchestration(
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
         },
       }, async ({ botId, ...args }) => scheduled(async () => {
-        await assertBotReach(botId)
+        // Here "no bot" can only mean this one.
+        await assertBotReach(ownBotChat ? botId ?? undefined : botId)
         const automation = await automations.create(caller.userId, { ...args, botId: ownBotChat ? caller.botId : botId }, {
           harnessId: caller.harnessId,
           blueprintId: caller.blueprintId,
@@ -1266,7 +1269,9 @@ export function registerOrchestration(
           const parsed = CountMetricInput.safeParse(input)
           if (!parsed.success) return textResult({ error: parsed.error.issues[0]?.message ?? "Check the count." }, "orchestration.operation_failed")
           const bot = await store.getBot(caller.botId!)
-          const allowed = !!bot?.enabled && (source?.kind === "slack" || await canUseBot(store, bot, caller.userId, caller.teamId))
+          // Access can end while a turn runs, so check it now, in Slack by the same rules that let the message in.
+          const allowed = !!bot?.enabled && (source?.kind === "slack" ? await slackAccess?.(caller, source) === true
+            : await canUseBot(store, bot, caller.userId, caller.teamId))
           const outcome = !allowed ? null : bot.ownerId === caller.userId ? await writable() : await service.forBot(bot.ownerId, bot.id)
           return outcome ? outcomeTool(() => service.count(outcome, parsed.data)) : noOutcome("This bot has no outcome to count toward.")
         })

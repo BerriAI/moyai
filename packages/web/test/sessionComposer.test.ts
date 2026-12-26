@@ -2945,6 +2945,7 @@ test("Bots opens the last bot, and with none yet a ready-made one starts with it
 test("a new bot shared with specific people adds each one, and trying again doesn't make a second bot", async t => {
   const { bot } = botChat()
   const calls: string[] = []
+  const removed: string[] = []
   let refuse = true
   let saved = bot
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
@@ -2953,7 +2954,8 @@ test("a new bot shared with specific people adds each one, and trying again does
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
       const { chatAccess } = JSON.parse(String(init.body))
       if (chatAccess && refuse) { refuse = false; return Response.json({ error: "Try later" }, { status: 400 }) }
-      if (chatAccess) saved = { ...saved, chatGuests: [{ userId: "ana", email: chatAccess.addEmail }] }
+      if (chatAccess?.removeUserId) { removed.push(chatAccess.removeUserId); saved = { ...saved, chatGuests: [] } }
+      else if (chatAccess) saved = { ...saved, chatGuests: [{ userId: "ana", email: chatAccess.addEmail }] }
       return Response.json({ bot: saved })
     }
     if (path.startsWith("/api/people")) return Response.json({ people: [{ name: "Ana Ruiz", email: "ana@example.test" }] })
@@ -2975,9 +2977,12 @@ test("a new bot shared with specific people adds each one, and trying again does
   const send = () => act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
   await send()
   assert.match(form.textContent!, /Try later/)
+  // Someone saved by the first try but taken off the list since must not keep access.
+  saved = { ...saved, chatGuests: [{ userId: "sam", email: "sam@example.test" }] }
   await send()
   assert.equal(calls.filter(call => call === "POST /api/bots").length, 1)
   assert.equal(calls.filter(call => call.endsWith("ana@example.test")).length, 2)
+  assert.deepEqual(removed, ["sam"])
   assert.equal(document.querySelector("#new-bot"), null)
 })
 
@@ -3004,4 +3009,67 @@ test("the left bar puts bots on top, says which one needs you, and shows Archive
   await act(async () => archived.querySelector<HTMLButtonElement>('[aria-label="Restore Old bot"]')!.click())
   assert.deepEqual(requests, ["PATCH /api/bots/old"])
   assert.equal(container.querySelector(".bot-archived"), null)
+})
+
+test("an unread Slack list never counts as empty, so access can't look more private than it is", async t => {
+  const { bot: original, chat } = botChat()
+  const bot = { ...original, visibility: "organization" as const }
+  const patches: unknown[] = []
+  let slackUp = false
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.includes("/slack") && init?.method === "PATCH") { patches.push("slack"); return Response.json(JSON.parse(String(init.body))) }
+    if (path.includes("/slack")) return slackUp ? Response.json({ available: true, linked: true, name: "Scout", access: { revision: null, audience: "shared", members: ["U3"], allowedChannels: [] } })
+      : Response.json({ error: "Slack is down" }, { status: 500 })
+    if (init?.method === "PATCH") { patches.push(JSON.parse(String(init.body)).visibility); return Response.json({ bot: { ...bot, visibility: "private" } }) }
+    return Response.json({ outcomes: [] })
+  })
+  const { container, render } = await sessionView(t)
+  await render(false, chat("alex"))
+  await clickButton(container, "Settings")
+  const dialog = () => document.querySelector('[role="dialog"]')!
+  const wait = async (done: () => boolean) => { for (let n = 0; n < 300 && !done(); n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) }); assert.ok(done(), dialog().textContent!) }
+  await clickButton(dialog(), "Only me")
+  await wait(() => /nothing changed/.test(dialog().textContent!))
+  assert.deepEqual(patches, [])
+  slackUp = true
+  await clickButton(dialog(), "Only me")
+  if (/you added will lose access/.test(dialog().textContent!)) await clickButton(dialog(), "Change access")
+  await wait(() => patches.length === 2)
+  assert.deepEqual(patches, ["slack", "private"], "Slack first, then Moyai")
+})
+
+test("saving another setting never lets an old draft undo what the bot just wrote", async t => {
+  const { bot: original, chat } = botChat()
+  let bot: typeof original = { ...original, systemPrompt: "Old job", updatedAt: "1" }
+  const saved: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/bots/scout" && init?.method === "PATCH") {
+      const { expectedUpdatedAt, ...body } = JSON.parse(String(init.body))
+      if (expectedUpdatedAt !== bot.updatedAt) return Response.json({ error: "This bot changed while you were editing." }, { status: 409 })
+      if (body.systemPrompt !== undefined) saved.push(body.systemPrompt)
+      bot = { ...bot, ...body, updatedAt: `${Number(bot.updatedAt) + 1}` }
+      return Response.json({ bot })
+    }
+    return Response.json({ outcomes: [], available: false })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat("alex"))
+  await clickButton(container, "Settings")
+  const dialog = document.querySelector('[role="dialog"]')!
+  const name = dialog.querySelector<HTMLInputElement>("input")!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(name, "Scout two")
+    name.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  // The bot rewrites its job, and the page reads it as the turn ends.
+  bot = { ...bot, systemPrompt: "New job", updatedAt: "2" }
+  await render(false, { ...chat("alex"), status: "running" })
+  await render(false, chat("alex"))
+  await clickButton(dialog, "Everyone")
+  assert.equal(bot.visibility, "organization")
+  await clickButton(dialog, "Save")
+  assert.deepEqual(saved, [], "the draft still holds the old job")
+  assert.match(dialog.textContent!, /Latest saved version.*New job/)
 })

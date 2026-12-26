@@ -87,7 +87,8 @@ export function BotAccessSettings({ bot, canShareWithTeam, busy, update, refresh
   refresh: () => void
 }) {
   const queryClient = useQueryClient()
-  const slack = useBotSlack(bot, !bot.incognito).data?.access
+  const slackStatus = useBotSlack(bot, !bot.incognito)
+  const slack = slackStatus.data?.access
   const visibility = bot.visibility ?? "private"
   const guests = bot.chatGuests ?? []
   // Added one by one in Slack before Moyai and Slack shared this setting.
@@ -99,10 +100,10 @@ export function BotAccessSettings({ bot, canShareWithTeam, busy, update, refresh
   const access = choosing && saved === "me" ? "people" : saved
   const losing = guests.length + slackOnly
 
-  async function saveSlack(change: Partial<NonNullable<typeof slack>>) {
-    if (!slack) return true
+  async function saveSlack(change: Partial<NonNullable<typeof slack>>, current = slack) {
+    if (!current) return false
     try {
-      await api.saveBotSlackAccess(bot.id, { ...slack, ...change })
+      await api.saveBotSlackAccess(bot.id, { ...current, ...change })
       setError("")
       return true
     } catch (cause) {
@@ -111,8 +112,11 @@ export function BotAccessSettings({ bot, canShareWithTeam, busy, update, refresh
     } finally { await queryClient.invalidateQueries({ queryKey: botSlackKey(bot.id) }) }
   }
   async function apply(next: Access) {
-    // Clear Slack first: if that fails, the bot must not look more private than it is.
-    if (next !== "people" && slackOnly && !await saveSlack({ members: [] })) return
+    // Slack can still let people in, so an unread list is not an empty one. And clear
+    // Slack first: if that fails, the bot must not look more private than it is.
+    const status = slackStatus.data ?? (await slackStatus.refetch()).data
+    if (!status) return setError("Couldn’t check who can use this bot in Slack, so nothing changed. Try again.")
+    if (next !== "people" && status.access?.audience === "shared" && status.access.members.length && !await saveSlack({ members: [] }, status.access)) return
     const done = next === "me" && visibility === "private"
       ? !guests.length || await update({ chatAccess: { removeEveryone: true } })
       : await update({ visibility: accessVisibility[next] })
@@ -143,6 +147,8 @@ export function BotAccessSettings({ bot, canShareWithTeam, busy, update, refresh
         const guest = guests.find(item => item.email === person.email)
         if (guest) void update({ chatAccess: { removeUserId: guest.userId } })
       }}>
+      {slackStatus.isError && <p className="bot-access-note"><span>Couldn’t check who can use it in Slack.</span>
+        <button type="button" onClick={() => void slackStatus.refetch()}>Retry</button></p>}
       {access === "people" && slackOnly > 0 && <p className="bot-access-note"><span>{people(slackOnly)} added in Slack can also use it there.</span>
         <button type="button" disabled={busy} onClick={() => void saveSlack({ members: [] })}>Remove</button></p>}
       {slack?.audience === "owner" && access !== "me" && <p className="bot-access-note"><span>In Slack, only you can use it right now.</span>

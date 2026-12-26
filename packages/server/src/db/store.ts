@@ -336,7 +336,11 @@ export interface Store {
   deleteOutcome(id: string): Promise<boolean>
   getOutcomeData(id: string): Promise<OutcomeData | null>
   // Runs under a row lock so concurrent tool calls never drop each other's writes.
-  updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null>
+  /**
+   * Changes an outcome's data under its lock. `claim` names a piece of work: `fresh` is
+   * true only the first time that name is seen, and is saved together with the change.
+   */
+  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null>
   addOutcomePost(post: OutcomePost): Promise<OutcomePost>
   listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]>
 
@@ -2104,11 +2108,14 @@ export class PostgresStore implements Store {
     return result.rows[0] ? OutcomeDataSchema.parse(result.rows[0].data ?? {}) : null
   }
 
-  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
     return this.db.transaction(async tx => {
       const result = await tx.execute<{ data: unknown }>(sql`SELECT data FROM outcomes WHERE id = ${id} FOR UPDATE`)
       if (!result.rows[0]) return null
-      const next = OutcomeDataSchema.parse(update(OutcomeDataSchema.parse(result.rows[0].data ?? {})))
+      const current = OutcomeDataSchema.parse(result.rows[0].data ?? {})
+      const fresh = !claim || (await tx.execute(sql`INSERT INTO outcome_counts (outcome_id, key) VALUES (${id}, ${claim(current)})
+        ON CONFLICT DO NOTHING RETURNING key`)).rows.length > 0
+      const next = OutcomeDataSchema.parse(update(current, fresh))
       await tx.execute(sql`UPDATE outcomes SET data = ${JSON.stringify(next)}::jsonb WHERE id = ${id}`)
       return next
     })
@@ -2722,6 +2729,7 @@ export class MemoryStore implements Store {
   private bots = new Map<string, Bot>()
   private outcomes = new Map<string, Outcome>()
   private outcomeData = new Map<string, OutcomeData>()
+  private readonly outcomeCounts = new Set<string>()
   private outcomePosts: OutcomePost[] = []
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
@@ -3334,10 +3342,12 @@ export class MemoryStore implements Store {
     return data ? structuredClone(data) : null
   }
 
-  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
     const data = this.outcomeData.get(id)
     if (!data) return null
-    const next = OutcomeDataSchema.parse(update(structuredClone(data)))
+    const key = claim && JSON.stringify([id, claim(data)])
+    const next = OutcomeDataSchema.parse(update(structuredClone(data), !key || !this.outcomeCounts.has(key)))
+    if (key) this.outcomeCounts.add(key)
     this.outcomeData.set(id, next)
     return structuredClone(next)
   }

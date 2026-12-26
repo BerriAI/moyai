@@ -130,8 +130,9 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
     try {
       const { bot: saved } = await api.updateBot(on, settings)
       setBot(saved)
-      // Saving something else must not leave a waiting draft on an old version.
-      if (draft) setBase(saved)
+      // Saving something else moves a waiting draft to the new version, unless the bot's
+      // general settings changed too. Then saving the draft must stop and show both.
+      setBase(current => current && same(current, saved) ? saved : current)
       window.dispatchEvent(new Event("moyai:bots-updated"))
       return true
     } catch (cause) {

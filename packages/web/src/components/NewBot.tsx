@@ -33,8 +33,15 @@ export function NewBot({ example, toolsEnabled, canShareWithTeam, onClose, onCre
       const settings = { ...draft, name: draft.name.trim(), mcpAccess, incognito, visibility: incognito ? "private" as const : accessVisibility[access] }
       let bot = created.current ? (await api.updateBot(created.current, settings)).bot : (await api.createBot(settings)).bot
       created.current = bot
-      if (!incognito && access === "people") {
-        for (const person of people) {
+      // A retry can follow changes to the list, so the saved bot ends up with exactly the people shown.
+      const chosen = !incognito && access === "people" ? people : []
+      for (const guest of bot.chatGuests ?? []) {
+        if (chosen.some(person => person.email === guest.email)) continue
+        bot = (await api.updateBot(bot, { chatAccess: { removeUserId: guest.userId } })).bot
+        created.current = bot
+      }
+      if (chosen.length) {
+        for (const person of chosen) {
           if (bot.chatGuests?.some(guest => guest.email === person.email)) continue
           bot = (await api.updateBot(bot, { chatAccess: { addEmail: person.email } })).bot
           created.current = bot
