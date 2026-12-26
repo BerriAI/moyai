@@ -61,7 +61,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   t.after(async () => { await skills.end(); await runner.close() })
   await runner.listen({ port: 0, host: "localhost" })
   const request = RunnerTurnRequestSchema.parse({
-    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Prepare a handoff",
+    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "User request:\nPrepare a handoff",
     harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
     gatewayBaseUrl: root + "/api/internal/gateway/v1",
     attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },

@@ -315,7 +315,7 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
         }
       }
       return {
-        prompt: selected.length ? `${selected.join("\n\n")}\n\nUser request:\n${req.prompt}` : req.prompt,
+        prompt: [...selected, req.prompt].join("\n\n"),
         skillServer: endpoint && { ...endpoint, instructions },
       }
     },

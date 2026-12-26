@@ -4864,7 +4864,7 @@ describe("ACP process reuse", () => {
         { role: "user" as const, content: "earlier question" },
         { role: "assistant" as const, content: "earlier answer" },
       ],
-      prompt: "continue after reclaim",
+      prompt: "User request:\ncontinue after reclaim",
     }
     const events: RunnerStreamEvent[] = []
     await assert.rejects(bridge.runTurn({ ...req, prompt: "stop before recovery completes" }, root,
@@ -4878,7 +4878,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(rpc.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
       const complete = events.at(-1)
       assert.ok(complete?.type === "complete")
-      assert.match(complete.text, /Prior conversation history:[\s\S]*earlier question[\s\S]*earlier answer[\s\S]*Current request:[\s\S]*continue after reclaim/)
+      assert.match(complete.text, /Prior conversation history:[\s\S]*earlier question[\s\S]*earlier answer\n\nUser request:\ncontinue after reclaim/)
       const nativeEvent = events.filter(event => event.type !== "message").at(-2)
       assert.ok(nativeEvent?.type === "native_session")
       await turn(bridge, { ...req, runId: "after-recovery", nativeSessionId: nativeEvent.nativeSessionId, restoreUrl: null, prompt: "continue normally" })
