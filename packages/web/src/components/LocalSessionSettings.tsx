@@ -51,6 +51,10 @@ export function LocalSessionSettings() {
         <input type="checkbox" checked={settings.requireApproval} disabled={busy || !settings.enabled} onChange={event => update({ requireApproval: event.target.checked })} />
         Ask for approval before running tools and commands
       </label>
+      <label className="management-check">
+        <input type="checkbox" checked={settings.computerUse} disabled={busy || !settings.enabled} onChange={event => update({ computerUse: event.target.checked })} />
+        Let sessions use the apps on the computer
+      </label>
       <p className="management-muted">{settings.enabled
         ? settings.requireApproval ? "People are asked before anything changes. Read-only commands, and anything their own Claude Code settings allow, can still run without asking. Always allow is hidden." : "The same approval mode applies as in cloud sessions. By default, commands run without asking."
         : "Turning this off disconnects every computer and stops its sessions from continuing. No files are removed."}</p>

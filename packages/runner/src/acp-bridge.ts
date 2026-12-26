@@ -830,6 +830,11 @@ function codexContextConfig(configJson: string | undefined, model: string) {
   })
 }
 
+function codexMcpCall(name: string, rawInput: unknown) {
+  const call = rawInput as { server?: unknown; arguments?: unknown } | null | undefined
+  return typeof call?.server === "string" ? { name, arguments: call.arguments ?? {} } : undefined
+}
+
 function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
   return (req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode) === "ask"
 }
@@ -2222,6 +2227,7 @@ export class AcpBridge {
             lastEmittedAt: number
             progressTimer?: NodeJS.Timeout
             computer: boolean
+            mcp?: ReturnType<typeof codexMcpCall>
             failureAttributes?: Record<string, string>
           }>()
           const pendingDenialSpans = new Map<string, {
@@ -2420,6 +2426,7 @@ export class AcpBridge {
                   lastEmittedDetails: serialized,
                   lastEmittedAt: Date.now(),
                   computer: !!computerName,
+                  mcp: isCodex ? codexMcpCall(name, update.rawInput) : undefined,
                   failureAttributes: toolFailureAttributes(update, name),
                 }
                 activeTools.set(callId, tool)
@@ -2533,10 +2540,13 @@ export class AcpBridge {
               const approvalId = randomUUID()
               const callId = params.toolCall.toolCallId
               const tool = activeTools.get(callId)
-              const shell = isCodex && (params.toolCall.kind === "execute" || tool?.shell)
-              const toolName = params.toolCall.title ?? (shell ? "Shell command requires approval" : "permission")
+              // Codex asks about an MCP tool by its call ID alone. Without its name and arguments a person would approve blindly.
+              const mcp = params.toolCall.rawInput == null ? tool?.mcp : undefined
+              const shell = isCodex && !mcp && (params.toolCall.kind === "execute" || tool?.shell)
+              const toolName = params.toolCall.title ?? mcp?.name ?? (shell ? "Shell command requires approval" : "permission")
               const command = shell && params.toolCall.rawInput == null ? tool?.details?.command : undefined
-              const input = command ? { ...params.toolCall, rawInput: { command } } : params.toolCall
+              const input = command ? { ...params.toolCall, rawInput: { command } }
+                : mcp ? { ...params.toolCall, kind: "other", rawInput: mcp.arguments } : params.toolCall
               pending.add(approvalId)
               // Hermes can resume on its own timeout before its ACP failure notification arrives.
               const tracked = isHermes ? { id: approvalId, release: req.onApprovalExpiry && entry.relay?.holdModelRequests(),

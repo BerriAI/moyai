@@ -59,12 +59,12 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { COMPUTER_TOOL, MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
-import { OWNER_ONLY, sessionYoloAllowed } from "./local-sessions.js"
+import { OWNER_ONLY, readLocalSessionSettings, sessionYoloAllowed } from "./local-sessions.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -2533,7 +2533,8 @@ export class SessionOrchestrator {
       workspacePreparation,
       condition,
       delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
-      computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
+      computerKey: allowTools && harness.capabilities.supportsComputerUse
+        && (!session.computerId || (await readLocalSessionSettings(this.store)).computerUse) ? this.computerKey(session) : undefined,
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
         ? workspaceInstructions + "\n" + localHandoffInstructions : workspaceInstructions,
       prompt: [
@@ -3420,7 +3421,9 @@ export class SessionOrchestrator {
                     })
                   }
                   await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type,
-                    event.type === "delta" ? { text: event.text } : payload)
+                    event.type === "delta" ? { text: event.text }
+                    // The approval has the details while it is open. The conversation keeps none of what is typed into apps.
+                    : event.type === "approval_request" && event.toolName.startsWith(COMPUTER_TOOL) ? { ...payload, input: {} } : payload)
                 }
                 if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
               })

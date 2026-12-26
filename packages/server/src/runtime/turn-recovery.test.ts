@@ -578,6 +578,19 @@ for (const [scenario, competing, staleReplay] of [
   })
 }
 
+it("what an agent wanted to type into an app is kept only until its turn ends", { skip: !databaseUrl }, async t => {
+  const { store, session, run } = await fixture(t, (_req, respond) => respond(200, { type: "complete", text: "" }))
+  const input = { rawInput: { text: "private" } }
+  for (const toolName of ["Computer · type_text", "Bash"]) {
+    await store.createApproval({ id: `${toolName}-${run.id}`, sessionId: session.id, runId: run.id, toolName, summary: "", input,
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
+  }
+  assert.deepEqual((await store.getApproval(`Computer · type_text-${run.id}`))?.input, input)
+  await store.expirePendingApprovals(run.id)
+  assert.deepEqual((await store.getApproval(`Computer · type_text-${run.id}`))?.input, {})
+  assert.deepEqual((await store.getApproval(`Bash-${run.id}`))?.input, input)
+})
+
 it("persists the completed delegated result without continuing a disabled parent", { skip: !databaseUrl }, async t => {
   const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) =>
     respond(200, { type: "complete", text: "Found a missing assertion." }), { taskOrigin: { parentRunId: null } })

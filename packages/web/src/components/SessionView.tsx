@@ -200,7 +200,8 @@ export function SessionView({
   const harness = harnesses.find(h => h.id === session?.harnessId)
   // Poll computer state for every eligible session so saved media stay
   // visible after an agent switch; the desktop itself needs harness support.
-  const computer = useComputer(!shared && (!session?.botId || session.botPersonalTools) ? session : null,
+  // A session on a person's own computer has no desktop to show: they are in front of it.
+  const computer = useComputer(!shared && !session?.computerId && (!session?.botId || session.botPersonalTools) ? session : null,
     Boolean(harness?.capabilities.supportsComputerUse))
   const [artifact, setArtifact] = React.useState<string>()
   const latest = timeline.artifacts[0]
@@ -343,7 +344,7 @@ export function SessionView({
   }, [session?.id])
 
   // Pausing can release the sandbox. Keep saved media, PRs and recorded edits reachable.
-  const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
+  const loadingMedia = Boolean(!shared && !session?.computerId && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
   const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
   React.useEffect(() => {
     if (computer.open || (panel === "files" && !canShowFiles) || (panel === "media" && !hasSessionItems)

@@ -14,7 +14,7 @@ extraResources:
   # electron-builder skips a node_modules folder unless it is copied by name.
   - from: runtime/node_modules
     to: runtime/node_modules
-    filter: ["**/*", ".moyai-runtime"]
+    filter: ["**/*", ".moyai-runtime", "!open-computer-use/dist/{linux,windows}/**"]
 protocols:
   - name: Moyai
     schemes: [moyai]

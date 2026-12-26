@@ -129,7 +129,7 @@ test("runs Claude Code and Codex on this computer, and stops them when the app q
   assert.ok(model.seen.claude >= 2 && model.seen.codex >= 2, JSON.stringify(model.seen))
   assert.equal(await readFile(join(home, "keep.txt"), "utf8"), "mine")
 
-  const pids = await runnerPids(home)
+  const pids = await runnerPids()
   assert.equal(pids.length, 2)
   await first.app.close()
   for (let i = 0; pids.some(alive); i++) { assert.ok(i < 100, "a runner outlived the app"); await delay(100) }
@@ -174,6 +174,94 @@ test("asks before changing anything when an admin requires it", { skip, timeout:
   // Codex cannot skip the question either. Its sandbox refuses the change.
   await settled(await start("codex", "gpt-astra-latest", "RUN `echo hi > sneaky.txt`"))
   assert.ok(!existsSync(join(home, "sneaky.txt")))
+})
+
+test("works on several sessions through a dropped connection, and lets one read another", { skip, timeout: 240_000 }, async t => {
+  const { home, api, settled, answer, launch, log } = await setup(t)
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true, requireApproval: true })
+  const { app, enable } = await launch()
+  const { computerId } = await enable()
+  const start = async (harnessId: string, modelId: string, prompt: string) =>
+    (await api("POST", "/api/sessions", { prompt, harnessId, modelId, computer: { id: computerId, folder: null } })).session.id as string
+  const slow = (name: string) => `RUN \`for i in 1 2 3 4 5 6 7 8; do echo $i >> ${name}.txt; sleep 1; done; cat ${name}.txt | tr -d "\\n"\` (ask)`
+  const ids = await Promise.all([start("claude-code", "claude-opus-latest", slow("one")), start("codex", "gpt-astra-latest", slow("two"))])
+
+  const waiting = new Set(ids)
+  for (let i = 0; waiting.size; i++) {
+    assert.ok(i < 600, `did not ask:\n${log()}`)
+    await delay(100)
+    for (const item of (await api("GET", "/api/approvals")).approvals as { id: string; sessionId: string; status: string }[]) {
+      if (item.status !== "pending" || !waiting.delete(item.sessionId)) continue
+      await api("POST", `/api/approvals/${item.id}/decide`, { approved: true })
+    }
+  }
+  const lines = async (name: string) => (await readFile(join(home, `${name}.txt`), "utf8").catch(() => "")).split("\n").length - 1
+  for (let i = 0; await lines("one") < 2 || await lines("two") < 2; i++) { assert.ok(i < 100); await delay(100) }
+  // Waking up drops the connection and dials again, while both commands keep running.
+  await app.evaluate(({ powerMonitor }) => { powerMonitor.emit("resume") })
+  assert.ok(await lines("one") < 8 && await lines("two") < 8, "the commands finished before the connection dropped")
+  for (const id of ids) {
+    assert.equal(await settled(id), "idle", `${await answer(id)}\n${log()}`)
+    assert.match(await answer(id), /12345678/)
+  }
+  // Each command ran once.
+  assert.deepEqual([await lines("one"), await lines("two")], [8, 8])
+
+  await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  const reader = await start("claude-code", "claude-opus-latest", `USE orchestration.read_session {"sessionId":"${ids[1]}"}`)
+  await settled(reader)
+  assert.match(await answer(reader), /^Used: [\s\S]*12345678/)
+})
+
+test("uses the apps on the computer when an admin allows it, and asks first if required", { skip, timeout: 240_000 }, async t => {
+  const { api, settled, answer, launch, log } = await setup(t)
+  const allow = (settings: object) => api("PUT", "/api/admin/settings/local-sessions", { enabled: true, ...settings })
+  await allow({})
+  const { app, enable } = await launch()
+  const { computerId } = await enable()
+  for (const [harnessId, modelId] of [["claude-code", "claude-opus-latest"], ["codex", "gpt-astra-latest"]]) {
+    const start = async (prompt: string) => (await api("POST", "/api/sessions", { prompt, harnessId, modelId, computer: { id: computerId, folder: null } })).session.id as string
+    await allow({})
+    const look = await start("USE list_apps {}")
+    assert.equal(await settled(look), "idle", `${await answer(look)}\n${log()}`)
+    // Without a real desktop the program answers that it needs one, which still shows that the call reached it.
+    t.diagnostic(`${harnessId}: ${(await answer(look)).slice(0, 300)}`)
+    assert.match(await answer(look), /^Used: /)
+    assert.doesNotMatch(await answer(look), /Another Moyai session/)
+
+    await allow({ computerUse: false })
+    const refused = await start("USE list_apps {}")
+    await settled(refused)
+    assert.doesNotMatch(await answer(refused), /^Used: /)
+
+    await allow({ requireApproval: true })
+    const click = await start('USE press_key {"app":"Moyai test","key":"a"}')
+    let approval: { id: string } | undefined
+    for (let i = 0; !approval; i++) {
+      assert.ok(i < 600, `${harnessId} did not ask: ${await answer(click)}\n${log()}`)
+      await delay(100)
+      approval = (await api("GET", "/api/approvals")).approvals.find((item: { sessionId: string; status: string }) => item.sessionId === click && item.status === "pending")
+    }
+    // The person has to see what they are allowing.
+    assert.match(JSON.stringify(approval), /Computer · press_key.*Moyai test/)
+    await api("POST", `/api/approvals/${approval.id}/decide`, { approved: false })
+    await settled(click)
+    // Once the turn is over, only the person's own message still has it.
+    const { events, approvals } = await api("GET", `/api/sessions/${click}`)
+    assert.equal(approvals.length, 1)
+    assert.doesNotMatch(JSON.stringify([approvals, events.filter((event: { kind: string }) => event.kind !== "user_message")]), /Moyai test/)
+  }
+  if (process.platform === "darwin") {
+    // Reading a window needs permissions a test machine may not have. The log shows what macOS allowed.
+    await allow({})
+    const { session } = await api("POST", "/api/sessions", { prompt: 'USE get_app_state {"app":"Finder"}', harnessId: "claude-code", modelId: "claude-opus-latest", computer: { id: computerId, folder: null } })
+    await settled(session.id)
+    const finder = await answer(session.id)
+    t.diagnostic(`Finder: ${finder.slice(0, 600)}`)
+    assert.doesNotMatch(finder, /doctor/, "a person cannot run that command")
+  }
+  await app.close()
+  for (let i = 0; (await processes()).some(line => line.includes("open-computer-use/dist")); i++) { assert.ok(i < 50, "the app helper outlived the app"); await delay(100) }
 })
 
 test("picks this computer in the composer", { skip: skip || skipPage, timeout: 180_000 }, async t => {
@@ -304,14 +392,16 @@ test("quits while Moyai is unreachable", { skip, timeout: 60_000 }, async t => {
   await Promise.race([app.close(), delay(15_000).then(() => assert.fail("the app did not quit"))])
 })
 
-async function runnerPids(home: string) {
+async function processes() {
   const list = spawn("ps", ["-axo", "pid=,command="], { stdio: ["ignore", "pipe", "ignore"] })
   let output = ""
   list.stdout.on("data", chunk => { output += chunk })
   await once(list, "close")
-  void home
-  return output.split("\n").filter(line => line.includes("runtime/bin/../dist/runner/index.js")).map(line => Number(line.trim().split(" ")[0]))
+  return output.split("\n")
 }
+
+const runnerPids = async () => (await processes())
+  .filter(line => line.includes("runtime/bin/../dist/runner/index.js")).map(line => Number(line.trim().split(" ")[0]))
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true } catch { return false }

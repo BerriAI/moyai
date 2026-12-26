@@ -130,6 +130,8 @@ const LAST_ADMIN = "Keep at least one active admin."
 const isActiveAdmin = (user: Pick<DirectoryUser, "role" | "disabled"> | null) => user?.role === "admin" && !user.disabled
 const DUPLICATE_EMAIL = "A password account with this email already exists."
 
+/** How the runner names tools that act on a screen. */
+export const COMPUTER_TOOL = "Computer · "
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt" | "always">
 
 interface ConversationMessage {
@@ -320,6 +322,7 @@ export interface Store {
   listApprovals(sessionId?: string): Promise<Approval[]>
   listPendingApprovals(sessionIds: string[]): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
+  /** Ends the approvals of a finished run. What an agent wanted to type into an app was only kept to be approved. */
   expirePendingApprovals(runId: string): Promise<void>
 
   // Bots
@@ -2023,6 +2026,8 @@ export class PostgresStore implements Store {
     await this.db.update(approvalsTable)
       .set({ status: "expired" })
       .where(and(eq(approvalsTable.runId, runId), eq(approvalsTable.status, "pending")))
+    await this.db.update(approvalsTable).set({ input: {} })
+      .where(and(eq(approvalsTable.runId, runId), sql`starts_with(${approvalsTable.toolName}, ${COMPUTER_TOOL})`))
   }
 
   async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
@@ -3348,9 +3353,10 @@ export class MemoryStore implements Store {
   }
   async expirePendingApprovals(runId: string): Promise<void> {
     for (const a of this.approvals.values()) {
-      if (a.runId === runId && a.status === "pending") {
-        this.approvals.set(a.id, { ...a, status: "expired" })
-      }
+      if (a.runId !== runId) continue
+      this.approvals.set(a.id, {
+        ...a, ...(a.status === "pending" && { status: "expired" as const }), ...(a.toolName.startsWith(COMPUTER_TOOL) && { input: {} }),
+      })
     }
   }
   async changeApproval(expected: Approval, target: Session, decision: ApprovalDecision): Promise<Approval | null> {

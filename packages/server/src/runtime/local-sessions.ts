@@ -50,7 +50,7 @@ export function accountComputerId(userId: string, computerId: string): string {
 }
 
 export async function readLocalSessionSettings(store: Pick<Store, "getSetting">): Promise<LocalSessionSettings> {
-  return LocalSessionSettingsSchema.catch({ enabled: false, requireApproval: false })
+  return LocalSessionSettingsSchema.catch({ enabled: false, requireApproval: false, computerUse: false })
     .parse((await store.getSetting(LOCAL_SESSIONS_KEY))?.value ?? {})
 }
 
