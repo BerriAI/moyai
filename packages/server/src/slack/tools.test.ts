@@ -4081,6 +4081,12 @@ test("an older approval still counts, and is only renewed when a change needs it
   await approve(await managed.start(owner, bot.id, chat.id, "install", "Docs Helper"))
   assert.equal((await managed.status(owner, bot.id)).name, "Docs Helper")
   assert.equal(controls.manifestUpdates.length, updates + 1)
+  // Archiving stops the bot, not its owner's say over who it is shared with.
+  await store.upsertBot({ ...bot, enabled: false })
+  const archived = await managed.status(owner, bot.id)
+  assert.deepEqual((await managed.saveAccess(owner, bot.id, { ...archived.access!, members: [] })).members, [])
+  await assert.rejects(managed.choices(owner, bot.id, "channels"), /unavailable/)
+  await assert.rejects(managed.status({ ...owner, id: "other" }, bot.id), /unavailable/)
 })
 
 test("a bot's access setting decides who can use it in Slack", async t => {

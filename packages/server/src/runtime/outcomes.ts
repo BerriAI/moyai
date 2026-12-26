@@ -27,8 +27,6 @@ function serviceError(statusCode: number, message: string): Error & { statusCode
 export const OutcomeCreateSchema = z.object({
   statement: z.string().trim().min(1, "Describe the outcome.").max(OUTCOME_LIMITS.statement),
   botId: z.string().min(1, "Choose a bot."),
-  // A check-in of its own. Most bots don't need one: they work on their own automations or when asked.
-  cronExpression: z.string().trim().min(1).optional(),
   timezone: z.string().trim().min(1).refine(isValidTimezone, "Enter a valid IANA timezone, for example America/Los_Angeles.").default("UTC"),
 }).strict()
 
@@ -103,40 +101,19 @@ export class OutcomeService {
       statement: parsed.data.statement,
       state: "active",
       automationId: null,
-      cronExpression: parsed.data.cronExpression ?? null,
+      // A bot's schedule is an ordinary automation, so new outcomes never carry one.
+      cronExpression: null,
       timezone: parsed.data.timezone,
       createdAt: now,
       updatedAt: now,
     })
     // One bot, one outcome: checked and saved under the lock set() takes, so two requests can't both create one.
-    await this.store.withTaskLock(bot.id, null, async tx => {
+    return this.store.withTaskLock(bot.id, null, async tx => {
       if (currentOutcome((await tx.listOutcomes(ownerId)).filter(o => o.botId === bot.id))) {
         throw serviceError(409, "This bot already has an outcome. Change it in the bot's chat.")
       }
       return tx.upsertOutcome(outcome)
     })
-    if (!outcome.cronExpression) return outcome
-    try {
-      const automation = await this.automations.create(ownerId, {
-        name: `Outcome: ${outcome.statement.slice(0, 80)}`,
-        botId: bot.id,
-        triggerType: "cron",
-        cronExpression: outcome.cronExpression,
-        timezone: outcome.timezone,
-        prompt: outcomeWakePrompt(outcome),
-        harnessId: bot.harnessId,
-        blueprintId: bot.blueprintId,
-        enabled: true,
-      })
-      return await this.store.upsertOutcome({ ...outcome, automationId: automation.id }).catch(async error => {
-        await this.automations.remove(ownerId, automation.id).catch(() => undefined)
-        throw error
-      })
-    } catch (error) {
-      // The automation checks the schedule, so a bad one leaves no outcome behind.
-      await this.store.deleteOutcome(outcome.id)
-      throw error
-    }
   }
 
   async update(ownerId: string, id: string, body: unknown): Promise<Outcome> {

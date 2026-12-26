@@ -189,9 +189,10 @@ export class ManagedApps {
     return { bot, sender, client: slackClient(app.botToken), installation }
   }
 
-  private async ownedBot(user: Owner, botId: string) {
+  // An archived bot does nothing in Slack, but its owner can still see and change who it is shared with.
+  private async ownedBot(user: Owner, botId: string, { archived = false } = {}) {
     const bot = await this.store.getBot(botId)
-    if (!bot?.enabled || bot.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
+    if (!bot || (!bot.enabled && !archived) || bot.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
     return bot
   }
 
@@ -207,7 +208,7 @@ export class ManagedApps {
   }
 
   async status(user: Owner, botId: string, checkOnly = false): Promise<BotSlackStatus> {
-    const bot = await this.ownedBot(user, botId)
+    const bot = await this.ownedBot(user, botId, { archived: true })
     const settings = await this.workspace.current()
     if (!settings?.workspaceId || !settings.botToken) return { available: false, owner: true, name: null }
     const [state, { grant, sender, managerKey }] = await Promise.all([this.read(settings.installation, botId), this.manager(settings, user)])
@@ -216,7 +217,7 @@ export class ManagedApps {
     const available = this.publicUrl.startsWith("https://")
     const key = this.key(settings.installation, botId)
     const reauthorize = !!app && this.needsMigration(app, botId)
-    if (!checkOnly && available && !claimed && reauthorize && !app.messagesEnabled && grant?.manifestRead && !this.migrations.has(key)) {
+    if (!checkOnly && bot.enabled && available && !claimed && reauthorize && !app.messagesEnabled && grant?.manifestRead && !this.migrations.has(key)) {
       void this.migrate({ settings, bot, managerKey }, grant.token).catch(() => {})
     }
     return {
@@ -230,8 +231,8 @@ export class ManagedApps {
     }
   }
 
-  private async installed(user: Owner, botId: string) {
-    await this.ownedBot(user, botId)
+  private async installed(user: Owner, botId: string, options?: { archived?: boolean }) {
+    await this.ownedBot(user, botId, options)
     const settings = await this.workspace.current()
     if (!settings?.botToken || !settings.workspaceId) throw new WorkspaceError("Connect a Slack workspace first.", 409)
     const app = await this.get(settings.installation, botId)
@@ -283,7 +284,7 @@ export class ManagedApps {
   }
 
   async saveAccess(user: Owner, botId: string, changes: BotSlackAccess) {
-    const { installation, app } = await this.installed(user, botId)
+    const { installation, app } = await this.installed(user, botId, { archived: true })
     const access = {
       revision: randomUUID(), audience: changes.audience,
       members: [...new Set(changes.members)], allowedChannels: [...new Set(changes.allowedChannels)],

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
-import type { Bot, OutcomeDetail } from "@moyai/shared"
+import { outcomeWakePrompt, type Automation, type Bot, type Outcome, type OutcomeDetail } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { createServer } from "../index.js"
@@ -42,6 +42,15 @@ async function activeRun(store: Store, sessionId: string, id: string) {
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>
+
+/** An outcome from before bots' schedules became ordinary automations. */
+async function scheduledOutcome({ app, store }: Pick<Fixture, "app" | "store">, statement: string, cronExpression = "0 9 * * *") {
+  const { outcome } = (await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement, botId: "bot-growth" } })).json() as { outcome: Outcome }
+  const { automation } = (await app.inject({ method: "POST", url: "/api/automations", payload: {
+    name: "Outcome", prompt: outcomeWakePrompt(outcome), botId: "bot-growth", cronExpression, timezone: "UTC",
+  } })).json() as { automation: Automation }
+  return { ...await store.upsertOutcome({ ...outcome, cronExpression, automationId: automation.id }), automationId: automation.id }
+}
 type ToolResult = { isError?: boolean; content: Array<{ type: string; text: string }> }
 
 function mcp(app: Fixture["app"], config: Fixture["config"], store: Store) {
@@ -66,29 +75,16 @@ function json(result: ToolResult | undefined) {
 }
 
 describe("outcomes", () => {
-  it("creates, pauses and deletes an outcome together with its schedule", async t => {
+  it("creates an outcome without a schedule, and pauses, renames and deletes an older one together with its own", async t => {
     const { app, store, close } = await fixture()
     t.after(close)
     await store.upsertBot(bot())
-
-    const missing = await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement: "x", botId: "bot-nope" } })
-    assert.equal(missing.statusCode, 404)
-    const badCron = await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement: "x", botId: "bot-growth", cronExpression: "nope" } })
-    assert.equal(badCron.statusCode, 400)
-    assert.equal((await store.listOutcomes()).length, 0, "a rejected schedule leaves no outcome behind")
-
-    const created = await app.inject({
-      method: "POST", url: "/api/outcomes",
-      payload: { statement: "Increase OSS downloads by 10% MoM", botId: "bot-growth", cronExpression: "0 9 */3 * *", timezone: "UTC" },
-    })
-    assert.equal(created.statusCode, 201, created.body)
-    const { outcome } = created.json()
-    const automation = (await store.getAutomation(outcome.automationId))!
-    assert.equal(automation.botId, "bot-growth")
-    assert.equal(automation.cronExpression, "0 9 */3 * *")
-    assert.equal(automation.enabled, true)
-    assert.match(automation.prompt, /Increase OSS downloads by 10% MoM/)
-    assert.match(automation.prompt, new RegExp(outcome.id))
+    const create = (payload: object) => app.inject({ method: "POST", url: "/api/outcomes", payload })
+    assert.equal((await create({ statement: "x", botId: "bot-nope" })).statusCode, 404)
+    assert.equal((await create({ statement: "x", botId: "bot-growth", timezone: "Mars/Base" })).statusCode, 400)
+    assert.equal((await create({ statement: "x", botId: "bot-growth", cronExpression: "0 9 * * *" })).statusCode, 400, "a schedule is an automation")
+    assert.equal((await store.listOutcomes()).length, 0)
+    const outcome = await scheduledOutcome({ app, store }, "Increase OSS downloads by 10% MoM", "0 9 */3 * *")
 
     const list = (await app.inject({ method: "GET", url: "/api/outcomes" })).json()
     assert.deepEqual(list.outcomes.map((o: { id: string; botName: string }) => [o.id, o.botName]), [[outcome.id, "oss-growth"]])
@@ -112,9 +108,7 @@ describe("outcomes", () => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     await store.upsertBot(bot())
-    const { outcome } = (await app.inject({
-      method: "POST", url: "/api/outcomes", payload: { statement: "Increase OSS downloads by 10% MoM", botId: "bot-growth", cronExpression: "0 9 * * *" },
-    })).json()
+    const outcome = await scheduledOutcome({ app, store }, "Increase OSS downloads by 10% MoM")
     const call = mcp(app, config, store)
 
     // A scheduled wake: the session carries the outcome's automation id.
