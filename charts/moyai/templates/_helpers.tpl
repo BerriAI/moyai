@@ -29,7 +29,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $registry := dig "imageRegistry" "" (.root.Values.global | default dict) | trimSuffix "/" -}}
 {{- $defaultReference := .defaultReference | default "" -}}
 {{- $reference := .reference -}}
-{{- if or (not $reference) (eq $reference $defaultReference) -}}
+{{- if or (not $reference) (eq $reference $defaultReference) (has $reference (.legacyReferences | default list)) -}}
   {{- $reference = $defaultReference -}}
   {{- if $registry -}}
     {{- $reference = splitList "/" $reference | rest | join "/" -}}
@@ -46,7 +46,28 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "moyai.image" -}}
 {{- $repository := include "moyai.imageReference" (dict "root" . "reference" .Values.image.repository "defaultReference" "ghcr.io/berriai/moyai") -}}
-{{- printf "%s:%s" $repository (.Values.image.tag | toString) -}}
+{{- $tag := "" -}}
+{{- if not (kindIs "invalid" .Values.image.tag) -}}
+{{- $tag = toString .Values.image.tag -}}
+{{- end -}}
+{{- $digest := .Values.image.digest | default "" -}}
+{{- if $digest -}}
+  {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) -}}
+    {{- fail "image.digest must be a full sha256:<64 hex> digest" -}}
+  {{- end -}}
+  {{- if $tag -}}
+    {{- printf "%s:%s@%s" $repository $tag $digest -}}
+  {{- else -}}
+    {{- printf "%s@%s" $repository $digest -}}
+  {{- end -}}
+{{- else -}}
+  {{- printf "%s:%s" $repository $tag -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "moyai.pauseImage" -}}
+{{- $prepull := .Values.sandboxImagePrepull | default dict -}}
+{{- include "moyai.imageReference" (dict "root" . "reference" $prepull.pauseImage "defaultReference" "registry.k8s.io/pause:3.10.1@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c" "legacyReferences" (list "registry.k8s.io/pause:3.10.1")) -}}
 {{- end -}}
 
 {{- define "moyai.sandboxImage" -}}
