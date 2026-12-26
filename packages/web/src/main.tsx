@@ -14,8 +14,7 @@ import { DesktopSignIn } from "./components/DesktopSignIn"
 import { Sidebar, showsBotPane } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
-import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
-import { SidebarLogo } from "./brand"
+import { goalStateLabel, needsYou, type OrganizationAction } from "./components/SessionHistory"
 import { ArtifactLibrary } from "./components/ArtifactLibrary"
 import { AutomationsPage } from "./components/AutomationsPage"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
@@ -53,6 +52,8 @@ import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
+import { Menu } from "lucide-react"
+import "./mobile.css"
 
 /** The workspace apps this account may configure: every app for Admin, otherwise those its role grants. */
 function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions: GatewayAccount["permissions"]): WorkspaceApps {
@@ -100,6 +101,8 @@ function App({ account, onAccountChange }: {
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
   const [mobileOpen, setMobileOpen] = React.useState(false)
+  /** The session group the menu opens at, when Home sent the user there. */
+  const [mobileGroup, setMobileGroup] = React.useState<string>()
   const [folders, setFolders] = React.useState<SessionFolder[]>([])
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
   const [homeProject, setHomeProject] = React.useState<string | null>()
@@ -302,6 +305,7 @@ function App({ account, onAccountChange }: {
       ? { ...current, reasoningEffort: session.reasoningEffort } : current)
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
+  const openMobileSidebar = (group?: string) => { setMobileGroup(group); setMobileOpen(true) }
 
   React.useEffect(() => {
     const desktop = window.matchMedia("(min-width: 721px)")
@@ -873,6 +877,7 @@ function App({ account, onAccountChange }: {
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
         onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
+        mobileGroup={mobileGroup}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
@@ -936,7 +941,10 @@ function App({ account, onAccountChange }: {
       />
       <main className="main" inert={mobileOpen}>
         <div className="mobile-menu">
-          <SidebarLogo expanded={mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
+          <button type="button" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => openMobileSidebar()}>
+            <Menu size={20} aria-hidden />
+            {sessions.some(needsYou) && <span className="mobile-menu-dot" role="img" aria-label="A session needs you" />}
+          </button>
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
@@ -1002,6 +1010,7 @@ function App({ account, onAccountChange }: {
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions().catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
+            onOpenMenu={openMobileSidebar}
             onOpenOutcome={outcomeId => navigate({ tab: "bots", q: "", outcomeId, archived: false })}
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}

@@ -134,7 +134,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
   }
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
-    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen">>) => {
+    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions" | "folders">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
@@ -241,6 +241,61 @@ test("the mobile drawer's logo includes its visible brand in the accessible name
   assert.ok(logo)
   assert.equal(logo.textContent, "Moyai")
   assert.equal(logo.getAttribute("aria-expanded"), "true")
+})
+
+test("the mobile drawer offers every destination and does not raise the keyboard", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const onSelectTab = t.mock.fn()
+  await renderSidebar({ account, activeTab: "board", onSelectTab, mobileOpen: true })
+
+  const drawer = window.document.querySelector(".mobile-sidebar")!
+  const places = [...drawer.querySelectorAll<HTMLButtonElement>(".mobile-places button")]
+  assert.deepEqual(places.map(button => button.textContent), ["New session", "All Bots", "Automations", "Board", "Customizations"])
+  assert.equal(drawer.querySelector(".mobile-places [aria-current]")?.textContent, "Board")
+  assert.ok(drawer.querySelector('[aria-label="Search sessions"]'), "the session list is there on the board too")
+  assert.notEqual(window.document.activeElement?.tagName, "INPUT")
+  await act(() => drawer.querySelector<HTMLButtonElement>('.mobile-sidebar-foot [aria-label="Settings"]')!.click())
+  assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments[0]), ["settings"])
+})
+
+test("a Home link opens the menu on its group even after an unrelated search", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const now = new Date().toISOString()
+  const sessions = [SessionSchema.parse({
+    id: "asking", userId: "alex", title: "Pick a folder", needsYou: "Pick one", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "portable-default", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })]
+  const props = { activeTab: "sessions" as const, onSelectTab() {}, sessions }
+  const field = () => window.document.querySelector<HTMLInputElement>('.mobile-sidebar [aria-label="Search sessions"]')!
+  const group = () => window.document.querySelector('.mobile-sidebar [data-group="Needs you"]')
+  await renderSidebar({ ...props, mobileOpen: true })
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(field(), "unrelated")
+    field().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.equal(group(), null)
+  await renderSidebar({ ...props, mobileOpen: false })
+  await renderSidebar({ ...props, mobileOpen: true, mobileGroup: "Needs you" })
+  assert.equal(field().value, "")
+  assert.ok(group())
+})
+
+test("Home's working link lists running sessions that are pinned or in a project", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = (id: string, extra: object) => SessionSchema.parse({
+    id, userId: "alex", title: id, harnessId: "claude-code", modelId: "test-model", blueprintId: "portable-default",
+    status: "running", createdAt: now, updatedAt: now, lastActiveAt: now, ...extra,
+  })
+  const props = { activeTab: "sessions" as const, onSelectTab() {}, folders: [{ id: "folder", name: "Project" }], sessions: [
+    session("Pinned run", { pinned: true }), session("Project run", { folderId: "folder" }), session("Quiet", { status: "idle" })] }
+  const titles = () => [...window.document.querySelectorAll(".mobile-sidebar .session-title")].map(title => title.textContent).sort()
+  await renderSidebar({ ...props, mobileOpen: false })
+  await renderSidebar({ ...props, mobileOpen: true, mobileGroup: "Working" })
+  assert.deepEqual(titles(), ["Pinned run", "Project run"])
+  await act(() => window.document.querySelector<HTMLButtonElement>(".mobile-sidebar .session-filter-clear")!.click())
+  assert.ok(titles().includes("Quiet"))
 })
 
 test("the board says why a session needs you, opens or acknowledges it from the card, and folds long finished work", async t => {
