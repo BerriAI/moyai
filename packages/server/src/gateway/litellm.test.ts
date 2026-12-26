@@ -722,15 +722,18 @@ describe("gateway MCP connector OAuth endpoints", () => {
     assert.equal(paths[0], "/v1/mcp/server/linear%2F1/oauth-user-credential/status")
   })
 
-  it("sends the browser through gateway authorization so it receives the state cookie", async () => {
+  it("signs the browser in to the gateway, then returns it to authorization for the state cookie", async () => {
     const login = loginFor(path => {
       assert.ok(path.endsWith("/oauth-user-credential/status"))
       return Response.json({ has_credential: false })
     })
     const gateway = new LiteLLMGateway(config, login)
     const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
-    const url = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
-    assert.equal(url.origin, "https://gateway.example")
+    const signIn = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
+    assert.equal(signIn.origin + signIn.pathname, "https://gateway.example/prefix/sso/key/generate")
+    const returnTo = signIn.searchParams.get("return_to")!
+    assert.match(returnTo, /^\/prefix\//)
+    const url = new URL(returnTo, signIn)
     assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
     assert.equal(url.searchParams.get("state"), "state-1")
     assert.equal(url.searchParams.get("code_challenge_method"), "S256")

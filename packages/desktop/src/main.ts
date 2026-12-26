@@ -8,7 +8,7 @@ import { autoUpdater } from "electron-updater"
 import type { DesktopCommand } from "../../shared/src/desktop"
 import { cookieExpiry, SIGN_IN_COOKIES, startSignIn, type SignInAttempt } from "./browser-sign-in"
 import { StateFile } from "./state"
-import { appPath, deepLinkPath, hasOrigin, isAccessLogin, opensInBrowser, serverOrigin } from "./urls"
+import { appPath, deepLinkPath, hasOrigin, isAccessLogin, isConnectorSignIn, opensInBrowser, serverOrigin } from "./urls"
 
 const NEW_SESSION_SHORTCUT = "CommandOrControl+Shift+M"
 const RETRY_MS = 5_000
@@ -146,10 +146,10 @@ function openExternally(url: string) {
   if (opensInBrowser(url)) void shell.openExternal(url)
 }
 
-/** Links that open a new tab in a browser: our own pages get a plain window, the rest go to the browser. */
+/** Links that open a new tab in a browser: our own pages get a plain window, connector sign-ins and the rest go to the browser. */
 function handleNewWindows(contents: WebContents) {
   contents.setWindowOpenHandler(({ url }) => {
-    if (hasOrigin(url, origin)) openPopup(url)
+    if (hasOrigin(url, origin) && !isConnectorSignIn(url)) openPopup(url)
     else openExternally(url)
     return { action: "deny" }
   })

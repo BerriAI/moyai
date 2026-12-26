@@ -773,7 +773,11 @@ export class LiteLLMGateway {
     return parsed.success ? parsed.data : null
   }
 
-  // The browser must visit the gateway itself to receive its OAuth state cookie.
+  /**
+   * The browser must visit the gateway itself to receive its OAuth state cookie, and that page needs a gateway
+   * session. Go through the gateway's sign-in, which returns there without a prompt when the identity provider
+   * already knows this person.
+   */
   async mcpAuthorizeLocation(userId: string, serverId: string, params: {
     redirectUri: string
     state: string
@@ -788,7 +792,9 @@ export class LiteLLMGateway {
     })
     const root = await this.gatewayUiRoot()
     if (!root || !await this.mcpAuthStatus(userId, serverId)) throw new SignInRequired()
-    return `${root}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    // LiteLLM accepts only a path here, relative to its origin rather than its root path.
+    const returnTo = `${new URL(root).pathname.replace(/\/$/, "")}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    return `${root}/sso/key/generate?${new URLSearchParams({ return_to: returnTo })}`
   }
 
   /** Exchanges the authorization code at the gateway's MCP token endpoint. */
