@@ -269,14 +269,16 @@ export class LiteLLMGateway {
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
-    const delegatedTools = interactive && !!user.subject
+    // Password accounts have no delegated subject. Never spend a deployment key on images or scripts.
+    const actsAsPerson = !!user.subject || !!this.agentSessions
+    const delegatedTools = interactive && actsAsPerson
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
-      // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
-      gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
+      gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && actsAsPerson)) &&
+        (this.agentSessions || connection?.method !== "service-account")
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
       gatewayServiceToken: interactive && this.agentSessions ? login.seal("run-services", runAccess) : undefined,

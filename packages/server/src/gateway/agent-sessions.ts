@@ -4,9 +4,12 @@ import type { AuthUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
 import { readGatewayErrorText, sanitizeGatewayError } from "./errors.js"
+import { callableModels, ModelList } from "./script-models.js"
 
 const TTL = "60m"
 const RENEW_UNDER_MS = 30 * 60_000
+// The most names LiteLLM takes for one session.
+const MAX_MODELS = 200
 
 const Period = z.object({ expires_at: z.coerce.date() })
 const Started = Period.extend({ id: z.string().min(1), token: z.string().min(1) })
@@ -36,7 +39,8 @@ export function actingFor(user: Pick<AuthUser, "email" | "emailVerified" | "team
 }
 
 /**
- * One LiteLLM agent session per run. Its token stays on this server: the sandbox holds a run
+ * One LiteLLM agent session per run and whom it acts for: an automation's model calls act for the
+ * team, and its tools for the person who made it. The token stays on this server: the sandbox holds a run
  * credential that only the relay accepts, and the relay sends the token on. LiteLLM then limits
  * every call to what the agent, the team and the person are all allowed.
  */
@@ -62,6 +66,11 @@ export class AgentSessions {
     return (await this.answer(response, "list the services of this run", Services)).services
   }
 
+  /** What the agent's models can do. LiteLLM does not show this to a session, so never pass it on to a run. */
+  modelInfo(path: string, init: RequestInit): Promise<Response> {
+    return this.send(this.options.key, path, init)
+  }
+
   /** Reports what a person answered. LiteLLM refuses anyone but the person the request is for. */
   async decide(approvalId: string, email: string, approved: boolean): Promise<void> {
     await this.platform("POST", `/v1/agent_approvals/${encodeURIComponent(approvalId)}`, "take the answer", z.unknown(),
@@ -69,19 +78,22 @@ export class AgentSessions {
   }
 
   async end(runId: string): Promise<void> {
-    const key = this.key(runId)
+    await Promise.all([this.endOne(this.key(runId, false)), this.endOne(this.key(runId, true))])
+  }
+
+  private async endOne(key: string): Promise<void> {
     const live = this.box.open<Live>(key, await this.store.getGatewayGrant(key))
     if (!live) return
     await this.store.updateGatewayGrant(key, async () => null)
     await this.platform("DELETE", `/v1/agent_sessions/${encodeURIComponent(live.id)}`, "end the agent session", z.unknown())
   }
 
-  private key(runId: string) {
-    return `agent-session:${runId}`
+  private key(runId: string, person: boolean) {
+    return `agent-session:${runId}:${person ? "person" : "team"}`
   }
 
   private async live(run: AgentRun, acting: ActingFor): Promise<Live> {
-    const key = this.key(run.id)
+    const key = this.key(run.id, !!acting.email)
     const fresh = (live: Live | null) => live && live.expires - Date.now() > RENEW_UNDER_MS ? live : undefined
     const saved = fresh(this.box.open<Live>(key, await this.store.getGatewayGrant(key)))
     if (saved) return saved
@@ -112,7 +124,9 @@ export class AgentSessions {
     const team = teamId ?? this.options.defaultTeam
     if (!team) throw Object.assign(new Error("This run has no team, and LITELLM_AGENT_TEAM names none."), { statusCode: 403 })
     const listed = new URLSearchParams({ team_id: team, ...(email && { email }) })
-    const [mcp, { services }] = await Promise.all([
+    const [models, mcp, { services }] = await Promise.all([
+      // Only a person's run can generate images or call more models from scripts.
+      email ? this.platform("GET", "/v1/models", "list models", ModelList) : undefined,
       this.platform("GET", "/v1/mcp/server", "list MCP servers", McpServers),
       this.platform("GET", `/v1/services?${listed}`, "list services", Services),
     ])
@@ -120,7 +134,7 @@ export class AgentSessions {
     const started = await this.platform("POST", "/v1/agent_sessions", "start an agent session", Started, {
       team_id: team,
       ...(email && { on_behalf_of: { email } }),
-      models: [run.modelId],
+      models: [...new Set([run.modelId, ...callableModels(models?.data ?? []).map(({ id }) => id)])].slice(0, MAX_MODELS),
       mcp_servers: mcp.map(server => server.server_id),
       services: services.map(service => service.name),
       ttl: TTL,

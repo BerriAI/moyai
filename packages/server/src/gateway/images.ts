@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { z } from "zod"
 import { imageFailureReasons, type ImageRequestSchema } from "@moyai/shared"
-import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
+import { SignInRequired } from "./login.js"
 
 interface ImageCapabilities {
   mode?: string
@@ -215,12 +215,12 @@ function rasterFormat(bytes: Buffer) {
 }
 
 export async function generateImage(
-  login: DelegatedGatewayLogin, access: LoginRef, chat: string, input: z.infer<typeof ImageRequestSchema>,
+  send: Request, chat: string, input: z.infer<typeof ImageRequestSchema>,
   headers: Headers, signal: AbortSignal,
 ) {
-  const request: Request = (path, init) => login.request(access.userId, path, {
+  const request: Request = (path, init) => send(path, {
     ...init, headers, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
-  }, access.revision)
+  })
   try {
     const { prompt, quality, image_model, referenceBase64 } = input
     const sources = typeof referenceBase64 === "string" ? [referenceBase64] : referenceBase64 ?? []

@@ -17,14 +17,16 @@ To set the gateway at install time instead, set `gateway.apiBase` (`--gateway-ur
 By default a run uses the shared key or the signed-in user's token. With LiteLLM agent sessions, each run gets a short-lived session instead. LiteLLM then limits every model, MCP, and API call to what the agent, the team, and the person are all allowed, and records the call under that person. The token stays on the Moyai server and ends with the run.
 
 1. In LiteLLM, set `general_settings.enable_agent_sessions: true`. Create an agent for Moyai with the models, MCP servers, and services it may use.
-2. Create a key for that agent that may start sessions for your teams, with `permissions.start_agent_sessions`. Give the key the same MCP servers as the agent, because Moyai reads the list with this key.
+2. Create a key for that agent that may start sessions for your teams, with `permissions.start_agent_sessions`. Give the key the same MCP servers as the agent, and no model limit of its own, because Moyai reads both lists with this key.
 3. Set `LITELLM_AGENT_KEY` to that key on the Moyai server. Set `LITELLM_AGENT_TEAM` to the LiteLLM team ID for people who have no team in Moyai, such as password users.
 
 LiteLLM finds the person by their verified email, so each person needs a LiteLLM user with that email in the team. A run fails when LiteLLM starts no session. It never falls back to the shared key.
 
 The agent can also call the APIs an admin added as LiteLLM services. LiteLLM adds the key. When a call needs approval, Moyai asks the person in the chat, and only the person the run works for can approve it. When they have not connected their own key, the agent gives them the link.
 
-Additional models in scripts, image generation, the Skills Hub, and Moyai's own model catalog still use the connection from **Settings → AI Gateway**.
+Images and additional models in scripts use the session too, so password users can use them. A script can call the models that both the agent and the person may use, up to 200. This includes making, checking, and downloading videos. LiteLLM sessions do not reach provider pass-through routes, such as fal, so scripts cannot use those.
+
+The Skills Hub and Moyai's own model catalog still use the connection from **Settings → AI Gateway**.
 
 ## Identify Moyai requests in LiteLLM
 

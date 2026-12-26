@@ -19,6 +19,7 @@ import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "../auth/account-login.js"
 import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
+import { AgentSessions } from "../gateway/agent-sessions.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewayLogin, RenewalUnavailable, SignInRequired } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
@@ -121,7 +122,9 @@ for (const serviceAccount of [true, false]) {
   })
 }
 
-it("sends a run's model and MCP calls with its agent session, never with the shared key", async t => {
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
+
+it("sends every model, script, image and MCP call of a run with its agent session, never with the shared key", async t => {
   const options = { ...config, authMode: "accounts" as const, gatewayLoginRegistration: undefined, litellmApiUrl: undefined,
     litellmSeedBase: issuer, litellmAgentKey: "platform-key", litellmAgentTeam: "team-a" }
   const store = new MemoryStore()
@@ -137,7 +140,9 @@ it("sends a run's model and MCP calls with its agent session, never with the sha
     initiatorSource: "web", harnessId: session.harnessId, modelId: "team-model", sandboxId: "session-sandbox",
     writerEpoch: session.writerEpoch, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
   })
-  const access = await new LiteLLMGateway(options, login, settings).runnerAccess(user.id, run.id, "trace", true, undefined, undefined, undefined, run.modelId)
+  const agentSessions = new AgentSessions(store, async () => issuer, { key: "platform-key", sessionSecret: options.sessionSecret })
+  const access = await new LiteLLMGateway(options, login, settings, undefined, agentSessions)
+    .runnerAccess(user.id, run.id, "trace", true, undefined, undefined, undefined, run.modelId)
 
   const fetchActual = globalThis.fetch
   const used: string[] = []
@@ -150,9 +155,16 @@ it("sends a run's model and MCP calls with its agent session, never with the sha
     }
     if (path.startsWith("/v1/services")) return Response.json({ services: [] })
     if (path === "/v1/mcp/server") return Response.json([])
-    // Moyai looks up its model catalog for itself, not for the run.
-    if (path === "/model/info") return Response.json({ data: [] })
-    used.push(`${path} ${new Headers(init?.headers).get("authorization")}`)
+    const authorization = new Headers(init?.headers).get("authorization")
+    // The shared key does not see the agent's image model.
+    if (path === "/model/info") {
+      return Response.json({ data: authorization === "Bearer platform-key" ? [{ model_name: "art", model_info: { mode: "image_generation" } }] : [] })
+    }
+    const listed = { data: [{ id: "team-model" }, { id: "embed" }, { id: "art", mode: "image_generation" }] }
+    if (authorization === "Bearer platform-key" && path === "/v1/models") return Response.json(listed)
+    used.push(`${path} ${authorization}`)
+    if (path === "/v1/models") return Response.json(listed)
+    if (path === "/v1/images/generations") return Response.json({ data: [{ b64_json: png }] })
     return Response.json(path === "/mcp" ? { jsonrpc: "2.0", id: 1, result: { tools: [] } } : {})
   })
   const serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 })
@@ -163,7 +175,25 @@ it("sends a run's model and MCP calls with its agent session, never with the sha
   assert.equal(model.status, 200, await model.text())
   const tools = await post("/mcp", access.gatewayMcpToken!, { jsonrpc: "2.0", id: 1, method: "tools/list" })
   assert.equal(tools.status, 200, await tools.text())
-  assert.deepEqual(used, ["/v1/messages Bearer session-token", "/mcp Bearer session-token"])
+  assert.deepEqual(used.splice(0), ["/v1/messages Bearer session-token", "/mcp Bearer session-token"])
+
+  const catalog = await fetchActual(`${serverUrl}/api/internal/gateway/scripts/v1/models`, { headers: { "x-api-key": access.gatewayScriptToken! } })
+  assert.equal(catalog.status, 200, await catalog.clone().text())
+  assert.deepEqual((await catalog.json() as { data: { id: string }[] }).data.map(({ id }) => id), ["team-model", "embed", "art"])
+  assert.equal((await post("/scripts/v1/embeddings", access.gatewayScriptToken!, { model: "embed", input: "hi" })).status, 200)
+  assert.equal((await post("/scripts/v1/embeddings", access.gatewayScriptToken!, { model: "not-listed", input: "hi" })).status, 403)
+  // A route that names no model is LiteLLM's to refuse, with the session's token too.
+  assert.equal((await post("/scripts/gemini/v1beta/models/x:generateContent", access.gatewayScriptToken!, {})).status, 200)
+  const image = await post("/v1/images/generations", access.gatewayImageToken!, { prompt: "A paper boat" })
+  assert.equal(image.status, 200, await image.text())
+  assert.deepEqual(used.splice(0).filter(call => !call.startsWith("/v1/models")), [
+    "/v1/embeddings Bearer session-token", "/gemini/v1beta/models/x:generateContent Bearer session-token",
+    "/v1/images/generations Bearer session-token",
+  ])
+
+  const fallback = await post("/v1/messages", access.gatewayApiKey, { model: "team-model", messages: [], fallbacks: ["embed"] })
+  assert.equal(fallback.status, 403)
+  assert.deepEqual(used, [])
 })
 
 it("denies inline MCP for all service turns and applies the service model policy", async t => {

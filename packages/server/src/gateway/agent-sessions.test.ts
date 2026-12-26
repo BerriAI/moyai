@@ -21,6 +21,9 @@ function litellm(t: TestContext, answers: Record<string, () => Response> = {}) {
     })
     const expires_at = new Date(Date.now() + 60 * 60_000).toISOString()
     for (const [start, answer] of Object.entries(answers)) if (line.startsWith(start)) return answer()
+    if (line === "GET /v1/models") {
+      return Response.json({ data: [{ id: "embed" }, { id: "team-model" }, { id: "art", mode: "image_generation" }, { id: "off", blocked: true }, { id: "openai/*" }] })
+    }
     if (line === "GET /v1/mcp/server") return Response.json([{ server_id: "linear" }])
     if (line.startsWith("GET /v1/services")) {
       return Response.json({ services: [{ name: "stripe", url: "https://api.example.test", allow: [], how_to_use: "", status: "ready", connect_url: null }] })
@@ -40,7 +43,7 @@ const sessions = (store: Store, defaultTeam?: string) =>
 
 const call = (from: AgentSessions, acting = alice as Parameters<AgentSessions["request"]>[1]) => from.request(run, acting, "/v1/messages", { method: "POST" })
 
-test("a run gets one session for its person, model, servers and services, whichever replica asks", async t => {
+test("a run gets one session for its person, models, servers and services, whichever replica asks", async t => {
   const gateway = litellm(t)
   const store = new MemoryStore()
   await Promise.all([call(sessions(store)), call(sessions(store))])
@@ -50,7 +53,7 @@ test("a run gets one session for its person, model, servers and services, whiche
   assert.equal(more.length, 0)
   assert.equal(start!.token, "platform-key")
   assert.deepEqual(start!.body, {
-    team_id: "team-a", on_behalf_of: { email: "alice@example.test" }, models: ["team-model"], mcp_servers: ["linear"], services: ["stripe"],
+    team_id: "team-a", on_behalf_of: { email: "alice@example.test" }, models: ["team-model", "embed", "art"], mcp_servers: ["linear"], services: ["stripe"],
     ttl: "60m", metadata: { run_id: "run-1", session_id: "chat-1" },
   })
   assert.deepEqual(gateway.lines("POST /v1/messages").map(({ token }) => token), Array(3).fill("session-token-1"))
@@ -63,7 +66,27 @@ test("a run for nobody acts for the team, and one without a team for the default
   const [{ body }] = gateway.lines("POST /v1/agent_sessions") as [Call]
   assert.equal(body.team_id, "team-default")
   assert.equal("on_behalf_of" in body, false)
+  assert.deepEqual(body.models, ["team-model"])
   await assert.rejects(call(sessions(new MemoryStore()), { teamId: null }), /no team/)
+})
+
+test("a run's own model is always asked for, within the 200 names LiteLLM takes", async t => {
+  const gateway = litellm(t, { "GET /v1/models": () => Response.json({ data: Array.from({ length: 300 }, (_, i) => ({ id: `model-${i}` })) }) })
+  await call(sessions(new MemoryStore()))
+  const [{ body }] = gateway.lines("POST /v1/agent_sessions") as [Call]
+  assert.equal(body.models.length, 200)
+  assert.equal(body.models[0], "team-model")
+})
+
+test("a person's calls never use the session the same run has for the team, and both end with the run", async t => {
+  const gateway = litellm(t)
+  const from = sessions(new MemoryStore())
+  await call(from, { teamId: "team-a" })
+  await call(from)
+  assert.deepEqual(gateway.lines("POST /v1/agent_sessions").map(({ body }) => body.on_behalf_of), [undefined, { email: "alice@example.test" }])
+  assert.deepEqual(gateway.lines("POST /v1/messages").map(({ token }) => token), ["session-token-1", "session-token-2"])
+  await from.end("run-1")
+  assert.deepEqual(gateway.lines("DELETE").map(({ line }) => line).sort(), ["DELETE /v1/agent_sessions/as-1", "DELETE /v1/agent_sessions/as-2"])
 })
 
 test("a session is renewed in time, and an old one is replaced", async t => {
@@ -108,12 +131,12 @@ test("the token is stored encrypted, and gone once the run ends", async t => {
   const store = new MemoryStore()
   const from = sessions(store)
   await call(from)
-  const stored = await store.getGatewayGrant("agent-session:run-1")
+  const stored = await store.getGatewayGrant("agent-session:run-1:person")
   assert.ok(stored && !stored.includes("session-token"))
   await from.end("run-1")
   await from.end("run-1")
   assert.deepEqual(gateway.lines("DELETE").map(({ line, token }) => [line, token]), [["DELETE /v1/agent_sessions/as-1", "platform-key"]])
-  assert.equal(await store.getGatewayGrant("agent-session:run-1"), null)
+  assert.equal(await store.getGatewayGrant("agent-session:run-1:person"), null)
 })
 
 test("an email the sign-in provider does not vouch for names nobody", () => {

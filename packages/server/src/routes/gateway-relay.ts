@@ -11,7 +11,7 @@ import { z } from "zod"
 import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
+import { namesFallbacks, reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
 import { scriptTarget } from "../gateway/script-routes.js"
 import { generateImage, ImageError } from "../gateway/images.js"
 import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
@@ -581,7 +581,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const { agentSessions } = gateway
           const asRun = async (path: string, init: RequestInit, revision: string) => agentSessions!.request(run,
             access.service ? { teamId: session.teamId } : actingFor((await login.account(access.userId, revision, "task")).user), path, init)
-          const availableModels = (revision: string) => scriptModels(login, access.userId, revision, headers, abort.signal)
+          const availableModels = (revision: string) => scriptModels((path, init) =>
+            agentSessions ? asRun(path, init, revision) : login.exchange(access.userId, path, init, revision), headers, abort.signal)
           if (catalog) {
             const data = access.service
               ? await context.with(relayCtx, async () => {
@@ -617,7 +618,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const input = ImageRequestSchema.parse(request.body)
             const image = await context.with(relayCtx, () =>
-              generateImage(login, access, run.modelId, input, headers, abort.signal))
+              generateImage((path, init) =>
+                !agentSessions ? login.request(access.userId, path, init, access.revision)
+                  : path.includes("/model/info") ? agentSessions.modelInfo(path, init) : asRun(path, init, access.revision),
+              run.modelId, input, headers, abort.signal))
             // Generation can take minutes. Check revocation and sandbox ownership
             // again before a late result can enter the session or workspace.
             const live = await store.getRun(run.id)
@@ -659,6 +663,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
           }
+          if (agentSessions && !mcp && !script && namesFallbacks(request.body)) {
+            relaySpan.setAttribute("http.response.status_code", 403)
+            endSpan()
+            return reply.code(403).send({ error: "This run cannot fall back to another model." })
+          }
           const sendModel = (revision: string, checkOwner: () => Promise<void>) => context.with(relayCtx, async () => {
             if (direct) {
               await checkOwner()
@@ -668,10 +677,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               const binary = Buffer.isBuffer(input)
               const type = binary ? request.headers["content-type"] : input && !(input instanceof FormData) ? "application/json" : undefined
               if (type) headers.set("content-type", type)
-              return login.scriptRequest(access.userId, path + search, {
+              const init = {
                 method: request.method, headers, signal: abort.signal,
                 body: binary ? new Uint8Array(input) : input instanceof FormData ? input : input && JSON.stringify(input),
-              }, revision, onUpstreamRequest)
+              }
+              return agentSessions
+                ? withUpstreamRequest(signal => asRun(path + search, { ...init, signal }, revision), init.signal, onUpstreamRequest)
+                : login.scriptRequest(access.userId, path + search, init, revision, onUpstreamRequest)
             }
             if (script) {
               await checkScriptTeam()
@@ -729,8 +741,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               abort.signal.addEventListener("abort", abortFirstToken, { once: true })
             }
             try {
-              const result = await (agentSessions && !script
-                ? withUpstreamRequest(signal => asRun(upstream, { ...init, signal }, revision), init.signal, onUpstreamRequest)
+              const result = await (agentSessions
+                ? withUpstreamRequest(signal => asRun(script ? path + search : upstream, { ...init, signal }, revision), init.signal, onUpstreamRequest)
                 : access.service
                 ? withUpstreamRequest(signal => gateway.serviceModelRequest(upstream, { ...init, signal }), init.signal, onUpstreamRequest)
                 : script ? login.scriptRequest(access.userId, path + search, init, revision, onUpstreamRequest)
