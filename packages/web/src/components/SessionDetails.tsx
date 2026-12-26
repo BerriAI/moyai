@@ -28,9 +28,21 @@ export function sessionDetailRows(session: Session, sessions: Session[], compute
 
 type DetailRows = NonNullable<ReturnType<typeof sessionDetailRows>>
 
+/** A phone reaches artifacts and pull requests through the card, so it can open with none of its usual rows. */
+export const noDetailRows: DetailRows = { children: [], local: false, desktop: undefined, workspace: false, workspaceReady: false, pause: false, changes: false }
+
+export function DetailsLink({ icon, label, value, onClick }: { icon: React.ReactNode; label: string; value?: React.ReactNode; onClick: () => void }) {
+  return <button type="button" className="details-row" onClick={onClick}>
+    {icon}<span>{label}</span>{value !== undefined && <span className="details-value">{value}</span>}
+    <ChevronRight size={16} className={value === undefined ? "details-trail" : undefined} aria-hidden />
+  </button>
+}
+
 /** Icon toggles at the right of the session top bar. */
-export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceButton, onWorkspace, computer, onComputer }: {
+export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceButton, onWorkspace, computer, onComputer, phone }: {
   rows: DetailRows
+  /** Only the details toggle: the card opens the other panels. */
+  phone: boolean
   details: boolean; onDetails: () => void
   filesOpen: boolean; onWorkspace: React.MouseEventHandler<HTMLButtonElement>
   computer: Computer
@@ -46,13 +58,14 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceB
   const computerLabel = ["Computer", request && "action needed", recordingStatus].filter(Boolean).join(", ")
   return <div className="session-toggles" role="group" aria-label="Session panels">
     <button type="button" aria-label="Session details" title="Session details" aria-pressed={details} onClick={onDetails}>
-      <SquareMenu size={16} />
+      <SquareMenu size={phone ? 20 : 16} />
+      {phone && request && <span className="toggle-dot" aria-hidden />}
     </button>
-    {(rows.workspace || rows.changes) && <button ref={workspaceButton} type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}
+    {!phone && (rows.workspace || rows.changes) && <button ref={workspaceButton} type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}
       disabled={filesDisabled} aria-pressed={filesOpen} onClick={onWorkspace}>
       {recorded ? <FileDiff size={16} /> : <PanelRight size={16} />}
     </button>}
-    {rows.desktop && <button type="button" aria-label={computerLabel} title={computerLabel}
+    {!phone && rows.desktop && <button type="button" aria-label={computerLabel} title={computerLabel}
       aria-pressed={computer.open} onClick={onComputer}>
       <Monitor size={16} />
       {recording && <span className="toggle-recording" aria-hidden>{paused ? "Paused" : "REC"}</span>}
@@ -63,7 +76,7 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceB
 }
 
 export function SessionDetails({ session, rows, computer, files, filesTruncated, completedTurn, busy, desktopBusy,
-  onComputer, onWorkspace, onCheckpoint, onSelectSession, onOpenPullRequest }: {
+  onComputer, onWorkspace, onCheckpoint, onSelectSession, onOpenPullRequest, links }: {
   session: Session
   rows: DetailRows
   computer: Computer
@@ -77,10 +90,13 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
   onCheckpoint: () => void
   onSelectSession: (id: string) => void
   onOpenPullRequest?: (pr: PullRequestRef) => void
+  /** Panels that have their own top bar button when there is room for one. */
+  links?: React.ReactNode
 }) {
   const { children, local, desktop, workspace, workspaceReady, pause, changes } = rows
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
   return <aside className="session-details" aria-label="Session details">
+    {links && <section>{links}</section>}
     {(local || desktop || workspace || pause) && <section>
       {local && <SessionComputer session={session} />}
       {desktop && <button type="button" className="details-row" aria-pressed={computer.open} onClick={onComputer}>
