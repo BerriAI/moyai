@@ -136,6 +136,15 @@ describe("moyai_api failure classification", () => {
       { route: "/api/unknown", errorClass: "orchestration.moyai_api.get.unknown.404" })
   })
 
+  it("carries a not-found cause only on a 404", () => {
+    assert.equal(moyaiApiFailure("GET", "/api/sessions/:id/workspace/files", 404, "folder_not_found").errorClass,
+      "orchestration.moyai_api.get.sessions_id_workspace_files.folder_not_found.404")
+    assert.equal(moyaiApiFailure("GET", undefined, 404, "route_not_found").errorClass,
+      "orchestration.moyai_api.get.unknown.route_not_found.404")
+    assert.equal(moyaiApiFailure("GET", "/api/bots", 500, "bot_not_found").errorClass,
+      "orchestration.moyai_api.get.bots.500")
+  })
+
   it("bounds the route slug so the error class stays within the telemetry limit", () => {
     const { errorClass } = moyaiApiFailure("GET", "/api/" + "a".repeat(200), 404)
     assert.equal(errorClass, "orchestration.moyai_api.get." + "a".repeat(64) + ".404")
@@ -1892,6 +1901,46 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(recovered.status, 200)
   })
 
+  it("tells the agent why a Moyai API call was not found without relaying other response text", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const alice = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await activeRun(store, alice.id, "run-alice")
+    await store.appendEvent(alice.id, "run-alice", "user_message", { text: "read the files" })
+    app.get<{ Querystring: { reason?: string } }>("/api/test/things/:id", async (request, reply) =>
+      reply.code(404).send(request.query.reason ? { error: request.query.reason, extra: "Private diagnostic" } : undefined))
+    const call = toolCaller(app, config, store)
+    const read = async (reason?: string) => {
+      const query = reason ? `?reason=${encodeURIComponent(reason)}` : ""
+      const { result } = await call("run-alice", undefined, "moyai_api", { method: "GET", path: `/api/test/things/secret-id${query}` })
+      assert.ok(result)
+      assert.equal(result.isError, true)
+      assert.doesNotMatch(JSON.stringify(result), /secret-id|Private/)
+      return result
+    }
+
+    for (const [reason, cause] of [
+      ["Session not found", "session_not_found"],
+      ["This folder does not exist in the workspace.", "folder_not_found"],
+      ["This file does not exist in the workspace.", "file_not_found"],
+      ["Bot not found", "bot_not_found"],
+      ["Parent session not found", "parent_session_not_found"],
+      ["Project not found", "project_not_found"],
+    ] as const) {
+      const result = await read(reason)
+      assert.equal(result.content[0].text,
+        `Moyai tool error: orchestration.moyai_api.get.test_things_id.${cause}.404\nGET /api/test/things/:id returned HTTP 404. ${reason}`)
+      assert.equal(parseJson(result).reason, reason)
+      assert.equal(parseJson(result).status, 404)
+    }
+    for (const reason of ["Private diagnostic about secret-id", undefined]) {
+      const result = await read(reason)
+      assert.equal(result.content[0].text,
+        "Moyai tool error: orchestration.moyai_api.get.test_things_id.404\nGET /api/test/things/:id returned HTTP 404. The route exists, but what it looked up was not found.")
+      assert.equal(parseJson(result).reason, undefined)
+    }
+  })
+
   it("explains Moyai API denials and suppresses unchanged 403 retries only in the same run", async (t) => {
     const { app, config, store, orchestrator, close } = await fixture("proxy")
     t.after(close)
@@ -2050,7 +2099,7 @@ describe("platform tools catalog and conversational automations", () => {
       method: "GET", path: "/api/sessions/missing-session?private=query-value",
     })).result
     assert.equal(missing?.isError, true)
-    assert.match(missing.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.sessions_id\.404\nGET \/api\/sessions\/:id returned HTTP 404\.$/)
+    assert.match(missing.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.sessions_id\.session_not_found\.404\nGET \/api\/sessions\/:id returned HTTP 404\. Session not found$/)
     assert.equal(parseJson(missing).route, "/api/sessions/:id")
     assert.equal(parseJson(missing).status, 404)
     assert.doesNotMatch(JSON.stringify(missing), /missing-session|query-value/)
@@ -2059,7 +2108,8 @@ describe("platform tools catalog and conversational automations", () => {
       method: "GET", path: "/api/unregistered-path?private=query-value",
     })).result
     assert.equal(unmatched?.isError, true)
-    assert.match(unmatched.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.404\n/)
+    assert.match(unmatched.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.route_not_found\.404\n/)
+    assert.match(unmatched.content[0].text, /no Moyai API route for this method and path.*moyai_api_routes/)
     assert.doesNotMatch(JSON.stringify(unmatched), /unregistered-path|query-value/)
 
     for (const [method, path] of [
