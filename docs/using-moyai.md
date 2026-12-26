@@ -22,21 +22,31 @@ In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` M
 
 ## Incognito chats and bots
 
-Select **Incognito** at the top right of Home before you send the first message. Only you can open an incognito chat, and your other sessions and bots can't find, read or message it. A crossed-out eye marks it in the session list. A chat stays incognito.
+Select the hat and glasses at the top right of Home before you send the first message. Only you can open an incognito chat, and your other sessions and bots can't find, read or message it. The same icon marks it in the session list, where it stays until you delete it. A chat stays incognito.
 
-To make a whole bot incognito, set **Privacy** to **Incognito** under **Instructions and settings** when you create it, or in its general settings later. The bot becomes personal, stops answering in Slack, and its past sessions are hidden too. Setting Privacy back to **Standard** affects new sessions only.
+The menu beside the icon sets what the chat can use. You can't change it after the first message.
+
+- **Personalized**, the default, uses your saved memory, past sessions, skills, connectors and personal instructions, like any other chat.
+- **Unpersonalized** leaves all of those out, including Slack and 1Password. It can't save to memory either. It keeps your GitHub access, secrets, cloud access, and the instructions your organization and team admins set. Sessions it starts are unpersonalized too, but a bot it hands work to still uses its own memory and connectors.
+
+To make a whole bot incognito, set **Privacy** to **Incognito** when you create it, or in its general settings later. The bot becomes personal, stops answering in Slack, and its past sessions are hidden too. Setting Privacy back to **Standard** affects new sessions only.
 
 - An incognito chat can reach the sessions it starts, and they are incognito too. An incognito bot can search all of its own sessions.
 - An incognito bot saves to its own memory as usual. An incognito chat saves only when you ask, because your other sessions can read your saved knowledge.
 - An automation runs in its own sessions. They are incognito only if the automation belongs to an incognito bot.
 - Incognito covers Moyai only. Your gateway's settings decide what it logs.
 
-## Bot chats and automations
+## Bots
 
-Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
+A bot is a teammate with one job. **Bots** opens the last one you talked to, with your bots on the left and the selected bot's sessions under them. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session.
 
-- **Run in background** starts a separate session with its own workspace. Give it the context it needs. ACP adapters that advertise HTTP MCP can also call `delegate_task` during a bot chat. The runner must be able to reach `MOYAI_PUBLIC_URL`.
-- The chat receives the task link and its first turn’s result. Open a task to continue working in its session.
+- To make one, pick a name, an avatar, who can use it and its tools. Then tell it what you want. It writes its own job from your messages, which you can read and change in **Settings**.
+- A bot has one **outcome**: what it is for, tracked as one number over time. The number is either a count of finished work per day, such as questions answered, or a reading, such as failing tests. The bot sets it from what you tell it. Choose **Outcome** at the top of its chat to see it, or tell the bot to track something else. A target is optional.
+- A bot can work on a schedule, when an event arrives, or whenever someone asks. Anything on a schedule is listed under **Automations**.
+- Work the bot starts runs in its own session and reports back to the chat. ACP adapters that advertise HTTP MCP can call `delegate_task` for this. The runner must be able to reach `MOYAI_PUBLIC_URL`.
+
+## Automations
+
 - Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped.
 - An automation can set a **condition script**: a bash script that runs in the run’s sandbox before the agent starts. Exit 0 starts the agent; any other exit (or a script that cannot run) ends the run as *condition not met* without a model call. The script runs in the workspace with the sandbox’s non-secret environment, so it can poll HTTP endpoints or inspect checked-out files, but turn credentials are withheld. It needs `MOYAI_RUNNER_BIND_PRIVATE_KEY`, like workspace preparation.
 

@@ -1683,6 +1683,59 @@ describe("ACP process reuse", () => {
     await waitForExit(prepared.pid)
   })
 
+  it("stops waiting for a stalled early attach after earlyAttachTurnWaitMs and prompts on a fresh process", async t => {
+    const bridge = new AcpBridge({ earlyAttachTurnWaitMs: 200 })
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "gated")  // the fake adapter never replies: release-attach is never written
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = request()
+    const early = bridge.earlyAttachPreparedMcp({
+      runId: req.runId,
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await messages()).slice(start + idle.length).some(line => line.method === "_moyai/attach_prepared_mcp")) break
+      await delay(10)
+    }
+    const turnStartedAt = performance.now()
+    await turn(bridge, req, root)
+    assert.ok(performance.now() - turnStartedAt < 8_000,
+      "the turn must fall back within earlyAttachTurnWaitMs, not the 10s early attach disposal deadline")
+    assert.deepEqual(await early, { attached: false, servers: [] })
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prewarmed process must not receive prompt while its attach is stalled")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "a fresh process should receive the prompt instead")
+    await waitForExit(prepared.pid)
+  })
+
   it("emits prepared_mcp_prompt on the fresh ACP fallback when early-attach is rejected (runId mismatch)", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -3757,6 +3810,46 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
   })
 
+  it("classifies Grafana MCP transport and structured failures without exposing details", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const privateDetail = randomUUID()
+    const error = { code: "upstream_error", status: 503, message: privateDetail }
+    const textResult = (text: string) => ({ result: { isError: true, content: [{ type: "text", text }] } })
+    const cases = [
+      ["query_tempo_metrics", textResult('Error POSTing to endpoint: {"error":"LiteLLM could not complete this MCP request. (HTTP 503: upstream_error)"}'), "upstream_error", 503],
+      ["query_prometheus", textResult("MCP error -32000: Connection closed"), "upstream_connection_error"],
+      ["search_tempo_traces", textResult('MCP server "litellm" is not connected'), "upstream_connection_error"],
+      ["query_tempo_metrics", textResult("Failed to reconnect to litellm"), "upstream_connection_error"],
+      ["query_prometheus", textResult("Streamable HTTP error: Error POSTing to endpoint"), "upstream_connection_error"],
+      ["search_tempo_traces", { result: { isError: true, structuredContent: { error } } }, "upstream_error", 503, "completed"],
+      ["query_tempo_metrics", { isError: true, structuredContent: { error } }, "upstream_error", 503, "completed"],
+      ["query_prometheus", { result: { isError: true, structuredContent: {} } }, "tool_failed"],
+      ["search_tempo_traces", textResult("Query result contains the words not connected"), "tool_failed"],
+      ["query_tempo_metrics", textResult("MCP error -32000: query rejected"), "tool_failed"],
+    ] as const
+    const outcomes = cases.map(([tool, rawOutput, , , status = "failed"]) => ({
+      name: "mcp__litellm__grafana-" + tool,
+      terminal: { status, rawOutput },
+    }))
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(outcomes) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    assert.deepEqual(cases.map((_, i) => {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
+      assert.ok(span)
+      return [span.attributes["moyai.tool.error.type"], span.attributes["http.response.status_code"]]
+    }), cases.map(([, , code, status]) => ["mcp." + code, status]))
+    assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
+  })
+
   it("records desktop acquisition failures without exposing display details", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
@@ -4136,7 +4229,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual(forwarded, [true])
   })
 
-  it("keeps active prompts alive past promptTimeoutMs, pauses during approval, and enforces maxPromptDurationMs", { timeout: 30_000 }, async t => {
+  it("keeps active prompts alive past promptTimeoutMs and pauses during approval", { timeout: 30_000 }, async t => {
     // Node 22's mock Timeout.refresh() is a no-op. Use a clock that reschedules
     // the inactivity deadline while leaving child processes and I/O on real time.
     const clock = install({ toFake: ["setTimeout", "clearTimeout"] })
@@ -4186,15 +4279,24 @@ describe("ACP process reuse", () => {
     const relayComplete = relayEvents.find(event => event.type === "complete")
     assert.equal(relayComplete?.type, "complete")
     assert.equal(relayComplete.text.trim(), "chunk-1 chunk-2 chunk-3 chunk-4")
+  })
 
-    // A runaway active prompt is still bounded by maxPromptDurationMs.
-    const capped = new AcpBridge({ promptTimeoutMs: 250, maxPromptDurationMs: 450 })
-    t.after(() => capped.close())
+  it("never stops an active prompt for running long", { timeout: 30_000 }, async t => {
+    const clock = install({ toFake: ["setTimeout", "clearTimeout"] })
+    t.after(() => clock.uninstall())
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const stop = new AbortController()
+    const stepMs = 20 * 60_000
+    let elapsedMs = 0
     await assert.rejects(
-      capped.runTurn({ ...req, runId: "runaway", prompt: "runaway-progress" }, root, t.signal, event => {
-        if (event.type === "delta") clock.tick(80)
+      bridge.runTurn({ ...request(), runId: "long-task", prompt: "runaway-progress" }, root, stop.signal, event => {
+        if (event.type !== "delta" || stop.signal.aborted) return
+        elapsedMs += stepMs
+        clock.tick(stepMs)
+        if (elapsedMs >= 30 * 60 * 60_000) stop.abort(new Error("stopped by the user"))
       }),
-      /timed out during prompt \(exceeded max duration\)/,
+      /stopped by the user/,
     )
   })
 

@@ -385,7 +385,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
-  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService, a2aGateway)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
+    slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))),
+    a2aGateway)
   registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)

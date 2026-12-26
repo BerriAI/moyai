@@ -10,7 +10,7 @@ import type { AppConfig } from "../config.js"
 import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
-import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
+import { applyEdit, canUseBot, changeChatAccess, searchPeople } from "../runtime/bot-access.js"
 import { requestSessions } from "../runtime/incognito.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
@@ -43,6 +43,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   chatAccess: z.union([
     z.object({ addEmail: Email }).strict(),
     z.object({ removeUserId: z.string().min(1) }).strict(),
+    z.object({ removeEveryone: z.literal(true) }).strict(),
   ]).optional(),
 }).strict()
 
@@ -189,6 +190,14 @@ export function registerBotRoutes(
     }).safeParse(request.query)
     if (!query.success) return reply.status(400).send({ error: "Invalid work page." })
     return botActivity(store, await requestSessions(store, user.id, Boolean(actingUser(request))), request.params.id, query.data.offset, query.data.limit)
+  })
+
+  app.get<{ Querystring: { q?: string } }>("/api/people", {
+    config: { rateLimit: { max: 120, timeWindow: "1 minute" } },
+  }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    return { people: await searchPeople(store, user.id, String(request.query.q ?? "")) }
   })
 
   app.post("/api/bots", async (request, reply) => {

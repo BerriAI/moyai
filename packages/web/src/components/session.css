@@ -58,6 +58,13 @@
 }
 .jump-to-latest:hover { background: var(--ui-secondary); }
 .message { font-size: 14px; line-height: 1.65; min-width: 0; }
+.message-time { font-size: 12px; line-height: 15px; color: var(--ui-muted); white-space: nowrap; opacity: 0; }
+.message:is(:hover, :focus-within) .message-time { opacity: 1; }
+/* A prompt has no footer, so its time sits in the gap below. */
+.shared-message { position: relative; }
+.message > .message-time { position: absolute; inset-block-start: calc(100% + 1px); pointer-events: none; }
+.user-message > .message-time { inset-inline-end: 4px; }
+.shared-message > .message-time { inset-inline-start: 0; }
 .slack-message > a { display: flex; align-items: center; gap: 6px; width: fit-content; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
 .slack-message > a:hover { color: var(--ui-accent); }
 .slack-message > a strong { font-weight: 550; }
@@ -109,13 +116,14 @@ button.task-notice:hover { color: var(--ui-foreground); }
   margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
 }
 .copy-response:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.assistant-message > small, .response-reasoning { display: block; }
+.response-actions { display: flex; align-items: center; gap: 4px; margin: 4px 0 -6px -8px; }
+.response-actions > .copy-response { margin: 0; justify-content: center; }
+/* Only the latest answer keeps its actions in view. Earlier ones hold the space and show them on hover. */
 @media (hover: hover) {
-  .assistant-message:not(:hover) > .copy-response:not(:focus-visible) { opacity: 0; }
+  .response-actions { transition: opacity 120ms ease; }
+  .assistant-message:has(~ .assistant-message > .response-actions):not(:hover, :focus-within) > .response-actions { opacity: 0; }
 }
-
-.assistant-message { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-.assistant-message > small, .response-reasoning { grid-column: 1 / -1; }
-.assistant-message > .copy-response { margin: -3px 0 -3px 4px; justify-content: center; }
 .response-reasoning { font-size: 12px; color: var(--ui-muted); }
 .session-activity, .working { min-width: 0; color: var(--ui-muted); font-size: 13px; line-height: 1.55; }
 .transcript-body > .session-activity { margin-block: -5px; }
@@ -328,6 +336,8 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
   .header-controls > button { padding-inline: 8px; }
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary, .tool-file { min-height: 44px; min-width: 44px; }
+  /* Keep the icon in line with the text inside its larger target. */
+  .response-actions { margin-left: -14px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
 }
@@ -383,8 +393,22 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
 }
 
 .home { position: relative; }
-.incognito-toggle { position: absolute; top: 12px; right: 16px; display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 0; border-radius: 8px; background: none; color: var(--ui-muted); font: inherit; font-size: 13px; cursor: pointer; }
-.incognito-toggle:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
-.incognito-toggle[aria-pressed="true"] { color: var(--ui-accent); background: var(--ui-selection); }
-.incognito-note { margin: 10px 6px 0; color: var(--ui-muted); font-size: 13px; }
+.incognito-controls { position: absolute; top: 12px; right: 16px; display: flex; align-items: center; gap: 4px; color: var(--ui-muted); }
+.incognito-controls button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 36px; border-radius: var(--ui-radius); color: inherit; font-size: 14px; }
+.incognito-controls button:is(:hover, [data-state="open"]) { background: var(--ui-hover); color: var(--ui-foreground); }
+.incognito-mode { padding: 0 10px; }
+.incognito-toggle { width: 36px; }
+.incognito-toggle[aria-pressed="true"] { color: var(--ui-foreground); }
+.incognito-menu { width: min(340px, calc(100vw - 16px)); }
+.incognito-menu [role=menuitemradio] > span:first-child { display: grid; gap: 2px; }
+.incognito-menu small { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.incognito-intro { align-self: end; margin-bottom: 24px; text-align: center; }
+.home .incognito-intro h1 { margin-bottom: 12px; }
+.incognito-intro p { max-width: 460px; margin: 0 auto; color: var(--ui-muted); font-size: 14px; line-height: 1.5; text-wrap: balance; }
+.incognito-footnote { margin: 24px 0 0; color: var(--ui-muted); font-size: 12px; text-align: center; }
+@media (pointer: coarse), (max-width: 720px) {
+  .incognito-controls { top: 4px; right: 8px; }
+  .incognito-controls button { height: 44px; }
+  .incognito-toggle { width: 44px; }
+}
 .session-incognito { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ui-muted); font-size: 13px; }

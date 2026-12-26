@@ -1648,8 +1648,8 @@ export class SlackWorkspace extends AgentChatSurface {
         sender: { id: userId }, message, conversation: { id: conversationId }, resolveConversation, onRouting,
         followUpOnly: isChannelReply,
         route: async owner => {
-          if (!await this.managed.admit(settings, app, bot.ownerId, owner.account.userId, userId)) {
-            return isChannelReply ? undefined : "Ask the bot owner to share this bot with you in Slack settings."
+          if (!await this.managed.admit(settings, app, bot, owner.account, userId)) {
+            return isChannelReply ? undefined : "Ask the bot’s owner to give you access to it in Moyai."
           }
           const { command } = request
           if (command?.action === "pin") {

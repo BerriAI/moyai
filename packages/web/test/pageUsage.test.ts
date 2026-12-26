@@ -6,6 +6,7 @@ import { pageForRoute, reportView, resilientStorage } from "../src/pageUsage.js"
 test("maps routes to fixed page names without IDs", () => {
   const cases = {
     "/": "home", "/sessions/sess-1": "session", "/board": "board", "/bots": "bots",
+    "/automations/auto-1": "automations",
     "/artifacts/a1": "artifacts", "/customizations": "knowledge", "/customizations/skills/secret-skill": "skills",
     "/customizations/mcp": "mcp", "/settings/usage": "settings",
   }

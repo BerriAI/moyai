@@ -51,7 +51,6 @@ const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
 const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
-const DEFAULT_MAX_PROMPT_DURATION_MS = 4 * 60 * 60_000
 const THOUGHT_FLUSH_INTERVAL_MS = 250
 // Claude Code records a blank reply in its history as this text, so on later
 // turns the model can repeat it as an answer. It always means "nothing to say".
@@ -375,7 +374,23 @@ const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 // only the identifier-like code and HTTP status; the free-text message can carry user data.
 const MAX_STRUCTURED_ERROR_LENGTH = 65_536
 
-function structuredMcpFailure(signals: (string | undefined)[]) {
+function structuredMcpError(body: unknown) {
+  const error = field(body, "error")
+  const code = textField(error, "code")
+  if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) return
+  const status = integerField(error, "status")
+  const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+  return {
+    reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
+    type: "mcp." + code,
+    ...(httpStatus !== undefined && { httpStatus }),
+  }
+}
+
+function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
+  const structured = structuredMcpError(field(field(raw, "result"), "structuredContent")) ??
+    structuredMcpError(field(raw, "structuredContent"))
+  if (structured) return structured
   for (const text of signals) {
     if (!text || text.length > MAX_STRUCTURED_ERROR_LENGTH) continue
     let body = text.trim()
@@ -384,16 +399,8 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
     if (!body.startsWith("{")) continue
     let parsed: unknown
     try { parsed = JSON.parse(body) } catch { continue }
-    const error = field(parsed, "error")
-    const code = textField(error, "code")
-    if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) continue
-    const status = integerField(error, "status")
-    const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
-    return {
-      reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
-      type: "mcp." + code,
-      ...(httpStatus !== undefined && { httpStatus }),
-    }
+    const failure = structuredMcpError(parsed)
+    if (failure) return failure
   }
 }
 
@@ -412,6 +419,7 @@ const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2}
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
 const MCP_FAILURE_STATUS_LABEL = /\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PHRASE = /\b(?:400 Bad Request|401 Unauthorized|403 Forbidden|404 Not Found|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i
+const MCP_TRANSPORT_FAILURE = /^(?:Error: )?(?:MCP error -32000: )?(?:MCP server [^\r\n]{1,128} is not connected|failed to reconnect|streamable HTTP error|error POSTing to endpoint)\b/i
 
 function plainMcpFailureStatus(text: string) {
   const line = text.trimStart().split(/\r?\n/, 1)[0]
@@ -535,7 +543,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   }
   const mcpCall = !tool.shell && isMcpToolCall(update, tool.name)
   if (mcpCall) {
-    const structured = structuredMcpFailure(signals)
+    const structured = structuredMcpFailure(raw, signals)
     if (structured) return structured
   }
   const failure = (reason: string, code: string) => ({ reason, ...(mcpCall && { type: "mcp." + code }) })
@@ -579,6 +587,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   // Read from the unbounded signal: a bounded one starts with its tail.
   if (mcpCall && nonemptySignals.some(signal => /^\s*(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(signal))) {
     return failure("MCP endpoint request failed", "upstream_connection_error")
+  }
+  if (mcpCall && nonemptySignals.some(text => MCP_TRANSPORT_FAILURE.test(text.slice(0, FAILURE_SIGNAL_WINDOW).trimStart()))) {
+    return failure("network error", "upstream_connection_error")
   }
   return failure("tool call failed", "tool_failed")
 }
@@ -866,6 +877,9 @@ const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 // repeat the whole handshake, which costs more than waiting for the one in flight.
 // Only a hung adapter should hit this deadline.
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
+// A turn arriving mid-attach gets a fresh adapter (initialize + session/new,
+// ~1-2s) sooner than a wedged attach reaches its 10s disposal deadline.
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 5_000
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
@@ -1157,7 +1171,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch" | "early_attach_finalize_failed" | "settings_ineligible"
+  | "early_attach_mismatch" | "early_attach_finalize_failed" | "early_attach_timeout" | "settings_ineligible"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -1371,7 +1385,7 @@ export class AcpBridge {
   private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
-  private readonly maxPromptDurationMs: number
+  private readonly earlyAttachTurnWaitMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
   /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
@@ -1391,8 +1405,8 @@ export class AcpBridge {
     preparedIdleMs?: number
     setupTimeoutMs?: number
     promptTimeoutMs?: number
-    maxPromptDurationMs?: number
     toolUpdateIntervalMs?: number
+    earlyAttachTurnWaitMs?: number
   } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
@@ -1401,12 +1415,11 @@ export class AcpBridge {
     this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
-    const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
-    this.maxPromptDurationMs = positiveInteger(
-      options.maxPromptDurationMs ?? process.env.MOYAI_ACP_PROMPT_MAX_DURATION_MS,
-      defaultMaxDuration,
-    )
     this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
+    this.earlyAttachTurnWaitMs = positiveInteger(
+      options.earlyAttachTurnWaitMs ?? process.env.MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS,
+      EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS,
+    )
   }
 
   async clear(): Promise<void> {
@@ -1729,7 +1742,19 @@ export class AcpBridge {
         }
         const early = entry.earlyAttach
         if (early) {
-          await early.settled
+          let timer: NodeJS.Timeout | undefined
+          const settled = await Promise.race([
+            early.settled,
+            new Promise<"timeout">(resolve => {
+              timer = setTimeout(() => resolve("timeout"), this.earlyAttachTurnWaitMs).unref()
+            }),
+          ]).finally(() => clearTimeout(timer))
+          if (settled === "timeout") {
+            reportPrewarmRejection("early_attach_timeout")
+            await this.dispose(entry)
+            signal.throwIfAborted()
+            continue
+          }
           signal.throwIfAborted()
           if (this.prepared.get(req.harness.id) !== prepared) continue
         }
@@ -2230,20 +2255,13 @@ export class AcpBridge {
           }
           const expire = () => void this.dispose(entry)
           let timedOut: "setup" | "prompt" | undefined
-          let timedOutReason: "inactivity" | "max_duration" | undefined
           let promptActive = false
-          const timeout = (
-            phase: "setup" | "prompt",
-            ms: number,
-            reason?: "inactivity" | "max_duration",
-          ) => setTimeout(() => {
+          const timeout = (phase: "setup" | "prompt", ms: number) => setTimeout(() => {
             timedOut = phase
-            timedOutReason = reason
             expire()
           }, ms)
           let requestTimer: NodeJS.Timeout | undefined = timeout("setup", entry.capabilities || entry.initialized
             ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
-          let promptDurationTimer: NodeJS.Timeout | undefined
           const pausePromptTimeout = () => {
             if (!promptActive) return
             clearTimeout(requestTimer)
@@ -2252,7 +2270,7 @@ export class AcpBridge {
           const resetPromptTimeout = () => {
             if (!promptActive || !streamingPrompt || timedOut || signal.aborted || pending.size > 0) return
             if (requestTimer) requestTimer.refresh()
-            else requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
+            else requestTimer = timeout("prompt", this.promptTimeoutMs)
           }
           entry.handlers = withRedactedSecrets(relaySecrets, () => ({
             update: AsyncLocalStorage.bind((params: SessionNotification) => {
@@ -2432,7 +2450,8 @@ export class AcpBridge {
               }
               const isError = update.status === "failed" || (!!tool &&
                 (tool.skillsManagement || isBrowserCall(tool.name) || (!tool.shell && isMcpToolCall(update, tool.name))) &&
-                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
+                update.status === "completed" && (field(field(update.rawOutput, "result"), "isError") === true ||
+                  field(update.rawOutput, "isError") === true))
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
               let validationOutput: string | undefined
@@ -2539,8 +2558,6 @@ export class AcpBridge {
             streamingPrompt = false
             clearTimeout(requestTimer)
             requestTimer = undefined
-            clearTimeout(promptDurationTimer)
-            promptDurationTimer = undefined
             if (!isPlaceholder()) flushHeldText()
             flushThought(true)
             cancelPermissions()
@@ -2784,8 +2801,7 @@ export class AcpBridge {
               }
               clearTimeout(requestTimer)
               promptActive = true
-              requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
-              promptDurationTimer = timeout("prompt", this.maxPromptDurationMs, "max_duration")
+              requestTimer = timeout("prompt", this.promptTimeoutMs)
               signal.throwIfAborted()
               entry.connection.signal.throwIfAborted()
               if (!recoveringNativeSession && sessionId && nativeSessionId !== sessionId) {
@@ -2902,11 +2918,7 @@ export class AcpBridge {
                 // A prompt may have already executed tools, so only retry setup.
                 if (!promptSent && attempt === 0 && !this.closed) return false
                 if (timedOut) {
-                  const detail = timedOutReason === "max_duration"
-                    ? " (exceeded max duration)"
-                    : timedOutReason === "inactivity"
-                      ? " (no activity)"
-                      : ""
+                  const detail = timedOut === "prompt" ? " (no activity)" : ""
                   throw new Error(`ACP adapter '${req.harness.command}' timed out during ${timedOut}${detail}`)
                 }
                 if (gatewayError) throw formatAcpError(error, req.modelId, gatewayError)
@@ -2933,14 +2945,12 @@ export class AcpBridge {
                     signal.removeEventListener("abort", onAbort)
                     clearTimeout(requestTimer)
                     requestTimer = undefined
-                    clearTimeout(promptDurationTimer)
-                    promptDurationTimer = undefined
                     clearTimeout(cancelTimer)
                     entry.handlers = undefined
                     cancelPermissions()
                     for (const { span: toolSpan, progressTimer } of activeTools.values()) {
                       if (progressTimer) clearTimeout(progressTimer)
-                      if (timedOutReason) {
+                      if (timedOut === "prompt") {
                         toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "ACP prompt timed out with tool pending" })
                       }
                       toolSpan.end()

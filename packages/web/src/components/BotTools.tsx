@@ -111,8 +111,8 @@ export function BotTools({ value, onChange, disabled, compact }: {
     </div>
     <div className="management-toolbar">
       <p className="management-muted" role="status">{!manual
-        ? "Your chats, tasks and automations can use all your MCPs, including any you connect later."
-        : count ? `${count} ${count === 1 ? "tool" : "tools"} selected for your chats, tasks and automations.`
+        ? "It can use all your MCPs, including any you connect later."
+        : count ? `${count} ${count === 1 ? "tool" : "tools"} selected.`
           : "No MCP tools selected. Choose a connector to add tools."}</p>
       {count > 0 && <Button type="button" size="sm" variant="ghost" onClick={() => onChange([])}>Clear all</Button>}
     </div>

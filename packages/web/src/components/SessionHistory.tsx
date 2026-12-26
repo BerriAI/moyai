@@ -1,11 +1,13 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, EyeOff, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
+import { usePhone } from "../phone"
 import { sessionPath } from "../sessionRoute"
 import { sessionStatus } from "./SessionStatus"
+import { IncognitoIcon } from "./Incognito"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -22,6 +24,16 @@ export function timeAgo(at: Date, now = Date.now()) {
   const days = Math.round(hours / 24)
   if (days < 7) return relative.format(-days, "day")
   return date.format(at)
+}
+
+/** "3m", "2h", "5d": the same recency where a phone row has no room for words. */
+export function shortTime(at: Date, now = Date.now()) {
+  const minutes = Math.max(0, Math.round((now - at.getTime()) / 60_000))
+  if (minutes < 1) return "now"
+  if (minutes < 60) return `${minutes}m`
+  if (minutes < 24 * 60) return `${Math.round(minutes / 60)}h`
+  if (minutes < 7 * 24 * 60) return `${Math.round(minutes / 1440)}d`
+  return shortDay.format(at)
 }
 
 /** One shared minute tick so relative times and the Finished window stay current without new data. */
@@ -88,13 +100,21 @@ function checkInLabel(at: string, now: number) {
     Approvals, failures and blocked goals keep their own labels without counting. Live work and a card marked done win. */
 export function needsYou(session: Session): boolean {
   return Boolean(session.needsYou) && session.boardStage !== "done"
-    && !["allocating", "running", "checkpointing", "archived"].includes(session.status)
+    && !["allocating", "running", "archived"].includes(session.status)
+}
+
+/** Saving the workspace happens after the agent is done, and can be retried for days, so a saving session
+    reads as the state it was in before: failed or idle. */
+export function settledStatus({ status, checkpointAfterFailure }: Pick<Session, "status" | "checkpointAfterFailure">): Session["status"] {
+  if (status !== "checkpointing") return status
+  return checkpointAfterFailure ? "failed" : "idle"
 }
 
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
-  switch (session.status) {
-    case "allocating": case "running": case "checkpointing": return { tone: "working", label: "Working" }
+  const status = settledStatus(session)
+  switch (status) {
+    case "allocating": case "running": return { tone: "working", label: "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
     case "failed": return { tone: "failed", label: "Failed" }
     case "archived": return { tone: "quiet", label: "Archived" }
@@ -109,7 +129,7 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.
   const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
-  if (session.status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
+  if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
   return { tone: "quiet", label: timeAgo(sent, now) }
 }
 
@@ -130,6 +150,54 @@ export function goalSessions(sessions: Session[]) {
     .filter((session): session is Session & { goal: NonNullable<Session["goal"]> } =>
       Boolean(session.goal && session.goal.state in goalStateLabel))
     .sort((a, b) => b.goal.updatedAt.localeCompare(a.goal.updatedAt))
+}
+
+/** The session at the top of a parent chain. A missing or looping parent ends the walk. */
+function rootOf(session: Session, byId: ReadonlyMap<string, Session>) {
+  let root = session
+  for (const seen = new Set([root.id]); root.parentSessionId; seen.add(root.id)) {
+    const parent = byId.get(root.parentSessionId)
+    if (!parent || seen.has(parent.id)) break
+    root = parent
+  }
+  return root
+}
+
+/**
+ * Sessions that belong on the list of personal work. A bot's chat, its tasks and the
+ * threads it runs live with the bot, so anything rooted in a bot session is left out.
+ * Work a personal session handed to a bot stays, nested under that session. A teammate's
+ * session stays too: their bot does not list it for anyone else.
+ */
+export function personalSessions(sessions: Session[]) {
+  const byId = new Map(sessions.map(session => [session.id, session]))
+  return sessions.filter(session => {
+    if (session.sharedBy) return true
+    const root = rootOf(session, byId)
+    return !root.botId && !root.isBotChat
+  })
+}
+
+/** The open session when it is kept off the list above, so it opens beside its bot instead. */
+export function botSession(selected: Session | undefined, personal: readonly Session[]) {
+  return selected && !personal.includes(selected) ? selected : null
+}
+
+/** The bot a session works for. One a bot's session started may not name the bot itself. */
+export function sessionBotId(session: Session, sessions: Session[]) {
+  return session.botId ?? rootOf(session, new Map(sessions.map(item => [item.id, item]))).botId ?? undefined
+}
+
+/** What the left bar lists under a bot: everything it did that is off the personal list, except the chat itself. */
+export function botSessions(botId: string | undefined, sessions: Session[]) {
+  if (!botId) return []
+  const personal = new Set(personalSessions(sessions))
+  return sessions.filter(session => !session.isBotChat && !personal.has(session) && sessionBotId(session, sessions) === botId)
+}
+
+/** This person's existing chat with a bot. An archived bot cannot start one, but its old chat still opens. */
+export function botChat(botId: string, sessions: Session[]) {
+  return sessions.find(session => session.isBotChat && session.botId === botId && !session.sharedBy)
 }
 
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
@@ -196,8 +264,10 @@ type Actions = {
   onAction(action: OrganizationAction): void
 }
 
-function ActionsMenu({ name, children }: { name: string; children: React.ReactNode }) {
-  return <DropdownMenu.Root>
+function ActionsMenu({ name, children, open, onOpenChange }: {
+  name: string; children: React.ReactNode; open?: boolean; onOpenChange?(open: boolean): void
+}) {
+  return <DropdownMenu.Root open={open} onOpenChange={onOpenChange}>
     <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
@@ -205,6 +275,40 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>
+}
+
+/** How far a resting finger may drift before a hold counts as a scroll. */
+const HOLD_SLOP = 10
+
+/** Press and hold, or right-click, for a row's actions. iOS sends no contextmenu event, so a timer covers touch. */
+function useHold(open: () => void) {
+  const timer = React.useRef<number>(undefined)
+  const fired = React.useRef(false)
+  const from = React.useRef<{ x: number; y: number }>(undefined)
+  const stop = () => { window.clearTimeout(timer.current); from.current = undefined }
+  React.useEffect(() => () => window.clearTimeout(timer.current), [])
+  const start = (event: React.TouchEvent) => {
+    const touch = event.touches[0]
+    fired.current = false
+    stop()
+    from.current = { x: touch.clientX, y: touch.clientY }
+    timer.current = window.setTimeout(() => { fired.current = true; open() }, 450)
+  }
+  const move = (event: React.TouchEvent) => {
+    const touch = event.touches[0]
+    if (from.current && Math.hypot(touch.clientX - from.current.x, touch.clientY - from.current.y) > HOLD_SLOP) stop()
+  }
+  return {
+    /** Whether the press that is ending opened the menu, so it must not also open the row. */
+    held() { const was = fired.current; fired.current = false; return was },
+    onTouchStart: start, onTouchMove: move, onTouchEnd: stop, onTouchCancel: stop,
+    onContextMenu(event: React.MouseEvent) {
+      event.preventDefault()
+      // Android sends this during a hold; a mouse or keyboard sends it with no finger down.
+      if (from.current) fired.current = true
+      open()
+    },
+  }
 }
 
 const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
@@ -241,8 +345,11 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const prState = pullRequestState(session.pullRequests)
   const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
+  const phone = usePhone()
+  const [menuOpen, setMenuOpen] = React.useState(false)
+  const { held, ...touch } = useHold(() => setMenuOpen(true))
   return <div className="sidebar-session" data-tone={tone}>
-    <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
+    <button className="sidebar-session-link" {...(phone && touch)} onClick={() => { if (!held()) onOpen(session.id) }}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
@@ -251,24 +358,26 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
         <UnseenDot id={session.id} />
       </span>
       <span className="session-byline">
-        <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
+        <time className="session-state" data-tone={tone} data-short={shortTime(sent, now)} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
         {prState && <span className="session-prs" data-state={prState}
           aria-label={`${prs} pull request${prs === 1 ? "" : "s"}, ${prStates[prState].label}`}>
           <PrIcon size={12} aria-hidden />{prs}</span>}
-        {session.incognito && !child && <span className="session-source"><EyeOff size={12} aria-label="Incognito" /></span>}
+        {session.incognito && !child && <span className="session-source"><IncognitoIcon size={12} aria-label="Incognito" /></span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
-    {asking.length > 0 && <button className="sidebar-session-ack" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
+    {!phone && asking.length > 0 && <button className="sidebar-session-ack" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
       onClick={() => onAcknowledge(asking)}><Check size={15} aria-hidden /></button>}
-    <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
+    {!phone && <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {/* A filled pin marks the pinned state; the slashed icon read as "not pinned". The label still says Unpin. */}
       {session.pinned ? <Pin size={14} fill="currentColor" /> : <Pin size={14} />}
-    </button>
-    <ActionsMenu name={title}>
+    </button>}
+    <ActionsMenu name={title} open={menuOpen} onOpenChange={setMenuOpen}>
+      {phone && asking.length > 0 && <DropdownMenu.Item onSelect={() => onAcknowledge(asking)}><Check size={15} />Acknowledge</DropdownMenu.Item>}
+      {phone && <DropdownMenu.Item onSelect={() => onTogglePin(session)}><Pin size={15} />{session.pinned ? "Unpin session" : "Pin session"}</DropdownMenu.Item>}
       <CopyLinkAction session={session} />
       {/* Only the owner organizes, renames or deletes a session. */}
       {!session.sharedBy && <>
@@ -414,8 +523,10 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
-export function SessionHistory({ rows, folders = [], flat, matches, inProject, openFolder, onToggleDefault, ...actions }: Actions & {
+export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** Leaves out the group heading of a flat list that already has its own. */
+  unlabeled?: boolean
   /** Narrows Recent to the families it accepts. Search results ignore it. */
   matches?(row: Row): boolean
   /** The project facet alone, applied per session: pinned rows and nested children from elsewhere step aside. */
@@ -428,7 +539,7 @@ export function SessionHistory({ rows, folders = [], flat, matches, inProject, o
   // The project facet is about where each session is filed, so it narrows per session before families nest:
   // a matching child stands alone when its parent is pinned, filed elsewhere, or filtered out. Search ignores it.
   const shown = !flat && inProject ? rows.filter(inProject) : rows
-  if (flat) return <DayGroups rows={shown} flat {...actions} />
+  if (flat) return <DayGroups rows={shown} flat unlabeled={unlabeled} {...actions} />
   const { pinned, groups, recent } = splitFolders(shown, folders)
   return <>
     {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
@@ -511,6 +622,18 @@ export function autoArchived(session: Session, sent: Date, now = Date.now(), aft
   return rowState(session, sent, now).tone === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
 }
 
+/** A turn paused on an approval is still in progress, as on the board. */
+function inProgress({ session, sent }: Row, now: number) {
+  return session.status === "waiting_approval" || rowState(session, sent, now).tone === "working"
+}
+
+/** Families with work running and nothing waiting on the user, wherever the list files them. */
+export function workingFamilies(rows: Row[], now = Date.now()) {
+  const { pinned, recent, descendants } = groupFamilies(rows)
+  return [...pinned, ...recent].map(row => [row, ...descendants(row.session.id)])
+    .filter(family => !family.some(member => needsYou(member.session)) && family.some(member => inProgress(member, now)))
+}
+
 function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
 }) {
@@ -532,9 +655,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     // Nested work counts too: a quiet head whose child needs the user or is running surfaces with it.
     const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
     if (family.some(member => needsYou(member.session))) asking.push(row)
-    // A turn paused on an approval is still in progress, as on the board.
-    else if (family.some(member => member.session.status === "waiting_approval"
-      || rowState(member.session, member.sent, now).tone === "working")) working.push(row)
+    else if (family.some(member => inProgress(member, now))) working.push(row)
     // A family whose work ended long ago archives itself, children and all, so Recent stays short.
     // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
     else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))
@@ -559,7 +680,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
   return <>{groups.map(([label, items]) => (
     // The Archive starts closed: long-inactive families are kept, not shown.
-    <details className="session-day" key={label} open={label !== "Archive" || undefined}>
+    <details className="session-day" data-group={label} key={label} open={label !== "Archive" || undefined}>
       <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
       {list(items)}
     </details>

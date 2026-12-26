@@ -9,7 +9,6 @@ import {
   CircleDot,
   Clock3,
   Ellipsis,
-  EyeOff,
   Folder,
   FolderInput,
   FolderPlus,
@@ -33,11 +32,13 @@ import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
 import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
+import { IncognitoIcon } from "./Incognito"
 import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
 import { prStates, SlackSyncAction, UnseenDot, useMinuteClock, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import { UnseenSessions } from "../desktop"
+import { usePhone } from "../phone"
 import {
   boardTasks,
   cardNote,
@@ -126,7 +127,7 @@ function KanbanCard({
   const { session, title, isSlack, folderName } = task
   const isChild = Boolean(session.parentSessionId)
   const isBotTask = Boolean(session.botId && !session.isBotChat)
-  const SourceIcon = isChild ? GitBranch : session.incognito ? EyeOff : isSlack ? Slack : isBotTask ? Bot : MessageSquare
+  const SourceIcon = isChild ? GitBranch : session.incognito ? IncognitoIcon : isSlack ? Slack : isBotTask ? Bot : MessageSquare
   const agentName = harnessDisplayName(session.harnessId, harnesses)
   // A card reads as live exactly when its placement says so: a goal or an awaited child holds it in
   // Working between turns, while hand stages, approval, failure and the archive keep their own labels.
@@ -521,6 +522,10 @@ export function KanbanBoard({
   const [showArchived, setShowArchived] = React.useState(false)
   const [showFinished, setShowFinished] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
+  // A phone shows one column at a time, with tabs that follow the swipe.
+  const phone = usePhone()
+  const boardScroll = React.useRef<HTMLDivElement>(null)
+  const [shownColumn, setShownColumn] = React.useState(0)
   const [notice, setNotice] = React.useState<{ session: Session } | null>(null)
   const [moveError, setMoveError] = React.useState("")
   const [dropStage, setDropStage] = React.useState<ManualBoardStage | null>(null)
@@ -749,7 +754,15 @@ export function KanbanBoard({
           )}
         </div>
       ) : (
-        <div className="kanban-board-scroll">
+        <>
+        {phone && <div className="kanban-tabs" role="group" aria-label="Board columns">
+          {columns.map((column, index) => <button key={column.id} type="button" aria-pressed={index === Math.min(shownColumn, columns.length - 1)}
+            onClick={() => { const board = boardScroll.current; board?.scrollTo({ left: index * board.clientWidth, behavior: "smooth" }) }}>
+            {column.label}<small>{column.tasks.length}</small>
+          </button>)}
+        </div>}
+        <div className="kanban-board-scroll" ref={boardScroll}
+          onScroll={phone ? event => setShownColumn(Math.round(event.currentTarget.scrollLeft / event.currentTarget.clientWidth)) : undefined}>
           <div className="kanban-columns">
             {columns.map(column => {
               const stage = stageActions.find(action => action.stage === column.id)?.stage
@@ -799,6 +812,7 @@ export function KanbanBoard({
             })}
           </div>
         </div>
+        </>
       )}
 
       <NewTaskDialog

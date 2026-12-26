@@ -77,6 +77,8 @@ export const SessionSchema = z.object({
   isBotChat: z.boolean().optional(),
   // Only the owner can open it, and only related sessions can reach it. Never cleared.
   incognito: z.boolean().optional(),
+  // An incognito chat that leaves out what Moyai knows about its owner. Set when it starts and never cleared.
+  unpersonalized: z.boolean().optional(),
   botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
@@ -114,6 +116,8 @@ export const SessionSchema = z.object({
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   checkpointStartedAt: z.string().nullable().optional(),
+  // Whether the session was failed when its latest checkpoint started, since "checkpointing" hides that.
+  checkpointAfterFailure: z.boolean().optional(),
   // Backoff after a failed idle checkpoint, shared by every server replica. It applies only while the
   // session keeps this sandbox and has not been active since.
   idleCheckpointRetry: z.object({
@@ -237,6 +241,7 @@ export const CreateSessionInputSchema = z.object({
   botId: z.string().nullable().optional(),
   operationKey: z.string().optional(),
   incognito: z.boolean().optional(),
+  unpersonalized: z.boolean().optional(),
   uploadIds: UploadIds,
 })
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>

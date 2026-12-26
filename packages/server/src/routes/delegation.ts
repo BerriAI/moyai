@@ -253,9 +253,10 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           description: "Save this bot's standing instructions when its owner describes the bot's job, behavior, or preferences in this chat. Replaces the instructions used by every future chat, task, and automation, so send the complete instructions: merge what is already saved with the new guidance.",
           inputSchema: {
             instructions: z.string().trim().min(1).describe("The bot's complete standing instructions."),
+            description: z.string().trim().min(1).max(200).optional().describe("One short line on what the bot does, shown next to its name. Send it when the job is new or has changed."),
             replaces: z.string().describe("The exact saved instructions being replaced: the bot instructions this chat started with, or the instructions this tool last saved. Empty for a bot without instructions."),
           },
-        }, async ({ instructions, replaces }) => {
+        }, async ({ instructions, description, replaces }) => {
           try {
             // Compare-and-swap on the saved text: a concurrent save from Edit bot
             // or bot setup must not be silently overwritten by an older merge.
@@ -265,7 +266,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions }, true, updatedAt)))
+              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions, ...(description && { description }) }, true, updatedAt)))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {

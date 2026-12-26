@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  Bot, CalendarClock, Columns3, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -10,9 +10,10 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { BotSidebar } from "./BotsPanel"
+import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
 import type { NavTab } from "../appRoute"
@@ -39,7 +40,8 @@ function ExpandToggle({ onExpand }: { onExpand: () => void }) {
 }
 
 const destinations = [
-  ["bots", "All Bots", Bot],
+  ["bots", "Bots", Bot],
+  ["automations", "Automations", CalendarClock],
 ] as const
 
 interface SidebarProps {
@@ -47,6 +49,8 @@ interface SidebarProps {
   collapsed: boolean
   onToggle: () => void
   mobileOpen: boolean
+  /** The session group the phone menu scrolls to as it opens. */
+  mobileGroup?: string
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
@@ -56,6 +60,7 @@ interface SidebarProps {
   sessions: Session[]
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
+  onOpenBotSession: (id: string, draft?: string) => void
   onDeleteSession: (id: string) => Promise<void>
   onTogglePinSession: (session: Session) => Promise<void>
   onAcknowledgeSessions: (sessions: Session[]) => Promise<void>
@@ -103,13 +108,13 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
   </>
 }
 
-function RailButton({ label, active, onClick, children }: {
-  label: string; active?: boolean; onClick: () => void; children: React.ReactNode
+function RailButton({ label, active, attention, onClick, children }: {
+  label: string; active?: boolean; attention?: boolean; onClick: () => void; children: React.ReactNode
 }) {
   return <Tooltip.Root>
     <Tooltip.Trigger asChild>
-      <button className="rail-button" onClick={onClick} aria-label={label} aria-current={active ? "page" : undefined}>
-        {children}<span>{label}</span>
+      <button className="rail-button" onClick={onClick} aria-label={attention ? `${label}, needs you` : label} aria-current={active ? "page" : undefined}>
+        {children}<span>{label}</span>{attention && <i className="rail-attention" aria-hidden />}
       </button>
     </Tooltip.Trigger>
     <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>{label}</Tooltip.Content></Tooltip.Portal>
@@ -194,19 +199,17 @@ export function SidebarPane({ title, className, style, header, children }: {
   </nav>
 }
 
-// A session whose sidebar is its bot's pane instead of the general session list:
-// bot chats, bot tasks, and parentless bot-attributed sessions (e.g. Slack threads).
-export function showsBotPane(session: Session): boolean {
-  return Boolean(session.botId && (session.isBotChat || session.taskKey || !session.parentSessionId))
-}
+/** Bot sessions listed before "Show all". */
+const botSessionsShown = 30
 
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
-  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession, onAcknowledgeSessions,
+  account, collapsed, onToggle, mobileOpen, mobileGroup, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onOpenBotSession, onDeleteSession, onTogglePinSession, onAcknowledgeSessions,
   onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
+  const mobileScroll = React.useRef<HTMLDivElement>(null)
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
@@ -217,10 +220,26 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
-  const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
+  // Bots and their work live under Bots, never in this list.
+  const personal = React.useMemo(() => personalSessions(sessions), [sessions])
+  const botAsking = React.useMemo(() => [...new Set(sessions.flatMap(session => sessionBotId(session, sessions) ?? []))]
+    .some(id => botState(id, sessions) === "Needs you"), [sessions])
+  const [allBotSessions, setAllBotSessions] = React.useState(false)
+  const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
   const results = filterHistoryRows(rows, term)
   const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
   const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias }, folders)
+
+  // Home's links ask for a group by name, so an earlier search or filter must not hide it.
+  const [wasOpen, setWasOpen] = React.useState(mobileOpen)
+  // Running work can be pinned or in a closed project, so its link lists just those sessions.
+  const [onlyWorking, setOnlyWorking] = React.useState(false)
+  if (mobileOpen !== wasOpen) {
+    setWasOpen(mobileOpen)
+    setOnlyWorking(mobileOpen && mobileGroup === "Working")
+    if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
+  }
+  const running = onlyWorking && !term ? workingFamilies(rows).flat() : undefined
 
   function open(id: string | null) {
     setSearch("")
@@ -255,18 +274,82 @@ export function Sidebar({
   }
 
   const selected = sessions.find(item => item.id === activeSessionId)
-  const botChat = activeTab === "sessions" && selected && showsBotPane(selected) ? selected : null
-  const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
+  const botChat = activeTab === "sessions" ? botSession(selected, personal) : null
+  const botId = botChat ? sessionBotId(botChat, sessions) : undefined
+  const botRows = historyRows(botSessions(botId, sessions), slack).map(row => ({ ...row, title: row.title.replace(/^\[Auto\] /, "") })).sort((a, b) => b.session.lastActiveAt.localeCompare(a.session.lastActiveAt))
+  const openRow = botRows.findIndex(row => row.session.id === activeSessionId)
+  const showList = activeTab === "sessions" && !collapsed
   // The full-screen board has no side pane, so it offers nothing to collapse; its Dock button is the way back.
   const canTogglePane = activeTab === "sessions" || activeTab === "settings"
-  // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
-  const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
+  const paneStyle = paneWidth ? { width: paneWidth } : undefined
+  const place = (label: string, Icon: typeof Bot, active: boolean, onClick: () => void, attention = false) =>
+    <button key={label} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}</button>
+  const searchRow = <div className="sidebar-search-row">
+    <label className="sidebar-link sidebar-search">
+      <Search size={14} />
+      <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
+        onChange={event => setSearch(event.target.value)}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return
+          if (event.key === "Enter" && results.length) open(results[0].session.id)
+        }} />
+    </label>
+    {/* Search looks through everything, so the filter steps aside while it is in use. */}
+    {!term && filter?.label && <span className="session-filter-label">{filter.label}</span>}
+    {!term && filter?.menu}
+  </div>
+  const sessionList = <>
+    {folderError && <p role="alert">{folderError}</p>}
+    <SessionList>
+      {running && <p role="status">{running.length ? "Showing running sessions." : "Nothing is running now."}{" "}
+        <button className="session-filter-clear" onClick={() => setOnlyWorking(false)}>Show all</button></p>}
+      {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
+      {/* The notice tracks what the list displays: the project facet narrows rows first (promoting children
+          whose parent it removed), then matching family heads or a remaining pinned row count as shown. */}
+      {!term && filter?.label && (() => {
+        const visible = filter.inProject ? rows.filter(filter.inProject) : rows
+        return !filterableRows(visible, filter.folders).some(filter.matches) && !visible.some(row => row.session.pinned && !needsYou(row.session))
+      })() && <p role="status">Nothing matches this filter.{" "}
+        <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
+      {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
+      <SessionHistory folders={running ? [] : filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={running ?? results} flat={Boolean(term)}
+        matches={filter?.label ? filter.matches : undefined}
+        inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
+        selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
+        onTogglePin={session => void onTogglePinSession(session)}
+        onAcknowledge={sessions => void onAcknowledgeSessions(sessions)}
+        onToggleDefault={folder => void toggleDefaultFolder(folder)} />
+    </SessionList>
+  </>
+  const shownBotRows = allBotSessions ? botRows : botRows.slice(0, Math.max(botSessionsShown, openRow + 1))
+  const botPane = botChat && <BotSidebar botId={botId} inChat={botChat.isBotChat === true} sessions={sessions} accountId={account?.id}
+    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession}>
+    {!botRows.length ? <p role="status">None yet. Work this bot starts shows up here.</p> : <SessionList>
+      <SessionHistory flat unlabeled folders={folders} rows={shownBotRows} selected={activeSessionId} onAction={setAction} onOpen={open} onDelete={setDeleting}
+        onTogglePin={session => void onTogglePinSession(session)} onAcknowledge={sessions => void onAcknowledgeSessions(sessions)}
+        onToggleDefault={folder => void toggleDefaultFolder(folder)} />
+      {shownBotRows.length < botRows.length && <button className="session-filter-clear" onClick={() => setAllBotSessions(true)}>Show all {botRows.length}</button>}
+    </SessionList>}
+  </BotSidebar>
+  const dialogs = <>
+    {activeAction?.kind === "Sync with Slack"
+      ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
+        onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />
+      : activeAction && <OrganizeDialog action={activeAction} folders={folders} onClose={clearAction}
+        onSaved={async () => { setSearch(""); await onOrganized() }} />}
+    <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
+      title="Delete session?" footer={<>
+        <Button autoFocus variant="ghost" onClick={clearDeleting} disabled={busy}>Cancel</Button>
+        <Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? "Deleting…" : "Delete session"}</Button>
+      </>}>
+      <p>“{activeDeleting?.title}” will be removed from your sessions.</p>
+    </ManagementDialog>
+  </>
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
         <div className="sidebar-brand-row">
-          {mobileOpen ? <SidebarLogo expanded onToggle={onCloseMobile} />
-            : canTogglePane ? <SidebarLogo compact expanded={!collapsed} onToggle={onToggle} />
+          {canTogglePane ? <SidebarLogo compact expanded={!collapsed} onToggle={onToggle} />
             : <MoyaiBrand compact onClick={() => open(null)} />}
         </div>
         <nav aria-label="Main navigation">
@@ -274,7 +357,7 @@ export function Sidebar({
             <House size={18} />
           </RailButton>
           {destinations.map(([id, label, Icon]) =>
-            <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
+            <RailButton key={id} label={label} attention={id === "bots" && botAsking} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => onSelectTab(id)}>
               <Icon size={18} />
             </RailButton>)}
@@ -289,8 +372,8 @@ export function Sidebar({
       </div>
     </Tooltip.Provider>
     {/* Full screen has no side pane: the board's own project select and filters cover scoping, so the width goes to cards. */}
-    {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
-      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />
+    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
+      {botPane}
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
       header={<div className="recent-sessions-toolbar">
@@ -302,60 +385,46 @@ export function Sidebar({
         <FolderPlus size={16} />
       </button>
       <ExpandToggle onExpand={() => onSelectTab("board")} /></div>}>
-      <div className="sidebar-search-row"><label className="sidebar-link sidebar-search">
-        <Search size={14} />
-        <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
-          onChange={event => setSearch(event.target.value)}
-          onKeyDown={event => {
-            if (event.nativeEvent.isComposing) return
-            if (event.key === "Enter" && results.length) open(results[0].session.id)
-          }} />
-      </label>
-      {/* Search looks through everything, so the filter steps aside while it is in use. */}
-      {!term && filter?.label && <span className="session-filter-label">{filter.label}</span>}
-      {!term && filter?.menu}</div>
-      {folderError && <p role="alert">{folderError}</p>}
-      <SessionList>
-        {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {/* The notice tracks what the list displays: the project facet narrows rows first (promoting children
-            whose parent it removed), then matching family heads or a remaining pinned row count as shown. */}
-        {!term && filter?.label && (() => {
-          const visible = filter.inProject ? rows.filter(filter.inProject) : rows
-          return !filterableRows(visible, filter.folders).some(filter.matches) && !visible.some(row => row.session.pinned && !needsYou(row.session))
-        })() && <p role="status">Nothing matches this filter.{" "}
-          <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
-        {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
-        <SessionHistory folders={filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
-          matches={filter?.label ? filter.matches : undefined}
-          inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
-          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
-          onTogglePin={session => void onTogglePinSession(session)}
-          onAcknowledge={sessions => void onAcknowledgeSessions(sessions)}
-          onToggleDefault={folder => void toggleDefaultFolder(folder)} />
-      </SessionList>
+      {searchRow}
+      {sessionList}
     </SidebarPane>}
-    {showList && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
-    {activeAction?.kind === "Sync with Slack"
-      ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
-        onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />
-      : activeAction && <OrganizeDialog action={activeAction} folders={folders} onClose={clearAction}
-        onSaved={async () => { setSearch(""); await onOrganized() }} />}
-    <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
-      title="Delete session?" footer={<>
-        <Button autoFocus variant="ghost" onClick={clearDeleting} disabled={busy}>Cancel</Button>
-        <Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? "Deleting…" : "Delete session"}</Button>
-      </>}>
-      <p>“{activeDeleting?.title}” will be removed from your sessions.</p>
-    </ManagementDialog>
+    {showList && <PaneResizer width={paneWidth} onResize={resizePane} />}
+    {dialogs}
   </>
 
   if (mobileOpen) return <Dialog.Root open onOpenChange={open => { if (!open) onCloseMobile() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="sidebar-scrim" />
       <Dialog.Content className="sidebar mobile-sidebar" aria-describedby={undefined}
+        onOpenAutoFocus={event => {
+          // Focusing the search field would raise the keyboard over the menu.
+          event.preventDefault()
+          const scroll = mobileScroll.current
+          scroll?.focus()
+          const group = mobileGroup && scroll?.querySelector(onlyWorking ? ".recent-sessions" : `[data-group="${mobileGroup}"]`)
+          if (scroll && group) scroll.scrollTop = group.getBoundingClientRect().top - scroll.getBoundingClientRect().top
+        }}
         onEscapeKeyDown={event => { if (search) { event.preventDefault(); setSearch("") } }}>
         <Dialog.Title className="sr-only">Navigation</Dialog.Title>
-        {navigation}
+        <div className="mobile-sidebar-head"><SidebarLogo expanded onToggle={onCloseMobile} /></div>
+        <div className="mobile-sidebar-scroll" tabIndex={-1} ref={mobileScroll}>
+          {!botChat && searchRow}
+          {!term && <nav aria-label="Main navigation" className="mobile-places">
+            {place("New session", SquarePen, activeTab === "sessions" && !activeSessionId, () => open(null))}
+            {place("Bots", Bot, (botChat ? "bots" : activeTab) === "bots", () => onSelectTab("bots"), botAsking)}
+            {place("Automations", CalendarClock, activeTab === "automations", () => onSelectTab("automations"))}
+            {place("Board", Columns3, activeTab === "board", () => onSelectTab("board"))}
+            {place("Customizations", SlidersHorizontal, activeTab === "customizations", () => onSelectTab("customizations"))}
+          </nav>}
+          {botChat ? <div className="bot-sidebar">{botPane}</div> : <nav aria-label="Sessions" className="recent-sessions">{sessionList}</nav>}
+        </div>
+        <Tooltip.Provider><footer className="mobile-sidebar-foot">
+          {account ? <>
+            <AccountMenu account={account} onOpenSettings={() => onSelectTab("settings")} />
+            <button type="button" aria-label="Settings" onClick={() => onSelectTab("settings")}><span>{account.name}</span><SettingsIcon size={20} aria-hidden /></button>
+          </> : <AppearanceButton />}
+        </footer></Tooltip.Provider>
+        {dialogs}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>

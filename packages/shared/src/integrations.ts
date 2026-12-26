@@ -99,7 +99,9 @@ export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
 // Team and organization shares are chat-only. Public also lets members edit general settings.
 export const BotVisibility = z.enum(["private", "team", "organization", "public"])
-export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string } | { removeEveryone: true }
+/** Someone a bot can be shared with. */
+export interface WorkspacePerson { name: string; email: string }
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {

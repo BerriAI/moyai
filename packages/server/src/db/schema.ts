@@ -21,6 +21,7 @@ export const sessionsTable = pgTable("sessions", {
   botId: text("bot_id"),
   isBotChat: boolean("is_bot_chat").notNull().default(false),
   incognito: boolean("incognito").notNull().default(false),
+  unpersonalized: boolean("unpersonalized").notNull().default(false),
   botChatModelOverride: boolean("bot_chat_model_override").notNull().default(false),
   automationId: text("automation_id"),
   taskKey: text("task_key"),
@@ -41,6 +42,7 @@ export const sessionsTable = pgTable("sessions", {
   workspaceRestartNotice: text("workspace_restart_notice"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
   checkpointStartedAt: timestamp("checkpoint_started_at", { withTimezone: true }),
+  checkpointAfterFailure: boolean("checkpoint_after_failure").notNull().default(false),
   idleCheckpointRetry: jsonb("idle_checkpoint_retry").$type<NonNullable<Session["idleCheckpointRetry"]>>(),
   latestCheckpointKey: text("latest_checkpoint_key"),
   checkpointNativeSessionId: text("checkpoint_native_session_id"),
@@ -320,10 +322,12 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS incognito BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS unpersonalized BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bot_chat_model_override BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_started_at TIMESTAMPTZ`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_after_failure BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE OR REPLACE FUNCTION clear_session_checkpoint_start() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.checkpoint_started_at := NULL;
@@ -754,4 +758,17 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   visitors INTEGER NOT NULL,
   PRIMARY KEY (day, page)
 )`,
+// Work already counted toward an outcome, so counting the same work again changes nothing.
+`CREATE TABLE IF NOT EXISTS outcome_counts (
+  outcome_id TEXT NOT NULL REFERENCES outcomes(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  PRIMARY KEY (outcome_id, key)
+)`,
+// An outcome no longer needs a schedule. Its old check-in prompts named two
+// tools that are gone, so drop just those lines and keep any edits.
+`ALTER TABLE outcomes ALTER COLUMN cron_expression DROP NOT NULL`,
+`UPDATE automations SET prompt = REPLACE(REPLACE(prompt,
+  E'\\nKeep one to three simple dashboards current with upsert_dashboard so a person can see how it''s going at a glance.', ''),
+  E'\\nPost to your feed with post_feed when there''s something worth saying: what you did, what you''re seeing, what''s blocking you, or what you learned. Keep posts short and specific.', '')
+  WHERE (prompt LIKE '%upsert_dashboard%' OR prompt LIKE '%post_feed%') AND id IN (SELECT automation_id FROM outcomes)`,
 ]

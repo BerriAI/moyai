@@ -5,7 +5,8 @@ import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session } from "@moyai/shared"
-import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
+import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
 
@@ -243,6 +244,17 @@ test("rows say whether work is in progress, needs you, or just finished", () => 
   assert.deepEqual(state({ status: "idle", latestEventSeq: 9, linkedFromSessionId: "source" }), { tone: "finished", label: "Finished" })
   assert.equal(timeAgo(new Date(now - 3 * 60_000), now), "3 minutes ago")
   assert.equal(timeAgo(new Date(now - 2 * 3600_000), now), "2 hours ago")
+})
+
+test("saving the workspace after a turn reads like an idle session, not Working", () => {
+  const now = Date.parse("2026-11-25T13:00:00Z")
+  const sent = new Date(original)
+  const state = (patch: Partial<typeof first>) => rowState({ ...first, status: "checkpointing", latestEventSeq: 4, ...patch }, sent, now)
+  assert.deepEqual(state({}), { tone: "finished", label: "Finished" })
+  // A save that keeps failing is retried long after the agent stopped.
+  assert.deepEqual(state({ lastActiveAt: "2026-11-23T12:00:00Z" }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ needsYou: "Pick a region" }), { tone: "attention", label: "Needs you" })
+  assert.deepEqual(state({ checkpointAfterFailure: true }), { tone: "failed", label: "Failed" })
 })
 
 test("pull requests show as a count and history is one recent list", () => {
@@ -542,12 +554,12 @@ test("the sidebar's Needs you holds the same sessions as the board's, wherever t
   ].map(session => ({ ...session, title: `Task ${session.id}.`, titleEdited: true }) as Session)
   for (const folders of [[], [{ id: "work", name: "Work" }]]) {
     const markup = renderToStaticMarkup(createElement(SessionHistory, {
-      rows: historyRows(sessions, new Set()), folders, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+      rows: historyRows(personalSessions(sessions), new Set()), folders, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
     }))
     const section = (label: string) => [...(markup.split(`<summary>${label}<`)[1]?.split("</details>")[0] ?? "")
       .matchAll(/class="session-title">Task ([\w-]+)\./g)].map(match => match[1]).sort()
     const board = boardTasks(sessions, folders, new Set()).filter(task => task.column === "needs_input").map(task => task.session.id).sort()
-    assert.deepEqual(board, ["chat", "filed", "pinned", "pinned-kid", "plain"])
+    assert.deepEqual(board, ["filed", "pinned", "pinned-kid", "plain"])
     assert.deepEqual(section("Needs you"), board)
     assert.deepEqual(section("Pinned"), ["pinned-parent"])
     assert.deepEqual(section("Working"), ["approval", "running"])
@@ -595,4 +607,48 @@ test("a checkmark acknowledges anything in Needs you, whatever its state, and a 
   assert.deepEqual(checks(), [])
   assert.deepEqual(groups(), ["Pinned1", "Working1", "Recent5"])
   assert.ok(boardTasks(sessions, [], new Set()).every(task => task.column !== "needs_input"))
+})
+
+test("phone rows say how long ago in a few characters", () => {
+  const now = Date.parse("2026-11-25T12:00:00Z")
+  const ago = (minutes: number) => shortTime(new Date(now - minutes * 60_000), now)
+  assert.deepEqual([ago(0), ago(18), ago(5 * 60), ago(3 * 24 * 60)], ["now", "18m", "5h", "3d"])
+  assert.match(ago(30 * 24 * 60), /26/)
+  assert.equal(ago(-5), "now", "a clock behind the server never shows a negative time")
+})
+
+test("Home on a phone leads with two asks, links to the rest and counts running work once", () => {
+  const at = (minutes: number) => ({ at: new Date(Date.now() - minutes * 60_000).toISOString(), text: "Go" })
+  const ask = (id: string, minutes: number) => ({ ...first, id, title: `Session ${id}`, needsYou: `Decide ${id}`, lastUserMessage: at(minutes) })
+  const running = { ...first, id: "run", status: "running" as const }
+  const render = (sessions: Session[]) => renderToStaticMarkup(createElement(HomeActivity, { sessions, onOpen() {}, onOpenMenu() {} }))
+  const html = render([ask("c", 30), ask("a", 5), ask("b", 10), running, { ...running, id: "child", parentSessionId: "run" }])
+  assert.ok(html.indexOf("Decide a") < html.indexOf("Decide b"))
+  assert.doesNotMatch(html, /Decide c/)
+  assert.match(html, /See all 3/)
+  assert.match(html, />1 working/)
+  const child = { ...running, id: "child", parentSessionId: first.id }
+  assert.match(render([first, child]), />1 working/, "a quiet parent with a running child is working")
+  assert.doesNotMatch(render([{ ...first, needsYou: "Pick" }, child]), /working/, "a family that needs you is not also counted as working")
+  assert.equal(render([first]), "", "nothing to say means no empty heading")
+})
+
+test("bots and their work stay off the personal list and open beside their bot instead", () => {
+  const chat = { ...first, id: "chat", botId: "bot", isBotChat: true }
+  const task = { ...first, id: "task", botId: "bot", taskKey: "weekly", parentSessionId: "chat" }
+  const followUp = { ...first, id: "follow-up", parentSessionId: "task" }
+  const thread = { ...first, id: "thread", botId: "bot" }
+  const delegated = { ...first, id: "delegated", botId: "bot", taskKey: "handed", parentSessionId: "first" }
+  const orphan = { ...first, id: "orphan", botId: "bot", parentSessionId: "gone" }
+  // A teammate's bot lists none of their work for anyone else, so the session list keeps it.
+  const joined = { ...first, id: "joined", botId: "theirs", sharedBy: "Olivia Owner" }
+  const sessions = [first, chat, task, followUp, thread, delegated, orphan, joined]
+  const personal = personalSessions(sessions)
+  assert.deepEqual(personal.map(session => session.id), ["first", "delegated", "joined"])
+  assert.deepEqual([chat, task, followUp, thread].map(session => botSession(session, personal)), [chat, task, followUp, thread])
+  // Work a personal session handed to a bot is listed under that session, so opening it keeps the list.
+  assert.deepEqual([first, delegated, undefined].map(session => botSession(session, personal)), [null, null, null])
+  assert.deepEqual(botSessions("bot", sessions).map(session => session.id), ["task", "follow-up", "thread", "orphan"])
+  assert.equal(botChat("bot", [task, { ...chat, id: "theirs", sharedBy: "Olivia Owner" }, chat])?.id, "chat")
+  assert.equal(botChat("other", sessions), undefined)
 })

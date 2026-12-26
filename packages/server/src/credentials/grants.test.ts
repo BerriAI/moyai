@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { AutomationSchema, RunSchema, SessionSchema } from "@moyai/shared"
+import { AutomationSchema, BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
-import { activeCredentialGrant, delegatedAutomationCreator, inheritedTaskScope, revokedDelegatedAutomation } from "./grants.js"
+import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, inheritedTaskScope, revokedDelegatedAutomation, runPrincipal } from "./grants.js"
 
 const grantFor = (run: { id: string; sessionId: string }) => ({
   runId: run.id, sessionId: run.sessionId, userId: "alice", writerEpoch: 1, sandboxId: "sandbox", expires: Date.now() + 60_000,
@@ -94,4 +94,35 @@ test("the delegated automation grant stays off bot, task and automation sessions
   for (const patch of [{ botId: "bot-1" }, { taskKey: "task-1" }, { automationId: automation.id }, { parentSessionId: null }]) {
     assert.equal(await delegatedAutomationCreator(store, run, { ...session, ...patch }), undefined)
   }
+})
+
+test("a bot's own schedule may use its owner's GitHub, and nothing else of theirs", async () => {
+  const { store, automation } = await fixture()
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({ id: "bot-1", name: "Mobile", ownerId: "alice", createdAt: now, updatedAt: now }))
+  await store.upsertAutomation({ ...automation, botId: bot.id })
+  const start = async (id: string, ownerSchedule: boolean) => {
+    await store.createSession(SessionSchema.parse({
+      id, userId: "alice", teamId: "team-1", botId: bot.id, automationId: automation.id, taskKey: `op-${id}`, title: "Run",
+      harnessId: "codex", modelId: "model", blueprintId: "portable", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    const run = await store.createRun(RunSchema.parse({
+      id: `run-${id}`, sessionId: id, operationKey: `op-${id}`, status: "running", prompt: "work", harnessId: "codex", modelId: "model",
+      sandboxId: null, writerEpoch: 1, initiatorUserId: "alice", initiatorSource: "automation", traceId: null, error: null, startedAt: now, finishedAt: null,
+    }))
+    await store.appendEvent(id, run.id, "user_message", { text: "work", background: true, ...(ownerSchedule && { ownerSchedule: true }) })
+    return run
+  }
+  const scheduled = await start("scheduled", true)
+  assert.equal(await githubPrincipal(store, scheduled), "alice")
+  assert.equal(await runPrincipal(store, scheduled), null, "Slack, secrets and other tools stay withheld")
+  // Strangers can write a webhook's text, even if the automation is a schedule by now.
+  assert.equal(await githubPrincipal(store, await start("webhook", false)), null)
+  await store.upsertBot({ ...bot, githubIdentity: "app" })
+  assert.equal(await githubPrincipal(store, scheduled), null, "a bot set to the GitHub App never uses the owner's account")
+  await store.upsertBot({ ...bot, enabled: false })
+  assert.equal(await githubPrincipal(store, scheduled), null)
+  await store.upsertBot(bot)
+  await store.upsertAutomation({ ...automation, botId: bot.id, ownerId: "mallory" })
+  assert.equal(await githubPrincipal(store, scheduled), null, "rechecked on every use")
 })

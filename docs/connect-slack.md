@@ -20,20 +20,20 @@ Their web messages are posted in the Slack thread under their name and handled l
 
 ## Install an individual bot
 
-1. Open a bot you own and go to **Settings → Slack**. Link your Slack profile and choose **Authorize**. You can reuse that authorization for your other bots in this workspace.
-2. Choose **Add to Slack**. For an older mention-only install, choose **Update app** to enable DMs, thread replies and channel selection on the existing app.
-3. Use **Select channels** to approve and join public channels in this workspace. Use `/invite` in Slack for private channels. **Allowed channels** controls future joins.
-4. Choose the Slack members who can use this bot. Each person links their own Moyai account. This grants access in Slack only. Set **Who can message** to **Only me** to pause sharing.
+1. Open a bot you own and choose **Add to Slack**, beside **Settings**. Slack asks you to approve once, then brings you back to the chat. Your other bots in this workspace reuse that approval.
+2. Tag the bot in a channel, or DM it. To add it to a public channel without leaving Moyai, choose **In Slack → Add a channel**. To take it out of a channel, remove it in Slack.
 
-An authorized member can DM the bot or @mention it in a channel. Replies in the same channel thread continue that member’s conversation. Other channel members can see answers posted in the thread.
+**Who can use it** in the bot's settings covers Moyai and Slack: only you, specific people, your team, or everyone in the workspace. Each person links their own Moyai account. People added in Slack before this was one setting keep their access there until you remove them, and a bot limited to **Only me** in Slack stays that way until you choose **Use this setting in Slack**.
+
+A person with access can DM the bot or @mention it in a channel. Replies in the same channel thread continue that member’s conversation. Other channel members can see answers posted in the thread.
 
 ## Managed bots
 
 Moyai sets managed apps' Events API URL to `https://<moyai-host>/hooks/slack/events?bot=<botId>`. The managed app uses its own signing secret. Keep this endpoint and the signed PNG route under `/hooks/slack/events/avatar/` reachable without interactive sign-in.
 
-For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks the delivery URL for older managed apps when their owner opens the bot's Slack settings and migrates it using the owner's manager grant. If Moyai shows **Authorize**, follow the prompt using the linked Slack account. A workspace admin may need to approve the permissions. While waiting, you can still remove members or choose **Only me**. After approval, retry **Update app**. Slack messages posted by a managed bot use its Moyai avatar automatically via `chat:write.customize`. Files it shares show the Slack app's own name and icon, because Slack does not let an upload set an avatar.
+For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks the delivery URL for older managed apps when their owner opens the bot's Slack settings and migrates it using the owner's manager grant. If **In Slack** shows **Update**, choose it and approve with the linked Slack account. A workspace admin may need to approve the permissions. While waiting, you can still change who can use the bot. After approval, choose **Update** again. Slack messages posted by a managed bot use its Moyai avatar automatically via `chat:write.customize`. Files it shares show the Slack app's own name and icon, because Slack does not let an upload set an avatar.
 
-A managed bot also shares files and posts new channel messages through its own app, so it must be in the channel. Bots added before file sharing need their owner to open the bot's Slack settings and select **Update app** once. Until then their messages still work, but file uploads stop with a request to update. Moyai never posts them under its own name instead.
+A managed bot also shares files and posts new channel messages through its own app, so it must be in the channel. Bots added before file sharing need their owner to choose **In Slack → Update** once. Until then their messages still work, but file uploads stop with a request to update. Moyai never posts them under its own name instead.
 
 ## Permissions and events
 

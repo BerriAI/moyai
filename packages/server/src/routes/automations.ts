@@ -208,6 +208,15 @@ export function registerAutomationRoutes(
     })
   })
 
+  app.get("/api/automations/:id/runs", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    return handleService(reply, async () => ({
+      statuses: await service.runStatuses(user.id, id, await requestSessions(store, user.id, Boolean(actingUser(request)))),
+    }))
+  })
+
   app.post("/api/automations/:id/run", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })

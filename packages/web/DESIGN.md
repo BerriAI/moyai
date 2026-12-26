@@ -11,10 +11,21 @@ Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css
 | Home | Center the 760px composer in the remaining workspace | Send a prompt |
 | Conversation | Center the transcript and composer on the same 46rem (736px) column. The details card floats 12px from the top right; on wide screens the column stays clear of it | Reply, stop, or resolve a pending request |
 | Library | Center a column up to 1040px wide | Put the create action opposite the page title |
+| Automations | One column up to 1040px wide; a row opens a 760px page. Who runs it sits under the name and the next run under the schedule, so a row scans as three things | See what ran and what needs attention |
 | Artifacts | Sections and people in a `SidebarPane`, then a `clamp(290px, 28vw, 400px)` list, then the page. One column at 900px and below | Preview a page without leaving the list |
 | Settings | Keep navigation flush with the rail. Use up to 940px for content and 560px for a profile form | Keep Save beside the fields it affects |
 
 At 720px and below, move navigation into the drawer. Adapt each panel to its available width with container queries. Keep touch targets at least 44px high on small screens. Let long names wrap where they affect a decision.
+
+### Phone
+
+[mobile.css](src/mobile.css) holds the phone layout in one 720px media query, and `usePhone` covers the few places that need different controls. Keep the colors, radii and hairlines, but do not carry over desktop density: use 16px text, 13–14px details, 48px rows and 24px gutters. Show fewer things rather than smaller ones.
+
+- Each page has one top row: the menu button, its title, then its main action. There is no bottom tab bar.
+- The drawer is one column: search, destinations, then sessions on one line each. The group names the state, so a row adds only a dot, a word or a short time. Hold a row for its actions.
+- Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
+- In a session the composer rests on one line until tapped. The details card is the only top bar button and opens Files, Computer, pull requests and artifacts.
+- The + button holds files, skills, connectors and, on Home, bots. Pickers and dialogs rise from the bottom edge.
 
 ## Session chrome
 
@@ -46,7 +57,11 @@ Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Use uprigh
 
 ## Bot chat
 
-Lead with what the bot achieved, not the sessions it ran. The Results panel beside the chat lists, in order, what needs the user, each goal with its number and chart, work ready for review, work in progress and finished work. Each finished item says what came of it in the bot's own words, and its pull requests, files and previews open beside the chat. State progress only from recorded numbers and a target. Never estimate it. Use plain text for status and links here, without icons. A task's session stays one click away as "Full log".
+A bot is a teammate with one job. Use four words everywhere: bot, outcome, automation and session. The left bar lists bots, with the selected bot's sessions under them. A bot and its work never appear in the personal session list. When a bot needs someone, its row and the Bots icon say so.
+
+Setup asks only what a person has to choose: name, avatar, access, tools and privacy. The bot works out its job, summary, outcome and schedule from the first message. Settings are edited where they are shown.
+
+The outcome opens beside the chat only when asked for, and takes the chat's place where there is no room for both. Lead with the number, then its history. Read it only from recorded values and never call more of it better. Leave out empty sections, such as Archived with nothing in it.
 
 ## Chat
 

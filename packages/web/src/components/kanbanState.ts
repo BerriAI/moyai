@@ -1,6 +1,6 @@
 import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
-import { autoArchived, historyRows, needsYou } from "./SessionHistory"
+import { autoArchived, historyRows, needsYou, personalSessions, settledStatus } from "./SessionHistory"
 
 // The board has no Backlog column: a saved draft is placed like any other quiet session and keeps its Start action.
 export type KanbanColumnId = Exclude<BoardStage, "backlog">
@@ -58,13 +58,14 @@ export interface BoardSummary {
   presentHarnessIds: string[]
 }
 
+/** The agent is on a turn. Saving the workspace afterwards ("checkpointing") is not work. */
 export function isWorkingStatus(status: Session["status"]): boolean {
-  return status === "running" || status === "allocating" || status === "checkpointing"
+  return status === "running" || status === "allocating"
 }
 
 export function canMoveToStage(session: Session, stage: ManualBoardStage): boolean {
   const { status, pullRequests } = session
-  if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval" || status === "failed") return false
+  if (status === "archived" || isWorkingStatus(status) || status === "checkpointing" || status === "waiting_approval" || status === "failed") return false
   if (stage === "in_review" && pullRequests?.length &&
     (pullRequests.every(pr => pr.status === "merged") || pullRequests.every(pr => pr.status === "closed"))) return false
   return true
@@ -84,7 +85,7 @@ export function cardNote({ column, session }: Pick<KanbanTask, "column" | "sessi
   if (column === "needs_input") return session.needsYou ?? null
   if (session.status === "waiting_approval") return "Waiting for your approval"
   if (column === "archived" || session.boardStage === "done" || isWorkingStatus(session.status)) return null
-  if (session.status === "failed") return "The run failed"
+  if (settledStatus(session) === "failed") return "The run failed"
   if (session.boardStage === "backlog" || neverStarted(session)) return "Not started yet"
   if (session.goal?.state === "blocked") return session.goal.note || "The goal is blocked"
   if (allClosed(session)) return "PR closed without merging"
@@ -95,7 +96,8 @@ export function cardNote({ column, session }: Pick<KanbanTask, "column" | "sessi
 const NO_UNSEEN: ReadonlySet<string> = new Set()
 
 export function columnForSession(session: Session, now = Date.now(), unseen: ReadonlySet<string> = NO_UNSEEN, awaitingChild = false): KanbanColumnId | "archived" {
-  const { status, boardStage, pullRequests } = session
+  const { boardStage, pullRequests } = session
+  const status = settledStatus(session)
   if (status === "archived") return "archived"
   if (isWorkingStatus(status)) return "in_progress"
   if (needsYou(session)) return "needs_input"
@@ -136,12 +138,13 @@ export function boardTasks(
   // admitted turn and a plain child's parent-started turns do; a turn someone sent the child directly does not.
   const awaiting = new Set<string>()
   for (const session of sessions) {
-    if (session.parentSessionId && isWorkingStatus(session.status) && session.wakesParent) {
+    // A turn can be queued behind a save, so a saving child can still owe its parent a result.
+    if (session.parentSessionId && (isWorkingStatus(session.status) || session.status === "checkpointing") && session.wakesParent) {
       awaiting.add(session.parentSessionId)
     }
   }
-  // A bot chat is not a task, but one whose agent needs the user shows here as it does in the sidebar.
-  const taskSessions = sessions.filter(session => (!session.isBotChat || needsYou(session)) && !session.sharedBy)
+  // Bots and their work live under Bots, as in the sidebar. Work handed to a bot stays with the session that handed it over.
+  const taskSessions = personalSessions(sessions).filter(session => !session.sharedBy)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
     column: columnForSession(row.session, now, unseen, awaiting.has(row.session.id)),

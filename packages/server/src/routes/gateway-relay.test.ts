@@ -707,6 +707,36 @@ async function mcpRelay(t: TestContext) {
   return { send: await caller(runId), runId, caller, login, relayLogin, store, user, app, authorize }
 }
 
+it("preserves the status and safe cause of an MCP initialize failure", async t => {
+  const closed: Array<string | null> = []
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    assert.equal(url, issuer + "/mcp")
+    if (init?.method === "DELETE") {
+      closed.push(new Headers(init.headers).get("mcp-session-id"))
+      return new Response(null, { status: 204 })
+    }
+    assert.equal(JSON.parse(String(init?.body)).method, "initialize")
+    return new Response("<html>503</html>", {
+      status: 503, headers: { "content-type": "text/html", "mcp-session-id": `failed-${++calls}` },
+    })
+  })
+  const { send } = await mcpRelay(t)
+  const response = await send({ jsonrpc: "2.0", id: 1, method: "initialize" })
+  assert.equal(response.statusCode, 503)
+  assert.doesNotMatch(response.body, /<html>/)
+  assert.deepEqual(response.json(), {
+    error: "LiteLLM could not complete this MCP request. (HTTP 503: upstream_error)",
+    code: "upstream_error",
+    status: 503,
+    retryable: true,
+  })
+  assert.equal(response.headers["mcp-session-id"], undefined)
+  assert.deepEqual(closed, ["failed-1", "failed-2"], "a session opened by a failed handshake is closed")
+})
+
 it("classifies relayed Notion MCP failures with the upstream status on runner tool spans", { timeout: 10_000 }, async t => {
   const sentinel = "private upstream detail " + randomUUID()
   const tool = "notion-search"
@@ -918,7 +948,11 @@ it("keeps paginated discovery and MCP sessions independent across runs", async t
   assert.ok(sessionOnly.headers["mcp-session-id"])
   const failed = await send({ jsonrpc: "2.0", id: 25, method: "tools/list" })
   assert.equal(failed.statusCode, 500, failed.body)
-  assert.deepEqual(failed.json(), { error: "LiteLLM could not complete this MCP request." })
+  assert.deepEqual(failed.json(), {
+    error: "LiteLLM could not complete this MCP request. (HTTP 500: upstream_error)",
+    code: "upstream_error",
+    status: 500,
+  })
   assert.equal((await send({ jsonrpc: "2.0", id: 28, method: "tools/list" })).statusCode, 200)
   assert.deepEqual(discovered, [21, 22, 27, 23, 24, 25, 28])
 })
@@ -952,6 +986,195 @@ it("does not replay tools/list for a revoked or changed gateway login grant", as
     assert.equal((await store.getRun(runId))?.status, "running")
   }
   assert.equal(calls, 1, "credential rechecks do not contact the upstream gateway")
+})
+
+// Shared setup for the MCP handshake retry tests: a short per-attempt deadline
+// and an upstream whose replies are scripted per call.
+function handshakeUpstream(t: TestContext, timeoutMs: number, answer: (call: number, init: RequestInit) => Response | Promise<Response>) {
+  const previous = process.env.MOYAI_GATEWAY_MCP_INITIALIZE_TIMEOUT_MS
+  process.env.MOYAI_GATEWAY_MCP_INITIALIZE_TIMEOUT_MS = String(timeoutMs)
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_GATEWAY_MCP_INITIALIZE_TIMEOUT_MS
+    else process.env.MOYAI_GATEWAY_MCP_INITIALIZE_TIMEOUT_MS = previous
+  })
+  const seen = { calls: 0, closed: [] as Array<string | null> }
+  const fetchActual = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
+    const url = String(input)
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    if (url !== `${issuer}/mcp`) return fetchActual(input, init)
+    if (init.method === "DELETE") {
+      seen.closed.push(new Headers(init.headers).get("mcp-session-id"))
+      return new Response(null, { status: 204 })
+    }
+    return answer(++seen.calls, init)
+  })
+  return seen
+}
+
+// Headers arrive, then the body stays open until the request is aborted.
+function stalledReply(init: RequestInit, session: string, fail?: (controller: ReadableStreamDefaultController) => void) {
+  return new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(": connected\n\n"))
+      init.signal?.addEventListener("abort", () => controller.error(init.signal!.reason), { once: true })
+      fail?.(controller)
+    },
+  }), { headers: { "content-type": "text/event-stream", "mcp-session-id": session } })
+}
+
+const initializeRequest = { jsonrpc: "2.0", id: 1, method: "initialize" }
+const initializeResult = { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "gateway", version: "1" } } }
+
+it("retries an MCP initialize whose reply stalls after the headers", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+  const seen = handshakeUpstream(t, 60, (call, init) => call === 1 ? stalledReply(init, "stalled-session")
+    // The retried reply is an SSE stream that stays open after its response.
+    : new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(initializeResult)}\n\n`))
+      },
+    }), { headers: { "content-type": "text/event-stream", "mcp-session-id": "live-session" } }))
+  const { send, relayLogin, runId } = await mcpRelay(t)
+  const response = await send(initializeRequest)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), initializeResult)
+  assert.equal(seen.calls, 2)
+  assert.equal(relayLogin.open<{ id: string }>(`mcp-session:${runId}`, String(response.headers["mcp-session-id"]))?.id, "live-session",
+    "the reply carries the sealed session of the attempt that succeeded")
+  assert.deepEqual(seen.closed, ["stalled-session"], "the abandoned attempt's session is closed")
+  const span = exporter.getFinishedSpans().find(span => span.attributes["mcp.method"] === "initialize")
+  assert.ok(span)
+  assert.equal(span.attributes["moyai.gateway.mcp_initialize_retry"], "upstream_timeout")
+  assert.equal(span.attributes["http.response.status_code"], 200)
+  assert.equal(span.status.code, SpanStatusCode.OK)
+})
+
+it("retries an MCP initialize answered with a gateway error page", async t => {
+  const seen = handshakeUpstream(t, 2000, call => call === 1
+    ? new Response("<html>503</html>", { status: 503, headers: { "content-type": "text/html" } })
+    : Response.json(initializeResult, { headers: { "mcp-session-id": "live-session" } }))
+  const { send } = await mcpRelay(t)
+  const response = await send(initializeRequest)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), initializeResult)
+  assert.ok(response.headers["mcp-session-id"])
+  assert.equal(seen.calls, 2)
+  assert.deepEqual(seen.closed, [])
+})
+
+it("retries an MCP initialize answered without a body", async t => {
+  const seen = handshakeUpstream(t, 2000, call => call === 1
+    ? new Response(null, { status: 204, headers: { "mcp-session-id": "empty-session" } })
+    : Response.json(initializeResult))
+  const { send } = await mcpRelay(t)
+  const response = await send(initializeRequest)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), initializeResult)
+  assert.equal(seen.calls, 2)
+  assert.deepEqual(seen.closed, ["empty-session"])
+})
+
+it("bounds an MCP initialize attempt that does not observe its deadline", async t => {
+  let lateAnswered = false
+  const seen = handshakeUpstream(t, 60, async call => {
+    if (call === 1) {
+      await new Promise(resolve => setTimeout(resolve, 300))
+      lateAnswered = true
+    }
+    return Response.json(initializeResult, { headers: { "mcp-session-id": call === 1 ? "late-session" : "live-session" } })
+  })
+  const { send } = await mcpRelay(t)
+  const response = await send(initializeRequest)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(lateAnswered, false, "the relay does not wait for the late attempt")
+  assert.equal(seen.calls, 2)
+  while (!lateAnswered) await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(seen.closed, ["late-session"], "a session opened by the late attempt is closed")
+})
+
+it("fails an MCP initialize fast with a typed retryable error when the retry also fails", async t => {
+  let dropSecond = true
+  const seen = handshakeUpstream(t, 60, (call, init) => stalledReply(init, `session-${call}`, controller => {
+    if (call === 2 && dropSecond) controller.error(Object.assign(new TypeError("terminated"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) }))
+  }))
+  const { send } = await mcpRelay(t)
+  const started = Date.now()
+  const dropped = await send(initializeRequest)
+  assert.equal(dropped.statusCode, 502, dropped.body)
+  assert.deepEqual(dropped.json(), {
+    error: "LiteLLM could not complete this MCP request. (upstream_connection_error)",
+    code: "upstream_connection_error", status: 502, retryable: true,
+  })
+  assert.equal(dropped.headers["mcp-session-id"], undefined)
+  dropSecond = false
+  seen.calls = 0
+  const stalled = await send(initializeRequest)
+  assert.equal(stalled.statusCode, 504, stalled.body)
+  assert.deepEqual(stalled.json(), {
+    error: "LiteLLM could not complete this MCP request. (upstream_timeout)",
+    code: "upstream_timeout", status: 504, retryable: true,
+  })
+  assert.equal(seen.calls, 2, "the handshake is retried exactly once")
+  assert.ok(Date.now() - started < 2000, "both failures are bounded by the handshake deadline")
+  assert.deepEqual(seen.closed, ["session-1", "session-2", "session-1", "session-2"])
+})
+
+it("never retries an MCP tool call or a session-bound request", async t => {
+  const seen = handshakeUpstream(t, 60, (call, init) => {
+    const { id, method } = JSON.parse(String(init.body))
+    if (method === "initialize" && !new Headers(init.headers).has("mcp-session-id")) {
+      return Response.json({ ...initializeResult, id }, { headers: { "mcp-session-id": "live-session" } })
+    }
+    if (call === 2) throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) })
+    return new Response("<html>503</html>", { status: 503, headers: { "content-type": "text/html" } })
+  })
+  const { send } = await mcpRelay(t)
+  const session = String((await send(initializeRequest)).headers["mcp-session-id"])
+  const call = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "docs_search", arguments: {} } }
+  const reset = await send(call)
+  assert.match(reset.body, /upstream_connection_error/)
+  assert.equal(seen.calls, 2)
+  const unavailable = await send(call)
+  assert.match(unavailable.body, /upstream_error/)
+  assert.equal(seen.calls, 3)
+  const bound = await send({ ...initializeRequest, id: 3 }, { "mcp-session-id": session })
+  assert.equal(bound.statusCode, 503)
+  assert.equal(bound.json().retryable, undefined)
+  assert.equal(seen.calls, 4)
+})
+
+it("does not retry an MCP initialize after the caller disconnects", async t => {
+  let aborted: (() => void) | undefined
+  const upstreamAborted = new Promise<void>(resolve => { aborted = resolve })
+  const seen = handshakeUpstream(t, 5000, (_call, init) => new Promise<Response>((_resolve, reject) => {
+    init.signal?.addEventListener("abort", () => {
+      aborted?.()
+      reject(init.signal!.reason)
+    }, { once: true })
+  }))
+  const { app, authorize } = await mcpRelay(t)
+  const access = await authorize("mcp-disconnect-run")
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 })
+  const client = new AbortController()
+  const pending = fetch(origin + "/api/internal/gateway/mcp", {
+    method: "POST", signal: client.signal, body: JSON.stringify(initializeRequest),
+    headers: { "content-type": "application/json", authorization: `Bearer ${access.gatewayMcpToken}` },
+  })
+  while (!seen.calls) await new Promise(resolve => setTimeout(resolve, 5))
+  client.abort()
+  await assert.rejects(pending, { name: "AbortError" })
+  await upstreamAborted
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(seen.calls, 1, "a disconnected caller's handshake is not retried")
 })
 
 it("closes an upstream MCP session when discovery cannot deliver a tool list", async t => {

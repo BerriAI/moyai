@@ -11,6 +11,29 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`reads an automation's run outcomes from each session's first turn (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const [id, automationId, taskKey] = [randomUUID(), randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM runs WHERE session_id = $1", [id])
+        await pool?.query("DELETE FROM sessions WHERE id = $1", [id])
+      } finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    await store.createSession(SessionSchema.parse({
+      id, title: "Run", userId: randomUUID(), automationId, taskKey, status: "paused", harnessId: "h", blueprintId: "b", modelId: "m",
+      createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    for (const [operationKey, status] of [[taskKey, "failed"], [randomUUID(), "completed"]] as const) await store.createRun(RunSchema.parse({
+      id: randomUUID(), sessionId: id, operationKey, status, prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, startedAt: now,
+    }))
+    assert.deepEqual(await store.automationRunStatuses(automationId), { [id]: "failed" })
+    assert.deepEqual(await store.automationRunStatuses(randomUUID()), {})
+  })
+
   it(`shares Moyai API denials across store readers and clears them when the run ends (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
@@ -254,10 +277,18 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual((await store.listOutcomes(ownerId)).map(o => o.id), [id])
     assert.deepEqual(await store.getOutcomeData(id), { metrics: [], dashboards: [] })
 
-    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
+    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", kind: "level" as const, target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
     await Promise.all([1, 2, 3].map(n => store.updateOutcomeData(id, data => ({ ...data, metrics: [...data.metrics, { ...metric, id: `m${n}` }] }))))
     assert.deepEqual((await store.getOutcomeData(id))?.metrics.map(m => m.id).sort(), ["m1", "m2", "m3"])
     assert.equal(await store.updateOutcomeData(`missing-${randomUUID()}`, data => data), null)
+    const seen: boolean[] = []
+    const claim = (key: string) => store.updateOutcomeData(id, (data, fresh) => { seen.push(fresh); return data }, () => key)
+    await Promise.all([claim("pr-1"), claim("pr-1"), claim("pr-2")])
+    assert.deepEqual(seen.sort(), [false, true, true], "each piece of work is new once")
+    await assert.rejects(store.updateOutcomeData(id, () => { throw new Error("no") }, () => "pr-3"))
+    seen.length = 0
+    await claim("pr-3")
+    assert.deepEqual(seen, [true], "a failed change does not use the name up")
 
     for (let n = 0; n < 5; n++) {
       await store.addOutcomePost({ id: `${id}-p${n}`, outcomeId: id, kind: "update", text: `post ${n}`, metricId: n ? null : "m1", sessionId: null, createdAt: `2026-11-2${n}T09:00:00.000Z` })
