@@ -22,7 +22,12 @@ In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` M
 
 ## Incognito chats and bots
 
-Select **Incognito** at the top right of Home before you send the first message. Only you can open an incognito chat, and your other sessions and bots can't find, read or message it. A crossed-out eye marks it in the session list. A chat stays incognito.
+Select the hat and glasses at the top right of Home before you send the first message. Only you can open an incognito chat, and your other sessions and bots can't find, read or message it. The same icon marks it in the session list, where it stays until you delete it. A chat stays incognito.
+
+The menu beside the icon sets what the chat can use. You can't change it after the first message.
+
+- **Personalized**, the default, uses your saved memory, past sessions, skills, connectors and personal instructions, like any other chat.
+- **Unpersonalized** leaves all of those out, including Slack and 1Password. It can't save to memory either. It keeps your GitHub access, secrets, cloud access, and the instructions your organization and team admins set. Sessions it starts are unpersonalized too, but a bot it hands work to still uses its own memory and connectors.
 
 To make a whole bot incognito, set **Privacy** to **Incognito** under **Instructions and settings** when you create it, or in its general settings later. The bot becomes personal, stops answering in Slack, and its past sessions are hidden too. Setting Privacy back to **Standard** affects new sessions only.
 

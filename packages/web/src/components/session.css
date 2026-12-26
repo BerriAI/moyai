@@ -393,8 +393,22 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
 }
 
 .home { position: relative; }
-.incognito-toggle { position: absolute; top: 12px; right: 16px; display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 0; border-radius: 8px; background: none; color: var(--ui-muted); font: inherit; font-size: 13px; cursor: pointer; }
-.incognito-toggle:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
-.incognito-toggle[aria-pressed="true"] { color: var(--ui-accent); background: var(--ui-selection); }
-.incognito-note { margin: 10px 6px 0; color: var(--ui-muted); font-size: 13px; }
+.incognito-controls { position: absolute; top: 12px; right: 16px; display: flex; align-items: center; gap: 4px; color: var(--ui-muted); }
+.incognito-controls button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 36px; border-radius: var(--ui-radius); color: inherit; font-size: 14px; }
+.incognito-controls button:is(:hover, [data-state="open"]) { background: var(--ui-hover); color: var(--ui-foreground); }
+.incognito-mode { padding: 0 10px; }
+.incognito-toggle { width: 36px; }
+.incognito-toggle[aria-pressed="true"] { color: var(--ui-foreground); }
+.incognito-menu { width: min(340px, calc(100vw - 16px)); }
+.incognito-menu [role=menuitemradio] > span:first-child { display: grid; gap: 2px; }
+.incognito-menu small { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.incognito-intro { align-self: end; margin-bottom: 24px; text-align: center; }
+.home .incognito-intro h1 { margin-bottom: 12px; }
+.incognito-intro p { max-width: 460px; margin: 0 auto; color: var(--ui-muted); font-size: 14px; line-height: 1.5; text-wrap: balance; }
+.incognito-footnote { margin: 24px 0 0; color: var(--ui-muted); font-size: 12px; text-align: center; }
+@media (pointer: coarse), (max-width: 720px) {
+  .incognito-controls { top: 4px; right: 8px; }
+  .incognito-controls button { height: 44px; }
+  .incognito-toggle { width: 44px; }
+}
 .session-incognito { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ui-muted); font-size: 13px; }
