@@ -177,7 +177,7 @@ test("Customizations opens from the sidebar footer, not the main navigation", as
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "All Bots"])
+    ["Sessions", "All Bots", "Automations"])
   assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
     ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')

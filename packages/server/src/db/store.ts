@@ -24,6 +24,7 @@ import {
   type SandboxPlugin,
   type UserRole,
   type Run,
+  type RunStatus,
   type Session,
   type SessionEvent,
   type SessionEventKind,
@@ -257,6 +258,8 @@ export interface Store {
   withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
   findTask(key: string): Promise<Session | null>
   countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
+  /** How each of an automation's runs went, by session. Later messages in that session do not change it. */
+  automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>>
   noteAutomationRun(id: string): Promise<void>
   nextAutomationAttempt(): Promise<number>
   recordAutomationOutcome(id: string, outcome: AutomationOutcome): Promise<void>
@@ -547,6 +550,13 @@ export class PostgresStore implements Store {
       JOIN runs r ON r.session_id = s.id AND r.operation_key = s.task_key
       WHERE s.task_key IS NOT NULL AND r.finished_at IS NULL AND ${filter}`)
     return Number(result.rows[0].count)
+  }
+
+  async automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>> {
+    const rows = await this.db.select({ sessionId: runsTable.sessionId, status: runsTable.status }).from(sessionsTable)
+      .innerJoin(runsTable, and(eq(runsTable.sessionId, sessionsTable.id), eq(runsTable.operationKey, sessionsTable.taskKey)))
+      .where(eq(sessionsTable.automationId, automationId))
+    return Object.fromEntries(rows.map(row => [row.sessionId, row.status as RunStatus]))
   }
 
   async noteAutomationRun(id: string) {
@@ -2654,6 +2664,13 @@ export class MemoryStore implements Store {
       if (!session || run.finishedAt || run.operationKey !== session.taskKey) return false
       return "botId" in scope ? session.botId === scope.botId : session.automationId === scope.automationId
     }).length
+  }
+
+  async automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>> {
+    return Object.fromEntries([...this.runs.values()].filter(run => {
+      const session = this.sessions.get(run.sessionId)
+      return session?.automationId === automationId && run.operationKey === session.taskKey
+    }).map(run => [run.sessionId, run.status]))
   }
 
   async noteAutomationRun(id: string) {

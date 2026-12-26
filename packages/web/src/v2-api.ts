@@ -523,6 +523,8 @@ export const api = {
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
   }>("/api/automations", { signal }),
+  automationRuns: (id: string, signal?: AbortSignal) =>
+    req<{ statuses: Record<string, Run["status"]> }>(`/api/automations/${encodeURIComponent(id)}/runs`, { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>

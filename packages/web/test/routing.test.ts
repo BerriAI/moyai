@@ -209,7 +209,6 @@ test("legacy Integrations and automation links replace their history entries", (
     ["/integrations?tab=connectors&q=tickets", "/customizations/mcp", "?q=tickets"],
     ["/integrations?tab=triggers", "/bots", ""],
     ["/settings/automation-triggers", "/bots", ""],
-    ["/automations", "/bots", ""],
   ]) {
     const harness = mountWithRouter(["/board", legacy + "#top"], true)
     try {

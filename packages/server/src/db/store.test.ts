@@ -11,6 +11,29 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`reads an automation's run outcomes from each session's first turn (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const [id, automationId, taskKey] = [randomUUID(), randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM runs WHERE session_id = $1", [id])
+        await pool?.query("DELETE FROM sessions WHERE id = $1", [id])
+      } finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    await store.createSession(SessionSchema.parse({
+      id, title: "Run", userId: randomUUID(), automationId, taskKey, status: "paused", harnessId: "h", blueprintId: "b", modelId: "m",
+      createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    for (const [operationKey, status] of [[taskKey, "failed"], [randomUUID(), "completed"]] as const) await store.createRun(RunSchema.parse({
+      id: randomUUID(), sessionId: id, operationKey, status, prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, startedAt: now,
+    }))
+    assert.deepEqual(await store.automationRunStatuses(automationId), { [id]: "failed" })
+    assert.deepEqual(await store.automationRunStatuses(randomUUID()), {})
+  })
+
   it(`shares Moyai API denials across store readers and clears them when the run ends (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
