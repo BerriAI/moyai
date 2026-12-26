@@ -1241,7 +1241,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                     child.stdin?.end(JSON.stringify(entries))
                   })
                 } else if (projectDir) {
-                  resolveProject(projectDir, workspaceDir)
                   for (const [relPath, content] of entries) await replaceWorkspaceFile(wsRoot, relPath, content)
                 } else {
                   for (const [relPath, content] of entries) {
@@ -1253,6 +1252,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
           }
+          if (projectDir) resolveProject(projectDir, workspaceDir)
           if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           // Setup commands and admin harness settings are for sandboxes. Both would change the person's own files.
