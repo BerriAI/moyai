@@ -333,7 +333,8 @@ export interface SandboxProvider {
   controllerReady?(): Promise<boolean>
   allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox>
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
-  connect?(sandboxId: string): Promise<RunnerEndpoint>
+  /** Undefined means the endpoint saved at allocation still applies. */
+  connect?(sandboxId: string): Promise<RunnerEndpoint | undefined>
   renew?(sandboxId: string, seconds: number, signal?: AbortSignal): Promise<void>
   /** Bounded, best-effort control-plane diagnosis of why a sandbox stopped serving its runner. */
   diagnoseFailure?(sandboxId: string, signal?: AbortSignal): Promise<SandboxFailureDiagnosis | undefined>

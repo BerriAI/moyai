@@ -3,6 +3,7 @@ import { Mentions } from "./skills.js"
 import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
+import { ComputerFolder, ComputerId } from "./local-sessions.js"
 
 export const SessionStatusSchema = z.enum([
   "idle",
@@ -113,6 +114,10 @@ export const SessionSchema = z.object({
   sandboxId: z.string().nullable().default(null),
   sandboxEndpoint: z.string().nullable().default(null),
   sandboxBootId: z.string().uuid().nullable().optional(),
+  // Set when the session runs on its owner's own computer instead of a sandbox. Fixed at creation.
+  computerId: z.string().nullable().optional(),
+  // The folder it works in there. Null means the home folder.
+  computerFolder: z.string().nullable().optional(),
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   checkpointStartedAt: z.string().nullable().optional(),
@@ -243,6 +248,8 @@ export const CreateSessionInputSchema = z.object({
   incognito: z.boolean().optional(),
   unpersonalized: z.boolean().optional(),
   uploadIds: UploadIds,
+  /** Run on this computer of the owner's. Null folder means their home folder. */
+  computer: z.object({ id: ComputerId, folder: ComputerFolder.default(null) }).strict().optional(),
 })
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 

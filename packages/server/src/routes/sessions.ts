@@ -1,3 +1,4 @@
+import { readLocalSessionSettings, sessionYoloAllowed } from "../runtime/local-sessions.js"
 import { randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
@@ -43,7 +44,7 @@ import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
-import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
+import { YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
@@ -265,7 +266,7 @@ export function registerSessionRoutes(
         return reply.code(404).send({ error: "Session not found" })
       }
     } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input || "permissionMode" in input) {
-      if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
+      if ("permissionMode" in input && input.permissionMode === "yolo" && !await sessionYoloAllowed(store, await store.getSession(id) ?? {})) {
         return reply.code(403).send({ error: new YoloDisabledError().message })
       }
       // Placing a card by hand answers whatever it was waiting on.
@@ -428,6 +429,13 @@ export function registerSessionRoutes(
     const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
     if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
+    if (input.computer) {
+      if (input.botId || input.parentSessionId || backlog || actingUser(request)) return reply.code(400).send({ error: "Only a new chat of your own can run on your computer." })
+      if (!(await readLocalSessionSettings(store)).enabled) return reply.code(403).send({ error: "An admin has not turned on local sessions." })
+      const [computer] = await store.listComputers({ id: input.computer.id })
+      if (computer?.userId !== user.id) return reply.code(404).send({ error: "Computer not found" })
+      if (!computer.online) return reply.code(409).send({ error: `${computer.name} is offline. Open the Moyai app there and try again.` })
+    }
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
@@ -446,6 +454,7 @@ export function registerSessionRoutes(
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
       parentSessionId: input.parentSessionId,
       botId: input.botId,
+      computer: input.computer,
       incognito: input.incognito || undefined,
       unpersonalized: input.unpersonalized || undefined,
       acting: Boolean(actingUser(request)),

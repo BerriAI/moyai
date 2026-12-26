@@ -390,7 +390,36 @@ export interface Store {
   getSandboxPlugin(id: string): Promise<SandboxPlugin | null>
   upsertSandboxPlugin(plugin: SandboxPlugin): Promise<SandboxPlugin>
   deleteSandboxPlugin(id: string): Promise<boolean>
+
+  /** Records a computer's new connection, replacing its last one. False when the ID belongs to someone else. */
+  connectComputer(computer: ConnectedComputer): Promise<boolean>
+  /** Keeps a connection alive or ends it. False when a newer connection has replaced it. */
+  touchComputer(id: string, connectionId: string, connected: boolean): Promise<boolean>
+  listComputers(filter: { id: string } | { userId: string }): Promise<Computer[]>
+  /** Remembers a Stop for a computer that is away, until its runner has received it. */
+  requestLocalStop(stop: LocalStop): Promise<void>
+  hasLocalStop(runId: string): Promise<boolean>
+  listLocalStops(computerId: string): Promise<LocalStop[]>
+  completeLocalStop(runId: string): Promise<void>
 }
+
+export interface LocalStop { runId: string; sandboxId: string; computerId: string }
+
+/** A connection that stops without closing counts as offline after this long. */
+export const COMPUTER_STALE_SECONDS = 45
+
+export interface Computer {
+  id: string
+  userId: string
+  name: string
+  platform: string
+  callbackUrl: string
+  connectionId: string | null
+  /** The server replica holding the connection. */
+  replicaUrl: string | null
+  online: boolean
+}
+export type ConnectedComputer = Omit<Computer, "online" | "connectionId"> & { connectionId: string }
 
 function toIso(d: Date | string | null | undefined): string {
   if (!d) return new Date().toISOString()
@@ -647,7 +676,7 @@ export class PostgresStore implements Store {
   }
 
   async countBoundSandboxes() {
-    const result = await this.db.execute(sql`SELECT count(*) FROM sessions WHERE sandbox_id IS NOT NULL`)
+    const result = await this.db.execute(sql`SELECT count(*) FROM sessions WHERE sandbox_id IS NOT NULL AND computer_id IS NULL`)
     return Number(result.rows[0].count)
   }
 
@@ -2535,6 +2564,55 @@ export class PostgresStore implements Store {
     const removed = await this.db.delete(sandboxPluginsTable).where(eq(sandboxPluginsTable.id, id)).returning({ id: sandboxPluginsTable.id })
     return removed.length > 0
   }
+
+  async connectComputer(computer: ConnectedComputer): Promise<boolean> {
+    const { id, userId, name, platform, callbackUrl, connectionId, replicaUrl } = computer
+    const { rowCount } = await this.db.execute(sql`
+      INSERT INTO computers (id, user_id, name, platform, callback_url, connection_id, replica_url, last_seen_at)
+      VALUES (${id}, ${userId}, ${name}, ${platform}, ${callbackUrl}, ${connectionId}, ${replicaUrl}, NOW())
+      ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, platform = EXCLUDED.platform, callback_url = EXCLUDED.callback_url,
+        connection_id = EXCLUDED.connection_id, replica_url = EXCLUDED.replica_url, last_seen_at = NOW()
+      WHERE computers.user_id = EXCLUDED.user_id`)
+    return rowCount === 1
+  }
+
+  async touchComputer(id: string, connectionId: string, connected: boolean): Promise<boolean> {
+    const { rowCount } = await this.db.execute(sql`
+      UPDATE computers SET last_seen_at = NOW(), connection_id = ${connected ? connectionId : null},
+        replica_url = CASE WHEN ${connected} THEN replica_url END
+      WHERE id = ${id} AND connection_id = ${connectionId}`)
+    return rowCount === 1
+  }
+
+  async listComputers(filter: { id: string } | { userId: string }): Promise<Computer[]> {
+    const { rows } = await this.db.execute(sql`
+      SELECT id, user_id, name, platform, callback_url, connection_id, replica_url,
+        connection_id IS NOT NULL AND last_seen_at > NOW() - make_interval(secs => ${COMPUTER_STALE_SECONDS}) AS online
+      FROM computers WHERE ${"id" in filter ? sql`id = ${filter.id}` : sql`user_id = ${filter.userId}`}
+      ORDER BY last_seen_at DESC LIMIT 50`)
+    return rows.map(row => ({
+      id: String(row.id), userId: String(row.user_id), name: String(row.name), platform: String(row.platform),
+      callbackUrl: String(row.callback_url), connectionId: row.connection_id as string | null,
+      replicaUrl: row.replica_url as string | null, online: row.online === true,
+    }))
+  }
+
+  async requestLocalStop({ runId, sandboxId, computerId }: LocalStop): Promise<void> {
+    await this.db.execute(sql`INSERT INTO local_stops (run_id, sandbox_id, computer_id) VALUES (${runId}, ${sandboxId}, ${computerId}) ON CONFLICT DO NOTHING`)
+  }
+
+  async hasLocalStop(runId: string): Promise<boolean> {
+    return (await this.db.execute(sql`SELECT 1 FROM local_stops WHERE run_id = ${runId}`)).rows.length > 0
+  }
+
+  async listLocalStops(computerId: string): Promise<LocalStop[]> {
+    const { rows } = await this.db.execute(sql`SELECT run_id, sandbox_id FROM local_stops WHERE computer_id = ${computerId} ORDER BY created_at LIMIT 100`)
+    return rows.map(row => ({ runId: String(row.run_id), sandboxId: String(row.sandbox_id), computerId }))
+  }
+
+  async completeLocalStop(runId: string): Promise<void> {
+    await this.db.execute(sql`DELETE FROM local_stops WHERE run_id = ${runId}`)
+  }
 }
 
 export class MemoryStore implements Store {
@@ -3616,6 +3694,37 @@ export class MemoryStore implements Store {
   async deleteSandboxPlugin(id: string): Promise<boolean> {
     return this.sandboxPlugins.delete(id)
   }
+
+  private computers = new Map<string, Omit<Computer, "online"> & { lastSeen: number }>()
+
+  async connectComputer(computer: ConnectedComputer): Promise<boolean> {
+    const owner = this.computers.get(computer.id)?.userId
+    if (owner !== undefined && owner !== computer.userId) return false
+    this.computers.set(computer.id, { ...computer, lastSeen: Date.now() })
+    return true
+  }
+
+  async touchComputer(id: string, connectionId: string, connected: boolean): Promise<boolean> {
+    const computer = this.computers.get(id)
+    if (computer?.connectionId !== connectionId) return false
+    this.computers.set(id, { ...computer, lastSeen: Date.now(), ...(!connected && { connectionId: null, replicaUrl: null }) })
+    return true
+  }
+
+  async listComputers(filter: { id: string } | { userId: string }): Promise<Computer[]> {
+    return [...this.computers.values()]
+      .filter(computer => "id" in filter ? computer.id === filter.id : computer.userId === filter.userId)
+      .sort((a, b) => b.lastSeen - a.lastSeen)
+      .map(({ lastSeen, ...computer }) => ({
+        ...computer, online: computer.connectionId !== null && Date.now() - lastSeen < COMPUTER_STALE_SECONDS * 1000,
+      }))
+  }
+
+  private localStops = new Map<string, LocalStop>()
+  async requestLocalStop(stop: LocalStop): Promise<void> { this.localStops.set(stop.runId, stop) }
+  async hasLocalStop(runId: string): Promise<boolean> { return this.localStops.has(runId) }
+  async listLocalStops(computerId: string): Promise<LocalStop[]> { return [...this.localStops.values()].filter(stop => stop.computerId === computerId) }
+  async completeLocalStop(runId: string): Promise<void> { this.localStops.delete(runId) }
 }
 
 export function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string; sessionIds?: string[] | null })[]) {
