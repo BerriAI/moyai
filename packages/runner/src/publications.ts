@@ -7,6 +7,7 @@ import {
   sharedMediaInfo, sharedMediaType, type RunnerTurnRequest, type SharedMediaKind,
 } from "@moyai/shared"
 import { z } from "zod"
+import { shareLocation } from "./local-project.js"
 import { attachmentErrorMessage, openAttachment, type ReadCapture } from "./attachments.js"
 import { configuredServer } from "./relay.js"
 import { registerTurnMcp } from "./turn-mcp.js"
@@ -29,7 +30,7 @@ async function* mediaBody(metadata: Buffer, handle: FileHandle) {
   yield* handle.createReadStream({ start: 0, autoClose: false })
 }
 
-export function registerPublications(app: FastifyInstance, workspace: string, capture?: ReadCapture) {
+export function registerPublications(app: FastifyInstance, workspace: string, capture?: ReadCapture, project?: string) {
   const mcp = registerTurnMcp(app, publicationsPath)
   let current: { endpoint: string; token: string; writerEpoch: number } | undefined
 
@@ -39,7 +40,10 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
     const grant = current
     if (!grant) return { ok: false, message: "Moyai chat is unavailable for this turn.", reason: "transfer_failed" }
     let file
-    try { file = await openAttachment(workspace, path, capture) } catch (err) {
+    try {
+      const at = shareLocation(workspace, path, project)
+      file = await openAttachment(at.root, at.path, capture)
+    } catch (err) {
       return { ok: false, message: attachmentErrorMessage(err), reason: "unreadable" }
     }
     const { handle, size } = file
@@ -102,8 +106,9 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
           inputSchema: { path: z.string().min(1).max(4096) },
         }, async ({ path }, extra) => {
           try {
-            const local = ArtifactPath.parse(relative(workspace, resolve(workspace, path)))
-            const { handle, size } = await openAttachment(workspace, path)
+            const at = shareLocation(workspace, path, project)
+            const local = ArtifactPath.parse(relative(at.root, resolve(at.root, at.path)))
+            const { handle, size } = await openAttachment(at.root, at.path)
             let bytes: Buffer
             try {
               if (size > MAX_ARTIFACT_BYTES) return result("Choose a workspace file up to 2 MiB.", true)

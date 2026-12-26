@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload, SlackUploadDenial, SlackUploadInvalid } from "@moyai/shared"
+import { shareLocation } from "./local-project.js"
 import { attachmentErrorMessage, openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 import { failedTool, type SlackFileErrorClass } from "./tool-errors.js"
 import type { ShareMedia } from "./publications.js"
@@ -149,6 +150,7 @@ export function slackInputs(slack: { url: string; token: string }): ReadInput {
 function fileMcp(
   endpoint: string, token: string, workspace: string, signal: AbortSignal,
   capture?: ReadCapture, shareMedia?: ShareMedia, hasOrigin?: () => boolean | undefined,
+  project?: string,
 ) {
   const server = new McpServer({ name: "slack_files", version: "1.0.0" })
   const authorization = "Bearer " + token
@@ -227,7 +229,8 @@ function fileMcp(
     const metadata = Buffer.from(JSON.stringify(meta.data))
     let file
     try {
-      file = await openAttachment(workspace, path, capture)
+      const at = shareLocation(workspace, path, project)
+      file = await openAttachment(at.root, at.path, capture)
     } catch (error) {
       return failedTool("slack.file_unreadable", attachmentErrorMessage(error))
     }
@@ -271,14 +274,14 @@ function fileMcp(
   return server
 }
 
-export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture, shareMedia?: ShareMedia) {
+export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture, shareMedia?: ShareMedia, project?: string) {
   const mcp = registerTurnMcp(app, "/slack-files/mcp")
   let origin: boolean | undefined
   return {
     begin(slack: { url: string; token: string } | undefined, abort: AbortSignal) {
       if (!slack) return
       origin = undefined
-      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture, shareMedia, () => origin))
+      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture, shareMedia, () => origin, project))
     },
     setOrigin(hasOrigin: boolean | undefined) {
       origin = hasOrigin

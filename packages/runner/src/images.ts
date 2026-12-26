@@ -9,14 +9,16 @@ import {
   type RunnerStreamEvent, type RunnerTurnRequest,
 } from "@moyai/shared"
 import { openAttachment } from "./attachments.js"
+import { shareLocation } from "./local-project.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentFileMode } from "./agent-isolation.js"
 import { failedTool } from "./tool-errors.js"
 
 type Emit = (event: RunnerStreamEvent) => void
 
-async function readReference(workspace: string, path: string, budget: number) {
-  const { handle, size } = await openAttachment(workspace, path)
+async function readReference(workspace: string, path: string, budget: number, project?: string) {
+  const at = shareLocation(workspace, path, project)
+  const { handle, size } = await openAttachment(at.root, at.path)
   try {
     if (!size || 4 * Math.ceil(size / 3) > budget) return
     const bytes = Buffer.alloc(size)
@@ -24,7 +26,7 @@ async function readReference(workspace: string, path: string, budget: number) {
   } finally { await handle.close() }
 }
 
-function imageMcp(endpoint: string, credential: string, workspace: string, signal: AbortSignal, emit: Emit) {
+function imageMcp(endpoint: string, credential: string, workspace: string, signal: AbortSignal, emit: Emit, project?: string) {
   const server = new McpServer({ name: "images", version: "1.0.0" })
   server.registerTool("generate_image", {
     description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Moyai. Use the path for further work or an explicit attachment. Before retrying, check for an existing result and resolve the cause of the failure.",
@@ -50,7 +52,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         const references: string[] = []
         for (const path of paths) {
           active.throwIfAborted()
-          const image = await readReference(workspace, path, remaining).catch(() => undefined)
+          const image = await readReference(workspace, path, remaining, project).catch(() => undefined)
           if (!image) return failedTool("image.reference_unreadable", "Choose readable workspace images that fit together in the gateway request.")
           references.push(image)
           remaining -= image.length
@@ -98,14 +100,14 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
   return server
 }
 
-export function registerImages(app: FastifyInstance, workspace: string, serverUrl?: string) {
+export function registerImages(app: FastifyInstance, workspace: string, serverUrl?: string, project?: string) {
   const relay = configuredRelay(serverUrl)
   const mcp = registerTurnMcp(app, "/images/mcp")
   return {
     begin(req: RunnerTurnRequest, abort: AbortSignal, emit: Emit) {
       const credential = req.gatewayImageToken
       if (!credential || !relay || relay !== configuredServer(req.gatewayBaseUrl)) return
-      return mcp.begin(abort, signal => imageMcp(relay + "/images/generations", credential, workspace, signal, emit))
+      return mcp.begin(abort, signal => imageMcp(relay + "/images/generations", credential, workspace, signal, emit, project))
     },
     end: mcp.end,
   }
