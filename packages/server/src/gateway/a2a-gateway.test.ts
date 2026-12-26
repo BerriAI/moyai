@@ -88,6 +88,10 @@ describe("a2a gateway options", () => {
       const store = new MemoryStore()
       await assert.rejects(new A2AGatewayOptions(weak, store).save({ url: "https://litellm.example.test" }), /MOYAI_SESSION_SECRET/)
       assert.equal(await new A2AGatewayOptions(weak, store).current(), null)
+      // A key is never sealed under a weak secret, with or without a URL.
+      await assert.rejects(new A2AGatewayOptions(weak, store).save({ apiKey: "sk-gateway" }), /MOYAI_SESSION_SECRET/)
+      await assert.rejects(new A2AGatewayOptions(weak, store).save({ url: "", apiKey: "sk-gateway" }), /MOYAI_SESSION_SECRET/)
+      assert.equal((await new A2AGatewayOptions(weak, store).view()).hasApiKey, false)
       // Saved under a real secret, then the deployment fell back to a weak one.
       await new A2AGatewayOptions(config, store).save({ url: "https://litellm.example.test" })
       await assert.rejects(new A2AGatewayOptions(weak, store).current(), /MOYAI_SESSION_SECRET/)

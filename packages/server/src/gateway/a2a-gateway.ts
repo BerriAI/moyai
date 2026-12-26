@@ -134,7 +134,12 @@ export class A2AGatewayOptions {
       }
       if (input.apiKey !== undefined) {
         if (input.apiKey === null || input.apiKey.trim() === "") delete next.apiKeySealed
-        else next.apiKeySealed = this.box.seal(A2A_GATEWAY_OPTIONS_KEY, { key: input.apiKey.trim() })
+        else {
+          // Sealing under the public default secret would not protect the key,
+          // so refuse it whether or not a URL is saved alongside.
+          if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE)
+          next.apiKeySealed = this.box.seal(A2A_GATEWAY_OPTIONS_KEY, { key: input.apiKey.trim() })
+        }
       }
       const empty = !next.url && !next.agentTemplate && !next.apiKeySealed
       await tx.putSetting(A2A_GATEWAY_OPTIONS_KEY, empty ? null : next)
