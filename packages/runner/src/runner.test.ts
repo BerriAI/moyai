@@ -627,10 +627,19 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     execFileSync("git", ["-C", src, "add", "-f", "--", "github-credentials.ts", ...excluded])
 
+    // Unstaged edits and untracked neighbours stay in the working tree only.
+    await writeFile(join(src, "credentials/x.ts"), "unstaged edit\n")
+    await writeFile(join(src, "credentials/token"), "untracked\n")
+    await writeFile(join(src, ".env"), "untracked\n")
+
     const path = process.env.PATH
     process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+    let archived: string[] = []
     try {
-      await bundleAndExtract(src, restored)
+      await createWorkspaceBundle(src, [], async bundle => {
+        archived = execFileSync("tar", ["-tzf", bundle.path], { encoding: "latin1" }).split("\n")
+        await extractWorkspaceBundle(restored, bundle)
+      })
     } finally {
       if (path === undefined) delete process.env.PATH
       else process.env.PATH = path
@@ -638,9 +647,54 @@ createInterface({ input: process.stdin }).on("line", line => {
 
     assert.deepEqual((await readFile(join(bin, "manifest"), "latin1")).split("\0").filter(Boolean), ["./github-credentials.ts"])
     assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "fixture\n")
-    for (const name of excluded) {
+    // The bundle holds none of the excluded working files.
+    for (const name of [...excluded, "credentials/token", ".env"]) {
+      assert.ok(!archived.includes(`./${name}`), name)
+    }
+    assert.ok(!archived.some(name => /^\.\/(?:credentials|node_modules)(?:\/|$)/.test(name)))
+    // The restore writes the tracked ones back from the Git index, not from the working tree.
+    // Dotenv files stay out even when tracked.
+    const dotenv = ["config/.env.local", "config/.env.test/secret.ts"]
+    for (const name of excluded.filter(name => !dotenv.includes(name))) {
+      assert.equal(await readFile(join(restored, name), "utf8"), "fixture\n", name)
+    }
+    for (const name of [...dotenv, "credentials/token", ".env"]) {
       await assert.rejects(access(join(restored, name)), { code: "ENOENT" }, name)
     }
+    assert.deepEqual(execFileSync("git", ["-C", restored, "ls-files", "--deleted"], { encoding: "utf8" }).trim().split("\n"), dotenv)
+  })
+
+  it("writes back only plain tracked files and leaves an unusable repository as extracted", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tracked-restore-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, "repo")
+    const broken = join(src, "broken")
+    const restored = join(root, "restored")
+    for (const dir of [repo, broken]) {
+      await mkdir(join(dir, "credentials"), { recursive: true })
+      execFileSync("git", ["init", "--quiet", dir])
+      await writeFile(join(dir, "credentials/broker.ts"), "tracked\n")
+      await writeFile(join(dir, "kept.ts"), "kept\n")
+      execFileSync("git", ["-C", dir, "add", "-f", "--", "credentials/broker.ts", "kept.ts"])
+    }
+    // A file the person deleted outside an excluded path stays deleted.
+    await rm(join(repo, "kept.ts"))
+    // A file with a content filter is left out, so its configured command never runs.
+    await writeFile(join(repo, "credentials/filtered.ts"), "tracked\n")
+    await writeFile(join(repo, ".gitattributes"), "credentials/filtered.ts filter=run\n")
+    execFileSync("git", ["-C", repo, "add", "-f", "--", "credentials/filtered.ts", ".gitattributes"])
+    execFileSync("git", ["-C", repo, "config", "filter.run.smudge", `sh -c 'cat; touch "${join(root, "filter-ran")}"'`])
+    await writeFile(join(broken, ".git", "index"), "invalid index")
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(await readFile(join(restored, "repo", "credentials/broker.ts"), "utf8"), "tracked\n")
+    await assert.rejects(access(join(restored, "repo", "credentials/filtered.ts")), { code: "ENOENT" })
+    await assert.rejects(access(join(root, "filter-ran")), { code: "ENOENT" })
+    await assert.rejects(access(join(restored, "repo", "kept.ts")), { code: "ENOENT" })
+    assert.equal(await readFile(join(restored, "broken", "kept.ts"), "utf8"), "kept\n")
+    await assert.rejects(access(join(restored, "broken", "credentials/broker.ts")), { code: "ENOENT" })
   })
 
   it("keeps tracked files in a repository beneath a dotenv-named workspace directory", async t => {
