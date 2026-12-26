@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { it, type TestContext } from "node:test"
 import { WebSocket } from "ws"
-import { CALLBACK_TARGET, LocalRunnerTarget, type SessionEvent } from "@moyai/shared"
+import { CALLBACK_TARGET, LocalRunnerTarget, type Session, type SessionEvent } from "@moyai/shared"
 import { Tunnel } from "@moyai/shared/tunnel"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -160,6 +160,10 @@ async function setup(t: TestContext) {
   const reply = (events: SessionEvent[]) => events.filter(event => event.kind === "assistant_message").at(-1)?.payload.text
   return { root, store, server, computer, api, enable, start, settled, until, reply }
 }
+
+/** How the server reaches a session's runner. */
+const runnerOf = (server: Awaited<ReturnType<typeof createServer>>, session: Session) =>
+  (server.orchestrator as unknown as { runner(of: Session): Promise<{ endpoint: string; headers: Record<string, string> }> }).runner(session)
 
 it("stays off until an admin turns it on, and turning it off disconnects computers", async t => {
   const { computer, api, enable, start } = await setup(t)
@@ -355,7 +359,7 @@ it("reports a turn as failed when the app restarted while it ran", async t => {
   assert.equal(session.sandboxId, `local-${id}`)
 
   // A restarted server resumes the turn with a new request, and gets the same answer.
-  const { endpoint, headers } = await (server.orchestrator as unknown as { runner(of: typeof session): Promise<{ endpoint: string; headers: Record<string, string> }> }).runner(session)
+  const { endpoint, headers } = await runnerOf(server, session)
   const [run] = await store.listRuns(id)
   const resumed = await fetch(`${endpoint}/turns/${run.id}/events?${new URLSearchParams({ sessionId: id, epoch: String(run.writerEpoch), after: "2" })}`, { headers })
   assert.equal(resumed.status, 200)
@@ -395,6 +399,20 @@ it("reaches a computer connected to another replica", async t => {
   await computer.connect()
   await settled(session.id)
   assert.match(String(reply(await store.listEvents(session.id))), /^tick1 tick2 .*tick8/)
+
+  // A request can be larger than one message between replicas may be.
+  const { endpoint, headers } = await runnerOf(other, (await store.getSession(session.id))!)
+  const size = 3 * 1024 * 1024
+  computer.serveRaw = stream => {
+    let received = 0
+    stream.on("data", chunk => {
+      received += chunk.length
+      if (received > size) stream.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+    })
+  }
+  const large = await fetch(`${endpoint}/preview`, { method: "POST", headers, body: Buffer.alloc(size) })
+  assert.equal(await large.text(), "ok")
+  computer.serveRaw = undefined
 
   // Stop reaches a replica that is not the one waiting for the computer.
   await fetch(`${elsewhere}/api/sessions/${session.id}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "SLOW" }) })
