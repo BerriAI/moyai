@@ -576,11 +576,11 @@ function inProgress({ session, sent }: Row, now: number) {
   return session.status === "waiting_approval" || rowState(session, sent, now).tone === "working"
 }
 
-/** How many families have work running and nothing waiting on the user, wherever the list files them. */
+/** Families with work running and nothing waiting on the user, wherever the list files them. */
 export function workingFamilies(rows: Row[], now = Date.now()) {
   const { pinned, recent, descendants } = groupFamilies(rows)
   return [...pinned, ...recent].map(row => [row, ...descendants(row.session.id)])
-    .filter(family => !family.some(member => needsYou(member.session)) && family.some(member => inProgress(member, now))).length
+    .filter(family => !family.some(member => needsYou(member.session)) && family.some(member => inProgress(member, now)))
 }
 
 function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {

@@ -10,7 +10,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, SessionHistory, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
@@ -228,10 +228,14 @@ export function Sidebar({
 
   // Home's links ask for a group by name, so an earlier search or filter must not hide it.
   const [wasOpen, setWasOpen] = React.useState(mobileOpen)
+  // Running work can be pinned or in a closed project, so its link lists just those sessions.
+  const [onlyWorking, setOnlyWorking] = React.useState(false)
   if (mobileOpen !== wasOpen) {
     setWasOpen(mobileOpen)
+    setOnlyWorking(mobileOpen && mobileGroup === "Working")
     if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
   }
+  const running = onlyWorking && !term ? workingFamilies(rows).flat() : undefined
 
   function open(id: string | null) {
     setSearch("")
@@ -290,6 +294,8 @@ export function Sidebar({
   const sessionList = <>
     {folderError && <p role="alert">{folderError}</p>}
     <SessionList>
+      {running && <p role="status">{running.length ? "Showing running sessions." : "Nothing is running now."}{" "}
+        <button className="session-filter-clear" onClick={() => setOnlyWorking(false)}>Show all</button></p>}
       {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
       {/* The notice tracks what the list displays: the project facet narrows rows first (promoting children
           whose parent it removed), then matching family heads or a remaining pinned row count as shown. */}
@@ -299,7 +305,7 @@ export function Sidebar({
       })() && <p role="status">Nothing matches this filter.{" "}
         <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
       {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
-      <SessionHistory folders={filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+      <SessionHistory folders={running ? [] : filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={running ?? results} flat={Boolean(term)}
         matches={filter?.label ? filter.matches : undefined}
         inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
         selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
@@ -380,7 +386,7 @@ export function Sidebar({
           event.preventDefault()
           const scroll = mobileScroll.current
           scroll?.focus()
-          const group = mobileGroup && scroll?.querySelector(`[data-group="${mobileGroup}"]`)
+          const group = mobileGroup && scroll?.querySelector(onlyWorking ? ".recent-sessions" : `[data-group="${mobileGroup}"]`)
           if (scroll && group) scroll.scrollTop = group.getBoundingClientRect().top - scroll.getBoundingClientRect().top
         }}
         onEscapeKeyDown={event => { if (search) { event.preventDefault(); setSearch("") } }}>

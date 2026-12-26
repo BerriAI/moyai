@@ -10,7 +10,7 @@ export function HomeActivity({ sessions, onOpen, onOpenMenu }: {
 }) {
   const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
   const asking = sessions.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime())
-  const working = workingFamilies(historyRows(sessions, new Set()))
+  const working = workingFamilies(historyRows(sessions, new Set())).length
   if (!asking.length && !working) return null
   return <section className="home-activity" aria-label="Your sessions">
     {asking.length > 0 && <h2>Needs you</h2>}
