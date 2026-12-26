@@ -126,7 +126,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
   }
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
-    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen">>) => {
+    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
@@ -249,6 +249,28 @@ test("the mobile drawer offers every destination and does not raise the keyboard
   assert.notEqual(window.document.activeElement?.tagName, "INPUT")
   await act(() => drawer.querySelector<HTMLButtonElement>('.mobile-sidebar-foot [aria-label="Settings"]')!.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments[0]), ["settings"])
+})
+
+test("a Home link opens the menu on its group even after an unrelated search", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const now = new Date().toISOString()
+  const sessions = [SessionSchema.parse({
+    id: "asking", userId: "alex", title: "Pick a folder", needsYou: "Pick one", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "portable-default", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })]
+  const props = { activeTab: "sessions" as const, onSelectTab() {}, sessions }
+  const field = () => window.document.querySelector<HTMLInputElement>('.mobile-sidebar [aria-label="Search sessions"]')!
+  const group = () => window.document.querySelector('.mobile-sidebar [data-group="Needs you"]')
+  await renderSidebar({ ...props, mobileOpen: true })
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(field(), "unrelated")
+    field().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.equal(group(), null)
+  await renderSidebar({ ...props, mobileOpen: false })
+  await renderSidebar({ ...props, mobileOpen: true, mobileGroup: "Needs you" })
+  assert.equal(field().value, "")
+  assert.ok(group())
 })
 
 test("the board says why a session needs you, opens or acknowledges it from the card, and folds long finished work", async t => {

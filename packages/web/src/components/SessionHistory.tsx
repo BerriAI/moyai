@@ -228,22 +228,37 @@ function ActionsMenu({ name, children, open, onOpenChange }: {
   </DropdownMenu.Root>
 }
 
-/** Press and hold for a row's actions. iOS sends no contextmenu event, so a timer covers touch. */
+/** How far a resting finger may drift before a hold counts as a scroll. */
+const HOLD_SLOP = 10
+
+/** Press and hold, or right-click, for a row's actions. iOS sends no contextmenu event, so a timer covers touch. */
 function useHold(open: () => void) {
   const timer = React.useRef<number>(undefined)
   const fired = React.useRef(false)
-  const stop = () => window.clearTimeout(timer.current)
-  React.useEffect(() => stop, [])
-  const start = () => {
+  const from = React.useRef<{ x: number; y: number }>(undefined)
+  const stop = () => { window.clearTimeout(timer.current); from.current = undefined }
+  React.useEffect(() => () => window.clearTimeout(timer.current), [])
+  const start = (event: React.TouchEvent) => {
+    const touch = event.touches[0]
     fired.current = false
     stop()
+    from.current = { x: touch.clientX, y: touch.clientY }
     timer.current = window.setTimeout(() => { fired.current = true; open() }, 450)
+  }
+  const move = (event: React.TouchEvent) => {
+    const touch = event.touches[0]
+    if (from.current && Math.hypot(touch.clientX - from.current.x, touch.clientY - from.current.y) > HOLD_SLOP) stop()
   }
   return {
     /** Whether the press that is ending opened the menu, so it must not also open the row. */
     held() { const was = fired.current; fired.current = false; return was },
-    onTouchStart: start, onTouchMove: stop, onTouchEnd: stop, onTouchCancel: stop,
-    onContextMenu(event: React.MouseEvent) { event.preventDefault() },
+    onTouchStart: start, onTouchMove: move, onTouchEnd: stop, onTouchCancel: stop,
+    onContextMenu(event: React.MouseEvent) {
+      event.preventDefault()
+      // Android sends this during a hold; a mouse or keyboard sends it with no finger down.
+      if (from.current) fired.current = true
+      open()
+    },
   }
 }
 
@@ -556,6 +571,18 @@ export function autoArchived(session: Session, sent: Date, now = Date.now(), aft
   return rowState(session, sent, now).tone === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
 }
 
+/** A turn paused on an approval is still in progress, as on the board. */
+function inProgress({ session, sent }: Row, now: number) {
+  return session.status === "waiting_approval" || rowState(session, sent, now).tone === "working"
+}
+
+/** How many families have work running and nothing waiting on the user, wherever the list files them. */
+export function workingFamilies(rows: Row[], now = Date.now()) {
+  const { pinned, recent, descendants } = groupFamilies(rows)
+  return [...pinned, ...recent].map(row => [row, ...descendants(row.session.id)])
+    .filter(family => !family.some(member => needsYou(member.session)) && family.some(member => inProgress(member, now))).length
+}
+
 function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
 }) {
@@ -577,9 +604,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     // Nested work counts too: a quiet head whose child needs the user or is running surfaces with it.
     const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
     if (family.some(member => needsYou(member.session))) asking.push(row)
-    // A turn paused on an approval is still in progress, as on the board.
-    else if (family.some(member => member.session.status === "waiting_approval"
-      || rowState(member.session, member.sent, now).tone === "working")) working.push(row)
+    else if (family.some(member => inProgress(member, now))) working.push(row)
     // A family whose work ended long ago archives itself, children and all, so Recent stays short.
     // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
     else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))

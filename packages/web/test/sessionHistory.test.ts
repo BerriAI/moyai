@@ -627,5 +627,8 @@ test("Home on a phone leads with two asks, links to the rest and counts running 
   assert.doesNotMatch(html, /Decide c/)
   assert.match(html, /See all 3/)
   assert.match(html, />1 working/)
+  const child = { ...running, id: "child", parentSessionId: first.id }
+  assert.match(render([first, child]), />1 working/, "a quiet parent with a running child is working")
+  assert.doesNotMatch(render([{ ...first, needsYou: "Pick" }, child]), /working/, "a family that needs you is not also counted as working")
   assert.equal(render([first]), "", "nothing to say means no empty heading")
 })

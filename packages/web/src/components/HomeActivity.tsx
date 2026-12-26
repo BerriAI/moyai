@@ -1,6 +1,6 @@
 import { ChevronRight } from "lucide-react"
 import type { Session } from "@moyai/shared"
-import { needsYou, rowState, shortTime } from "./SessionHistory"
+import { historyRows, needsYou, shortTime, workingFamilies } from "./SessionHistory"
 
 const SHOWN = 2
 
@@ -10,8 +10,7 @@ export function HomeActivity({ sessions, onOpen, onOpenMenu }: {
 }) {
   const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
   const asking = sessions.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime())
-  const working = sessions.filter(session => !session.parentSessionId && !needsYou(session)
-    && (session.status === "waiting_approval" || rowState(session, last(session)).tone === "working")).length
+  const working = workingFamilies(historyRows(sessions, new Set()))
   if (!asking.length && !working) return null
   return <section className="home-activity" aria-label="Your sessions">
     {asking.length > 0 && <h2>Needs you</h2>}

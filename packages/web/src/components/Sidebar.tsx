@@ -226,6 +226,13 @@ export function Sidebar({
   const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
   const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias }, folders)
 
+  // Home's links ask for a group by name, so an earlier search or filter must not hide it.
+  const [wasOpen, setWasOpen] = React.useState(mobileOpen)
+  if (mobileOpen !== wasOpen) {
+    setWasOpen(mobileOpen)
+    if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
+  }
+
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)

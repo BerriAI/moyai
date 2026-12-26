@@ -58,8 +58,9 @@
     .mobile-sidebar .session-children { margin-left: 20px; }
     .mobile-sidebar .session-children-toggle { padding-inline: 12px; font-size: 14px; }
     .mobile-sidebar .folder-link { min-height: 48px; padding-inline: 12px; font-size: 16px; }
-    /* The open session keeps its actions in view. Holding any other row opens the same menu. */
-    .mobile-sidebar .sidebar-session:has(.sidebar-session-link:not([aria-current])) .session-actions { position: absolute; right: 0; width: 1px; opacity: 0; pointer-events: none; }
+    /* The open session keeps its actions in view. On any other row they show on hover or keyboard focus, and holding or right-clicking it opens the same menu. */
+    .mobile-sidebar .sidebar-session:has(.sidebar-session-link:not([aria-current])):not(:has(:focus-visible)) .session-actions { position: absolute; right: 0; width: 1px; opacity: 0; pointer-events: none; }
+    @media (hover: hover) { .mobile-sidebar .sidebar-session:has(.sidebar-session-link:not([aria-current])):hover .session-actions { position: static; width: 44px; opacity: 1; pointer-events: auto; } }
     .mobile-sidebar .sidebar-session { position: relative; }
 
     /* Home: what needs you up top, a full-size message box at the bottom. */
