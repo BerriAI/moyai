@@ -14,11 +14,18 @@ export type AskPerson = (question: Question) => Promise<string | undefined>
 
 const NeedsApproval = z.object({ error: z.object({ approval_id: z.string().min(1) }) })
 const SHOWN_BODY_CHARS = 4000
+/** Claude Code moves a command to the background after 120 seconds, and the agent can then ask in chat and end its turn. */
+const ANSWER_WAIT_MS = 90_000
+const NOT_ANSWERED = "Nobody has answered yet, so this request was not sent. The user has already been asked, so don't ask in chat. " +
+  "Do your other steps now, then send exactly the same request again. " +
+  "The approval prompt expires when your turn ends. If you stop trying, say that the request was not sent, " +
+  "and tell the user to reply here if they still want it, not to answer the prompt."
 
 /**
  * Lets the agent use the APIs and databases LiteLLM holds the keys for. The agent sends a placeholder, the relay
  * sends the turn's grant to the Moyai server, and LiteLLM adds the key. When LiteLLM wants a person
  * to agree first, the relay asks them the way Moyai asks about a tool, and then sends the call again.
+ * A call nobody answers in time comes back unsent, and the question stays open for the agent's next try.
  */
 export class ServiceRelay {
   private grant?: { services: Services; placeholder: string; turn: AbortSignal; ask?: AskPerson }
@@ -33,7 +40,7 @@ export class ServiceRelay {
   })
   private readonly listening = listenOnLoopback(this.server)
 
-  constructor() {
+  constructor(private readonly answerWaitMs = ANSWER_WAIT_MS) {
     this.server.unref()
   }
 
@@ -88,12 +95,14 @@ export class ServiceRelay {
     const requestId = await approvalNeeded(first)
     if (!requestId) return passOn(first.response, first.head, outgoing)
     if (!grant.ask) return passOn(first.response, first.head, outgoing)
-    await this.answered(grant, grant.ask, requestId, {
+    const answer = this.answered(grant, grant.ask, requestId, {
       toolName: `${incoming.method} ${path}`, summary: "An API asks for your approval",
       input: { requestId, method: incoming.method, path, body: body.toString("utf8").slice(0, SHOWN_BODY_CHARS), ...(body.length > SHOWN_BODY_CHARS && { bodyBytes: body.length }) },
     })
+    const inTime = await settlesWithin(answer, this.answerWaitMs)
     // The agent may have given up waiting. LiteLLM then lets its next identical call through.
     if (outgoing.destroyed || grant.turn.aborted) return
+    if (!inTime) return refuse(403, NOT_ANSWERED)
     const second = await send()
     passOn(second.response, undefined, outgoing)
   }
@@ -119,6 +128,16 @@ export class ServiceRelay {
     request.end(body)
     const [response] = await once(request, "response") as [IncomingMessage]
     return { response }
+  }
+}
+
+async function settlesWithin(work: Promise<void>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<false>(resolve => { timer = setTimeout(resolve, ms, false) })
+  try {
+    return await Promise.race([work.then(() => true), late])
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -153,7 +172,9 @@ function instructions({ available }: Services, databases: ReadonlyMap<string, nu
         ...(service.connectUrl ? [`  The user has not connected their own key yet. Ask them to open ${service.connectUrl}, then try again.`] : []),
       ]),
       `Put the API's name before the path, for example: curl "$MOYAI_APIS_URL/${apis[0]!.name}/path" -H "Authorization: Bearer $MOYAI_APIS_TOKEN". ` +
-      "When the user is asked first, the call waits for their answer. If it times out, send exactly the same request again.",
+      "When the user is asked first, the call waits for their answer. If it says nobody has answered yet, or times out, do your other steps and then send exactly the same request again. Don't ask in chat. " +
+      "If nobody answers after a few tries, finish what you can and say which request was not sent. " +
+      "It can't be approved after your turn ends, so tell the user to reply here to have you send it again.",
     ] : []),
     ...(databases.size ? [
       "You can use these Postgres databases through LiteLLM. It logs in itself, so connect to the address given here, without a password and without TLS:",
