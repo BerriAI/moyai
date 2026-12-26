@@ -11,6 +11,7 @@ Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css
 | Home | Center the 760px composer in the remaining workspace | Send a prompt |
 | Conversation | Center the transcript and composer on the same 46rem (736px) column. The details card floats 12px from the top right; on wide screens the column stays clear of it | Reply, stop, or resolve a pending request |
 | Library | Center a column up to 1040px wide | Put the create action opposite the page title |
+| Automations | One column up to 1040px wide; a row opens a 760px page. Who runs it sits under the name and the next run under the schedule, so a row scans as three things | See what ran and what needs attention |
 | Artifacts | Sections and people in a `SidebarPane`, then a `clamp(290px, 28vw, 400px)` list, then the page. One column at 900px and below | Preview a page without leaving the list |
 | Settings | Keep navigation flush with the rail. Use up to 940px for content and 560px for a profile form | Keep Save beside the fields it affects |
 

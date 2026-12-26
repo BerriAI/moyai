@@ -17,6 +17,7 @@ import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { SidebarLogo } from "./brand"
 import { ArtifactLibrary } from "./components/ArtifactLibrary"
+import { AutomationsPage } from "./components/AutomationsPage"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
@@ -1099,6 +1100,12 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
+        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions} ownerName={account?.name}
+          onOpenSession={id => {
+            navigateSession(id)
+            void refreshSessions().catch(() => {})
+          }}
+          onRunStarted={() => void refreshSessions().catch(() => {})} />}
         {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>

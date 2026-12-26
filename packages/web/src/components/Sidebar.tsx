@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  Bot, CalendarClock, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -40,6 +40,7 @@ function ExpandToggle({ onExpand }: { onExpand: () => void }) {
 
 const destinations = [
   ["bots", "All Bots", Bot],
+  ["automations", "Automations", CalendarClock],
 ] as const
 
 interface SidebarProps {
