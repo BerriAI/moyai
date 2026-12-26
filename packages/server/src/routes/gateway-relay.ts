@@ -8,7 +8,7 @@ import { botMcpServers, hasInlineMcp, jsonRpcReply, mcpRequest, selectedToolList
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isChatEndpoint, requestedEffort, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -99,18 +99,10 @@ function sseError(message: string, type: string) {
   return `event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n`
 }
 
-const thinkingEffort = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
-const thinkingConfig = z.object({ effort: thinkingEffort })
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
 ])
-
-function modelThinkingEffort(path: string, body: Record<string, unknown>) {
-  if (path === "messages") return thinkingConfig.safeParse(body.output_config).data?.effort
-  if (path === "responses") return thinkingConfig.safeParse(body.reasoning).data?.effort
-  return thinkingEffort.safeParse(body.reasoning_effort).data
-}
 
 function relayPurpose(path: string) {
   if (path.startsWith("/scripts/")) return "run-scripts"
@@ -701,12 +693,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               const endpoint = gemini ? "gemini/streamGenerateContent" : path.slice("/v1/".length)
               const params = request.body as Record<string, unknown>
               const forwarded = applyModelPolicy(endpoint, gemini ? params : { ...params, model: modelId }, policy)
-              if (endpoint === "messages" || endpoint === "responses" || endpoint === "chat/completions") {
-                const effort = modelThinkingEffort(endpoint, forwarded)
+              if (isChatEndpoint(endpoint)) {
+                const effort = requestedEffort(endpoint, forwarded)
                 relaySpan.setAttributes({
                   "moyai.gateway.thinking_effort": effort ?? "none",
                   "moyai.gateway.thinking_effort_source": effort === undefined ? "none"
-                    : effort === modelThinkingEffort(endpoint, params) ? "request" : "policy_default",
+                    : effort === requestedEffort(endpoint, params) ? "request" : "policy_default",
                 })
               }
               body = JSON.stringify(forwarded)

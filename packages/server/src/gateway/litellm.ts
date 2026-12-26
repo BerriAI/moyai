@@ -4,10 +4,11 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
+import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import { modelCapabilities, policyFor, type ModelCapabilities } from "./model-capabilities.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { GatewaySettings } from "./settings.js"
@@ -23,13 +24,6 @@ export interface ModelEntry {
   ownedBy?: string
   /** True for LiteLLM auto routers, which pick the underlying model per request. */
   isAutoRouter?: boolean
-}
-
-interface ModelCapabilities extends Pick<ModelPolicy, "maxOutputTokens" | "adaptiveThinking"> {
-  chat: boolean | undefined
-  reasoning: boolean
-  /** Effort levels the model accepts, in ascending order. Absent when unknown or unsupported. */
-  supportedEfforts?: ReasoningEffort[]
 }
 
 export const McpAuthStatusSchema = z.object({
@@ -49,85 +43,6 @@ export const McpOAuthTokenSchema = z.object({
   litellm_credential_stored: z.boolean().nullish(),
 })
 export type McpOAuthToken = z.infer<typeof McpOAuthTokenSchema>
-
-const chatModes = new Set(["chat", "responses"])
-const chatEndpoints = new Set(["chat/completions", "responses", "messages"])
-const nonChatModes = new Set([
-  "completion", "text_completion", "embedding", "image_generation", "image_edit", "audio_transcription",
-  "audio_speech", "moderation", "rerank", "realtime", "search", "video_generation",
-])
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
-}
-
-/**
- * Effort levels a deployment accepts, from LiteLLM's declared
- * `reasoning_effort_levels` when present, else from its capability flags.
- * Adaptive-thinking models take effort through output_config.
- */
-function deploymentEfforts(info: Record<string, unknown>, reasoning: unknown, adaptive: unknown): ReasoningEffort[] | undefined {
-  const declared = info.reasoning_effort_levels
-  if (Array.isArray(declared)) {
-    const levels = REASONING_EFFORTS.filter(effort => declared.includes(effort))
-    return levels.length ? levels : undefined
-  }
-  if (reasoning !== true && adaptive !== true) return undefined
-  const levels = new Set<ReasoningEffort>(["low", "medium", "high"])
-  if (info.supports_minimal_reasoning_effort === true) levels.add("minimal")
-  if (info.supports_xhigh_reasoning_effort === true) levels.add("xhigh")
-  if (info.supports_max_reasoning_effort === true || adaptive === true) levels.add("max")
-  return REASONING_EFFORTS.filter(effort => levels.has(effort))
-}
-
-/** Levels every deployment of a model group accepts, so a pick cannot fail on one of them. */
-function sharedEfforts(entries: ModelCapabilities[]): ReasoningEffort[] | undefined {
-  if (!entries.length || !entries.every(entry => entry.supportedEfforts?.length)) return undefined
-  const shared = entries.map(entry => new Set(entry.supportedEfforts))
-    .reduce((left, right) => new Set([...left].filter(effort => right.has(effort))))
-  const levels = REASONING_EFFORTS.filter(effort => shared.has(effort))
-  return levels.length ? levels : undefined
-}
-
-function modelCapabilities(body: unknown) {
-  const rows = record(body).data
-  const deployments = new Map<string, ModelCapabilities[]>()
-  if (Array.isArray(rows)) for (const row of rows) {
-    const { model_name: id, model_info } = record(row)
-    const {
-      mode, supported_endpoints: endpoints, blocked, supports_reasoning: reasoning,
-      supports_adaptive_thinking: adaptive, max_output_tokens: max,
-    } = record(model_info)
-    if (typeof id !== "string" || !id || blocked === true) continue
-    const chat = (typeof mode === "string" && chatModes.has(mode)) ||
-      (Array.isArray(endpoints) && endpoints.some(endpoint => typeof endpoint === "string" &&
-        chatEndpoints.has(endpoint.replace(/^\/?(?:v1\/)?/, "")))) ? true
-      : typeof mode === "string" && nonChatModes.has(mode) ? false : undefined
-    const entry: ModelCapabilities = {
-      chat,
-      reasoning: reasoning === true,
-      ...(adaptive === true && { adaptiveThinking: true }),
-      maxOutputTokens: typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined,
-      supportedEfforts: deploymentEfforts(record(model_info), reasoning, adaptive),
-    }
-    const existing = deployments.get(id)
-    if (existing) existing.push(entry)
-    else deployments.set(id, [entry])
-  }
-  const models = new Map<string, ModelCapabilities>()
-  for (const [id, entries] of deployments) {
-    const eligible = entries.filter(entry => entry.chat !== false)
-    const limits = eligible.flatMap(entry => entry.maxOutputTokens ?? [])
-    models.set(id, {
-      chat: eligible.some(entry => entry.chat) ? true : eligible.length ? undefined : false,
-      reasoning: eligible.length > 0 && eligible.every(entry => entry.reasoning),
-      ...(eligible.length > 0 && eligible.every(entry => entry.adaptiveThinking) && { adaptiveThinking: true }),
-      maxOutputTokens: limits.length ? Math.min(...limits) : undefined,
-      supportedEfforts: sharedEfforts(eligible),
-    })
-  }
-  return models
-}
 
 /**
  * Logo URL from a gateway MCP server's `mcp_info` metadata. The gateway's logo
@@ -169,18 +84,6 @@ function userConnectionState(rec: Record<string, unknown>, id: string, connected
 // Public LiteLLM constants ARTIFACTS_MCP_ID and LENS_MCP_ID. Unlike the
 // display names, these selectors do not match ordinary aliases such as "Lens".
 const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"]
-
-const DEFAULT_EFFORT: ReasoningEffort = "medium"
-
-function policyFor(model?: ModelCapabilities, picked?: ReasoningEffort | null): ModelPolicy | undefined {
-  if (!model || model.chat === false) return
-  const { chat: _, reasoning, supportedEfforts, ...policy } = model
-  if (picked && supportedEfforts?.includes(picked)) {
-    return { ...policy, reasoningEffort: picked, reasoningEffortPinned: true }
-  }
-  const reasoningEffort = reasoning && supportedEfforts?.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : undefined
-  if (policy.maxOutputTokens || reasoningEffort || policy.adaptiveThinking) return { ...policy, reasoningEffort }
-}
 
 export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
