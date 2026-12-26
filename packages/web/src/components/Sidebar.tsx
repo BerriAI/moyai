@@ -1,7 +1,8 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
+import { useMutation } from "@tanstack/react-query"
 import {
-  Bot, CalendarClock, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  Bot, CalendarClock, Check, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -77,31 +78,56 @@ function AppearanceButton() {
 }
 
 function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onOpenSettings: () => void }) {
-  const [failed, setFailed] = React.useState(false)
+  // A refused team switch comes back here still signed in to the previous team.
+  const [refused, setRefused] = React.useState(() => Boolean(account.teams) && new URLSearchParams(location.search).get("signin") === "failed")
+  const switchTeam = useMutation({
+    mutationFn: (teamId: string) => api.switchTeam(teamId),
+    onMutate: () => setRefused(false),
+    onSuccess: ({ url }) => location.assign(url),
+  })
+  const signOut = useMutation({
+    mutationFn: () => api.logout(),
+    onSuccess: () => location.replace("/?signin=signed_out"),
+  })
+  const busy = switchTeam.isPending || signOut.isPending
 
-  async function signOut() {
-    try {
-      await api.logout()
-      location.replace("/?signin=signed_out")
-    } catch { setFailed(true) }
+  function dismissErrors() {
+    setRefused(false)
+    if (switchTeam.isError) switchTeam.reset()
+    if (signOut.isError) signOut.reset()
   }
-  return <>
-    {failed && <p role="alert">Couldn’t sign out. Try again.</p>}
-    <DropdownMenu.Root>
-      <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
-        <Initials name={account.name} />
-      </DropdownMenu.Trigger>
-      <DropdownMenu.Portal>
-        <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
-          <DropdownMenu.Label className="account-name">
-            {account.name}{account.teamId && <small>{account.teamAlias ?? account.teamId}</small>}
-          </DropdownMenu.Label>
-          <DropdownMenu.Item onSelect={onOpenSettings}><SettingsIcon size={16} />Settings</DropdownMenu.Item>
-          {account.canSignOut && <DropdownMenu.Item onSelect={() => void signOut()}><LogOut size={16} />Sign out</DropdownMenu.Item>}
-        </DropdownMenu.Content>
-      </DropdownMenu.Portal>
-    </DropdownMenu.Root>
-  </>
+  return <DropdownMenu.Root defaultOpen={refused} onOpenChange={open => { if (!open) dismissErrors() }}>
+    <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
+      <Initials name={account.name} />
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
+        <DropdownMenu.Label className="account-name">
+          {account.name}{account.teamId && !account.teams && <small>{account.teamAlias ?? account.teamId}</small>}
+        </DropdownMenu.Label>
+        {(refused || switchTeam.isError) && <p role="alert" className="account-error">Couldn’t switch teams. Try again.</p>}
+        {signOut.isError && <p role="alert" className="account-error">Couldn’t sign out. Try again.</p>}
+        {account.teams && <>
+          <DropdownMenu.Label className="filter-menu-label">Team</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup value={account.teamId ?? ""}>
+            {account.teams.map(team => <DropdownMenu.RadioItem key={team.id} value={team.id} disabled={busy} onSelect={event => {
+              if (team.id === account.teamId) return
+              event.preventDefault()
+              switchTeam.mutate(team.id)
+            }}>
+              {team.alias ?? team.id}
+              <DropdownMenu.ItemIndicator className="filter-menu-check"><Check size={14} aria-hidden /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>)}
+          </DropdownMenu.RadioGroup>
+          <DropdownMenu.Separator className="filter-menu-separator" />
+        </>}
+        <DropdownMenu.Item onSelect={onOpenSettings}><SettingsIcon size={16} />Settings</DropdownMenu.Item>
+        {account.canSignOut && <DropdownMenu.Item disabled={busy} onSelect={event => { event.preventDefault(); signOut.mutate() }}>
+          <LogOut size={16} />Sign out
+        </DropdownMenu.Item>}
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>
 }
 
 function RailButton({ label, active, onClick, children }: {

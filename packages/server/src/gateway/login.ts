@@ -5,7 +5,7 @@ import {
 import { z } from "zod"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
-import type { Store } from "../db/store.js"
+import type { SavedLoginReader, Store } from "../db/store.js"
 import type { GatewayAppOptions } from "./app-options.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
 import { SubjectIndex } from "./subject-index.js"
@@ -150,7 +150,8 @@ export interface SessionLogin {
   readonly sessionCookie: string
   readonly startPath: string
   readonly callbackPath: string
-  begin(): Promise<{ url: string; flow: string; maxAge: number }>
+  /** `teamId` asks for one of the person's teams. Providers that choose the team themselves ignore it. */
+  begin(teamId?: string): Promise<{ url: string; flow: string; maxAge: number }>
   finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string): Promise<string>
   identify(cookie?: string): Promise<AuthUser>
   logout(cookie?: string, exceptSession?: string): Promise<void>
@@ -172,6 +173,8 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   freshRequestIdentity?(userId: string, revision: string): Promise<AuthUser | undefined>
   /** Check without renewal. "binding" checks only the sender identity, never permission to work. */
   hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean>
+  /** The account's team, without renewing its login. */
+  savedLogin?: SavedLoginReader
   /** Why this account cannot work right now, for a sign-in prompt that explains itself. */
   grantStatus?(userId: string): Promise<GrantStatus | undefined>
   /** The person's most recent usable sign-in, which may live under a different team-scoped account. */

@@ -42,6 +42,13 @@ export function humanRunPrincipal(run: Run) {
     ? null : run.initiatorUserId ?? null
 }
 
+async function activeCreator(store: Store, automationId: string, creatorId: string, session: Session) {
+  const [automation, creator] = await Promise.all([store.getAutomation(automationId), findDirectoryUser(store, creatorId)])
+  if (!automation || automation.ownerId !== creatorId || session.userId !== automation.ownerId ||
+      !creator || creator.disabled || creator.loginEnded || creator.teamId !== session.teamId) return
+  return creator
+}
+
 /**
  * The stored creator of an automation, for its admitted task turn only. The
  * creator comes from the automation record, never webhook data, and must
@@ -50,12 +57,7 @@ export function humanRunPrincipal(run: Run) {
 export async function automationCreator(store: Store, run: Run, session: Session) {
   if (run.initiatorSource !== "automation" || !run.initiatorUserId || !session.automationId ||
       run.sessionId !== session.id || session.taskKey !== run.operationKey) return
-  const [automation, creator] = await Promise.all([
-    store.getAutomation(session.automationId), findDirectoryUser(store, run.initiatorUserId),
-  ])
-  if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
-      !creator || creator.disabled || creator.teamId !== session.teamId) return
-  return creator
+  return activeCreator(store, session.automationId, run.initiatorUserId, session)
 }
 
 /**
@@ -82,12 +84,7 @@ export async function delegatedAutomationCreator(store: Store, run: Run, session
   const start = await store.turnStart(run.sessionId, run.id)
   const origin = start?.taskOrigin as { delegateMcp?: boolean; automationId?: string } | undefined
   if (origin?.delegateMcp !== true || !origin.automationId) return
-  const [automation, creator] = await Promise.all([
-    store.getAutomation(origin.automationId), findDirectoryUser(store, run.initiatorUserId),
-  ])
-  if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
-      !creator || creator.disabled || creator.teamId !== session.teamId) return
-  return creator
+  return activeCreator(store, origin.automationId, run.initiatorUserId, session)
 }
 
 /**

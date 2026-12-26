@@ -46,7 +46,7 @@ Use two apps for token exchange. With one app acting as both client and API, sig
 Entra sends each group's **object ID**, not its name. Use that object ID as the team ID in LiteLLM. To show a readable name in Moyai, set an alias in **Settings → People & access → Teams**.
 
 - Assign people to groups directly. Entra does not count nested groups for this option.
-- Put each person in one assigned group. Moyai uses one team per sign-in and picks the first ID alphabetically.
+- With token exchange, people can be in several assigned groups and choose their team in Moyai. Otherwise put each person in one, because Moyai picks the first ID alphabetically. See [Several groups](users-and-teams.md#several-groups).
 - Assigning groups needs Entra ID P1 or P2. Without it, choose **Security groups**. Entra then leaves the claim out for anyone in more than 200 groups, and they sign in without a team.
 
 ### 3. Let LiteLLM accept Entra tokens (token exchange only)

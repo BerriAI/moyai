@@ -1,12 +1,15 @@
 import assert from "node:assert/strict"
-import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
+import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto"
 import { describe, it, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { AutomationSchema, BotSchema } from "@moyai/shared"
 import { loadConfig, type AppConfig } from "../config.js"
+import { automationCreator } from "../credentials/grants.js"
+import { canUseBot } from "../runtime/bot-access.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
-import { createServer } from "../index.js"
+import { createServer, type MoyaiServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
@@ -15,6 +18,7 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SlackTools } from "../slack/access.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 import { AccountLogin } from "./account-login.js"
+import { hashPassword } from "./accounts.js"
 import { OidcLogin, type OidcOptions } from "./oidc.js"
 import { SsoConfiguration, type SsoInput } from "./sso.js"
 
@@ -1217,7 +1221,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     // 2. Refresh returning opaque access_token without id_token keeps the unexpired ID token until exp, then fails.
     now += 550_000
     await gateway.listModels(user3.id)
-    assert.equal(gatewayAuthHeaders[0], `Bearer ${initialIdToken}`)
+    assert.equal(gatewayAuthHeaders.at(-1), `Bearer ${initialIdToken}`)
     now += 60_000
     await assert.rejects(gateway.listModels(user3.id), SignInRequired)
 
@@ -2124,4 +2128,266 @@ describe("OIDC recovery during a running turn", () => {
       assert.equal(requests, 2)
     })
   }
+})
+
+describe("LiteLLM team choice for logins with several groups", () => {
+  const teamHeader = "x-litellm-team-id"
+
+  /** An identity provider that sends `groups`, and a LiteLLM where only `teams` exist, each with one model. It refuses `closed`. */
+  function world(t: TestContext) {
+    const key = makeKeyPair("ES256", "team-choice")
+    const state = {
+      groups: ["team-b", "all-staff", "team-a"], teams: ["team-a", "team-b"], closed: "", down: false, nonce: "", now: Date.now(),
+      refreshTokens: true, renewalRefused: false,
+      calls: [] as Array<{ path: string; team: string | null; auth: string | null }>,
+    }
+    t.mock.method(Date, "now", () => state.now)
+    t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(input)
+      if (url.origin === idpIssuer) {
+        if (url.pathname.endsWith("openid-configuration")) return Response.json(discoveryDoc())
+        if (url.pathname === "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+        if (url.pathname === "/oauth2/revoke") return new Response(null)
+        if (state.renewalRefused && String(init?.body).includes("grant_type=refresh_token")) {
+          return Response.json({ error: "invalid_grant" }, { status: 400 })
+        }
+        const claims = baseClaims(state.nonce, Math.floor(state.now / 1000), { groups: state.groups })
+        return Response.json({
+          id_token: signJwt(key, claims), access_token: signJwt(key, { ...claims, aud: "litellm-gateway" }),
+          ...(state.refreshTokens && { refresh_token: "refresh" }),
+        })
+      }
+      assert.equal(url.origin, gatewayUrl)
+      const headers = new Headers(init?.headers)
+      const team = headers.get(teamHeader)
+      state.calls.push({ path: url.pathname, team, auth: headers.get("authorization") })
+      if (state.down) return new Response(null, { status: 503 })
+      if (team && (team === state.closed || !state.groups.includes(team))) return new Response(null, { status: 403 })
+      if (team && !state.teams.includes(team)) return new Response(null, { status: 401 })
+      if (url.pathname === "/team/info") return new Response(null, { status: state.teams.includes(url.searchParams.get("team_id")!) ? 403 : 404 })
+      if (url.pathname === "/v1/models") return Response.json({ data: [{ id: `model-of-${team}`, owned_by: "openai" }] })
+      if (url.pathname === "/user/info") return Response.json({ user_info: { user_id: "alice" } })
+      if (url.pathname === "/key/generate") {
+        const { user_id, team_id } = JSON.parse(String(init?.body))
+        return Response.json({ key: "issued", user_id, team_id, allowed_routes: ["llm_api_routes"] })
+      }
+      return Response.json({ data: [] })
+    })
+    const signIn = async (login: OidcLogin | AccountLogin, teamId?: string) => {
+      const { flow, url } = await login.begin(teamId)
+      const params = new URL(url).searchParams
+      state.nonce = params.get("nonce")!
+      return login.identify(await login.finish(flow, params.get("state"), "code"))
+    }
+    const webSignIn = (server: MoyaiServer) => async (payload?: { teamId: string }, session?: Record<string, string>) => {
+      const start = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start", payload })
+      assert.equal(start.statusCode, 200)
+      const params = new URL(start.json().url).searchParams
+      state.nonce = params.get("nonce")!
+      const flow = start.cookies.find(c => c.name === "__Host-moyai_oidc_login")!
+      const done = await server.app.inject({
+        url: `/auth/oidc/callback?code=code&state=${encodeURIComponent(params.get("state")!)}`,
+        cookies: { ...session, [flow.name]: flow.value },
+      })
+      const cookie = done.cookies.find(c => c.name === "__Host-moyai_session")
+      return { location: done.headers.location, cookies: cookie ? { [cookie.name]: cookie.value } : undefined }
+    }
+    return { state, signIn, webSignIn }
+  }
+
+  it("offers only real LiteLLM teams, switches on request, and keeps the last one used", async t => {
+    const { state, webSignIn } = world(t)
+    state.closed = "closed-team"
+    state.groups.push(state.closed)
+    state.teams.push(state.closed)
+    const server = await serverWithSso(accountsConfig)
+    t.after(() => server.close())
+    const signIn = webSignIn(server)
+    const view = async (cookies?: Record<string, string>) => {
+      const me = (await server.app.inject({ url: "/api/me", cookies })).json()
+      const { models } = (await server.app.inject({ url: "/api/models", cookies })).json()
+      return { team: me.user.teamId, teams: me.teams, models: models.map((m: { id: string }) => m.id) }
+    }
+    const teams = [{ id: "team-a", alias: null }, { id: "team-b", alias: null }]
+
+    const first = await signIn()
+    assert.deepEqual(await view(first.cookies), { team: "team-a", teams, models: ["model-of-team-a"] })
+    // LiteLLM can be set to create any team the header names, so a group that is not a team never goes in it.
+    assert.ok(!state.calls.some(call => call.team === "all-staff"))
+
+    const switched = await signIn({ teamId: "team-b" }, first.cookies)
+    assert.deepEqual(await view(switched.cookies), { team: "team-b", teams, models: ["model-of-team-b"] })
+    assert.equal((await view((await signIn()).cookies)).team, "team-b")
+
+    // A group that is not a team cannot be chosen, and the refused switch leaves the session signed in.
+    const refused = await signIn({ teamId: "all-staff" }, switched.cookies)
+    assert.deepEqual([refused.location, refused.cookies], ["/?signin=failed", undefined])
+    assert.equal((await view(switched.cookies)).team, "team-b")
+  })
+
+  it("sends the chosen team on model, MCP, script, and script key requests", async t => {
+    const { state, signIn } = world(t)
+    const store = new MemoryStore()
+    const oidc = new OidcLogin(oidcWithGatewayConfig, store)
+    const login = new AccountLogin(accountsConfig, store, { startPath: "", callbackPath: "", current: async () => oidc })
+    const user = await signIn(login, "team-b")
+    state.calls = []
+    const init = { method: "POST", body: "{}", headers: { [teamHeader]: "team-a" } }
+    await login.request(user.id, "/v1/chat/completions", init)
+    await login.request(user.id, "/mcp", init)
+    await login.scriptRequest(user.id, "/v1/chat/completions", init)
+    await login.scriptRequest(user.id, "/v1/rerank", { method: "POST", body: "{}" })
+    assert.deepEqual(state.calls.map(({ path, team }) => [path, team]), [
+      ["/v1/chat/completions", "team-b"], ["/mcp", "team-b"], ["/v1/chat/completions", "team-b"],
+      ["/user/info", "team-b"], ["/key/generate", "team-b"], ["/v1/rerank", null],
+    ])
+    assert.equal(state.calls.at(-1)?.auth, "Bearer issued")
+  })
+
+  it("renews while the chosen team stays in the groups and stops when it leaves", async t => {
+    const { state, signIn } = world(t)
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const user = await signIn(login, "team-b")
+    state.groups = ["a-new-group", "team-b"]
+    state.now += 590_000
+    assert.equal((await login.request(user.id, "/v1/models")).status, 200)
+    assert.equal(state.calls.at(-1)?.team, "team-b")
+    state.groups = ["a-new-group", "team-a"]
+    state.now += 590_000
+    await assert.rejects(login.request(user.id, "/v1/models"), SignInRequired)
+  })
+
+  it("keeps today's team and sends no header with one group or no LiteLLM team", async t => {
+    const { state, signIn } = world(t)
+    for (const groups of [["team-b"], ["sales", "all-staff"]]) {
+      state.groups = groups
+      state.calls = []
+      const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+      const user = await signIn(login)
+      assert.equal(user.teamId, groups.toSorted()[0])
+      assert.equal(user.teams, undefined)
+      if (groups.length === 1) assert.deepEqual(state.calls, [])
+      await assert.rejects(signIn(login, "team-a"), SignInRequired)
+      await login.request(user.id, "/v1/models")
+      assert.equal(state.calls.at(-1)?.team, null)
+    }
+  })
+
+  it("signs in while LiteLLM is down, on the team used before when there is one", async t => {
+    const { state, signIn } = world(t)
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    state.down = true
+    const unknown = await signIn(login)
+    assert.deepEqual([unknown.teamId, unknown.teams], ["all-staff", undefined])
+    state.down = false
+    const chosen = await signIn(login, "team-b")
+    state.down = true
+    assert.deepEqual(await signIn(login), chosen)
+    state.groups = ["all-staff", "team-a"]
+    assert.equal((await signIn(login)).teamId, "team-a")
+  })
+
+  /** Starts automations the way the scheduler does, and reports whose access each run has. */
+  async function automations(t: TestContext, config = accountsConfig) {
+    const { state, webSignIn } = world(t)
+    const server = await serverWithSso(config)
+    t.after(() => server.close())
+    const { app, store, orchestrator } = server
+    const browser = webSignIn(server)
+    const signIn = async (teamId?: string) => {
+      const { cookies } = await browser(teamId ? { teamId } : undefined)
+      const id: string = (await app.inject({ url: "/api/me", cookies })).json().user.id
+      return { id, cookies }
+    }
+    const start = async (ownerId: string) => {
+      const now = new Date().toISOString()
+      const automation = AutomationSchema.parse({
+        id: `auto-${randomUUID()}`, name: "Nightly", ownerId, triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now,
+      })
+      await store.upsertAutomation(automation)
+      const task = await orchestrator.startTask({ automation, userId: ownerId, prompt: automation.prompt })
+      assert.ok(task)
+      const access = async () => await automationCreator(store, task.run, task.session) ? task.session.teamId : "no access"
+      return { access }
+    }
+    const startNow = async (ownerId: string) => (await start(ownerId)).access()
+    return { state, server, store, signIn, start, startNow }
+  }
+
+  it("runs automations on the team they were made in after a switch, a sign-out, and an expired token", async t => {
+    const { state, server, signIn, start, startNow } = await automations(t)
+    // Someone whose first group is not a team was on that group's account before teams were checked.
+    state.down = true
+    const before = await signIn()
+    state.down = false
+    const a = await signIn("team-a")
+    const running = await start(a.id)
+    const b = await signIn("team-b")
+    assert.equal(new Set([before.id, a.id, b.id]).size, 3)
+    const teams = async () => [await startNow(before.id), await startNow(a.id), await startNow(b.id), await running.access()]
+    assert.deepEqual(await teams(), ["all-staff", "team-a", "team-b", "team-a"])
+
+    await server.app.inject({ method: "POST", url: "/api/auth/logout", cookies: b.cookies, headers: { origin: publicUrl } })
+    state.now += 8 * 24 * 3600_000
+    assert.deepEqual(await teams(), ["all-staff", "team-a", "team-b", "team-a"])
+  })
+
+  it("ends a team's automation access once the person leaves the team, without a new sign-in", async t => {
+    const { state, signIn, start, startNow } = await automations(t)
+    const a = await signIn("team-a")
+    const running = await start(a.id)
+    const b = await signIn("team-b")
+    state.groups = ["all-staff", "team-b"]
+    state.now += 3600_000
+    assert.deepEqual([await startNow(a.id), await running.access(), await startNow(b.id)], ["no access", "no access", "team-b"])
+    state.groups = []
+    await signIn()
+    assert.equal(await startNow(a.id), "no access")
+  })
+
+  it("ends automation access when the identity provider refuses to renew the login, until the next sign-in", async t => {
+    const { state, signIn, startNow } = await automations(t)
+    const a = await signIn("team-a")
+    state.renewalRefused = true
+    state.now += 3600_000
+    assert.equal(await startNow(a.id), "no access")
+    state.renewalRefused = false
+    await signIn("team-a")
+    assert.equal(await startNow(a.id), "team-a")
+  })
+
+  it("follows the person's current team when the login cannot be renewed", async t => {
+    const setups = { "no token exchange": { ...accountsConfig, litellmApiUrl: undefined }, "no refresh token": accountsConfig }
+    for (const [name, config] of Object.entries(setups)) await t.test(name, async t => {
+      const { state, store, signIn, startNow } = await automations(t, config)
+      state.refreshTokens = false
+      state.groups = ["team-a"]
+      const a = await signIn()
+      state.groups = ["team-b"]
+      state.now += 7200_000
+      await signIn()
+      assert.equal(await startNow(a.id), "team-b")
+      if (config.litellmApiUrl) return
+      await store.updateGatewayGrant(a.id, async () => null)
+      assert.equal(await startNow(a.id), "team-b")
+    })
+  })
+
+  it("runs a password account's automations on the team an admin gave it", async t => {
+    const { store, startNow } = await automations(t)
+    await store.ensureUser({
+      id: "local", email: "local@example.test", name: "Local", role: "member", teamId: "team-b", passwordHash: await hashPassword("a long password"),
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    assert.equal(await startNow("local"), "team-b")
+  })
+
+  it("keeps a team's shared bots with that team after their owner switches", async t => {
+    const { store, signIn } = await automations(t)
+    const a = await signIn("team-a")
+    const now = new Date().toISOString()
+    const bot = BotSchema.parse({ id: "bot", name: "Reviewer", ownerId: a.id, visibility: "team", createdAt: now, updatedAt: now })
+    await signIn("team-b")
+    assert.deepEqual([await canUseBot(store, bot, "mate", "team-a"), await canUseBot(store, bot, "mate", "team-b")], [true, false])
+  })
 })

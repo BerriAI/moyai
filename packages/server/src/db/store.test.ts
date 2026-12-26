@@ -5,7 +5,7 @@ import pg from "pg"
 import { RunSchema, SessionSchema } from "@moyai/shared"
 import { MemoryStore, PostgresStore, groupPullRequestSummaries } from "./store.js"
 import { SessionWakes } from "../runtime/session-wakes.js"
-import { Accounts, hashPassword } from "../auth/accounts.js"
+import { Accounts, findDirectoryUser, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -326,6 +326,28 @@ it("upserts session pull requests and updates status on new head commits", { ski
   const replaced = await store.upsertSessionPullRequest({ ...base, headSha: nextSha })
   assert.equal(replaced.headSha, nextSha)
   assert.equal(replaced.status, "open")
+})
+
+it("reads an account's saved login on the transaction's own Postgres connection", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2000 })
+  const store = new PostgresStore(pool)
+  const id = `oidc-${randomUUID()}`
+  t.after(async () => {
+    try {
+      await pool.query("DELETE FROM users WHERE id = $1", [id])
+      await pool.query("DELETE FROM gateway_grants WHERE user_id = $1", [id])
+    } finally {
+      await store.close()
+    }
+  })
+  await store.init()
+  await store.ensureUser({
+    id, email: `${id}@example.test`, name: "Alice", role: "member", teamId: "team-b", passwordHash: null, disabled: false,
+    sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  store.savedLogin = async (accountId, store) => await store.getGatewayGrant(accountId) ? { teamId: "team-a" } : null
+  await store.updateGatewayGrant(id, async () => "login")
+  assert.equal((await store.withTaskLock(null, null, tx => findDirectoryUser(tx, id)))?.teamId, "team-a")
 })
 
 it("links an SSO sign-in to the password account with the same email in Postgres", { skip: !databaseUrl }, async t => {

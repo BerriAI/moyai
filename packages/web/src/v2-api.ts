@@ -299,6 +299,8 @@ export const api = {
   resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
+  /** Signs in again on another of the person's teams. The identity provider usually answers without asking anything. */
+  switchTeam: (teamId: string) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", body: JSON.stringify({ teamId }) }),
   logout: async () => {
     signingOut = true
     try {

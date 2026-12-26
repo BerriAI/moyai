@@ -16,7 +16,7 @@ import { stripTrailingSlashes } from "../gateway/url.js"
 import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
 import { readResponsePreference, ResponsePreferenceText, writeResponsePreference } from "../response-preferences.js"
 import type { ProfileStore } from "../profiles.js"
-import { teamAlias } from "../team-aliases.js"
+import { readTeamAliases } from "../team-aliases.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
 export const Email = z.string().trim().toLowerCase().email().max(254)
@@ -24,6 +24,7 @@ export const DisplayName = z.string().trim().min(1).max(160)
 
 const Setup = z.object({ name: DisplayName, email: Email, password: Password })
 const SignIn = z.object({ email: z.string().max(254), password: z.string().max(256) })
+const SignInStart = z.object({ teamId: z.string().min(1).max(255).optional() }).strict()
 const ResponsePreferenceInput = z.object({ accountId: z.string().min(1), text: ResponsePreferenceText.nullable() }).strict()
 const SessionPreferenceInput = z.object({ accountId: z.string().min(1), choice: SessionPreferenceSchema.nullable() }).strict()
 
@@ -73,11 +74,14 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const account = await accounts?.me(user)
     const gateway = await gatewaySettings?.current()
     // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
+    const aliases = store && await readTeamAliases(store)
+    const teams = user.teams ?? []
     const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
     return {
-      user: { ...user, permissions: user.permissions ?? builtInPermissions(user.role) ?? [...BASELINE_PERMISSIONS] },
+      user: { ...user, teams: undefined, permissions: user.permissions ?? builtInPermissions(user.role) ?? [...BASELINE_PERMISSIONS] },
       directoryId: account?.id ?? null,
-      teamAlias: store ? await teamAlias(store, user.teamId) : null,
+      teamAlias: aliases?.get(user.teamId ?? "") ?? null,
+      teams: teams.length > 1 ? teams.map(id => ({ id, alias: aliases?.get(id) ?? null })) : undefined,
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
       responsePreference: store && await readResponsePreference(store, account?.id ?? directoryId(user)),
       signIn,
@@ -178,9 +182,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const unavailableError = config.authMode === "litellm"
       ? "LiteLLM Gateway sign-in is temporarily unavailable."
       : "Single sign-on is unavailable. Ask an admin to check the SSO settings."
-    app.post(login.startPath, { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (_request, reply) => {
+    app.post(login.startPath, { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
+      const { teamId } = SignInStart.parse(request.body ?? {})
       try {
-        const { url, flow, maxAge } = await login.begin()
+        const { url, flow, maxAge } = await login.begin(teamId)
         reply.header("cache-control", "no-store").setCookie(cookie, flow, { ...ssoOptions, maxAge })
         return { url }
       } catch {

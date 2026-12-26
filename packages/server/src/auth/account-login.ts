@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
 import type { AppConfig } from "../config.js"
-import type { Store } from "../db/store.js"
+import type { SavedLoginReader, Store } from "../db/store.js"
 import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { gatewayBearerExpiry } from "../gateway/errors.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
@@ -78,7 +78,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return login
   }
 
-  async begin() { return (await this.login()).begin() }
+  async begin(teamId?: string) { return (await this.login()).begin(teamId) }
   async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string) {
     return (await this.login()).finish(cookie, state, code, previousSession)
   }
@@ -142,6 +142,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const login = await this.provider.current()
     return Boolean(login && await login.hasActiveGrant(userId, expectedRevision, providerScope))
   }
+
+  readonly savedLogin: SavedLoginReader = async (accountId, store) => (await this.provider.current())?.savedLogin?.(accountId, store)
 
   async resolveRunRevision(userId: string, runRevision: string) {
     const login = await this.login()

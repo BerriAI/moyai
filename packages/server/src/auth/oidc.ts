@@ -4,7 +4,8 @@ import {
 } from "node:crypto"
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
-import type { Store } from "../db/store.js"
+import { TEAM_HEADER, confirmedTeam, gatewayTeams, keepsTeam, pickTeam } from "./team-choice.js"
+import type { SavedLoginReader, Store } from "../db/store.js"
 import { gatewayBearerExpiry, readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
 import {
   SESSION_SECONDS, SignInRequired, RenewalUnavailable, carryBrowserRevisions, matchesGrant, endBrowserSession,
@@ -70,6 +71,8 @@ interface OidcFlow {
   nonce: string
   verifier: string
   scopes?: string
+  /** The team the person asked for, when they switch teams. */
+  teamId?: string
   expires: number
 }
 
@@ -189,11 +192,6 @@ function claimedGroups(claims: Record<string, unknown>, claimName: string): stri
   const groups = (Array.isArray(value) ? value : [value])
     .flatMap(entry => typeof entry === "string" && entry.trim() ? [entry.trim()] : [])
   return [...new Set(groups)].sort()
-}
-
-/** Whether a renewed login still has the account's team. */
-function keepsTeam(user: AuthUser, groups: string[]): boolean {
-  return (groups[0] ?? null) === user.teamId
 }
 
 function computeRenewAt(nowMs: number, expiresAtMs: number): number {
@@ -548,7 +546,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     throw new Error("OIDC token request failed")
   }
 
-  async begin() {
+  async begin(teamId?: string) {
     const metadata = await this.discovery()
     const scopes = metadata.scopesSupported?.includes(this.teamClaim) && !this.scopes.split(" ").includes(this.teamClaim)
       ? `${this.scopes} ${this.teamClaim}`
@@ -561,6 +559,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       nonce,
       verifier,
       scopes,
+      teamId,
       expires: Date.now() + FLOW_SECONDS * 1000,
     } satisfies OidcFlow)
     const params = new URLSearchParams({
@@ -610,14 +609,21 @@ export class OidcLogin implements DelegatedGatewayLogin {
       console.warn(`OIDC sign-in has no usable team claim ${JSON.stringify(this.teamClaim)} in the verified token (requested scopes: ${JSON.stringify(flow.scopes ?? this.scopes)}). Configure the identity provider to emit the team claim.`)
     }
     const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
-    const teamId = groups[0] ?? null
+    const subject = `oidc-${digest(JSON.stringify([this.issuer, verified.sub]))}`
+    const lastAccount = await this.subjects.resolve(subject)
+    const { teamId, teams } = pickTeam({
+      groups, lastAccount, wanted: flow.teamId,
+      confirmed: await this.confirmedTeams(groups, tokens?.bearerToken, lastAccount),
+      accountId: team => this.accountId(verified.sub, team),
+    })
     const user: AuthUser = {
       id: this.accountId(verified.sub, teamId),
       email: verified.email ?? "",
       name: (verified.name ?? verified.email ?? verified.sub).slice(0, 160),
       role: "member",
       teamId,
-      subject: `oidc-${digest(JSON.stringify([this.issuer, verified.sub]))}`,
+      ...(teams && { teams }),
+      subject,
       emailVerified: verified.emailVerified,
     }
     const grant: OidcGrant = {
@@ -660,6 +666,20 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
   private accountId(sub: string, teamId: string | null): string {
     return `oidc-${digest(JSON.stringify([this.issuer, sub, teamId]))}`
+  }
+
+  /** The groups LiteLLM accepts as teams, or none when the login has a single group and there is nothing to choose. */
+  private async confirmedTeams(groups: string[], bearer: string | undefined, lastAccount: string | undefined): Promise<string[]> {
+    if (!this.gatewayRoot || !bearer || groups.length < 2) return []
+    const teams = await gatewayTeams(this.gatewayRoot, bearer, groups).catch(async () => {
+      console.warn("LiteLLM did not answer which sign-in groups are teams. Moyai is using the teams from the last sign-in.")
+      const last = lastAccount
+        ? this.open<OidcGrant>(`oidc-grant:${lastAccount}`, await this.store.getGatewayGrant(lastAccount))
+        : null
+      return groups.filter(group => last?.user.teams?.includes(group))
+    })
+    if (!teams.length) console.warn("No group in this sign-in is confirmed as a LiteLLM team, so Moyai does not tell LiteLLM which team to use.")
+    return teams
   }
 
   /**
@@ -799,6 +819,14 @@ export class OidcLogin implements DelegatedGatewayLogin {
       (scope === "binding" || !needsSignIn(current)))
   }
 
+  readonly savedLogin: SavedLoginReader = async (accountId, store) => {
+    if (!this.hasGatewayExchange) return
+    const saved = this.open<OidcGrant>(`oidc-grant:${accountId}`, await store.getGatewayGrant(accountId))
+    if (!saved || saved.awaitingSignIn) return null
+    if (!saved.tokens || needsSignIn(saved)) return
+    return { teamId: saved.user.teamId }
+  }
+
   async freshRequestIdentity(userId: string, revision: string): Promise<AuthUser | undefined> {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
     if (!current || !matchesGrant(current, userId, revision) || needsSignIn(current)) return
@@ -849,10 +877,12 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     const grant = await this.grant(userId, revision)
     if (!grant.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
+    const team = confirmedTeam(grant.user)
     const send = (bearer: string) => withUpstreamRequest(signal => {
       signal?.throwIfAborted()
       const headers = new Headers(init.headers)
       headers.set("authorization", `Bearer ${bearer}`)
+      if (team) headers.set(TEAM_HEADER, team)
       return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
     }, init.signal, onUpstreamRequest)
     const response = await send(grant.tokens.bearerToken)

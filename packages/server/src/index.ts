@@ -146,6 +146,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     sessionLogin = slackLogin = login
     gatewayLogin = login
   }
+  store.savedLogin = gatewayLogin?.savedLogin
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
   const runtimeSettings = new RuntimeSettings(config, store)

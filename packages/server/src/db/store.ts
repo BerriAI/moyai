@@ -79,6 +79,8 @@ export interface DirectoryUser {
   lastSignInAt: string | null
   /** The identity provider vouched for `email`, or an admin assigned it. Unverified emails stay out of workload identity tokens. */
   emailVerified?: boolean
+  /** The account's saved login ended, because the person left its team or the identity provider refused to renew it. */
+  loginEnded?: boolean
 }
 
 export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt" | "emailVerified">>
@@ -196,6 +198,9 @@ type AutomationOutcome = {
   lastStartError?: string | null
 }
 
+/** Null once the login has ended. Undefined when it is never renewed, so it cannot tell whether the person left the team. */
+export type SavedLoginReader = (accountId: string, store: Store) => Promise<{ teamId: string | null } | null | undefined>
+
 export interface Store {
   readonly attachments: AttachmentStore
   readonly media: MediaStore
@@ -203,6 +208,8 @@ export interface Store {
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
+  /** Reads an account's team from its sealed login. The server sets this when people sign in through a gateway login. */
+  savedLogin?: SavedLoginReader
   listGatewayGrants(prefix: string, suffix?: string): Promise<{ key: string; encrypted: string }[]>
   init(): Promise<void>
   close(): Promise<void>
@@ -479,6 +486,7 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
   readonly media: PostgresMedia
+  savedLogin?: SavedLoginReader
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly transactional: boolean
@@ -514,9 +522,15 @@ export class PostgresStore implements Store {
     else callback()
   }
 
+  private within(tx: PostgresStore["db"], callbacks?: Array<() => void>) {
+    const store = new PostgresStore(this.pool, tx, callbacks)
+    store.savedLogin = this.savedLogin
+    return store
+  }
+
   private async transaction<T>(fn: (store: PostgresStore, db: PostgresStore["db"]) => Promise<T>): Promise<T> {
     const callbacks: Array<() => void> = []
-    const result = await this.db.transaction(tx => fn(new PostgresStore(this.pool, tx, callbacks), tx))
+    const result = await this.db.transaction(tx => fn(this.within(tx, callbacks), tx))
     for (const callback of callbacks) this.afterCommit(callback)
     return result
   }
@@ -1151,7 +1165,7 @@ export class PostgresStore implements Store {
   }
 
   async getGatewayGrant(userId: string): Promise<string | null> {
-    const result = await this.pool.query("SELECT encrypted FROM gateway_grants WHERE user_id = $1", [userId])
+    const result = await this.db.execute<{ encrypted: string }>(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
     return result.rows[0]?.encrypted ?? null
   }
 
@@ -1231,7 +1245,7 @@ export class PostgresStore implements Store {
       // A harness switch can inherit a folder that has just been deleted.
       const folder = await tx.execute(sql`SELECT id FROM session_folders
         WHERE id = ${s.folderId} AND user_id = ${s.userId} FOR KEY SHARE`)
-      return new PostgresStore(this.pool, tx).insertSession(folder.rowCount ? s : { ...s, folderId: null })
+      return this.within(tx).insertSession(folder.rowCount ? s : { ...s, folderId: null })
     })
   }
 
@@ -2538,6 +2552,7 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  savedLogin?: SavedLoginReader
   async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }

@@ -1141,6 +1141,8 @@ export class SessionOrchestrator {
   // No sandbox, model or Temporal RPC runs inside the admission transaction.
   async startTask(input: TaskRequest) {
     const { bot, automation: requestedAutomation } = input
+    // Renewing the creator's login shows whether they still have the team. Their access is checked on each use.
+    if (requestedAutomation) await this.gateway.login?.account(requestedAutomation.ownerId, undefined, "task").catch(() => {})
     const account = requestedAutomation ? undefined : await this.gateway.login?.account(input.userId, input.loginRevision, "task")
     let notification: SessionEvent | undefined
     const task = await this.store.withTaskLock(bot?.id ?? null, requestedAutomation?.id ?? null, async store => {

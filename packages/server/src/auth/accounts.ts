@@ -71,9 +71,16 @@ export async function isActiveDirectoryUser(store: Store, id: string): Promise<b
   return Boolean(user && !user.disabled)
 }
 
-/** The directory row for a person, by their row ID, their stable subject, or a team-scoped sign-in ID they hold. */
+/**
+ * The directory row for a person, by their row ID, their stable subject, or a team-scoped sign-in ID they hold.
+ * A sign-in ID gets the team of its own saved login, which can differ from the team the person is using now.
+ */
 export async function findDirectoryUser(store: Store, id: string): Promise<DirectoryUser | null> {
-  return (await store.getUser(id)) ?? store.findUserByGrant(id)
+  const user = (await store.getUser(id)) ?? await store.findUserByGrant(id)
+  if (!user || (user.passwordHash && user.id === id)) return user
+  const login = await store.savedLogin?.(id, store)
+  if (login === undefined) return user
+  return login ? { ...user, teamId: login.teamId } : { ...user, loginEnded: true }
 }
 
 export class Accounts {
