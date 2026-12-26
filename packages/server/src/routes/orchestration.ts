@@ -5,7 +5,7 @@ import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePointSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
-  type MoyaiApiDenialClass, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
+  type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -120,7 +120,7 @@ function messageText(event: SessionEvent): string {
 
 const MAX_API_RESPONSE_CHARS = 24000
 
-// Route errors can reflect request or upstream data. Only relay known public denial text.
+// Route errors can reflect request or upstream data. Only relay known public denial and not-found text.
 const apiDenialClasses = new Map<string, MoyaiApiDenialClass>([
   ["Allow this channel before joining.", "slack_channel_not_allowed"],
   ["Choose a public channel in this workspace.", "slack_public_channel_only"],
@@ -137,14 +137,23 @@ const apiDenialClasses = new Map<string, MoyaiApiDenialClass>([
   ["Only a gateway admin can set up this connector.", "role_permission_missing"],
 ])
 
-function apiDenialReason(body: string) {
+const apiNotFoundClasses = new Map<string, MoyaiApiNotFoundClass>([
+  ["Session not found", "session_not_found"],
+  ["This folder does not exist in the workspace.", "folder_not_found"],
+  ["This file does not exist in the workspace.", "file_not_found"],
+  ["Bot not found", "bot_not_found"],
+  ["Parent session not found", "parent_session_not_found"],
+  ["Project not found", "project_not_found"],
+])
+
+function knownApiReason<Cause>(body: string, classes: ReadonlyMap<string, Cause>) {
   if (body.length > MAX_API_RESPONSE_CHARS) return
   try {
     const data: unknown = JSON.parse(body)
     if (!data || typeof data !== "object") return
     for (const reason of [Reflect.get(data, "error"), Reflect.get(data, "message")]) {
       if (typeof reason !== "string") continue
-      const cause = apiDenialClasses.get(reason)
+      const cause = classes.get(reason)
       if (cause) return { cause, reason }
     }
   } catch { /* not JSON */ }
@@ -199,11 +208,11 @@ export function apiTarget(method: string, path: string): { url: string } | { err
  * raw IDs normalized to :id, and an error class carrying method + route slug
  * plus the HTTP status, or "failed" when no HTTP response exists.
  */
-export function moyaiApiFailure(method: string, routePattern: string | undefined, outcome: number | "failed", cause?: MoyaiApiDenialClass) {
+export function moyaiApiFailure(method: string, routePattern: string | undefined, outcome: number | "failed", cause?: MoyaiApiDenialClass | MoyaiApiNotFoundClass) {
   const route = routePattern?.startsWith("/api/") ? routePattern.replace(/:[^/]+|\*/g, ":id") : "/api/unknown"
   const slug = route.slice("/api/".length).toLowerCase().replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "").slice(0, MOYAI_API_ROUTE_SLUG_LIMIT) || "unknown"
-  return { route, errorClass: `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${outcome === 403 && cause ? `${cause}.` : ""}${outcome}` as const }
+  return { route, errorClass: `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${(outcome === 403 || outcome === 404) && cause ? `${cause}.` : ""}${outcome}` as const }
 }
 
 function apiDenialResult(method: string, { route, reason, errorClass }: MoyaiApiDenial, actingRole: AuthUser["role"], cached = false) {
@@ -517,7 +526,7 @@ export function registerOrchestration(
             ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
           })))
           if (response.statusCode === 403) {
-            const detail = apiDenialReason(response.body)
+            const detail = knownApiReason(response.body, apiDenialClasses)
             const { route, errorClass } = moyaiApiFailure(method, matched.pattern, 403, detail?.cause)
             const reason = detail?.reason ?? "The route did not report a specific access requirement."
             const denial = { route, reason, errorClass }
@@ -526,9 +535,13 @@ export function registerOrchestration(
           }
           if (response.statusCode >= 400) {
             const status = response.statusCode
-            const { route, errorClass } = moyaiApiFailure(method, matched.pattern, status)
-            const message = `${method} ${route} returned HTTP ${status}.`
-            return textResult({ error: message, route, status }, errorClass, message)
+            const unmatched = status === 404 && !matched.pattern?.startsWith("/api/")
+            const detail = status === 404 && !unmatched ? knownApiReason(response.body, apiNotFoundClasses) : undefined
+            const { route, errorClass } = moyaiApiFailure(method, matched.pattern, status, unmatched ? "route_not_found" : detail?.cause)
+            const explanation = unmatched ? "There is no Moyai API route for this method and path. Call moyai_api_routes to list the routes."
+              : status === 404 ? detail?.reason ?? "The route exists, but what it looked up was not found." : ""
+            const message = `${method} ${route} returned HTTP ${status}.${explanation && ` ${explanation}`}`
+            return textResult({ error: message, route, status, ...(detail && { reason: detail.reason }) }, errorClass, message)
           }
           if (method !== "GET") await store.clearMoyaiApiDenials(runId).catch(() => {})
           let data: unknown = response.body
