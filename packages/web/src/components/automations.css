@@ -16,3 +16,51 @@
 @container management-panel (max-width: 620px) {
   .automation-row .management-actions { width: 100%; padding-inline-start: 22px; }
 }
+
+/* Automations page. Who runs it sits under the name and the next run under the schedule, so each row scans as three things. */
+.automations-page .management-heading-actions .management-search { width: 220px; }
+.automation-columns { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.15fr) minmax(0, 1fr); gap: 28px; align-items: center; width: 100%; padding: 12px; text-align: left; }
+.automation-list-head { padding-block: 0 8px; font-size: 12px; color: var(--ui-muted); }
+.automation-list, .automation-runs { list-style: none; margin: 0; padding: 0; }
+.automation-list li { border-top: 1px solid var(--ui-border); }
+.automation-list button { min-height: 64px; border-radius: var(--ui-radius); }
+.automation-list button:hover, .automation-runs button:hover { background: var(--ui-hover); }
+.automation-list small { font-size: 12px; margin-top: 1px; }
+.automation-title { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.automation-title > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.automation-title b { font-weight: 500; }
+.automation-title .bot-avatar { width: 28px; height: 28px; flex: none; }
+.automation-when { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.automation-last { font-size: 13px; color: var(--ui-muted); }
+.automation-list [data-paused] :is(b, .automation-when) { color: var(--ui-muted); }
+.run-state { display: inline-flex; align-items: center; gap: 7px; min-width: 0; font-size: 13px; color: var(--ui-muted); }
+.run-state[data-state=finished] svg { color: var(--ui-success); }
+.run-state[data-state=running] :is(svg, .run-word) { color: var(--ui-accent); }
+.run-state[data-state=failed] :is(svg, .run-word) { color: var(--ui-danger); }
+.run-state:is([data-state=approval], [data-state=sign_in]) :is(svg, .run-word) { color: var(--ui-warning); }
+.automation-detail { max-width: 760px; }
+.automation-back { align-self: flex-start; margin: 0 0 -14px -10px; color: var(--ui-muted); }
+.automation-facts { display: flex; flex-wrap: wrap; gap: 14px 40px; margin: 0; }
+.automation-facts dt { font-size: 12px; color: var(--ui-muted); margin-bottom: 3px; }
+.automation-facts dd { display: flex; align-items: center; gap: 8px; min-height: 24px; margin: 0; overflow-wrap: anywhere; }
+.automation-facts .bot-avatar { width: 24px; height: 24px; flex: none; }
+.automation-block h2 { font-size: 13px; font-weight: 500; letter-spacing: 0; color: var(--ui-muted); margin-bottom: 8px; }
+.automation-block h2 span { margin-left: 7px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.automation-prompt { margin: 0; padding: 14px 16px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; background: var(--ui-secondary); border-radius: 12px; }
+.automation-runs li + li { border-top: 1px solid var(--ui-border); }
+.automation-runs button { display: grid; grid-template-columns: 128px minmax(0, 1fr) auto 14px; gap: 12px; align-items: center; width: 100%; min-height: 42px; padding: 8px; text-align: left; border-radius: var(--ui-radius); }
+.automation-run-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.automation-runs time { font-size: 12px; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+.automation-runs button > svg { color: var(--ui-muted); }
+@container management-panel (max-width: 620px) {
+  .automations-page .management-heading-actions { width: 100%; flex-wrap: nowrap; }
+  .automations-page .management-heading-actions .management-search { flex: 1; min-width: 0; width: auto; }
+  .automations-page .automation-detail .management-heading-actions { width: auto; }
+  .automation-list-head { display: none; }
+  .automation-columns { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding-inline: 4px; }
+  .automation-title { grid-column: 1 / -1; }
+  .automation-when { padding-left: 40px; }
+  .automation-last { align-self: start; }
+  .automation-runs button { grid-template-columns: minmax(0, 1fr) auto 14px; gap: 2px 12px; padding-block: 10px; }
+  .automation-run-title { grid-column: 1 / -1; grid-row: 1; }
+}

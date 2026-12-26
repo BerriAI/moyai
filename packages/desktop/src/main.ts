@@ -17,6 +17,8 @@ const UPDATE_CHECK_MS = 6 * 60 * 60_000
 const mac = process.platform === "darwin"
 const shellPage = join(__dirname, "../pages/shell.html")
 
+// Otherwise any local program could relaunch the app with a debugging port and read its cookies.
+if (app.isPackaged) for (const name of ["remote-debugging-port", "remote-debugging-pipe"]) app.commandLine.removeSwitch(name)
 if (process.env.MOYAI_DESKTOP_USER_DATA) app.setPath("userData", process.env.MOYAI_DESKTOP_USER_DATA)
 const state = new StateFile(join(app.getPath("userData"), "state.json"))
 let origin = serverOrigin(process.env.MOYAI_DESKTOP_URL || state.current.origin || "") ?? undefined

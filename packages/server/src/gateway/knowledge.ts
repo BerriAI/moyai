@@ -31,12 +31,12 @@ async function send(request: Request, path: string, method = "GET", input?: obje
   return data
 }
 
-export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string) {
+export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string, incognito = false) {
   const login = gateway.login
   if (!login?.connectorRequest) throw forbidden()
   const account = await login.account(userId, revision, revision ? "task" : undefined)
   const user: Request = (path, init) => login.connectorRequest!(userId, path, init, account.revision)
-  if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined)
+  if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined, incognito)
   const bot = await store.getBot(botId)
   if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
   const agent = await gateway.botKnowledge.forBot(bot.id)
@@ -44,13 +44,15 @@ export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId
 }
 
 export class Knowledge {
-  constructor(private user: Request, private bot?: { id: string; name: string; request: Request }, private team?: string) {}
+  constructor(private user: Request, private bot?: { id: string; name: string; request: Request }, private team?: string,
+    /** An incognito chat never saves to a shared space unless asked. */
+    readonly personalOnly = false) {}
 
   get defaultScope(): "agent" | "personal" { return this.bot ? "agent" : "personal" }
 
   /** A bot shares with its users. A person shares with their own team when the gateway lists it, else keeps it personal. */
   async saveDestination(): Promise<{ scope: Scope; scope_id?: string }> {
-    if (this.bot || !this.team) return { scope: this.defaultScope }
+    if (this.bot || !this.team || this.personalOnly) return { scope: this.defaultScope }
     const teams = await this.search({ scope: "team", page_size: 1 })
     return "spaces" in teams && teams.spaces.some(s => s.scope_id === this.team)
       ? { scope: "team", scope_id: this.team } : { scope: "personal" }

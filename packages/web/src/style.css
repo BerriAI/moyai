@@ -36,7 +36,8 @@
   :focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 }
 
-.app { height: 100dvh; grid-template-rows: minmax(0, 1fr); display: grid; grid-template-columns: auto minmax(0, 1fr); overflow: hidden; }
+/* Clip, not hidden: a hidden box still scrolls from script, so scrollIntoView() inside an artifact frame moved the whole app. */
+.app { height: 100dvh; grid-template-rows: minmax(0, 1fr); display: grid; grid-template-columns: auto minmax(0, 1fr); overflow: clip; }
 @keyframes spin-icon { to { transform: rotate(360deg); } }
 @keyframes appear { from { opacity: 0; transform: translateY(3px); } }
 .spinning, .session-status:is([data-status="running"], [data-status="allocating"], [data-status="checkpointing"]) svg {

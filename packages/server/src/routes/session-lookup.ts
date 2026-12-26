@@ -1,4 +1,3 @@
-import { isDotSession } from "@moyai/shared"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
@@ -6,6 +5,7 @@ import { z } from "zod"
 import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
+import { reachableSessions } from "../runtime/incognito.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
@@ -62,12 +62,14 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ query, limit = 20 }) => {
       try {
-        // Drop Dots before applying the limit so they never take a result slot.
-        const all = await store.listSessions(principal)
+        const reachable = await reachableSessions(store, caller, principal)
+        const ids = new Set(reachable.map(session => session.id))
+        // Ask for enough matches that hidden sessions never take a result slot.
+        const hidden = (await store.listSessions(principal)).length - reachable.length
         const matches = query
-          ? await store.searchSessions(principal, query, limit + all.filter(isDotSession).length)
-          : all.map(session => ({ session, match: null }))
-        const sessions = matches.filter(({ session }) => !isDotSession(session)).slice(0, limit).map(({ session, match }) => ({
+          ? (await store.searchSessions(principal, query, limit + hidden)).filter(({ session }) => ids.has(session.id))
+          : reachable.map(session => ({ session, match: null }))
+        const sessions = matches.slice(0, limit).map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
         }))
@@ -86,8 +88,8 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ sessionId, limit = 40, beforeSeq }) => {
       try {
-        const target = await store.getSession(sessionId)
-        if (!target || isDotSession(target) || target.userId !== principal) {
+        const target = (await reachableSessions(store, caller, principal)).find(session => session.id === sessionId)
+        if (!target) {
           return terminalSessionLookup()
         }
         // One extra row and character tell us if there is another page or a truncated message.

@@ -78,6 +78,7 @@ export const SESSION_GIT_TIMEOUTS = {
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+  .describe('Repository in "owner/repo" format')
 
 /**
  * Repository key accepted from agents: bare "owner/name" for GitHub, or

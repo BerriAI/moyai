@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
+import { AutomationSchema, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -15,6 +15,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   webhookProvider: true,
   triggerFilter: true,
   prompt: true,
+  conditionScript: true,
   harnessId: true,
   blueprintId: true,
   maxConcurrency: true,
@@ -24,6 +25,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
 export type CreateAutomationInput = {
   name: string
   prompt: string
+  conditionScript?: string | null
   botId?: string | null
   triggerType?: "cron" | "webhook"
   cronExpression?: string | null
@@ -41,6 +43,13 @@ const GITHUB_BOT_REQUIRED = "GitHub event triggers need a bot whose GitHub ident
 
 function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode })
+}
+
+// Blank or absent means no condition. Any other non-string is left for the
+// schema to reject, so a malformed condition never silently stores no gate.
+function normalizedCondition(value: unknown): unknown {
+  if (value === undefined || value === null) return null
+  return typeof value === "string" && !value.trim() ? null : value
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -113,19 +122,18 @@ export class AutomationService {
     return `${this.config.publicUrl.replace(/\/+$/, "")}/hooks/automations/${auto.id}`
   }
 
-  async listForUser(ownerId: string): Promise<{
+  async listForUser(ownerId: string, sessions: Pick<Session, "id" | "title">[], hidden = new Set<string>()): Promise<{
     automations: Automation[]
     schedulerTimezone: string
     nextRuns: Record<string, string | null>
     sessionWakes: LiveSessionWake[]
   }> {
-    const [all, wakes, sessions] = await Promise.all([
+    const [all, wakes] = await Promise.all([
       this.store.listAutomations(),
       this.store.sessionWakes({ userId: ownerId }),
-      this.store.listSessions(ownerId),
     ])
     const automations = all
-      .filter((auto) => auto.ownerId === ownerId)
+      .filter((auto) => auto.ownerId === ownerId && !(auto.botId && hidden.has(auto.botId)))
       .map((auto) => ({ ...auto, webhookToken: null }))
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     const sessionWakes: LiveSessionWake[] = wakes
@@ -170,6 +178,7 @@ export class AutomationService {
       triggerFilter: body.triggerFilter ?? null,
       webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
+      conditionScript: normalizedCondition(body.conditionScript),
       harnessId: body.harnessId ?? fallbackHarness,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
@@ -207,7 +216,11 @@ export class AutomationService {
       : parsed.data.triggerFilter === null || replaceFilter
         ? parsed.data.triggerFilter
         : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
-    const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
+    const merged: Automation = {
+      ...current, ...parsed.data, triggerFilter, updatedAt: revision,
+      conditionScript: parsed.data.conditionScript === undefined
+        ? current.conditionScript : parsed.data.conditionScript?.trim() ? parsed.data.conditionScript : null,
+    }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
     const auto: Automation = pauseOnly ? merged : {
@@ -223,6 +236,14 @@ export class AutomationService {
     this.scheduler.schedule(saved)
     // Disclose a newly issued credential once, never on ordinary edits.
     return needsToken && !wasWebhook ? saved : { ...saved, webhookToken: null }
+  }
+
+  /** How each run went, limited to the sessions this request may list. */
+  async runStatuses(ownerId: string, id: string, sessions: Pick<Session, "id">[]): Promise<Record<string, RunStatus>> {
+    const auto = await this.store.getAutomation(id)
+    if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+    const visible = new Set(sessions.map(session => session.id))
+    return Object.fromEntries(Object.entries(await this.store.automationRunStatuses(id)).filter(([sessionId]) => visible.has(sessionId)))
   }
 
   async runNow(ownerId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {
