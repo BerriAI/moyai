@@ -4,11 +4,9 @@ import { useDropzone } from "react-dropzone"
 import { FileText, Plus, X } from "lucide-react"
 import { IMAGE_EXTENSIONS, MAX_UPLOADS, UPLOAD_CONTENT_TYPE, Upload, uploadError } from "@moyai/shared"
 import { api } from "../v2-api"
+import type { ComposerDraft, DraftUpload } from "./composerDraft"
 import { ManagementDialog } from "./ManagementUI"
 import "./attachment.css"
-
-type Draft = { key: string; file: File; loaded?: number; uploadId?: string; error?: string }
-const emptyDraft = { drafts: [] as Draft[], error: "", operationKey: "" }
 
 function formatSize(size: number) {
   if (size < 1024) return `${size} B`
@@ -17,7 +15,7 @@ function formatSize(size: number) {
 }
 
 function DraftFile({ draft, remove, submitting }: {
-  draft: Draft; remove: () => void; submitting: boolean
+  draft: DraftUpload; remove: () => void; submitting: boolean
 }) {
   const { file, loaded, error } = draft
   const [src, setSrc] = React.useState<string>()
@@ -49,25 +47,17 @@ function DraftFile({ draft, remove, submitting }: {
   </div>
 }
 
-export function useComposerUploads(submitting: boolean) {
-  const [{ drafts, error, operationKey }, draw] = React.useState(emptyDraft)
-  // What the composer holds right now. A click can arrive before a finished upload is drawn.
-  const live = React.useRef(emptyDraft)
-  const set = (change: (held: typeof emptyDraft) => typeof emptyDraft) => draw(live.current = change(live.current))
-  const setError = (error: string) => set(held => ({ ...held, error }))
-  const requests = React.useRef(new Map<string, XMLHttpRequest>())
-  React.useEffect(() => {
-    const active = requests.current
-    return () => { for (const request of active.values()) request.abort() }
-  }, [])
+export function useComposerUploads(composer: ComposerDraft) {
+  const { files, fileError, submitting } = React.useSyncExternalStore(composer.subscribe, composer.get)
+  const setError = (fileError: string) => composer.update(() => ({ fileError }))
 
-  async function upload({ key, file, uploadId }: Draft) {
+  async function upload({ key, file, uploadId }: DraftUpload) {
     if (uploadId) return uploadId
-    const update = (patch: Partial<Draft>) => set(held => ({
-      ...held, drafts: held.drafts.map(item => item.key === key ? { ...item, ...patch } : item),
+    const update = (patch: Partial<DraftUpload>) => composer.update(held => ({
+      files: held.files.map(item => item.key === key ? { ...item, ...patch } : item),
     }))
     const request = new XMLHttpRequest()
-    requests.current.set(key, request)
+    composer.requests.set(key, request)
     update({ loaded: 0, error: undefined })
     try {
       request.open("POST", `/api/uploads?name=${encodeURIComponent(file.name)}`)
@@ -86,15 +76,16 @@ export function useComposerUploads(submitting: boolean) {
     } catch (error) {
       update({ loaded: undefined, error: error instanceof Error ? error.message : "Upload failed." })
     } finally {
-      requests.current.delete(key)
+      composer.requests.delete(key)
     }
   }
 
   // Wait for every file, even on failure. A retry reuses completed uploads and the same message key.
   async function prepare() {
-    const uploadIds = await Promise.all(drafts.map(upload))
+    const { files, operationKey } = composer.get()
+    const uploadIds = await Promise.all(files.map(upload))
     // Removing a file changes the message key, which cancels the send it was part of.
-    if (uploadIds.every(id => id !== undefined) && live.current.operationKey === operationKey) return { uploadIds, operationKey }
+    if (uploadIds.every(id => id !== undefined) && composer.get().operationKey === operationKey) return { uploadIds, operationKey }
   }
 
   function add(files: File[]) {
@@ -106,17 +97,17 @@ export function useComposerUploads(submitting: boolean) {
     }
     const added = files.map(file => ({ key: crypto.randomUUID(), file }))
     const operationKey = `op-${crypto.randomUUID()}`
-    set(held => held.drafts.length + added.length > MAX_UPLOADS
-      ? { ...held, error: `Attach up to ${MAX_UPLOADS} files per message.` }
-      : { drafts: [...held.drafts, ...added], error: "", operationKey })
+    composer.update(held => held.files.length + added.length > MAX_UPLOADS
+      ? { fileError: `Attach up to ${MAX_UPLOADS} files per message.` }
+      : { files: [...held.files, ...added], fileError: "", operationKey })
   }
 
-  function remove(draft: Draft) {
-    requests.current.get(draft.key)?.abort()
-    const { uploadId } = live.current.drafts.find(item => item.key === draft.key) ?? draft
+  function remove(draft: DraftUpload) {
+    composer.requests.get(draft.key)?.abort()
+    const { uploadId } = composer.get().files.find(item => item.key === draft.key) ?? draft
     if (uploadId) void api.discardUpload(uploadId).catch(() => {}) // An unsent file also expires on the server.
     const operationKey = `op-${crypto.randomUUID()}`
-    set(held => ({ drafts: held.drafts.filter(item => item.key !== draft.key), error: "", operationKey }))
+    composer.update(held => ({ files: held.files.filter(item => item.key !== draft.key), fileError: "", operationKey }))
   }
 
   const zone = useDropzone({
@@ -143,15 +134,14 @@ export function useComposerUploads(submitting: boolean) {
   }
 
   return {
-    paste: onPaste, dropZone, error, pending: zone.isProcessing, hasFiles: drafts.length > 0, prepare,
-    clear() { set(() => emptyDraft) },
+    paste: onPaste, dropZone, error: fileError, pending: zone.isProcessing, hasFiles: files.length > 0, prepare,
     open: zone.open,
     input: <input {...zone.getInputProps()} aria-label="Choose files" />,
     button: <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
       <Plus size={19} />
     </button>,
-    previews: drafts.length > 0 && <div className="draft-files">
-      {drafts.map(draft => <DraftFile key={draft.key} draft={draft} submitting={submitting} remove={() => remove(draft)} />)}
+    previews: files.length > 0 && <div className="draft-files">
+      {files.map(draft => <DraftFile key={draft.key} draft={draft} submitting={submitting} remove={() => remove(draft)} />)}
     </div>,
   }
 }

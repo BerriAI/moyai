@@ -38,7 +38,7 @@ import { HomeBots } from "./BotsPanel"
 import { BotChatControls, BotChatSurface, useBotChatView } from "./BotChat"
 import { useApprovalTarget } from "./useApprovalTarget"
 import { BotAvatar } from "./BotAvatar"
-import type { MessageDraft } from "./Mention"
+import type { ComposerDraft } from "./composerDraft"
 import { GitHubSessionAccess } from "./GitHubAccess"
 import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode } from "./Incognito"
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
@@ -65,6 +65,8 @@ function useComposing() {
 
 interface SessionViewProps {
   session: Session | null
+  /** This session's unsent message, kept while the person looks elsewhere. */
+  composerDraft: ComposerDraft
   slackChannelName?: string
   slackDestination?: string
   /** Moyai's replies are posted there too. */
@@ -178,6 +180,7 @@ export function SessionView({
   onDecideApproval,
   onGoalChange,
   onSendNow,
+  composerDraft,
 }: SessionViewProps) {
   const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
     `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`, mentionsEnabled)
@@ -243,10 +246,15 @@ export function SessionView({
     !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const phone = usePhone()
   const [composing, setComposing] = useComposing()
-  const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
+  const { message: draft, submitting, error: sendError } = React.useSyncExternalStore(composerDraft.subscribe, composerDraft.get)
   const prompt = draft.text
-  const [submitting, setSubmitting] = React.useState(false)
-  const [submissionError, setSubmissionError] = React.useState("")
+  // A failed send is kept with its draft. Other errors describe an action in this view and leave with it.
+  const [actionError, setActionError] = React.useState("")
+  const submissionError = actionError || sendError
+  const setSubmissionError = (message: string) => {
+    setActionError(message)
+    composerDraft.update(() => ({ error: "" }))
+  }
   /** The queue refusal from submissionRefusal, pinned to the run it described; visibility is derived each render. */
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
@@ -274,7 +282,7 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = Boolean(computer.open || computer.state?.recording || computer.state?.controlled)
   const [busy, setBusy] = React.useState(false)
-  const uploads = useComposerUploads(submitting)
+  const uploads = useComposerUploads(composerDraft)
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
@@ -368,7 +376,7 @@ export function SessionView({
         return
       }
     }
-    setSubmitting(true)
+    composerDraft.update(() => ({ submitting: true }))
     setSubmissionError("")
     setRefusal(null)
     try {
@@ -376,13 +384,13 @@ export function SessionView({
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
       await onSubmitPrompt(trimmed, mentions, batch)
-      uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
-      setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
+      composerDraft.sent(prompt)
     } catch (error) {
-      setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
+      const message = error instanceof Error ? error.message : "Could not send your message. Please try again."
+      composerDraft.update(() => ({ error: message }))
     } finally {
-      setSubmitting(false)
+      composerDraft.update(() => ({ submitting: false }))
     }
   }
 
@@ -391,12 +399,12 @@ export function SessionView({
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
-      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
+      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
     <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
-      onChange={e => setDraft({ text: e.target.value, mentions: [] })}
+      onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
         if (e.key === "Enter" && !e.shiftKey) {
@@ -405,7 +413,7 @@ export function SessionView({
         } else if (e.key === "ArrowUp" && !prompt && lastSent && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
           // An empty composer recalls the last sent message, like a terminal.
           e.preventDefault()
-          setDraft({ text: lastSent, mentions: [] })
+          composerDraft.setMessage({ text: lastSent, mentions: [] })
         }
       }} />
   )

@@ -168,7 +168,8 @@ export function settleSessionSnapshot<
 
 export async function openCreatedSession<S extends { id: string }>(
   create: () => Promise<{ session: S; event?: SessionEvent | null; run?: Run | null }>,
-  activeSessionId: () => string | null,
+  /** Null while the new-session composer that sent this is still open. */
+  activeSessionId: () => string | null | undefined,
   open: (detail: { session: S; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }) => void,
   generation: { current: number },
 ) {
