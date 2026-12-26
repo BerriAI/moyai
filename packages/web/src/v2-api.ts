@@ -20,6 +20,8 @@ import type {
   DesktopSignInRequest,
   CatalogConnector,
   GatewayMcpServer,
+  A2AGatewayOptionsInput,
+  A2AGatewayOptionsView,
   GatewayOptionsInput,
   GatewayOptionsView,
   GatewaySettingsInput,
@@ -297,6 +299,10 @@ export const api = {
   saveGatewayOptions: (body: GatewayOptionsInput) =>
     req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
   resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
+  a2aGatewayOptions: () => req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway"),
+  saveA2AGatewayOptions: (body: A2AGatewayOptionsInput) =>
+    req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway", { method: "PUT", body: JSON.stringify(body) }),
+  resetA2AGatewayOptions: () => req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway", { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {

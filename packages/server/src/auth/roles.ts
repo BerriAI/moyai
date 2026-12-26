@@ -192,6 +192,7 @@ const ADMIN_ROUTE_PERMISSIONS: Array<[string, Permission[]]> = [
   ["/api/admin/settings/session-defaults", ["defaults.manage"]],
   ["/api/admin/integrations/gateway", ["gateway.manage"]],
   ["/api/admin/settings/gateway-options", ["gateway.manage"]],
+  ["/api/admin/settings/a2a-gateway", ["gateway.manage"]],
   ["/api/admin/integrations/slack", ["slack.manage"]],
   ["/api/admin/integrations/github", ["github.manage"]],
   ["/api/admin/workload-identity", ["cloud.manage"]],

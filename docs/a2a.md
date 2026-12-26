@@ -27,3 +27,19 @@ The card advertises Moyai's public URL by default. If your gateway cannot reach 
 - `tasks/get` reports the task state (`submitted`, `working`, `input-required`, `completed`, `failed`, `canceled`). A completed task carries the final assistant message; a failed one carries the error.
 
 Tasks run as the bot's owner and count against the bot's background task limit, like automation and delegation tasks. Streaming (`message/stream`) and push notifications are not supported; poll `tasks/get`.
+
+## Route bot-to-bot delegation through the gateway
+
+By default `delegate_to_bot` between an owner's bots starts the task in-process. An admin can instead route bot-to-bot delegation through a LiteLLM gateway as A2A traffic, so gateway policy — virtual keys, budgets, guardrails and logging — applies to every bot-to-bot task.
+
+Configure it under **Settings → AI Gateway → Bot-to-bot A2A gateway** (or `PUT /api/admin/settings/a2a-gateway` with `{ "url", "agentTemplate", "apiKey" }`, guarded by the `gateway.manage` permission):
+
+- **Gateway base URL**: the LiteLLM gateway, e.g. `https://litellm.example.com`. When empty, delegation stays in-process.
+- **Agent name template**: how a target bot id maps to the gateway agent name, default `moyai-{botId}`. Register each bot on the gateway under that name with its Moyai A2A URL (see above).
+- **Gateway virtual key**: sent as the `Authorization: Bearer` token to the gateway. Encrypted at rest.
+
+When configured, a delegation from a bot session is sent as `message/send` to `POST <url>/a2a/<agent>`. The message carries a short-lived assertion signed with a key derived from the Moyai deployment's session secret, naming the owner, the target bot, the delegating turn and the message id. The gateway cannot mint or alter the assertion; it authenticates the traffic with its own key and forwards the request to Moyai's A2A endpoint with the shared A2A secret. Moyai verifies the assertion in place of a request identity, runs the same cross-bot admission checks as in-process delegation (same owner, live originating turn, bot concurrency caps), and reports the task result back to the delegating session.
+
+The gateway route requires `MOYAI_SESSION_SECRET` to be set to a random string of at least 32 characters: the assertion is signed with it, so Moyai refuses to save or use a gateway, and rejects incoming assertions, while the deployment runs on the default secret. If the gateway settings or the saved key cannot be read, the delegation fails with an error rather than starting in-process or calling the gateway without a key. If the gateway call itself fails or times out, the task may already have started, so the error returns the `operationKey` it used: retrying in the same turn with that key reaches the same task instead of starting a second one.
+
+Gateway-routed delegations always run as unprivileged background tasks: they never carry the owner's personal tool grants, even when the owner started the delegating turn. Delegation from the owner's own sessions (not a bot session) stays in-process. So does an incognito bot's delegation to itself: incognito bots are never exposed over A2A, and their prompts are not sent to the gateway.

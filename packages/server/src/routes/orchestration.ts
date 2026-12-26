@@ -13,6 +13,7 @@ import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { A2AGatewayError, sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { canUseBot } from "../runtime/bot-access.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
@@ -252,6 +253,7 @@ export function registerOrchestration(
   outcomes?: OutcomeService,
   /** Whether the person behind a bot's Slack thread may still use it. */
   slackAccess?: (session: Session, source: Record<string, string>) => Promise<boolean>,
+  a2aGateway?: A2AGatewayOptions,
 ) {
   const apiRoute = new AsyncLocalStorage<{ pattern?: string }>()
   app.addHook("onSend", async (request, _reply, payload) => {
@@ -1137,6 +1139,52 @@ export function registerOrchestration(
       const bot = await store.getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
         return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
+      }
+      // When an admin configured an A2A gateway, bot-to-bot delegation goes
+      // through it as an A2A message/send so gateway policy applies. The
+      // signed assertion carries the owner and parent turn, and the inbound
+      // A2A route runs the same admission checks startTask would here.
+      // An incognito bot only takes work from its own sessions and is never
+      // exposed over A2A, so its self-delegation stays in-process.
+      if (caller.botId && a2aGateway && !bot.incognito) {
+        // Fail closed: if the setting cannot be read, an in-process start
+        // would skip the gateway policy the admin asked for.
+        let gateway: Awaited<ReturnType<A2AGatewayOptions["current"]>>
+        try {
+          gateway = await a2aGateway.current()
+        } catch (error) {
+          // A weak session secret or an unreadable saved key is a lasting
+          // misconfiguration with its own message; anything else is a read failure.
+          const reason = error instanceof A2AGatewayError
+            ? error.message
+            : "The A2A gateway settings could not be read. Try again."
+          return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
+        }
+        if (gateway) {
+          // Fixed before the call so a retry after an ambiguous failure can
+          // reuse it and land on the same child task.
+          const gatewayKey = operationKey ?? randomUUID()
+          const signed = signDelegation(config.sessionSecret, {
+            ownerId: caller.userId,
+            teamId: caller.teamId ?? null,
+            botId: bot.id,
+            parentSessionId: caller.id,
+            parentRunId: run.id,
+            messageId: `${run.id}:${gatewayKey}`,
+          })
+          try {
+            const result = await sendGatewayDelegation(gateway, signed, prompt)
+            return textResult({ botId: bot.id, sessionId: result.taskId, status: result.state, via: "a2a-gateway" })
+          } catch (error) {
+            // The gateway may have forwarded the message before failing or
+            // timing out, so the task may be running. Hand back the key: a
+            // retry with it is deduplicated instead of starting a second task.
+            return textResult({
+              error: `${error instanceof Error ? error.message : String(error)} The task may still have started. To retry in this turn, pass this operationKey so it is not started twice.`,
+              operationKey: gatewayKey,
+            }, "orchestration.operation_failed")
+          }
+        }
       }
       try {
         const started = await orchestrator.startTask({
