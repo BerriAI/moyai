@@ -796,8 +796,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 const timer = setTimeout(() => expiry.abort(new DOMException("The MCP handshake timed out.", "TimeoutError")),
                   initializeTimeoutMs)
                 const deadline = AbortSignal.any([abort.signal, expiry.signal])
-                const expired = new Promise<never>((_resolve, reject) =>
-                  deadline.addEventListener("abort", () => reject(deadline.reason), { once: true }))
+                // The caller may already be gone, in which case no abort event follows.
+                const expired = new Promise<never>((_resolve, reject) => deadline.aborted ? reject(deadline.reason)
+                  : deadline.addEventListener("abort", () => reject(deadline.reason), { once: true }))
                 expired.catch(() => {})
                 // An abandoned attempt may already have opened a session.
                 const discard = (stale?: Response) => {
@@ -830,6 +831,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                   clearTimeout(timer)
                 }
                 if (candidate && !failure && (last || !mcpRetryableStatus(candidate.status))) {
+                  // A failed reply is never forwarded with its session, so the
+                  // caller could not close one it opened.
+                  const unusable = candidate.ok ? null : candidate.headers.get("mcp-session-id")
+                  if (unusable) closeUpstreamSession(unusable)
                   response = candidate
                   break
                 }

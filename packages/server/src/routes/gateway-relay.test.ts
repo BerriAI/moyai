@@ -708,12 +708,20 @@ async function mcpRelay(t: TestContext) {
 }
 
 it("preserves the status and safe cause of an MCP initialize failure", async t => {
+  const closed: Array<string | null> = []
+  let calls = 0
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === issuer + "/token") return Response.json(token)
     if (url === issuer + "/model/info") return Response.json({ data: [] })
     assert.equal(url, issuer + "/mcp")
+    if (init?.method === "DELETE") {
+      closed.push(new Headers(init.headers).get("mcp-session-id"))
+      return new Response(null, { status: 204 })
+    }
     assert.equal(JSON.parse(String(init?.body)).method, "initialize")
-    return new Response("<html>503</html>", { status: 503, headers: { "content-type": "text/html" } })
+    return new Response("<html>503</html>", {
+      status: 503, headers: { "content-type": "text/html", "mcp-session-id": `failed-${++calls}` },
+    })
   })
   const { send } = await mcpRelay(t)
   const response = await send({ jsonrpc: "2.0", id: 1, method: "initialize" })
@@ -725,6 +733,8 @@ it("preserves the status and safe cause of an MCP initialize failure", async t =
     status: 503,
     retryable: true,
   })
+  assert.equal(response.headers["mcp-session-id"], undefined)
+  assert.deepEqual(closed, ["failed-1", "failed-2"], "a session opened by a failed handshake is closed")
 })
 
 it("classifies relayed Notion MCP failures with the upstream status on runner tool spans", { timeout: 10_000 }, async t => {
