@@ -92,6 +92,36 @@ it("limits a metadata waiter to one second without canceling the background warm
   assert.equal(fetch.mock.callCount(), 1)
 })
 
+it("keeps a slow lookup alive past a waiter's budget and lets an effort picker wait for it", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const gateway = new LiteLLMGateway(config)
+  const deadline = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  const fetch = t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+    assert.equal(init.signal, deadline.signal)
+    return pending
+  })
+  // A turn starts the lookup and gives up after a second; the lookup keeps its own deadline.
+  const policy = gateway.modelPolicy("chat", null)
+  await setImmediate()
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]])
+  let settled = false
+  const efforts = gateway.supportedEfforts("chat", null).finally(() => { settled = true })
+  await setImmediate()
+  t.mock.timers.tick(1000)
+  assert.equal(await policy, undefined)
+  assert.equal(deadline.signal.aborted, false)
+  t.mock.timers.tick(1500)
+  await setImmediate()
+  assert.equal(settled, false)
+  resolve(Response.json({ data: [{ model_name: "chat", model_info: { mode: "chat", supports_reasoning: true } }] }))
+  assert.deepEqual(await efforts, ["low", "medium", "high"])
+  assert.equal((await gateway.modelPolicy("chat", null))?.reasoningEffort, "medium")
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
 describe("gateway request identity", () => {
   it("adds deployment tags to the model catalog request without a harness tag", async t => {
     const tags: (string | null)[] = []
@@ -246,7 +276,6 @@ describe("gateway model metadata", () => {
     const count = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const path = new URL(String(input)).pathname
       if (path === "/v1/models") return Response.json({ data: ["chat", "search", "unknown", "mixed"].map(id => ({ id })) })
-      if (path === "/v1/model/info") return Response.json({ data: [] })
       assert.equal(path, "/model/info")
       return Response.json({ data: [
         { model_name: "chat", model_info: { mode: "chat", supports_reasoning: true, max_output_tokens: 8192 } },
@@ -270,7 +299,6 @@ describe("gateway model metadata", () => {
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const path = new URL(String(input)).pathname
       if (path === "/v1/models") return Response.json({ data: [{ id: "declared" }] })
-      if (path === "/v1/model/info") return Response.json({ data: [] })
       assert.equal(path, "/model/info")
       return Response.json({ data: [
         { model_name: "declared", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["high", "low", "none", "xhigh"] } },
@@ -306,8 +334,7 @@ describe("gateway model metadata", () => {
       account: async (id: string, revision?: string) => catalogAccount(id, revision),
       request: async (userId: string, path: string, _init: RequestInit, revision?: string) => {
         if (path === "/v1/models") return Response.json({ data: [{ id: "shared" }] })
-        if (path === "/v1/model/info") return Response.json({ data: [] })
-        metadataCalls.push(`${userId}:${revision}`)
+          metadataCalls.push(`${userId}:${revision}`)
         if (revision === "old") return new Response("Not found", { status: 404 })
         return Response.json({ data: [{ model_name: "shared", model_info: {
           mode: userId === "user-a" ? "embedding" : "chat", supports_reasoning: false, max_output_tokens: 1024,
@@ -358,6 +385,51 @@ describe("gateway model catalog cache", () => {
     assert.deepEqual(request.mock.calls.map(call => call.arguments[1]), ["/model/info", "/v1/models", "/v1/models"])
   })
 
+  it("waits out model info slower than a turn's budget, then serves the picker from cache", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let resolveMetadata!: (response: Response) => void
+    const metadata = new Promise<Response>(resolve => { resolveMetadata = resolve })
+    const paths: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      const path = new URL(url).pathname
+      paths.push(path)
+      return path === "/model/info" ? metadata : Response.json({ data: [{ id: "chat" }, { id: "search" }] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    let settled = false
+    const first = gateway.listModels().finally(() => { settled = true })
+    await setImmediate()
+    t.mock.timers.tick(2_500)
+    await setImmediate()
+    assert.equal(settled, false)
+    resolveMetadata(Response.json({ data: [{ model_name: "search", model_info: { mode: "embedding" } }] }))
+    assert.deepEqual((await first).map(model => model.id), ["chat"])
+    assert.deepEqual((await gateway.listModels()).map(model => model.id), ["chat"])
+    assert.deepEqual(paths, ["/v1/models", "/model/info"])
+  })
+
+  it("starts slow model info for a label-free list without waiting past one second", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let resolveMetadata!: (response: Response) => void
+    const metadata = new Promise<Response>(resolve => { resolveMetadata = resolve })
+    const paths: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      const path = new URL(url).pathname
+      paths.push(path)
+      return path === "/model/info" ? metadata : Response.json({ data: [{ id: "chat" }, { id: "search" }] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    const list = () => gateway.listModels(undefined, undefined, undefined, { includeAutoRouterLabels: false })
+    const first = list()
+    await setImmediate()
+    t.mock.timers.tick(1_000)
+    assert.deepEqual((await first).map(model => model.id), ["chat", "search"])
+    resolveMetadata(Response.json({ data: [{ model_name: "search", model_info: { mode: "embedding" } }] }))
+    await setImmediate()
+    assert.deepEqual((await list()).map(model => model.id), ["chat"])
+    assert.deepEqual(paths, ["/v1/models", "/model/info", "/v1/models"])
+  })
+
   it("deduplicates concurrent loads, skips auto-router enrichment for membership, and filters non-chat models", async t => {
     const paths: string[] = []
     let release!: () => void
@@ -369,8 +441,10 @@ describe("gateway model catalog cache", () => {
       account,
       async request(_id: string, path: string) {
         paths.push(path)
-        if (path === "/model/info") return Response.json({ data: [{ model_name: "search", model_info: { mode: "embedding" } }] })
-        if (path === "/v1/model/info") return Response.json({ data: [{ model_name: "chat", litellm_params: { model: "auto_router/route" } }] })
+        if (path === "/model/info") return Response.json({ data: [
+          { model_name: "search", model_info: { mode: "embedding" } },
+          { model_name: "chat", litellm_params: { model: "auto_router/route" } },
+        ] })
         assert.equal(path, "/v1/models")
         onStart()
         await pending
@@ -392,7 +466,7 @@ describe("gateway model catalog cache", () => {
     assert.deepEqual(paths, ["/v1/models", "/model/info"])
     assert.equal(account.mock.callCount(), 3)
     assert.equal((await gateway.listModels("user", "sender-revision", "sender"))[0].isAutoRouter, true)
-    assert.deepEqual(paths, ["/v1/models", "/model/info", "/v1/models", "/v1/model/info"])
+    assert.deepEqual(paths, ["/v1/models", "/model/info", "/v1/models"])
   })
 
   it("refreshes after expiry or a user, team, grant, or connection change and never reuses a rejected lookup", async t => {
@@ -445,7 +519,7 @@ describe("gateway model catalog cache", () => {
 })
 
 describe("auto router discovery", () => {
-  it("marks model groups backed by auto_router deployments via /v1/model/info", async (t) => {
+  it("marks model groups backed by auto_router deployments from one model info lookup", async (t) => {
     const paths: string[] = []
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const url = String(input)
@@ -453,7 +527,7 @@ describe("auto router discovery", () => {
       if (url === "https://gateway.example/v1/models") {
         return Response.json({ data: [{ id: "smart-router", owned_by: "openai" }, { id: "gpt-6.2-sol", owned_by: "openai" }] })
       }
-      if (url === "https://gateway.example/v1/model/info") {
+      if (url === "https://gateway.example/model/info") {
         return Response.json({ data: [
           { model_name: "smart-router", litellm_params: { model: "auto_router/complexity_router" } },
           { model_name: "gpt-6.2-sol", litellm_params: { model: "openai/gpt-6.2-sol" } },
@@ -466,7 +540,7 @@ describe("auto router discovery", () => {
       { id: "smart-router", provider: "openai", ownedBy: "openai", isAutoRouter: true },
       { id: "gpt-6.2-sol", provider: "openai", ownedBy: "openai" },
     ])
-    assert.deepEqual(paths.sort(), ["https://gateway.example/model/info", "https://gateway.example/v1/model/info", "https://gateway.example/v1/models"])
+    assert.deepEqual(paths.sort(), ["https://gateway.example/model/info", "https://gateway.example/v1/models"])
   })
 
   it("falls back to conventional auto-router names when model info is unavailable", async (t) => {

@@ -5185,12 +5185,14 @@ function postInteraction(app: ReturnType<typeof Fastify>, payload: object, signe
 }
 
 test("signed suggestions search all three menus for the linked thread owner without applying a pick", async t => {
-  let loads = 0
-  const { workspace, root, send, reply, starts, store, responses } = await sharedThread(t, async () => {
+  let loads = 0, incomplete = false
+  const { workspace, root, send, reply, starts, store, responses } = await sharedThread(t, async (_userId, _revision, options) => {
     loads++
+    // Labels would wait out slow model info, past the time Slack gives a dropdown.
+    assert.equal(options?.includeAutoRouterLabels, false)
     const entries = [config.defaultModel, ...Array.from({ length: 150 }, (_, i) => `a/model-${i}`), "openai/gpt-5", "openai/gpt-5"]
       .map(id => ({ id, provider: "litellm" }))
-    return [...entries, { id: "unprefixed-model", provider: "openai" }]
+    return [...entries, { id: "unprefixed-model", provider: "openai" }, ...(incomplete ? [{ id: "openai/embed", provider: "openai" }] : [])]
   })
   loads = 0 // Opening the thread checked its model.
   const app = Fastify()
@@ -5216,7 +5218,12 @@ test("signed suggestions search all three menus for the linked thread owner with
   assert.deepEqual(provider.option_groups[0].options.map((item: { value: string }) => item.value),
     ["openai/gpt-5", "unprefixed-model"])
   assert.deepEqual(await suggest({ value: "unknown" }), { options: [] })
-  assert.equal(loads, 1)
+  // A list served before the gateway knew which models chat is not kept: the next keystroke sees the complete one.
+  incomplete = true
+  const early = await suggest({ value: "embed" })
+  assert.deepEqual(early.option_groups[0].options.map((item: { value: string }) => item.value), ["openai/embed"])
+  incomplete = false
+  assert.deepEqual(await suggest({ value: "embed" }), { options: [] })
   const agents = await suggest({ block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "CODEX" })
   assert.equal(agents.options[0].value, "codex")
   const browse = await suggest({
