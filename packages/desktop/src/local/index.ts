@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { app, dialog, powerMonitor, powerSaveBlocker, session, type BrowserWindow } from "electron"
 import type { LocalSessionsResult } from "../../../shared/src/desktop"
+import { SIGN_IN_COOKIES } from "../browser-sign-in"
 import type { StateFile } from "../state"
 import { ComputerConnection } from "./connection"
 import { LocalRunners } from "./runners"
@@ -34,6 +35,10 @@ export class LocalComputer {
 
   constructor(private readonly state: StateFile, private readonly window: () => BrowserWindow | undefined) {
     powerMonitor.on("resume", () => this.current?.connection.reconnect())
+    // Signing out, or in as someone else, must not leave this computer with the account from before.
+    session.defaultSession.cookies.on("changed", (_event, { name }) => {
+      if (SIGN_IN_COOKIES.includes(name)) this.current?.connection.reconnect()
+    })
   }
 
   get supported() { return existsSync(join(this.runtime, "bin", "moyai-runner")) && existsSync(join(this.runtime, "node_modules", ".moyai-runtime")) }
