@@ -59,8 +59,16 @@ describe("platform tools JSON catalog", () => {
     for (const errorClass of [
       "orchestration.moyai_api.get.sessions_id.404",
       "orchestration.moyai_api.post.bots.500",
+      "orchestration.moyai_api.post.bots_id_slack_channels.slack_channel_not_allowed.403",
       "orchestration.moyai_api.delete.automations_id.failed",
       "orchestration.moyai_api.put.unknown.failed",
+      "orchestration.moyai_api.get.unknown.route_not_found.404",
+      "orchestration.moyai_api.get.sessions_id.session_not_found.404",
+      "orchestration.moyai_api.get.sessions_id.folder_not_found.404",
+      "orchestration.moyai_api.get.sessions_id.file_not_found.404",
+      "orchestration.moyai_api.get.sessions_id.bot_not_found.404",
+      "orchestration.moyai_api.get.sessions_id.parent_session_not_found.404",
+      "orchestration.moyai_api.get.sessions_id.project_not_found.404",
     ]) {
       assert.ok(moyaiApiErrorClassPattern.test(errorClass), errorClass)
     }
@@ -70,6 +78,11 @@ describe("platform tools JSON catalog", () => {
       "orchestration.moyai_api.head.bots.404",
       "orchestration.moyai_api.get..failed",
       "orchestration.moyai_api.get." + "a".repeat(65) + ".404",
+      "orchestration.moyai_api.post.bots.slack_channel_not_allowed.500",
+      "orchestration.moyai_api.post.bots.unsanitized_cause.403",
+      "orchestration.moyai_api.get.bots.unsanitized_cause.404",
+      "orchestration.moyai_api.get.bots.bot_not_found.403",
+      "orchestration.moyai_api.get.bots.slack_channel_not_allowed.404",
       "orchestration.operation_failed",
     ]) {
       assert.ok(!moyaiApiErrorClassPattern.test(errorClass), errorClass)
@@ -79,6 +92,8 @@ describe("platform tools JSON catalog", () => {
   it("extracts the HTTP status only from status-terminated moyai_api error classes", () => {
     assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.get.sessions_id.404"), 404)
     assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.post.bots.503"), 503)
+    assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.post.bots_id_slack_channels.slack_channel_not_allowed.403"), 403)
+    assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.get.unknown.route_not_found.404"), 404)
     assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.get.bots.failed"), undefined)
     assert.equal(moyaiApiErrorStatus("orchestration.moyai_api.get.bots.200"), undefined)
     assert.equal(moyaiApiErrorStatus("orchestration.scope_denied"), undefined)

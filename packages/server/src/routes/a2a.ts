@@ -107,7 +107,7 @@ function authorize(config: AppConfig, request: FastifyRequest, reply: FastifyRep
 
 async function enabledBot(store: Store, botId: string, userId?: string): Promise<Bot | null> {
   const bot = await store.getBot(botId)
-  return bot?.enabled && bot.ownerId === userId ? bot : null
+  return bot?.enabled && !bot.incognito && bot.ownerId === userId ? bot : null
 }
 
 export function registerA2ARoutes(
@@ -182,7 +182,7 @@ export function registerA2ARoutes(
       const parsed = TaskQueryParams.safeParse(params)
       if (!parsed.success) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "tasks/get requires a task id.")
       const session = await store.getSession(parsed.data.id)
-      if (!session || session.userId !== bot.ownerId || session.botId !== bot.id || !session.taskKey) {
+      if (!session || session.userId !== bot.ownerId || session.botId !== bot.id || !session.taskKey || session.incognito) {
         return jsonRpcError(id, A2A_TASK_NOT_FOUND, "Task not found")
       }
       return { ...(await taskResult(store, session)), id }

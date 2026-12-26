@@ -86,11 +86,12 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
       throw taskError(403, "Delegation requires the originating turn.")
     }
     if (parent.botId && parent.botId !== bot?.id) {
-      // Explicit delegation to a specialist is allowed from an owner's
-      // active chat. A shared bot or an automation cannot route private work.
+      // Explicit delegation to a specialist is allowed from the owner's own
+      // contexts: their chat, thread or automation, and task chains under
+      // them. A shared bot or a foreign delegation cannot route private work.
       const policy = await BotPolicy.load(store, parent)
-      if (!parentRunId || !policy?.isPrivateChat || !policy.bot.maxChildSessions) {
-        throw taskError(409, "Choose the bot for this chat.")
+      if (!parentRunId || !policy?.canDelegateAcrossBots || !policy.bot.maxChildSessions) {
+        throw taskError(409, "This session's bot cannot delegate to another bot.")
       }
     }
     if (parentRunId) {

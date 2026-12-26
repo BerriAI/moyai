@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process"
+import { execFile, execFileSync, spawn } from "node:child_process"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import { promisify } from "node:util"
 import { constants, createReadStream, createWriteStream } from "node:fs"
@@ -45,9 +45,23 @@ export const SECRET_EXCLUDE_PATTERNS = [
   "node_modules",
 ]
 
+/**
+ * Package-manager download caches excluded from durable workspace bundles: they are
+ * re-downloadable, and an agent home inside the workspace otherwise fills the bundle
+ * with cached tarballs until archiving exceeds its deadline and the size cap.
+ */
+export const CACHE_EXCLUDE_PATTERNS = [
+  ".npm/_cacache",
+  ".cache/pip",
+  ".cache/uv",
+  ".cache/yarn",
+  ".cache/pnpm",
+  ".bun/install/cache",
+]
+
 const ambiguousNames = ["*credentials*", "*secret*"]
 // The server rewrites the sender's saved memories every turn; checkpoints must not keep them.
-const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp", ".moyai/memories", workspacePreparationState, `${workspacePreparationState}.*`]
+const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ...CACHE_EXCLUDE_PATTERNS, ".codex/.tmp", ".moyai/memories", workspacePreparationState, `${workspacePreparationState}.*`]
 const hardExcludeMatchers = hardExcludes.map(pattern => new RegExp(
   "(?:^|/)" + pattern.split("*").map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "(?:/|$)",
 ))
@@ -218,14 +232,47 @@ function changedWhileArchiving(error: unknown): boolean {
 
 type WorkspaceBundle = { path: string; bytes: number }
 
+const zstdMagic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+let zstdAvailable: boolean | undefined
+
+function archiveArgs() {
+  if (zstdAvailable === undefined) {
+    try {
+      execFileSync("zstd", ["--version"], { stdio: "ignore" })
+      zstdAvailable = true
+    } catch {
+      zstdAvailable = false
+    }
+  }
+  return zstdAvailable ? ["-I", "zstd -1 -T0", "-cf"] : ["-czf"]
+}
+
+function extractArgs(prefix: Buffer, toStdout = false) {
+  const mode = toStdout ? "-xO" : "-x"
+  return prefix.subarray(0, zstdMagic.length).equals(zstdMagic)
+    ? ["-I", "zstd -d", mode + "f"]
+    : [mode + "zf"]
+}
+
+async function fileExtractArgs(path: string, toStdout = false) {
+  const file = await open(path, "r")
+  try {
+    const prefix = Buffer.alloc(zstdMagic.length)
+    const { bytesRead } = await file.read(prefix)
+    return extractArgs(prefix.subarray(0, bytesRead), toStdout)
+  } finally {
+    await file.close()
+  }
+}
+
 async function sealNativeState(scratch: string, extraPaths: string[], key: string, signal?: AbortSignal) {
   const targets = [...new Set(extraPaths.flatMap(path => nativeHomePaths[path] ?? []))]
   if (!targets.length) return false
   const nonce = randomBytes(12)
   const cipher = createCipheriv("aes-256-gcm", Buffer.from(key, "base64url"), nonce)
-  const archive = join(scratch, "native.tar.gz")
+  const archive = join(scratch, "native.tar")
   await archiveAsAgent([
-    "-czf", "-", "--ignore-failed-read",
+    ...archiveArgs(), "-", "--ignore-failed-read",
     ...hardExcludes.concat(ambiguousNames, ".env.*", "auth.json", "*.lock").flatMap(p => ["--exclude", p]),
     "-C", agentHome, ...targets,
   ], Buffer.alloc(0), archive, signal)
@@ -268,7 +315,7 @@ export async function createWorkspaceBundle<T>(
     const manifest = join(scratch, "tracked")
     if (!agentIsolation) await writeFile(manifest, tracked)
     const tarArgs = [
-      "-czf",
+      ...archiveArgs(),
       agentIsolation ? "-" : outPath,
       ...(hasNativeState ? ["-C", scratch, nativeStateEntry] : []),
       ...excludeArgs,
@@ -347,7 +394,7 @@ export async function extractWorkspaceBundle(
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
   if (!agentIsolation) {
-    await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir, "--exclude=" + nativeStateEntry])
+    await execFileAsync("tar", [...await fileExtractArgs(bundle.path), bundle.path, "-C", workspaceDir, "--exclude=" + nativeStateEntry])
     return
   }
   await extractAsAgent(workspaceDir, bundle.path, ["--exclude=" + nativeStateEntry, "--mode=g+rwX"],
@@ -360,21 +407,41 @@ async function extractAsAgent(destination: string, path: string, args: string[] 
 
 async function extractTar(destination: string, source: Readable, args: string[], signal?: AbortSignal) {
   if (source.errored) throw source.errored
-  const tar = isolatedHarness("tar", ["-xzf", "-", "-C", destination, ...args])
-  const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
   let bytes = 0
-  try {
-    await Promise.all([extracting, pipeline(source, async function* (chunks) {
-      for await (const chunk of chunks) {
+  await pipeline(source, async chunks => {
+    const iterator = chunks[Symbol.asyncIterator]()
+    const first: Uint8Array[] = []
+    const prefix = Buffer.alloc(zstdMagic.length)
+    let length = 0
+    while (length < prefix.length) {
+      const chunk = await iterator.next()
+      if (chunk.done) break
+      const bytes: Uint8Array = chunk.value
+      first.push(bytes)
+      const signature = bytes.subarray(0, prefix.length - length)
+      prefix.set(signature, length)
+      length += signature.length
+    }
+    const tar = isolatedHarness("tar", [...extractArgs(prefix.subarray(0, length)), "-", "-C", destination, ...args])
+    const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
+    async function* archive() {
+      for (const chunk of first) {
         bytes += chunk.length
         yield chunk
       }
-    }, extracting.child.stdin!, { signal })])
-  } catch (error) {
-    extracting.child.kill()
-    await extracting.catch(() => {})
-    throw error
-  }
+      for (let chunk = await iterator.next(); !chunk.done; chunk = await iterator.next()) {
+        bytes += chunk.value.length
+        yield chunk.value
+      }
+    }
+    try {
+      await Promise.all([extracting, pipeline(archive(), extracting.child.stdin!, { signal })])
+    } catch (error) {
+      extracting.child.kill()
+      await extracting.catch(() => {})
+      throw error
+    }
+  }, { signal })
   return bytes
 }
 
@@ -404,7 +471,7 @@ export async function restoreNativeState(bundle: WorkspaceBundle, key: string): 
   const scratch = await mkdtemp(join(tmpdir(), "moyai-native-restore-"))
   try {
     const sealed = join(scratch, "sealed")
-    const tar = spawn("tar", ["-xOzf", bundle.path, "--occurrence=1", nativeStateEntry], {
+    const tar = spawn("tar", [...await fileExtractArgs(bundle.path, true), bundle.path, "--occurrence=1", nativeStateEntry], {
       env: { PATH: process.env.PATH, LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"],
     })
     let errors = ""
@@ -428,7 +495,7 @@ async function restoreSealedNativeState(sealed: string, key: string): Promise<bo
   const scratch = await mkdtemp(join(tmpdir(), "moyai-native-state-"))
   try {
     const file = await open(sealed, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const archive = join(scratch, "native.tar.gz")
+    const archive = join(scratch, "native.tar")
     try {
       const info = await file.stat()
       if (!info.isFile()) throw new Error("Checkpoint native state is not a regular file.")

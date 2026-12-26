@@ -6,13 +6,14 @@ import { trace } from "@opentelemetry/api"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
-import { SlackAvatar, SlackDownload, SlackUpload, type SlackUploadInvalid } from "@moyai/shared"
+import { SlackAvatar, SlackDownload, SlackUpload, type SlackUploadInvalid, type Upload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
 import { DeliveryConflict } from "../agentchat/delivery.js"
 import { definitelyRejected, DeliveryError, digestOf, UnpublishedDeliveryError } from "./delivery.js"
 import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
+import type { SlackTarget } from "./workspace.js"
 
 const denied = () => new WorkspaceError("File unavailable in this conversation.", 403)
 
@@ -263,6 +264,51 @@ async function confirmFileShare(bot: WebClient, fileId: string, channel: string,
   throw unconfirmed()
 }
 
+// Sends the bytes to a private staging upload. Nothing is visible until completeUploadExternal.
+async function transfer(uploadUrl: string | undefined, size: number, body: Readable, signal: AbortSignal) {
+  const url = slackUrl(uploadUrl, "/upload/")
+  const init = {
+    method: "POST", redirect: "error", duplex: "half", signal,
+    headers: { "content-type": "application/octet-stream", "content-length": String(size) },
+    // The tool upload has already read its metadata from this stream. Give fetch a
+    // fresh iterator over the remaining file bytes without buffering the upload.
+    body: body.iterator(),
+  } as const
+  let response: Response
+  try {
+    response = await fetch(url, init)
+    await response.body?.cancel()
+  } catch (error) {
+    const cause = error instanceof TypeError ? error.cause : undefined
+    const timedOut = cause instanceof Error && "code" in cause && cause.code === "UND_ERR_CONNECT_TIMEOUT"
+    throw new SlackUploadError(timedOut ? "transfer_timeout" : "transfer_failed")
+  }
+  if (!response.ok) throw new SlackUploadError("transfer_failed")
+}
+
+// Posts the files of one web message as a single Slack message. `check` runs once they
+// are staged, because the thread's audience can change during a long transfer.
+export async function postWebFiles(
+  bot: WebClient, { channel, threadTs }: SlackTarget, uploads: Upload[], comment: string | undefined,
+  read: (id: string) => ReturnType<AttachmentStore["read"]>, check: () => Promise<void>,
+) {
+  const signal = AbortSignal.timeout(5 * 60_000)
+  const files: { id: string; title: string }[] = []
+  for (const { id, name, size } of uploads) {
+    const ticket = await bot.files.getUploadURLExternal({ filename: name, length: size })
+    const file = await read(id)
+    if (!file || !ticket.file_id) throw new SlackUploadError("transfer_failed")
+    await transfer(ticket.upload_url, size, file.body, signal)
+    files.push({ id: ticket.file_id, title: name })
+  }
+  await check()
+  await filePublisher(bot, signal).files.completeUploadExternal({
+    files: files as [typeof files[number], ...typeof files], channel_id: channel,
+    ...(threadTs && { thread_ts: threadTs }), ...(comment && { initial_comment: comment }),
+  })
+  return { channel, fileId: files[0].id }
+}
+
 async function upload(
   access: SlackToolAccess, length: number, size: number, stream: Readable, signal: AbortSignal,
 ) {
@@ -299,25 +345,8 @@ async function upload(
       }
     }
     if (!ticket.ok || !ticket.file_id) throw new Error("Slack did not accept the upload.")
-    const url = slackUrl(ticket.upload_url, "/upload/")
-    const init = {
-      method: "POST", redirect: "error", duplex: "half", signal,
-      headers: { "content-type": "application/octet-stream", "content-length": String(size) },
-      // Reading the metadata disturbed the request stream. Give fetch a fresh
-      // iterator over the remaining file bytes without buffering the upload.
-      body: stream.iterator(),
-    } as const
     span?.setAttribute("moyai.slack.upload_stage", "transfer")
-    let response: Response
-    try {
-      response = await fetch(url, init)
-      await response.body?.cancel()
-    } catch (error) {
-      const cause = error instanceof TypeError ? error.cause : undefined
-      const timedOut = cause instanceof Error && "code" in cause && cause.code === "UND_ERR_CONNECT_TIMEOUT"
-      throw new SlackUploadError(timedOut ? "transfer_timeout" : "transfer_failed")
-    }
-    if (!response.ok) throw new SlackUploadError("transfer_failed")
+    await transfer(ticket.upload_url, size, stream, signal)
 
     // The staging upload is private until completeUploadExternal. Recheck
     // membership, the current run, and the installation before publishing.

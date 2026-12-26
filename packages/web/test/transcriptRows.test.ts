@@ -3,7 +3,7 @@ import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
 import { slackTimeline } from "../src/components/slackTimeline"
-import { hasOtherSpeakers, transcriptRows } from "../src/components/transcriptRows"
+import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
 
 let seq = 0
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], at: number, runId: string | null = "run"): SessionEvent {
@@ -36,6 +36,23 @@ test("a turn without steps, or one that failed or stopped, has nothing folded", 
     const list = rows([prompt(0), running(1), say("Partial.", 2), tool(3), end], { activeRunId: "run" })
     assert.deepEqual(shape(list), ["user_message", "assistant_segment", "activity", end.kind])
   }
+})
+
+test("a turn that ended without an answer offers its last reply instead", () => {
+  const first = say("Looking.", 2), final = say("Found it.", 4)
+  const working = [prompt(0), running(1), first, tool(3), final]
+  const replies = (events: SessionEvent[]) => [...stoppedReplies(createSessionTimeline(events).snapshot())]
+  for (const end of [event("status", { status: "interrupted" }, 5), event("error", { message: "Failed" }, 5)]) {
+    assert.deepEqual(replies([...working, end]), [final.id])
+    assert.deepEqual(replies([...working, end, prompt(6, "next"), running(7, "next"), say("Next.", 8, "next")]), [final.id], "the next turn changes nothing")
+  }
+  assert.deepEqual(replies([...working, tool(5)]), [], "a working turn has no final reply yet")
+  assert.deepEqual(replies([...working, answer(6)]), [], "an answered turn has its answer")
+  const copied = say("Copied.", 1, null), later = say("Later.", 5, null)
+  assert.deepEqual(replies([prompt(0, null), copied, prompt(2, null), say("Step.", 3, null), answer(4, null), prompt(4, null), later]),
+    [copied.id, later.id], "copied turns are split by their prompts")
+  assert.deepEqual(replies([prompt(0, null), say("Step.", 1, null), event("user_message", { text: "also this", steered: true }, 2, null), answer(3, null)]),
+    [], "a steer stays in its turn")
 })
 
 test("a running turn keeps its steps open under a clock, and only the last part of a steered turn is timed", () => {

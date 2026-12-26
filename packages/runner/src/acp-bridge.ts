@@ -30,7 +30,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -376,7 +376,23 @@ const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 // only the identifier-like code and HTTP status; the free-text message can carry user data.
 const MAX_STRUCTURED_ERROR_LENGTH = 65_536
 
-function structuredMcpFailure(signals: (string | undefined)[]) {
+function structuredMcpError(body: unknown) {
+  const error = field(body, "error")
+  const code = textField(error, "code")
+  if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) return
+  const status = integerField(error, "status")
+  const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+  return {
+    reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
+    type: "mcp." + code,
+    ...(httpStatus !== undefined && { httpStatus }),
+  }
+}
+
+function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
+  const structured = structuredMcpError(field(field(raw, "result"), "structuredContent")) ??
+    structuredMcpError(field(raw, "structuredContent"))
+  if (structured) return structured
   for (const text of signals) {
     if (!text || text.length > MAX_STRUCTURED_ERROR_LENGTH) continue
     let body = text.trim()
@@ -385,16 +401,8 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
     if (!body.startsWith("{")) continue
     let parsed: unknown
     try { parsed = JSON.parse(body) } catch { continue }
-    const error = field(parsed, "error")
-    const code = textField(error, "code")
-    if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) continue
-    const status = integerField(error, "status")
-    const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
-    return {
-      reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
-      type: "mcp." + code,
-      ...(httpStatus !== undefined && { httpStatus }),
-    }
+    const failure = structuredMcpError(parsed)
+    if (failure) return failure
   }
 }
 
@@ -413,6 +421,7 @@ const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2}
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
 const MCP_FAILURE_STATUS_LABEL = /\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PHRASE = /\b(?:400 Bad Request|401 Unauthorized|403 Forbidden|404 Not Found|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i
+const MCP_TRANSPORT_FAILURE = /^(?:Error: )?(?:MCP error -32000: )?(?:MCP server [^\r\n]{1,128} is not connected|failed to reconnect|streamable HTTP error|error POSTing to endpoint)\b/i
 
 function plainMcpFailureStatus(text: string) {
   const line = text.trimStart().split(/\r?\n/, 1)[0]
@@ -472,7 +481,9 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
 
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
-}, permissionDenial?: string): { reason: string; type?: string; httpStatus?: number; detail?: string } {
+}, permissionDenial?: string): {
+  reason: string; type?: string; httpStatus?: number; detail?: string; output?: string; browser?: ReturnType<typeof readBrowserFailure>
+} {
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
@@ -497,10 +508,13 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
   if (errorClass) {
+    const browser = isBrowserCall(tool.name)
+      ? boundedSignals.map(text => readBrowserFailure(text, errorClass)).find(result => result !== undefined)
+      : undefined
     if (errorClass === "computer.browser_navigation_network_error") {
       for (const text of boundedSignals) {
         const status = Number(/^Browser network error \(HTTP (\d{3})\)\.$/m.exec(text)?.[1])
-        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status }
+        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status, browser }
       }
     }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
@@ -515,7 +529,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
         if (match) return { reason: errorClass, type: errorClass, httpStatus: Number(match[1]) }
       }
     }
-    return { reason: errorClass, type: errorClass }
+    return { reason: errorClass, type: errorClass, browser }
   }
   if (isBrowserCall(tool.name)) {
     const type = "computer.browser_network_error"
@@ -531,7 +545,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   }
   const mcpCall = !tool.shell && isMcpToolCall(update, tool.name)
   if (mcpCall) {
-    const structured = structuredMcpFailure(signals)
+    const structured = structuredMcpFailure(raw, signals)
     if (structured) return structured
   }
   const failure = (reason: string, code: string) => ({ reason, ...(mcpCall && { type: "mcp." + code }) })
@@ -540,6 +554,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     // reports it with the same -32602 code as a schema rejection.
     if (mcpCall && TOOL_UNAVAILABLE.test(text)) return { reason: "tool unavailable in this turn", type: TOOL_UNAVAILABLE_ERROR_CLASS }
     const head = mcpCall ? nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1) : ""
+    const pi = mcpCall ? readPiInvalidArguments(head) : undefined
+    if (pi) return { reason: "invalid arguments", type: "mcp.invalid_arguments", ...pi,
+      output: pi.detail ? "Invalid arguments: " + pi.detail : "Invalid arguments" }
     const prefixStatus = MCP_FAILURE_STATUS_PREFIX.exec(head)?.[1]
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
     if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
@@ -565,6 +582,16 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return failure("rate or quota limit exceeded", "rate_limited")
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text) ||
         (mcpCall && /\bECONN[A-Z]+\b/.test(text))) return failure("network error", "upstream_connection_error")
+  }
+  // The MCP transport could not deliver the request, and the harness withheld
+  // the reply body, so no status is left to classify. The tool never ran.
+  // Checked last so a cause that did survive in the text keeps its own class.
+  // Read from the unbounded signal: a bounded one starts with its tail.
+  if (mcpCall && nonemptySignals.some(signal => /^\s*(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(signal))) {
+    return failure("MCP endpoint request failed", "upstream_connection_error")
+  }
+  if (mcpCall && nonemptySignals.some(text => MCP_TRANSPORT_FAILURE.test(text.slice(0, FAILURE_SIGNAL_WINDOW).trimStart()))) {
+    return failure("network error", "upstream_connection_error")
   }
   return failure("tool call failed", "tool_failed")
 }
@@ -763,6 +790,8 @@ export function gatewayMcpServers(
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
   onApprovalExpiry?: (approvalId: string, acknowledge?: () => void) => void
+  onPromptStart?: () => void
+  onModelRequest?: () => (() => void) | undefined
   steering?: TurnSteering
   inputImages?: InputImage[]
   computer?: LocalServer
@@ -850,6 +879,9 @@ const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 // repeat the whole handshake, which costs more than waiting for the one in flight.
 // Only a hung adapter should hit this deadline.
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
+// A turn arriving mid-attach gets a fresh adapter (initialize + session/new,
+// ~1-2s) sooner than a wedged attach reaches its 10s disposal deadline.
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 5_000
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
@@ -1141,7 +1173,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch" | "early_attach_finalize_failed" | "settings_ineligible"
+  | "early_attach_mismatch" | "early_attach_finalize_failed" | "early_attach_timeout" | "settings_ineligible"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -1357,6 +1389,7 @@ export class AcpBridge {
   private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
+  private readonly earlyAttachTurnWaitMs: number
   private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
@@ -1383,6 +1416,7 @@ export class AcpBridge {
     toolUpdateIntervalMs?: number
     /** The person's own folder, when this runner works on their computer. */
     projectDir?: string
+    earlyAttachTurnWaitMs?: number
   } = {}) {
     this.projectDir = options.projectDir
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
@@ -1398,6 +1432,10 @@ export class AcpBridge {
       defaultMaxDuration,
     )
     this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
+    this.earlyAttachTurnWaitMs = positiveInteger(
+      options.earlyAttachTurnWaitMs ?? process.env.MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS,
+      EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS,
+    )
   }
 
   async clear(): Promise<void> {
@@ -1724,7 +1762,19 @@ export class AcpBridge {
         }
         const early = entry.earlyAttach
         if (early) {
-          await early.settled
+          let timer: NodeJS.Timeout | undefined
+          const settled = await Promise.race([
+            early.settled,
+            new Promise<"timeout">(resolve => {
+              timer = setTimeout(() => resolve("timeout"), this.earlyAttachTurnWaitMs).unref()
+            }),
+          ]).finally(() => clearTimeout(timer))
+          if (settled === "timeout") {
+            reportPrewarmRejection("early_attach_timeout")
+            await this.dispose(entry)
+            signal.throwIfAborted()
+            continue
+          }
           signal.throwIfAborted()
           if (this.prepared.get(req.harness.id) !== prepared) continue
         }
@@ -1971,20 +2021,26 @@ export class AcpBridge {
     })
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
     setup.end(true)
-    await withRunnerSpan(
-      "moyai.runner.gateway_direct",
-      {
-        "moyai.session_id": req.sessionId,
-        "moyai.run_id": req.runId,
-        "moyai.harness_id": req.harness.id,
-        "gen_ai.request.model": req.modelId,
-        "url.full": `${base.origin}${base.pathname}/chat/completions`,
-      },
-      async (span) => {
-        await this.runGatewayDirect(req, signal, emit, span)
-      },
-      { kind: SpanKind.CLIENT, earlyParent: true },
-    )
+    req.onPromptStart?.()
+    const finishModelRequest = req.onModelRequest?.()
+    try {
+      await withRunnerSpan(
+        "moyai.runner.gateway_direct",
+        {
+          "moyai.session_id": req.sessionId,
+          "moyai.run_id": req.runId,
+          "moyai.harness_id": req.harness.id,
+          "gen_ai.request.model": req.modelId,
+          "url.full": `${base.origin}${base.pathname}/chat/completions`,
+        },
+        async (span) => {
+          await this.runGatewayDirect(req, signal, emit, span)
+        },
+        { kind: SpanKind.CLIENT, earlyParent: true },
+      )
+    } finally {
+      finishModelRequest?.()
+    }
   }
 
   private async runAcpStdio(
@@ -2424,9 +2480,11 @@ export class AcpBridge {
               }
               const isError = update.status === "failed" || (!!tool &&
                 (tool.skillsManagement || isBrowserCall(tool.name) || (!tool.shell && isMcpToolCall(update, tool.name))) &&
-                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
+                update.status === "completed" && (field(field(update.rawOutput, "result"), "isError") === true ||
+                  field(update.rawOutput, "isError") === true))
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
+              let validationOutput: string | undefined
               if (tool) {
                 if (tool.progressTimer) {
                   clearTimeout(tool.progressTimer)
@@ -2435,10 +2493,15 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 let deferSpanEnd = false
                 if (isError) {
-                  const { reason, type, httpStatus, detail } = toolCallFailure(update, tool, denial)
+                  const { reason, type, httpStatus, detail, output, browser } = toolCallFailure(update, tool, denial)
+                  validationOutput = output
                   if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   if (detail) tool.span.setAttribute("moyai.tool.error.detail", detail)
+                  if (browser) tool.span.setAttributes({
+                    "moyai.tool.error.operation": browser.operation,
+                    "moyai.tool.error.reason": browser.cause,
+                  })
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
@@ -2454,7 +2517,8 @@ export class AcpBridge {
                 if (!deferSpanEnd) tool.span.end()
               }
               const failureOutput = denial ?? (isError && tool && !tool.computer ? pullRequestFailureOutput(update, tool.name) : undefined)
-              const details = failureOutput && !tool?.details?.output ? { ...tool?.details, output: failureOutput } : tool?.details
+              const output = validationOutput ?? (!tool?.details?.output ? failureOutput : undefined)
+              const details = output ? { ...tool?.details, output } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
@@ -2552,7 +2616,7 @@ export class AcpBridge {
                 codexCatalog: codexGatewayCatalog,
                 ...(isAntigravity && { geminiModel: req.modelId }),
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
-              } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
+              } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout, undefined, req.onModelRequest)
               const refresh = req.gitHubRefresh
               const server = refresh && configuredServer()
               const refreshUrl = server && new URL("/api/internal/github/credential", server)
@@ -2798,6 +2862,7 @@ export class AcpBridge {
                   "gen_ai.request.model": req.modelId,
                 },
                 async (span) => {
+                  req.onPromptStart?.()
                   promptSpan = span
                   promptContext = context.active()
                   entry.relay?.setTraceHeaders(traceHeaders())

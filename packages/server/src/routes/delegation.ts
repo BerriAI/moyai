@@ -6,7 +6,8 @@ import { z } from "zod"
 import { alwaysLoadTools, BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubAppPermissionDenial, type GitHubAccess } from "../github.js"
+import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -178,7 +179,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           ? openPullRequestInputSchema.asOriginalRequester.describe("Required (true) on this handoff-only turn to request approval from the original requester.")
           : openPullRequestInputSchema.asOriginalRequester,
       },
-    }, async (input) => withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
+    }, async (input) => withGitHubPermissionDenials(store, run.id, "open_pull_request", () =>
+      withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {
         const parsed = OpenSessionPullRequest.safeParse(input)
         if (!parsed.success) {
@@ -205,6 +207,9 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
+        if (error instanceof GitHubAppPermissionDenial) {
+          return { content: [{ type: "text", text: JSON.stringify(reportGitHubPermissionDenial(error.denial, error.message)) }] }
+        }
         if (error instanceof GitHubAccessError) {
           span.setAttributes({
             "moyai.pull_request.failure_reason": error.reason ?? `http_${error.statusCode}`,
@@ -231,11 +236,11 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         span.recordException({ name, message: code ? `${message}: ${code}` : message })
         return githubToolFailure("open_pull_request", error)
       }
-    }))
+    })))
 
     if (github && grant.repositories?.length) {
       registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
-        run.initiatorUserId, grant.repositories, draining.signal)
+        run.initiatorUserId, grant.repositories, { store, id: run.id }, draining.signal)
     }
 
     // Available only to bot chats with sub-task delegation configured.

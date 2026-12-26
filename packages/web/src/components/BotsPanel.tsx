@@ -9,6 +9,7 @@ import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchFi
 import { botState } from "./botWorkState"
 import { botTemplates, type BotDraft } from "./botTemplates"
 import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
+import { BotChoice, BotPrivacy } from "./BotChoice"
 import "./bots.css"
 
 const templates = [
@@ -30,9 +31,17 @@ export function BotDetails({ settings, showInstructions, identity }: {
   </dl>
 }
 
-export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
-  open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
+const accessHelp = {
+  private: "Only you can use this bot. You can add people later in its settings.",
+  team: "Your team can chat with this bot. Only you can edit it.",
+  organization: "Everyone in this workspace can chat with this bot. Only you can edit it.",
+  public: "Everyone in this workspace can chat with this bot and edit it.",
+} as const
+
+export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled, canShareWithTeam }: {
+  open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean; canShareWithTeam?: boolean
 }) {
+  const [visibility, setVisibility] = React.useState<keyof typeof accessHelp>("private")
   const [draft, setDraft] = React.useState<BotDraft>(bot ?? botTemplates.custom)
   const [showTemplates, setShowTemplates] = React.useState(false)
   // The version this draft replaces: the one it was opened on, or after
@@ -49,7 +58,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
     try {
       const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor }
       const base = latest ?? opened
-      const res = base ? await api.updateBot(base, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
+      const res = base ? await api.updateBot(base, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess, incognito: draft.incognito, visibility })
       onSaved(res.bot); onClose()
     } catch (e) {
       setError(errorMessage(e))
@@ -87,10 +96,16 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
       {toolsEnabled && <BotTools compact value={draft.mcpAccess ?? "all"} disabled={busy}
         onChange={mcpAccess => setDraft({ ...draft, mcpAccess })} />}
+      {!bot && <BotChoice label="Access" value={visibility} disabled={busy || draft.incognito} onChange={setVisibility}
+        options={[["private", "Personal"], ...(canShareWithTeam ? [["team", "My team"] as const] : []), ["organization", "Everyone"], ["public", "Everyone can edit"]]}>
+        {draft.incognito ? "Incognito bots are always personal." : accessHelp[visibility]}
+      </BotChoice>}
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
+        {!bot && <BotPrivacy incognito={draft.incognito ?? false} disabled={busy}
+          onChange={incognito => { setDraft({ ...draft, incognito }); if (incognito) setVisibility("private") }} />}
       </details>
     </form>}
   </ManagementDialog>
@@ -165,6 +180,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
+  const [canShareWithTeam, setCanShareWithTeam] = React.useState(false)
   const setArchived = onArchivedChange
   const [restoring, setRestoring] = React.useState<string>()
   const [restoreError, setRestoreError] = React.useState("")
@@ -186,7 +202,10 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     try {
       if (!accountId) { setBots([]); return }
       const result = await api.listBots()
-      if (revision === request.current) setBots(result.bots)
+      if (revision === request.current) {
+        setBots(result.bots)
+        setCanShareWithTeam(result.canShareWithTeam === true)
+      }
     } catch (e) { if (revision === request.current) setError(errorMessage(e)) }
     finally { if (revision === request.current) setLoading(false) }
   }, [accountId])
@@ -199,8 +218,9 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
       <BotAvatar bot={bot} />
       <div className="management-row-copy">
         <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-        {(bot.description || bot.visibility === "public") && <p>{bot.description}
-          {bot.visibility === "public" && <>{bot.description && " · "}Public, everyone can edit</>}</p>}
+        {(bot.description || bot.incognito || bot.visibility === "public") && <p>{bot.description}
+          {bot.incognito && <>{bot.description && " · "}Incognito, only you</>}
+          {bot.visibility === "public" && <>{bot.description && " · "}Everyone can edit</>}</p>}
       </div>
       <div className="management-actions">
         {bot.enabled && bot.ownerId === accountId && <Button variant="ghost" size="sm" onClick={() => setOutcomeFor(bot.id)}>
@@ -248,7 +268,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
       </>}
     <NewOutcome open={Boolean(outcomeFor)} botId={outcomeFor} onOpenChange={open => { if (!open) setOutcomeFor(undefined) }}
       onCreated={id => { setOutcomeFor(undefined); onSelectOutcome(id) }} />
-    {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)}
+    {creating && <BotEditor open toolsEnabled={toolsEnabled} canShareWithTeam={canShareWithTeam} onClose={() => setCreating(false)}
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
         setArchived(false, "")
@@ -302,11 +322,13 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
 }) {
   const [bots, setBots] = React.useState<Bot[]>([])
   const [creating, setCreating] = React.useState(false)
+  const [canShareWithTeam, setCanShareWithTeam] = React.useState(false)
   const [error, setError] = React.useState("")
   const chat = useBotChat(onOpenSession)
   React.useEffect(() => {
     let active = true
-    void api.listBots().then(({ bots }) => {
+    void api.listBots().then(({ bots, canShareWithTeam }) => {
+      setCanShareWithTeam(canShareWithTeam === true)
       if (active) setBots(bots.filter(bot => bot.enabled))
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
@@ -334,7 +356,7 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
       </>}
     </div>
     <button className="sidebar-link" onClick={onManage}>All Bots</button>
-    {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)} onSaved={saved => {
+    {creating && <BotEditor open toolsEnabled={toolsEnabled} canShareWithTeam={canShareWithTeam} onClose={() => setCreating(false)} onSaved={saved => {
       setBots(old => [saved, ...old])
       window.dispatchEvent(new Event("moyai:bots-updated"))
       void chat.open(saved)

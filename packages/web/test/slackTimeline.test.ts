@@ -285,7 +285,7 @@ test("a channel member sees their own messages as theirs and everyone else by na
 test("a mentioned channel links to Slack by name, and code keeps the raw text", () => {
   const client = new QueryClient()
   client.setQueryData(["slack-channel", "C123"], { name: "team-eng" })
-  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, channels: true })))
+  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, mentions: true })))
   assert.match(render("Posted in <#C123>, thanks"), /Posted in <a [^>]*href="https:\/\/slack\.com\/archives\/C123"[^>]*>#team-eng<\/a>, thanks/)
   assert.match(render("**<#C123|>**"), /<strong><a [^>]*>#team-eng<\/a><\/strong>/)
   assert.match(render("in <#C999>"), />Slack channel<\/a>/)
@@ -295,6 +295,18 @@ test("a mentioned channel links to Slack by name, and code keeps the raw text", 
   assert.match(render("`<#C123|release>`"), /<code>&lt;#C123\|release&gt;<\/code>/)
   assert.match(render("see <#C123 not finished"), /see &lt;#C123 not finished/)
   assert.match(renderToStaticMarkup(createElement(Markdown, { text: "a file with <#C123>" })), /a file with &lt;#C123&gt;/)
+})
+
+test("a mentioned person shows by name in a reply, and code keeps the raw text", () => {
+  const client = new QueryClient()
+  client.setQueryData(["slack-user", "U123"], { name: "Taylor" })
+  const render = (text: string) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Markdown, { text, mentions: true })))
+  assert.match(render("<@U123> it is ready in <#C1|eng>"), /<p><span class="slack-user">@Taylor<\/span> it is ready in <a [^>]*>#eng<\/a>/)
+  assert.match(render("ask <@W9|Sam>"), /ask <span class="slack-user">@Sam<\/span>/)
+  assert.match(render("ask <@U999>"), />Slack user<\/span>/)
+  assert.match(render("`<@U123>`"), /<code>&lt;@U123&gt;<\/code>/)
+  assert.match(render("see <@U123 not finished"), /see &lt;@U123 not finished/)
+  assert.match(render("<@U123><@C5><#U5>"), /@Taylor<\/span>&lt;@C5&gt;&lt;#U5&gt;/)
 })
 
 test("other people's messages carry their picture, and the reader's and bots' do not", () => {
@@ -310,5 +322,20 @@ test("other people's messages carry their picture, and the reader's and bots' do
   for (const events of [[], [event(13, "user_message", { text: "from the web", source: { ...source, ts: "13", senderId: "U9" } })]]) {
     const [{ payload }] = slackTimeline(events, { ...page, messages: [web] })
     assert.equal((payload.slack as { avatar?: string }).avatar, web.avatar)
+  }
+})
+
+test("the Slack copy of a web message's files is hidden, and files someone else posted stay", () => {
+  const file = (id: string) => ({ id, name: `${id}.png` })
+  // Slack names the bot's file post by its user ID, its bot ID or both.
+  for (const poster of [{ senderId: "U1" }, { senderId: "B1", bot: true }]) {
+    const thread = { ...page, messages: [
+      { ts: "14", ...poster, author: "Moyai", text: "", files: [file("F1"), file("F2")] },
+      { ts: "15", senderId: "U3", author: "Jo", text: "", files: [file("F3")] },
+      { ts: "17", senderId: "U3", author: "Jo", text: "sharing again", files: [file("F1")] },
+    ] }
+    const web = event(13, "user_message", { text: "from the web" })
+    const shown = slackTimeline([web, event(16, "conversation_changed", { fileId: "F1", mirrored: true })], thread)
+    assert.deepEqual(shown.map(e => (e.payload.slack as { ts: string } | undefined)?.ts), [undefined, "15", "17"])
   }
 })
