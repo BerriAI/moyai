@@ -15,9 +15,31 @@ import { cachedGitHubPermission, githubPermissionDenialsActive, saveGitHubPermis
 export { GitHubAccessError } from "./github-connections.js"
 
 export class GitHubApiError extends GitHubAccessError {
+  /** Identifier-like resource.field: code entries from GitHub's validation errors; safe to show the agent. */
+  rejectedFields?: string
   constructor(message: string, statusCode: number, readonly failureStatus: number, upstreamStatus: number) {
     super(message, statusCode, undefined, { errorClass: "http", statusCode: upstreamStatus })
   }
+}
+
+// GitHub validation errors carry a structured errors array. Resource, field
+// and code are identifier-like, unlike the free-text message, so only they are
+// surfaced to the agent as the rejected fields.
+export function githubRejectedFields(body: unknown): string | undefined {
+  if (!body || typeof body !== "object") return
+  const errors = (body as { errors?: unknown }).errors
+  if (!Array.isArray(errors)) return
+  const identifier = /^[A-Za-z_][\w.-]{0,63}$/
+  const entries: string[] = []
+  for (const entry of errors.slice(0, 3)) {
+    if (!entry || typeof entry !== "object") continue
+    const { resource, field, code } = entry as { resource?: unknown; field?: unknown; code?: unknown }
+    const parts = [resource, field].filter((part): part is string => typeof part === "string" && identifier.test(part))
+    const safeCode = typeof code === "string" && identifier.test(code) ? code : undefined
+    if (!parts.length && !safeCode) continue
+    entries.push(`${parts.join(".") || "request"}: ${safeCode ?? "invalid"}`)
+  }
+  return entries.length ? entries.join("; ") : undefined
 }
 
 export class GitHubToolGuidanceError extends GitHubAccessError {}

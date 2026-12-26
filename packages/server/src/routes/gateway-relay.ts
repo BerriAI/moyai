@@ -259,6 +259,20 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
       url: `/api/internal/gateway${route}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       config: { earlyTraceParent },
+      // Fastify's body-limit rejection otherwise leaves no trace of which
+      // component refused the request or at what limit.
+      errorHandler(error, _request, reply) {
+        if ((error as { code?: string }).code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+          getActiveRecordingSpan()?.setAttributes({
+            "moyai.gateway.rejection_reason": "request_too_large",
+            "moyai.gateway.request_byte_limit": GATEWAY_REQUEST_BYTES,
+          })
+          const message = `The request body exceeds the Moyai relay limit of ${GATEWAY_REQUEST_BYTES} bytes. Reduce the request size; repeating the same call cannot succeed.`
+          const payload = { type: "request_too_large", message }
+          return reply.code(413).send(registered.startsWith("/v1/messages") ? { type: "error", error: payload } : { error: payload })
+        }
+        return reply.send(error)
+      },
       async handler(request, reply) {
         let path = registered
         let search = ""
@@ -873,6 +887,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             response = await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive, sendModel)
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
+          // Which upstream credential path served the call, and the gateway's
+          // own request id, so a relay error links to the serving gateway pod.
+          relaySpan.setAttribute("moyai.gateway.upstream_selection",
+            access.service ? "service" : script ? "script"
+            : mcp && access.perUser ? "connector" : mcp && access.connectorId ? "exchange" : "login")
+          const upstreamRequestId = response.headers.get("x-litellm-call-id") ?? response.headers.get("x-request-id")
+          if (upstreamRequestId && /^[\w.-]{1,128}$/.test(upstreamRequestId)) {
+            relaySpan.setAttribute("moyai.gateway.upstream_request_id", upstreamRequestId)
+          }
           const mcpErrorCode = mcp ? mcpHttpErrorCode(response.status) : undefined
           if (mcpToolCallId !== undefined && mcpErrorCode) {
             void response.body?.cancel().catch(() => {})

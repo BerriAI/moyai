@@ -591,6 +591,28 @@ it("streams artifact uploads through the loopback and direct gateways without fo
   })))
 })
 
+it("names the relay body limit when a request exceeds it", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { store } = server
+  const login = new GatewayLogin(config, store)
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
+  const response = await app.inject({
+    method: "POST", url: "/api/internal/gateway/v1/messages",
+    headers: { "content-type": "application/json", authorization: "Bearer invalid" },
+    payload: Buffer.alloc(GATEWAY_REQUEST_BYTES + 1, 0x20),
+  })
+  assert.equal(response.statusCode, 413)
+  const body = response.json() as { type: string; error: { type: string; message: string } }
+  assert.equal(body.type, "error")
+  assert.equal(body.error.type, "request_too_large")
+  assert.match(body.error.message, new RegExp(String(GATEWAY_REQUEST_BYTES)))
+})
+
 it("serves repeated stateless tools/list discovery from a short cache with the caller's request id", async t => {
   const server = await createServer({ config })
   t.after(() => server.close())
