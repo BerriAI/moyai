@@ -17,19 +17,22 @@ function contains(parent: string, path: string): boolean {
 /**
  * On someone's own computer the agent works in a folder that belongs to them. The runner empties its
  * workspace whenever a session binds, so that must be a separate folder of its own. Everything that
- * deletes, restores or uploads takes the workspace, never the project.
+ * deletes, restores or uploads takes the workspace, never the project. Later checks pass the real folder the runner
+ * started in.
  */
-export function resolveProject(projectDir: string, workspaceDir: string | undefined): string {
+export function resolveProject(projectDir: string, workspaceDir: string | undefined, startedIn?: string): string {
   if (!workspaceDir) throw new Error("Set MOYAI_WORKSPACE_DIR to a folder for the runner's own files.")
   if (!isAbsolute(projectDir) || !isAbsolute(workspaceDir)) throw new Error("The project and workspace folders must be absolute paths.")
   const project = realpathSync(projectDir)
   if (!statSync(project).isDirectory()) throw new Error("The project folder is not a folder.")
+  // The agent can replace this folder, or one above it, with a link. Emptying it would then empty whatever the link points to.
+  if (lstatSync(workspaceDir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("The runner's workspace must be a real folder, not a link.")
   mkdirSync(workspaceDir, { recursive: true, mode: 0o700 })
-  if (contains(realpathSync(workspaceDir), project)) {
+  const workspace = realpathSync(workspaceDir)
+  if (startedIn && workspace !== startedIn) throw new Error("The runner's workspace is no longer the folder it started in.")
+  if (contains(workspace, project)) {
     throw new Error("The project folder cannot be the runner's workspace or inside it. The workspace is emptied between sessions.")
   }
-  // The agent can replace this folder with a link. Emptying it would then empty whatever the link points to.
-  if (lstatSync(workspaceDir).isSymbolicLink()) throw new Error("The runner's workspace must be a real folder, not a link.")
   const marker = join(workspaceDir, WORKSPACE_MARKER)
   if (!existsSync(marker)) {
     if (readdirSync(workspaceDir).length > 0) throw new Error("The runner's workspace must be an empty folder. It is emptied between sessions.")

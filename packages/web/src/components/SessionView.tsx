@@ -195,7 +195,8 @@ export function SessionView({
   // Someone else's session: read it and reply through its Slack thread. Its settings and sandbox stay with the owner.
   const shared = Boolean(session?.sharedBy)
   const { data: computers } = useComputers(Boolean(session?.computerId) && !shared)
-  const alwaysAllow = yoloAllowed && !(session?.computerId && computers?.settings.requireApproval)
+  // Until the settings are known, an admin may require approval on computers.
+  const alwaysAllow = yoloAllowed && (!session?.computerId || computers?.settings.requireApproval === false)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   // Poll computer state for every eligible session so saved media stay
   // visible after an agent switch; the desktop itself needs harness support.

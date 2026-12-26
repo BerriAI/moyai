@@ -50,7 +50,7 @@ export class LocalRunners {
   async serve(target: LocalRunnerTarget, stream: Duplex): Promise<void> {
     let runner: Runner
     try {
-      runner = await this.ensure(target)
+      runner = await this.ensure(target, stream)
     } catch (error) {
       // Moyai speaks HTTP on this stream, so answer in kind. The person sees why instead of a dropped connection.
       const body = JSON.stringify({ error: error instanceof Error ? error.message : "Could not start this session on your computer." })
@@ -80,7 +80,7 @@ export class LocalRunners {
     if (before !== this.streams > 0) this.options.onActive?.(this.streams > 0)
   }
 
-  private async ensure(target: LocalRunnerTarget): Promise<Runner> {
+  private async ensure(target: LocalRunnerTarget, stream: Duplex): Promise<Runner> {
     if (this.closed) throw new Error("The Moyai app on your computer is closing.")
     if (this.released.has(target.sandboxId)) throw new Error("This session was deleted.")
     const current = this.runners.get(target.sandboxId)
@@ -92,7 +92,9 @@ export class LocalRunners {
       }
       // It is stopping, or the server changed its secret, for example a development server that restarted.
       await this.stop(target.sandboxId, current)
-      return this.ensure(target)
+      // Nobody is waiting any more, and someone else may have signed in since.
+      if (stream.destroyed) throw new Error("The connection closed.")
+      return this.ensure(target, stream)
     }
     const started = this.start(target)
     this.runners.set(target.sandboxId, started)

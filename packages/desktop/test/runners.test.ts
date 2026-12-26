@@ -70,3 +70,16 @@ test("a request that was waiting does not bring a deleted session back", async t
   assert.equal((await pids()).length, 1)
   assert.deepEqual(await alive(), [])
 })
+
+test("an abandoned request does not start a runner again after everything was stopped", async t => {
+  const { runners, pids, alive, serve } = await setup(t)
+  await serve().done
+  // Someone else signs in: the old connection and its streams are gone, then all runners stop.
+  const stopping = runners.stopAll()
+  const waiting = serve()
+  waiting.stream.destroy()
+  await Promise.all([stopping, waiting.done])
+  await delay(500)
+  assert.equal((await pids()).length, 1)
+  assert.deepEqual(await alive(), [])
+})
