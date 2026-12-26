@@ -802,7 +802,7 @@ function App({ account, onAccountChange }: {
     if (!activeSessionId) {
       const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
       await openCreatedSession(() => api.createSession({
-        prompt, mentions,
+        prompt, mentions: incognito === "unpersonalized" ? undefined : mentions,
         ...options,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,

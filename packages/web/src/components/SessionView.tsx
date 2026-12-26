@@ -278,7 +278,7 @@ export function SessionView({
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
-  const mentions = !mentionsEnabled ? [] : draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+  const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
   // A participant can pin. The server refuses their other commands, as Slack does.
   const parsed = composerCommand(trimmed, mentions, harnesses)
   const command = shared && parsed?.action !== "pin" ? undefined : parsed
