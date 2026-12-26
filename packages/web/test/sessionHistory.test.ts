@@ -5,7 +5,8 @@ import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session } from "@moyai/shared"
-import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
+import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
 
@@ -595,4 +596,25 @@ test("a checkmark acknowledges anything in Needs you, whatever its state, and a 
   assert.deepEqual(checks(), [])
   assert.deepEqual(groups(), ["Pinned1", "Working1", "Recent5"])
   assert.ok(boardTasks(sessions, [], new Set()).every(task => task.column !== "needs_input"))
+})
+
+test("phone rows say how long ago in a few characters", () => {
+  const now = Date.parse("2026-11-25T12:00:00Z")
+  const ago = (minutes: number) => shortTime(new Date(now - minutes * 60_000), now)
+  assert.deepEqual([ago(0), ago(18), ago(5 * 60), ago(3 * 24 * 60)], ["now", "18m", "5h", "3d"])
+  assert.match(ago(30 * 24 * 60), /26/)
+  assert.equal(ago(-5), "now", "a clock behind the server never shows a negative time")
+})
+
+test("Home on a phone leads with two asks, links to the rest and counts running work once", () => {
+  const at = (minutes: number) => ({ at: new Date(Date.now() - minutes * 60_000).toISOString(), text: "Go" })
+  const ask = (id: string, minutes: number) => ({ ...first, id, title: `Session ${id}`, needsYou: `Decide ${id}`, lastUserMessage: at(minutes) })
+  const running = { ...first, id: "run", status: "running" as const }
+  const render = (sessions: Session[]) => renderToStaticMarkup(createElement(HomeActivity, { sessions, onOpen() {}, onOpenMenu() {} }))
+  const html = render([ask("c", 30), ask("a", 5), ask("b", 10), running, { ...running, id: "child", parentSessionId: "run" }])
+  assert.ok(html.indexOf("Decide a") < html.indexOf("Decide b"))
+  assert.doesNotMatch(html, /Decide c/)
+  assert.match(html, /See all 3/)
+  assert.match(html, />1 working/)
+  assert.equal(render([first]), "", "nothing to say means no empty heading")
 })

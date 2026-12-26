@@ -278,7 +278,8 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   </div></div>
 }
 
-export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; onOpenSession: (id: string) => void }) {
+/** The caller's own bots for Home: undefined while loading, null when they could not be read. */
+export function useHomeBots(onOpenSession: (id: string) => void) {
   const chat = useBotChat(onOpenSession)
   const [bots, setBots] = React.useState<Bot[] | null>()
   React.useEffect(() => {
@@ -297,6 +298,11 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
       window.removeEventListener("moyai:bots-updated", load)
     }
   }, [])
+  return { bots, chat }
+}
+
+export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; onOpenSession: (id: string) => void }) {
+  const { bots, chat } = useHomeBots(onOpenSession)
   if (bots === undefined) return null
   return <section className="home-bots" aria-label="Your bots">
     <div className="home-bots-heading">

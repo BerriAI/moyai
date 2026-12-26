@@ -17,6 +17,16 @@ Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css
 
 At 720px and below, move navigation into the drawer. Adapt each panel to its available width with container queries. Keep touch targets at least 44px high on small screens. Let long names wrap where they affect a decision.
 
+### Phone
+
+[mobile.css](src/mobile.css) holds the phone layout in one 720px media query, and `usePhone` covers the few places that need different controls. Keep the colors, radii and hairlines, but do not carry over desktop density: use 16px text, 13–14px details, 48px rows and 24px gutters. Show fewer things rather than smaller ones.
+
+- Each page has one top row: the menu button, its title, then its main action. There is no bottom tab bar.
+- The drawer is one column: search, destinations, then sessions on one line each. The group names the state, so a row adds only a dot, a word or a short time. Hold a row for its actions.
+- Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
+- In a session the composer rests on one line until tapped. The details card is the only top bar button and opens Files, Computer, pull requests and artifacts.
+- The + button holds files, skills, connectors and, on Home, bots. Pickers and dialogs rise from the bottom edge.
+
 ## Session chrome
 
 - The top bar is 52px: the title (with a muted parent crumb) on the left, three icon toggles on the right: details, files and diff, Computer. Toggles are 28px, icon-only, with a tooltip and `aria-pressed`.

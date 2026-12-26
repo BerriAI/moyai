@@ -235,6 +235,22 @@ test("the mobile drawer's logo includes its visible brand in the accessible name
   assert.equal(logo.getAttribute("aria-expanded"), "true")
 })
 
+test("the mobile drawer offers every destination and does not raise the keyboard", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const onSelectTab = t.mock.fn()
+  await renderSidebar({ account, activeTab: "board", onSelectTab, mobileOpen: true })
+
+  const drawer = window.document.querySelector(".mobile-sidebar")!
+  const places = [...drawer.querySelectorAll<HTMLButtonElement>(".mobile-places button")]
+  assert.deepEqual(places.map(button => button.textContent), ["New session", "All Bots", "Automations", "Board", "Customizations"])
+  assert.equal(drawer.querySelector(".mobile-places [aria-current]")?.textContent, "Board")
+  assert.ok(drawer.querySelector('[aria-label="Search sessions"]'), "the session list is there on the board too")
+  assert.notEqual(window.document.activeElement?.tagName, "INPUT")
+  await act(() => drawer.querySelector<HTMLButtonElement>('.mobile-sidebar-foot [aria-label="Settings"]')!.click())
+  assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments[0]), ["settings"])
+})
+
 test("the board says why a session needs you, opens or acknowledges it from the card, and folds long finished work", async t => {
   const patches: object[] = []
   t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
