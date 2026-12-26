@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
-import { BarChart3, Blocks, Check, Cpu, ExternalLink, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, Check, Cpu, ExternalLink, KeyRound, Laptop, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
@@ -18,6 +18,7 @@ import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
 import { SsoSettings } from "./SsoSettings"
+import { LocalSessionSettings } from "./LocalSessionSettings"
 import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
@@ -110,7 +111,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   // Surfaces without a grantable permission (organization instructions, session execution,
   // telemetry, PostHog) stay Admin-only, matching the server's fail-closed admin routes.
   const administration: SettingsNavItem[] = [
-    ...(admin ? [["session-execution", "Session execution", Cpu] as SettingsNavItem] : []),
+    ...(admin ? [["session-execution", "Session execution", Cpu] as SettingsNavItem, ["local-sessions", "Local sessions", Laptop] as SettingsNavItem] : []),
     ...(canDo("harnesses.manage") || canDo("defaults.manage") ? [["harnesses", "Harnesses", Blocks] as SettingsNavItem] : []),
     ...(canDo("gateway.manage") ? [["gateway", "AI Gateway", Server] as SettingsNavItem] : []),
     ...(admin || canDo("cloud.manage") ? [["security-privacy", "Security & privacy", Shield] as SettingsNavItem] : []),
@@ -236,6 +237,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
             {admin && <OrganizationInstructions />}
           </>} />}
         {active === "session-execution" && admin && <SessionExecutionSettings />}
+        {active === "local-sessions" && admin && <LocalSessionSettings />}
         {active === "connections" && connections}
         {active === "security-privacy" && <>
           <PanelHeader title="Security & privacy" description="Manage your organization’s cloud access and privacy settings." />

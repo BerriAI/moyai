@@ -1,4 +1,4 @@
-import { readLocalSessionSettings, sessionYoloAllowed } from "../runtime/local-sessions.js"
+import { OWNER_ONLY, readLocalSessionSettings, sessionYoloAllowed } from "../runtime/local-sessions.js"
 import { randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
@@ -187,6 +187,10 @@ export function registerSessionRoutes(
     // An agent acting as the owner uses the session tools, which know which session is asking.
     if (session && session.incognito && (actingUser(request) || session.userId !== user.id)) {
       return reply.status(404).send({ error: "Session not found" })
+    }
+    // An agent acting as the owner may read the conversation, but not the files, and may not work there or approve.
+    if (session && session.computerId && actingUser(request) && !(request.method === "GET" && ["/api/sessions/:id", "/api/sessions/:id/events"].includes(path))) {
+      return reply.status(403).send({ error: OWNER_ONLY })
     }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
       && await isParticipant(user, session)) return
@@ -500,8 +504,8 @@ export function registerSessionRoutes(
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
-      // Only the owner can decide an approval.
-      events, approvals: shared ? [] : approvals, runs,
+      // Only the owner can decide an approval. On their computer it can show private text, so their agents do not see it either.
+      events, approvals: shared || (session.computerId && actingUser(request)) ? [] : approvals, runs,
       ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
   })
@@ -901,7 +905,7 @@ export function registerSessionRoutes(
     const approvals = await store.listApprovals(query.sessionId)
     const acting = actingUser(request)
     const owned = new Set((await store.listSessions(user.id))
-      .filter((session) => !acting || !session.incognito).map((session) => session.id))
+      .filter((session) => !acting || !(session.incognito || session.computerId)).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

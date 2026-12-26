@@ -5,6 +5,7 @@ import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
 import { ownerFollowupKey } from "./tasks.js"
+import { OWNER_ONLY } from "./local-sessions.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
@@ -192,6 +193,7 @@ export class SessionWakes {
   }
 
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
+    if (session.computerId) throw new SessionWakeError("orchestration.scope_denied", OWNER_ONLY)
     return this.edit(session, run, async (tx, rows, slack, authorized) => {
       const existing = rows.find(w => !!w.slack === !!slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&

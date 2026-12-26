@@ -16,7 +16,7 @@ const LOCAL_HARNESSES = ["claude-code", "codex"]
 export const localHarnesses = (harnesses: HarnessEntry[]) => harnesses.filter(harness => LOCAL_HARNESSES.includes(harness.id))
 export const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
 
-function useComputers(enabled: boolean, refetchInterval?: number) {
+export function useComputers(enabled: boolean, refetchInterval?: number) {
   return useQuery({ queryKey: ["computers"], queryFn: ({ signal }) => api.computers(signal), enabled, refetchInterval, refetchOnWindowFocus: true })
 }
 

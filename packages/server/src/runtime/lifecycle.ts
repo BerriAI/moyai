@@ -64,7 +64,7 @@ import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
-import { sessionYoloAllowed } from "./local-sessions.js"
+import { OWNER_ONLY, sessionYoloAllowed } from "./local-sessions.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -1308,6 +1308,10 @@ export class SessionOrchestrator {
       return { run: existing, event: undefined, actor: undefined, deduplicated: true }
     }
     if (!this.durable && session.status === "checkpointing") throw new SessionCheckpointing()
+    // Only what the owner types into Moyai may run on their computer. Not a message another session sent as them,
+    // and not a timer, task result, chat thread or automation.
+    if (session.computerId && !(params.userAuthored && params.interactive && !params.background && !params.followup && !params.message
+      && !backgroundPrincipal && params.initiator?.source === "web" && params.initiator.userId === session.userId)) throw taskError(403, OWNER_ONLY)
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
     if (!this.durable) {
@@ -3987,6 +3991,7 @@ export class SessionOrchestrator {
   }
 
   private async enqueueWake(tx: Store, session: Session, wake: SessionWake) {
+    if (session.computerId) return void await tx.removeWake(session.id, wake.id)
     // A timer or cron wake replays a request the owner authorized in their own
     // conversation, so it keeps that conversation's access. A GitHub watch fires
     // on untrusted external events, task sessions carry delegated authority, and
@@ -4051,7 +4056,7 @@ export class SessionOrchestrator {
   }
 
   private async enqueueTaskFollowup(store: Store, parent: Session) {
-    if (parent.status === "checkpointing" || await store.hasUnfinishedRun(parent.id)) return
+    if (parent.computerId || parent.status === "checkpointing" || await store.hasUnfinishedRun(parent.id)) return
     const result = await store.pendingTaskFollowup(parent.id)
     if (!result) return
     if (parent.isBotChat && parent.botId && !(await store.getBot(parent.botId))?.enabled) return

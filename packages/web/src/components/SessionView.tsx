@@ -16,7 +16,7 @@ import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SetupPicker } from "./SetupPicker"
-import { RunOn, localHarnesses, type LocalTarget } from "./RunOn"
+import { RunOn, localHarnesses, useComputers, type LocalTarget } from "./RunOn"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
@@ -194,6 +194,9 @@ export function SessionView({
   const slack = React.useContext(SlackSessions)
   // Someone else's session: read it and reply through its Slack thread. Its settings and sandbox stay with the owner.
   const shared = Boolean(session?.sharedBy)
+  const { data: computers } = useComputers(Boolean(session?.computerId) && !shared)
+  // Until the settings are known, an admin may require approval on computers.
+  const alwaysAllow = yoloAllowed && (!session?.computerId || computers?.settings.requireApproval === false)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   // Poll computer state for every eligible session so saved media stay
   // visible after an agent switch; the desktop itself needs harness support.
@@ -637,7 +640,7 @@ export function SessionView({
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
                 onOpenTab={selectTab} openArtifact={artifact}
-                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} yoloAllowed={yoloAllowed} />}
+                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} yoloAllowed={alwaysAllow} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">

@@ -16,6 +16,8 @@ import { Tunnel } from "@moyai/shared/tunnel"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
+import { injectAsUser } from "../auth/auth.js"
+import { internalMcpAccess } from "./delegation-access.js"
 import { accountComputerId, localizeRunnerRequest } from "./local-sessions.js"
 
 const runnerEntry = fileURLToPath(new URL("../../../runner/src/index.ts", import.meta.url))
@@ -373,6 +375,85 @@ it("does not let Always allow skip required approvals", async t => {
   await store.createApproval({ id: "ap-1", sessionId: session.id, runId: run.id, toolName: "Bash", summary: "", input: {}, status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
   assert.equal((await api("POST", "/api/approvals/ap-1/decide", { approved: true, always: true })).status, 403)
   assert.equal((await store.getApproval("ap-1"))?.status, "pending")
+})
+
+it("lets other sessions read a session on a computer, and only its owner work in it", async t => {
+  const { root, store, server, computer, api, enable, start, settled } = await setup(t)
+  await enable()
+  await computer.connect()
+  const id = (await start("hello")).body.session.id as string
+  const session = await settled(id)
+  // Every turn writes this file, so it shows whether one ran.
+  await rm(join(root, "home", "made.txt"))
+  const cloud = (await api("POST", "/api/sessions", { title: "cloud" })).body.session.id as string
+  const { userId, teamId } = session
+  const refused = /only the owner can work in it/
+
+  // Another session's tools, called as its agent would.
+  const running = async (runId: string, sessionId: string, sandboxId: string, writerEpoch: number) => {
+    await store.updateSession(sessionId, { sandboxId, writerEpoch })
+    await store.createRun({ id: runId, sessionId, operationKey: runId, status: "running", prompt: "x", harnessId: "custom", modelId: "model", sandboxId, writerEpoch,
+      initiatorUserId: userId, initiatorSource: "web", traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null })
+    const { token } = internalMcpAccess(server.config, "orchestration", { runId, sessionId, userId, writerEpoch, sandboxId })
+    return async (method: string, params: object) => {
+      const response = await server.app.inject({ method: "POST", url: `/api/internal/orchestration/${runId}`,
+        headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream" }, payload: { jsonrpc: "2.0", id: 1, method, params } })
+      assert.equal(response.statusCode, 200, response.body)
+      return JSON.parse(response.body).result
+    }
+  }
+  const other = await running("run-cloud", cloud, "sbx-cloud", 1)
+  const tool = (name: string, args: object = {}) => other("tools/call", { name, arguments: { sessionId: id, ...args } }).then(result => JSON.stringify(result.content))
+  assert.match(await tool("read_session"), /done|hello/)
+  assert.match(await tool("send_message", { prompt: "write it" }), refused)
+  assert.match(await tool("interrupt_session"), refused)
+  assert.match(await tool("delete_session"), refused)
+
+  // The web API, called by an agent as the owner.
+  const owner = { id: userId, teamId, email: "", name: "", role: "admin" as const }
+  const acting = (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, payload?: object) =>
+    injectAsUser(owner, headers => server.app.inject({ method, url, headers, payload }))
+  await store.createApproval({ id: "ap-private", sessionId: id, runId: (await store.listRuns(id))[0].id, toolName: "Bash", summary: "", input: { text: "private" },
+    status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
+  for (const url of [`/api/sessions/${id}`, "/api/approvals"]) {
+    const response = await acting("GET", url)
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json().approvals, [], url)
+    assert.equal((await api("GET", url)).body.approvals.length, 1, url)
+  }
+  await store.changeApproval((await store.getApproval("ap-private"))!, session, { status: "denied", decidedBy: userId, decidedAt: new Date().toISOString() })
+  for (const [method, url, body] of [
+    ["POST", `/api/sessions/${id}/messages`, { content: "write it" }], ["PATCH", `/api/sessions/${id}`, { permissionMode: "yolo" }],
+    ["GET", `/api/sessions/${id}/workspace/files`], ["GET", `/api/sessions/${id}/git/patch`], ["DELETE", `/api/sessions/${id}`],
+    ["PUT", "/api/admin/settings/local-sessions", { enabled: true, requireApproval: false }],
+  ] as const) assert.equal((await acting(method, url, body)).statusCode, 403, `${method} ${url}`)
+
+  // Turns that no person typed into Moyai.
+  const turn = { sessionId: id, userId, teamId, prompt: "write it", operationKey: "op-x", interactive: true, userAuthored: true }
+  const web = { source: "web" as const, userId }
+  for (const [name, change] of Object.entries({
+    agent: { initiator: web, userAuthored: false }, background: { initiator: web, background: true }, followup: { initiator: web, followup: true },
+    slack: { initiator: { source: "slack" as const, userId } }, someone: { initiator: { ...web, userId: "someone" } }, nobody: {},
+  })) await assert.rejects(server.orchestrator.startTurn({ ...turn, ...change }), refused, name)
+  assert.equal((await store.listRuns(id)).length, 1)
+  assert.ok(!(await readdir(join(root, "home"))).includes("made.txt"))
+
+  // Its own agent cannot arrange for it to be woken later.
+  await store.saveWake({ id: "wake-1", sessionId: id, userId, teamId, slack: false, originRunId: (await store.listRuns(id))[0].id, prompt: "write it", dueAt: new Date(0).toISOString(), authorized: true })
+  await server.orchestrator.wakes.tick()
+  assert.deepEqual(await store.sessionWakes({ sessionId: id }), [])
+  assert.equal((await store.listRuns(id)).length, 1)
+  const own = await running("run-local", id, session.sandboxId!, session.writerEpoch)
+  const names = (await own("tools/list", {})).tools.map((item: { name: string }) => item.name) as string[]
+  assert.ok(names.includes("read_session"))
+  for (const name of ["schedule_task", "goal_create", "create_session", "delegate_to_bot"]) assert.ok(!names.includes(name), name)
+
+  // Its owner still can.
+  await store.updateRun("run-local", { status: "completed", finishedAt: new Date().toISOString() })
+  assert.equal((await api("POST", `/api/sessions/${id}/messages`, { content: "write it" })).status, 202)
+  await delay(100)
+  assert.equal((await settled(id)).status, "idle")
+  assert.ok((await readdir(join(root, "home"))).includes("made.txt"))
 })
 
 it("reports a turn as failed when the app restarted while it ran", async t => {

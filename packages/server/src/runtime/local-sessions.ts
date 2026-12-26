@@ -40,6 +40,9 @@ const TERMINAL = new Set(["complete", "error", "interrupted"])
 export const isLocalSandbox = (sandboxId: string) => sandboxId.startsWith(LOCAL_PREFIX)
 export const localSandboxId = (sessionId: string) => LOCAL_PREFIX + sessionId
 
+/** Why anything but the owner's own message is refused in a session on their computer. Reading it stays allowed. */
+export const OWNER_ONLY = "This session runs on its owner's computer, so only the owner can work in it, from Moyai itself. Other sessions can read it."
+
 /** Several people can sign in on one computer, and each of them needs it as their own. */
 export function accountComputerId(userId: string, computerId: string): string {
   const hex = createHash("sha256").update(JSON.stringify([userId, computerId])).digest("hex")
