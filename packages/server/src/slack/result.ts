@@ -2,21 +2,30 @@ import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import { toolErrorContent, type SlackToolErrorClass } from "@moyai/shared"
 import { WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { DeliveryError } from "./delivery.js"
-import { SlackAccessDenied, type SlackMembershipGap } from "./denial.js"
+import { SlackAccessDenied, type SlackRoomDenial } from "./denial.js"
 import { slackAccessErrors, SlackInstallationError } from "./errors.js"
 
 type Cause = { errorClass: SlackToolErrorClass; guidance: string }
 
 const notInChannel: Cause = {
   errorClass: "slack.not_in_channel",
-  guidance: "The Slack app isn’t in that channel. Ask someone there to add it with /invite, then retry, or pick a channel from list_channels.",
+  guidance: "The Slack app isn’t in that channel. Ask someone there to add it with /invite, then retry, or use another channel.",
 }
-const gaps: Record<SlackMembershipGap, Cause> = {
+const unavailable = (guidance: string): Cause => ({ errorClass: "slack.access_denied", guidance })
+const rooms: Record<SlackRoomDenial, Cause> = {
   not_in_channel: notInChannel,
+  bot_not_in_channel: {
+    errorClass: "slack.not_in_channel",
+    guidance: "This bot’s Slack app isn’t in that channel. Ask its owner to add it, then retry.",
+  },
   requester_not_in_channel: {
     errorClass: "slack.requester_not_in_channel",
-    guidance: "Someone this turn acts for isn’t a member of that channel. Ask them to join it, then retry, or pick a channel from list_channels.",
+    guidance: "Someone this turn acts for isn’t a member of that channel. Ask them to join it, then retry, or use another channel.",
   },
+  unsupported_room: unavailable("That conversation can’t be used here: it is archived or isn’t a channel. Use an active channel."),
+  restricted_room: unavailable("From this conversation, only public channels that aren’t shared outside the workspace can be reached. Use one of those; inviting the app won’t help."),
+  shared_origin: unavailable("This conversation is shared outside the workspace, so other channels can’t be reached from it. Stay in this conversation."),
+  bot_app_missing: unavailable("This bot’s Slack app isn’t connected. Ask its owner to set it up; retrying won’t help until then."),
 }
 const reconnect: Cause = {
   errorClass: "slack.access_denied",
@@ -30,24 +39,21 @@ const platformCauses = new Map<string, Cause>([
   ["not_in_channel", notInChannel],
   ["channel_not_found", {
     errorClass: "slack.channel_not_found",
-    guidance: "Slack can’t find that channel for this app. Check the ID with list_channels; if the channel is private, ask a member to /invite the app.",
+    guidance: "Slack can’t find that channel for this app. Check the channel ID; if the channel is private, ask a member to /invite the app.",
   }],
   ["thread_not_found", {
     errorClass: "slack.thread_not_found",
-    guidance: "No thread has that timestamp in this channel. Use a thread root threadTs from search_messages or read_channel_history.",
+    guidance: "No thread has that timestamp in this channel. Use the timestamp of the thread’s root message as threadTs.",
   }],
   ...["account_inactive", "invalid_auth", "not_authed", "token_expired", "token_revoked"]
     .map(code => [code, reconnect] as const),
   ...["access_denied", "ekm_access_denied", "no_permission", "not_allowed_token_type", "org_login_required",
     "restricted_action", "team_access_not_granted"].map(code => [code, restricted] as const),
 ])
-const unavailableRoom = "That conversation isn’t open to this turn: it may be archived, shared outside the workspace, or not a channel. Pick a channel from list_channels."
-
 function cause(error: unknown): Cause | undefined {
   if (error instanceof WebAPIPlatformError) return platformCauses.get(error.data.error)
   if (!(error instanceof SlackAccessDenied)) return
-  if (error.gap) return gaps[error.gap]
-  if (error.reason === "channel_access_denied") return { errorClass: "slack.access_denied", guidance: unavailableRoom }
+  if (error.room) return rooms[error.room]
   if (error.reason === "bot_not_in_channel") return { errorClass: notInChannel.errorClass, guidance: error.message }
 }
 
