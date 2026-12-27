@@ -23,7 +23,7 @@ export const slackManifestReadScope = "app_configurations:read"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
 export const BotSlackSetup = z.object({
   sessionId: z.string().min(1),
-  action: z.enum(["authorize", "install"]).optional(),
+  action: z.literal("install").optional(),
   name: z.string().trim().min(1).max(35).optional(),
 }).strict()
 export type BotSlackSetup = z.infer<typeof BotSlackSetup>
@@ -226,9 +226,12 @@ export interface SlackThreadMessage {
   text: string
   edited?: boolean
   bot?: boolean
+  /** The picture this message was posted with, such as a teammate's when they wrote it in Moyai. */
+  avatar?: string
 }
 
 export interface SlackThreadPage {
+  channelName?: string
   /** The session owner's new web messages are posted in this thread. */
   webMessages?: boolean
   /** The answers to them are posted there too. */
@@ -244,6 +247,8 @@ export interface SlackThreadPage {
   nextCursor?: string
   /** Display names for users mentioned in message text, keyed by Slack user ID. */
   users?: Record<string, string>
+  /** Profile pictures of the message authors, keyed by Slack user ID. */
+  avatars?: Record<string, string>
   /** Turn IDs keyed by Slack timestamp for sessions created before message attribution. */
   turns?: Record<string, string>
 }
@@ -251,7 +256,7 @@ export interface SlackThreadPage {
 // Slack turns can resume personal chats, but cannot run as a bot or a background task.
 // A saved backlog draft is excluded: a Slack reply would start the task without it.
 export function canSyncToSlack(session: Session) {
-  return session.status !== "archived" && !session.botId && !session.isBotChat &&
+  return session.status !== "archived" && !session.incognito && !session.botId && !session.isBotChat &&
     !session.taskKey && !session.automationId && !session.parentSessionId && !session.backlogDraft
 }
 
@@ -310,7 +315,9 @@ export const SLACK_COMMANDS_SUMMARY =
   "In a thread without a session yet, mentioning the bot with `!model`, `!harness <harness> [model-id]`, or `!profile <name>` (for example `@Moyai !model`) starts a session with that setup. " +
   "Only the session owner can change the model, harness, or steering access; the owner can also switch models or harnesses in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <harness>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
+export const slackChannelUrl = (channel: string) => `https://slack.com/archives/${encodeURIComponent(channel)}`
+
 export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {
-  const url = `https://slack.com/archives/${encodeURIComponent(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`
+  const url = `${slackChannelUrl(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`
   return threadTs && ts !== threadTs ? `${url}?${new URLSearchParams({ thread_ts: threadTs, cid: channel })}` : url
 }

@@ -7,8 +7,8 @@ import type {
   OutcomeDetail,
   OutcomeSummary,
   Bot,
-  BotActivity,
   BotChatAccessChange,
+  WorkspacePerson,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -53,10 +53,6 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
-  UsageAnalyticsDays,
-  UsageAnalyticsFeature,
-  UsageAnalyticsResponse,
-  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -126,6 +122,8 @@ export interface PostHogSettingsView {
 export interface SessionDefaults {
   harnessId: string
   modelId: string
+  /** Set by a personal default: new sessions on `modelId` start at this effort. */
+  reasoningEffort?: ReasoningEffort | null
 }
 
 export interface SessionDefaultsView {
@@ -231,6 +229,9 @@ export const api = {
   profiles: () => req<{ profiles: SessionProfiles }>("/api/profiles"),
   saveProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
     method: "PUT", body: JSON.stringify(profile),
+  }),
+  createProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
+    method: "POST", body: JSON.stringify(profile),
   }),
   deleteProfile: (name: string) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" }),
   changePassword: (currentPassword: string, password: string) =>
@@ -353,7 +354,7 @@ export const api = {
   deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setDefaultFolder: (id: string, isDefault: boolean) => req<{ ok: true }>(
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
-  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
+  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null } | { acknowledge: string }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
@@ -409,6 +410,8 @@ export const api = {
     folderId?: string | null
     boardStage?: "backlog"
     operationKey?: string
+    incognito?: boolean
+    unpersonalized?: boolean
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
@@ -489,8 +492,7 @@ export const api = {
   joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
-  botActivity: (id: string, offset: number, limit: number) =>
-    req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
+  people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
   updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange; expectedWorkspaceEdit?: string }) =>
@@ -499,16 +501,9 @@ export const api = {
     }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
-  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[], uploads?: MessageFiles) =>
-    req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
-      method: "POST",
-      body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions, ...uploads }),
-    }),
 
   listOutcomes: () => req<{ outcomes: OutcomeSummary[] }>("/api/outcomes"),
   outcome: (id: string) => req<OutcomeDetail>(`/api/outcomes/${encodeURIComponent(id)}`),
-  createOutcome: (body: { statement: string; botId: string; cronExpression: string; timezone: string }) =>
-    req<{ outcome: Outcome }>("/api/outcomes", { method: "POST", body: JSON.stringify(body) }),
   updateOutcome: (id: string, body: Partial<Pick<Outcome, "statement" | "state" | "cronExpression" | "timezone">>) =>
     req<{ outcome: Outcome }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteOutcome: (id: string) => req<{ ok: boolean }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -521,6 +516,8 @@ export const api = {
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
   }>("/api/automations", { signal }),
+  automationRuns: (id: string, signal?: AbortSignal) =>
+    req<{ statuses: Record<string, Run["status"]> }>(`/api/automations/${encodeURIComponent(id)}/runs`, { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
@@ -568,6 +565,10 @@ export const api = {
   syncToSlack: (id: string, body: SlackSyncRequest) =>
     req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`,
       { method: "POST", body: JSON.stringify(body) }).then(slackChanged),
+  slackChannel: (id: string, signal: AbortSignal) =>
+    req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
+  slackUser: (id: string, signal: AbortSignal) =>
+    req<{ name?: string }>(`/api/integrations/slack/users/${encodeURIComponent(id)}`, { signal }),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
@@ -600,35 +601,14 @@ export const api = {
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
     req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
+  saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
+    req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
-  getUsageAnalytics: (
-    params: {
-      days?: UsageAnalyticsDays
-      scope?: UsageAnalyticsScope
-      feature?: UsageAnalyticsFeature
-      teamId?: string
-      harnessId?: string
-      timeZone?: string
-      refresh?: boolean
-    } = {},
-    signal?: AbortSignal,
-  ) => {
-    const query = new URLSearchParams()
-    if (params.days) query.set("days", String(params.days))
-    if (params.scope) query.set("scope", params.scope)
-    if (params.feature) query.set("feature", params.feature)
-    if (params.teamId) query.set("teamId", params.teamId)
-    if (params.harnessId) query.set("harnessId", params.harnessId)
-    if (params.timeZone) query.set("timeZone", params.timeZone)
-    if (params.refresh) query.set("refresh", "1")
-    const suffix = query.toString() ? `?${query.toString()}` : ""
-    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
-  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"

@@ -1,4 +1,4 @@
-import type { BoardLayout, BoardScope } from "./components/kanbanState"
+import type { BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
   "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
@@ -17,11 +17,16 @@ export type CustomizationRoute =
   | { tab: "customizations"; section: "knowledge" | "mcp"; q: string }
   | { tab: "customizations"; section: "skills"; skillName: string | null; q: string }
 
+export type AutomationRoute = { tab: "automations"; automationId: string | null; q: string }
+
+export type ArtifactRoute = { tab: "artifacts"; artifactId: string | null; q: string }
+
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
-  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
-  | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
-  | { tab: "artifacts"; artifactId: string | null; q: string }
+  | { tab: "board"; scope: BoardScope; q: string; harnessId: string | null }
+  | { tab: "bots"; outcomeId: string | null }
+  | AutomationRoute
+  | ArtifactRoute
   | CustomizationRoute
   | SettingsRoute
 
@@ -30,8 +35,9 @@ export type NavTab = AppRoute["tab"]
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", harnessId: null }
-    case "bots": return { tab, q: "", outcomeId: null, archived: false }
+    case "board": return { tab, scope: { kind: "all" }, q: "", harnessId: null }
+    case "bots": return { tab, outcomeId: null }
+    case "automations": return { tab, automationId: null, q: "" }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
@@ -88,7 +94,7 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
     case "settings": {
       const segmentValue = decodeSegment(segment)
       if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
-      if (segmentValue === "automation-triggers") return defaultRoute("bots")
+      if (segmentValue === "automation-triggers") return defaultRoute("automations")
       if (isOnePasswordLocator(segmentValue) || (
         segmentValue !== null && ["security-privacy", "secrets", "personal-credentials", "cloud-access", "telemetry"].includes(segmentValue) &&
         (hasOnePasswordHash(hash) || [...params.keys()].some(isOnePasswordLocator) ||
@@ -115,9 +121,14 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
-    case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
-    // Outcomes used to have their own page; old links open them on the bots page.
-    case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
+    case "automations": return { tab: page, automationId: decodeSegment(segment), q }
+    case "artifacts": {
+      // Old links picked a section with ?view= and a person with ?owner=; the one list and its from: filter replace them.
+      const owner = params.get("owner")
+      return { tab: page, artifactId: decodeSegment(segment), q: owner ? `from:${owner} ${q}`.trim() : q }
+    }
+    // Outcomes used to have their own page; old links open the one they name.
+    case "outcomes": return { tab: "bots", outcomeId: decodeSegment(segment) }
     case "skills": return skillRoute(segment, q)
   }
   if (!segment) switch (page) {
@@ -128,18 +139,16 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
         : view === "unassigned" ? { kind: "unassigned" }
         : { kind: "all" }
       const harnessId = (params.get("harness") ?? params.get("agent")) || null
-      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, harnessId }
+      return { tab: page, scope, q, harnessId }
     }
-    case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
-    // Automations moved into each bot's settings.
-    case "automations": return defaultRoute("bots")
+    case "bots": return { tab: page, outcomeId: params.get("outcome") || null }
     case "knowledge": return { tab: "customizations", section: "knowledge", q }
     case "connections": {
       const provider = connectionProviders.find(value => value === params.get("provider"))
       return connectionsRoute(provider, params.get("view") === "workspace")
     }
     case "connectors": return { tab: "customizations", section: "mcp", q }
-    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("bots")
+    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("automations")
       : params.has("q") || params.get("tab") === "connectors" ? { tab: "customizations", section: "mcp", q } : connectionsRoute()
   }
   return defaultRoute("sessions")
@@ -170,9 +179,13 @@ export function appRouteUrl(
       }
       if (route.section === "people-and-access" && route.peopleTab) params.set("tab", route.peopleTab)
       break
-    case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
+    case "automations":
+      if (route.automationId) path += "/" + encodeURIComponent(route.automationId)
+      break
+    case "artifacts":
+      if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId)
+      break
     case "bots":
-      if (route.archived) params.set("view", "archived")
       if (route.outcomeId) params.set("outcome", route.outcomeId)
       break
     case "customizations":
@@ -182,7 +195,6 @@ export function appRouteUrl(
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
-      if (route.layout === "list") params.set("layout", "list")
       break
   }
   if ("q" in route && route.q && !(route.tab === "customizations" && route.section === "skills" && route.skillName)) params.set("q", route.q)

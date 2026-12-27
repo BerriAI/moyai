@@ -1,5 +1,6 @@
 import { z } from "zod"
-import type { Approval, RunStatus, Session } from "./sessions.js"
+import type { ArtifactPublication, PreviewPublication } from "./publications.js"
+import type { Approval, RunStatus, Session, SessionPullRequestSummary } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -27,6 +28,12 @@ export const GatewayMcpServerSchema = z.object({
   // connected this server on the gateway, so its tools are left out of
   // sessions. Absent for servers without per-user auth or when unknown.
   userConnection: z.enum(["connected", "needed"]).optional(),
+  /**
+   * Catalog name of a server nobody can sign in to until an admin adds its
+   * OAuth client. The gateway reports it to admins only, so absent can also
+   * mean "not allowed to know".
+   */
+  needsOAuthClient: z.string().optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 
@@ -92,7 +99,9 @@ export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
 // Team and organization shares are chat-only. Public also lets members edit general settings.
 export const BotVisibility = z.enum(["private", "team", "organization", "public"])
-export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string } | { removeEveryone: true }
+/** Someone a bot can be shared with. */
+export interface WorkspacePerson { name: string; email: string }
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -139,6 +148,8 @@ export const BotSchema = z.object({
   // own version. A member's save never changes the bot's own fields, so nothing
   // that runs as the owner reads a member's text or loses to a member's save.
   workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
+  // Only the owner can use it, and every session it starts is incognito.
+  incognito: z.boolean().optional(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
@@ -179,6 +190,7 @@ export const AutomationRunStatusSchema = z.enum([
   "failed",
   "auth_required",
   "skipped_concurrency",
+  "condition_not_met",
 ])
 export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
 
@@ -191,9 +203,18 @@ export const AutomationTriggerFilterSchema = z.object({
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
 
+/** A file or running app a piece of work published. */
+export type BotWorkOutput =
+  | ({ kind: "artifact" } & ArtifactPublication)
+  | ({ kind: "preview" } & PreviewPublication)
+
 export interface BotActivity {
   work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
     status: RunStatus | "not_started"
+    /** What finished work reported: the opening of its last answer, as plain text. */
+    result?: string
+    pullRequests?: SessionPullRequestSummary[]
+    outputs?: BotWorkOutput[]
   }>
   workCount: number
   pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
@@ -211,6 +232,9 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
+  // Runs in the session sandbox before the harness starts. Exit 0 continues
+  // the run; any other exit skips it without an LLM call.
+  conditionScript: z.string().max(8192).nullable().default(null),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),

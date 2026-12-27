@@ -29,7 +29,8 @@ export function useCatalogInstall(actions: readonly string[] | undefined) {
     setPending(entry.name)
     void run(async () => {
       await installCatalogConnector(entry, request)
-      done(request ? `Requested ${connectorTitle(entry)}. An admin will review it.` : `Added ${connectorTitle(entry)}. Connect your account to use it.`)
+      done(request ? `Requested ${connectorTitle(entry)}. An admin will review it.`
+        : `Added ${connectorTitle(entry)}. ${entry.oauthClient ? "Set it up next so people can connect." : "Connect your account to use it."}`)
     })
   } }
 }
@@ -63,6 +64,7 @@ export function CatalogSection({ catalog, search, actions, open, installer, done
             <ConnectorIcon name={entry.name} icon={entry.icon} size={22} />
             <strong>{connectorTitle(entry)}</strong>
             {entry.description && <small>{entry.description}</small>}
+            {entry.oauthClient && <small>Needs admin setup</small>}
           </button>
           {label && <button className="integration-connect" data-state={action.kind} disabled={busy}
             onClick={() => install(entry, done)}>{busy && pending === entry.name ? "Working…" : action.kind === "add" ? "+ Add" : label}</button>}
@@ -92,6 +94,7 @@ export function CatalogDetail({ connector, actions, installer, close, done }: {
     <div className="integration-details">
       {failure && <ErrorNotice>{failure}</ErrorNotice>}
       {action.kind === "none" && action.note && <p className="management-muted">{action.note}</p>}
+      {connector.oauthClient && <p className="management-muted">After it's added, an admin needs to create an OAuth client with {connector.oauthClient.vendor} before anyone can connect.</p>}
       <dl>
         {connector.category && <div><dt>Category</dt><dd>{connector.category}</dd></div>}
         <div><dt>Endpoint</dt><dd>{connector.url ? <a className="integration-doc-link" href={connector.url} target="_blank" rel="noreferrer">

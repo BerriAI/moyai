@@ -86,18 +86,26 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   const project = React.useCallback((events: SessionEvent[]) =>
     current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
   [current?.page])
-  const destination = current?.page?.webMessages
-    ? current.page.channel.startsWith("D") ? "your Slack DM" : "the Slack thread" : undefined
-  return { project, changed, failed: current?.failed, retry, destination, repliesShared: !!current?.page?.webAnswers }
+  const destination = current?.page?.webMessages && current.page.channel.startsWith("D")
+    ? "your Slack DM" : undefined
+  return { project, changed, channelName: current?.page?.channelName, failed: current?.failed, retry, destination, repliesShared: !!current?.page?.webAnswers }
+}
+
+// Slack hosts the picture. Fall back to its mark when there is none or it no longer loads.
+function SlackAvatar({ url }: { url?: string }) {
+  const [failed, setFailed] = React.useState<string>()
+  return url && url !== failed
+    ? <img className="speaker-avatar" src={url} alt="" referrerPolicy="no-referrer" onError={() => setFailed(url)} />
+    : <span className="speaker-avatar"><Slack size={15} aria-hidden /></span>
 }
 
 export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {
-  const { author, channel, mine, text, ts, edited } = message
+  const { author, avatar, channel, mine, text, ts, edited } = message
   const date = new Date(Number(ts) * 1000)
   const url = slackMessageUrl(channel, ts, message.threadTs)
   return <article className={`message slack-message${mine ? " user-message" : ""}`} aria-label={`${author} on Slack`}>
     <a href={url} target="_blank" rel="noreferrer" title="Open in Slack">
-      <Slack size={13} aria-label="Slack" /><strong>{author}</strong>
+      {mine !== false ? <Slack size={13} aria-label="Slack" /> : <SlackAvatar url={avatar} />}<strong>{author}</strong>
       {Number.isFinite(date.valueOf()) && <time dateTime={date.toISOString()} title={date.toLocaleString()}>
         {date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
       </time>}

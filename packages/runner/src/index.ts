@@ -29,8 +29,10 @@ import {
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
+  automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
+  toolFirstProgressMessage,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
   type RunnerStreamEvent,
@@ -53,7 +55,7 @@ import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { harnessSettingsWrites } from "./harness-settings.js"
-import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
+import { prepareWorkspace, runAutomationCondition, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
 import { startOomGuard } from "./oom-guard.js"
@@ -61,7 +63,8 @@ import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, exportLocalHandoff, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
-import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
+import { sendFile } from "./file-response.js"
+import { listWorkspaceDirectory, openWorkspaceMedia, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   addRedactedSecret,
   initRunnerTelemetry,
@@ -355,7 +358,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
-      ...(publicKey && { supportsWorkspacePreparation: true }),
+      ...(publicKey && { supportsWorkspacePreparation: true, supportsConditionScripts: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
@@ -607,6 +610,27 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
     }
+  })
+
+  app.route({
+    method: ["GET", "HEAD"], url: "/workspace/media",
+    async handler(request, reply) {
+      const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+      const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+      if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+      if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
+      const file = query.file
+      const { sessionId, writerEpoch } = parsed.data
+      let opened: Awaited<ReturnType<typeof openWorkspaceMedia>> | undefined
+      try {
+        await fencedWorkspaceRead(sessionId, writerEpoch, async () => { opened = await openWorkspaceMedia(resolve(workspaceDir), file) })
+      } catch (error) {
+        await opened?.handle.close()
+        if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
+        throw error
+      }
+      return sendFile(request, reply, opened!)
+    },
   })
 
   const recordGitFailure = (stage: "push" | "rebase", reason: string, errorClass: string, mismatch?: string) => {
@@ -912,6 +936,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/turns", async (request, reply) => {
+    const runnerStartedAt = performance.now()
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
@@ -943,6 +968,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           !verify(null, workspacePreparationPayload(parsed, scope, preparation.commands, preparation.expiresAt),
             publicKey, Buffer.from(preparation.signature, "base64url"))) {
         return reply.code(401).send({ error: "Invalid workspace preparation authorization" })
+      }
+    }
+    const condition = parsed.condition
+    if (condition) {
+      const now = Date.now()
+      if (!publicKey || !scoped || typeof scope !== "string" ||
+          condition.expiresAt <= now || condition.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
+          !verify(null, automationConditionPayload(parsed, scope, condition.script, condition.expiresAt),
+            publicKey, Buffer.from(condition.signature, "base64url"))) {
+        return reply.code(401).send({ error: "Invalid automation condition authorization" })
       }
     }
     const admission = admissions.get(parsed.runId)
@@ -982,6 +1017,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       clearTimeout(pending.expiry)
       controller.signal.addEventListener("abort", () => pending.cancel.abort(), { once: true })
     }
+    let adoptedPreparedMcp = false
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const slack = slackServer(parsed.slackToken)
@@ -1004,6 +1040,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     let hasVisiblePersonalMessage = false
     let reportedLongWait = false
     let toolFirst = false
+    let setupStartedAt: number | undefined
+    let promptStartedAt: number | undefined
+    let sentDelta = false
+    let activeModelRequests = 0
+    let modelActiveSince: number | undefined
+    let modelActiveMs = 0
     let progressTimer: NodeJS.Timeout | undefined
     const reportLongWait = (message: string) => {
       if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
@@ -1014,13 +1056,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
       if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
       toolFirst = true
-      const name = event.name.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
-      const message = event.details?.kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
-        ? "I’m running a command."
-        : event.details?.kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
-          : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
-            : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
-              : "I’m using tools to work on this."
+      const message = toolFirstProgressMessage(event.name, event.details?.kind)
       const send = () => {
         if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
       }
@@ -1048,6 +1084,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         terminal = event
         clearTimeout(progressTimer)
       } else {
+        if (event.type === "delta" && !sentDelta) {
+          sentDelta = true
+          if (setupStartedAt !== undefined && promptStartedAt !== undefined) {
+            const now = performance.now()
+            const elapsed = (at: number) => Math.round(at - runnerStartedAt)
+            const promptMs = elapsed(now) - elapsed(promptStartedAt)
+            event = { ...event, ttfr: {
+              preparationMs: elapsed(setupStartedAt),
+              setupMs: elapsed(promptStartedAt) - elapsed(setupStartedAt),
+              promptMs,
+              modelMs: modelActiveSince === undefined ? undefined
+                : Math.min(promptMs, Math.round(modelActiveMs + (activeModelRequests ? now - modelActiveSince : 0))),
+            } }
+          }
+        }
         stream.emit(event, secrets)
         if (event.type === "tool_call") reportToolProgress(event)
       }
@@ -1102,13 +1153,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = false
                 }
                 try {
-                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async body => {
+                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async (body, timing) => {
                     await restore(async () => {
                       const key = agentIsolation && parsed.nativeSessionId ? nativeStateKey : undefined
-                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal)
+                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal, timing)
                       span.setAttribute("moyai.checkpoint.bytes", result.bytes)
+                      span.setAttribute("moyai.checkpoint.codec", result.codec)
                       span.setAttribute("moyai.restore.extract_ms", result.extractMs)
                       span.setAttribute("moyai.restore.native_ms", result.nativeMs)
+                      span.setAttribute("moyai.restore.response_headers_ms", result.responseHeadersMs)
+                      span.setAttribute("moyai.restore.first_byte_ms", result.firstByteMs)
+                      span.setAttribute("moyai.restore.stream_read_wait_ms", result.streamReadWaitMs)
+                      span.setAttribute("moyai.restore.tar_write_wait_ms", result.tarWriteWaitMs)
+                      span.setAttribute("moyai.restore.tar_finalize_ms", result.tarFinalizeMs)
                       nativeRestored = result.nativeRestored
                     })
                   }, controller.signal)
@@ -1174,6 +1231,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
+          const conditionOutcome = await runAutomationCondition(parsed, wsRoot, controller.signal, options.preparationTimeoutMs)
+          if (conditionOutcome?.notMet) {
+            const detail = redactRunnerText(conditionOutcome.detail, secrets)
+            emit({
+              type: "complete", conditionNotMet: true,
+              text: `Condition not met (${detail.split("\n", 1)[0] || "non-zero exit"}); skipped this run without starting the agent.`
+                + (detail.includes("\n") ? `\n\nCondition output:\n${detail.slice(detail.indexOf("\n") + 1)}` : ""),
+            })
+            return
+          }
+          controller.signal.throwIfAborted()
           // After preparation so the settings land in the directory the
           // harness will actually start in (a lone repository checkout once
           // cloned, otherwise the workspace root). Runs even without a
@@ -1207,14 +1275,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             additionalServers.slack = slack
             if (parsed.slackScope !== "wake") {
               let files
-              if (reuseFiles && pending) {
-                const attached = await pending.attached.then(result => result.attached, () => false)
-                if (attached && !pending.cancel.signal.aborted) files = pending.files
-                else await dropPreparedMcp(pending)
+              if (reuseFiles && pending?.files && !pending.cancel.signal.aborted) {
+                files = pending.files
+                adoptedPreparedMcp = true
+                if (preparedMcp === pending) preparedMcp = undefined
               }
               controller.signal.throwIfAborted()
               files ??= attachments.begin(slack, controller.signal)
-              if (files) additionalServers.slack_files = files
+              if (files) {
+                attachments.setOrigin(parsed.slackOrigin)
+                additionalServers.slack_files = files
+              }
             }
           }
           controller.signal.throwIfAborted()
@@ -1235,8 +1306,20 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
             onApprovalExpiry: stream.trackApprovalExpiry.bind(stream),
+            onPromptStart: () => { promptStartedAt ??= performance.now() },
+            onModelRequest: () => {
+              if (promptStartedAt === undefined || sentDelta) return
+              if (!activeModelRequests++) modelActiveSince = performance.now()
+              let finished = false
+              return () => {
+                if (finished) return
+                finished = true
+                if (!--activeModelRequests && modelActiveSince !== undefined) modelActiveMs += performance.now() - modelActiveSince
+              }
+            },
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
           if (preparingResume) await preparingResume
+          setupStartedAt = performance.now()
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
@@ -1274,7 +1357,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
         })
-        if (pending && preparedMcp === pending) await dropPreparedMcp(pending)
+        if (pending && (adoptedPreparedMcp || preparedMcp === pending)) await dropPreparedMcp(pending)
         attachments.end()
         await computer?.end().catch(() => {
           stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)

@@ -3,10 +3,11 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
+import { alwaysLoadTools, BotSchema, GitRepoName, LocalHandoffInput, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubAppPermissionDenial, type GitHubAccess } from "../github.js"
+import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -56,6 +57,15 @@ const OpenPullRequestToolInput = z.object(openPullRequestInputSchema)
 const prInputFields = new Set(Object.keys(openPullRequestInputSchema))
 const knownDelegationTools = new Set(["open_pull_request", "update_bot_instructions", "delegate_task"])
 
+function invalidPullRequestArgumentsHint(error: z.ZodError) {
+  const details = [...new Set(error.issues.flatMap(issue => {
+    const field = issue.path[0]
+    return typeof field === "string" && prInputFields.has(field) ? [`${field}: ${issue.message}`] : []
+  }))]
+  if (details.length) return `Invalid pull request arguments:\n${details.join("\n")}`
+  return "Check the pull request arguments."
+}
+
 function delegationToolCall(body: unknown): { id?: string | number; name: string; arguments: unknown } | undefined {
   if (!body || typeof body !== "object") return
   const payload = body as { id?: unknown; method?: unknown; params?: { name?: unknown; arguments?: unknown } }
@@ -83,6 +93,9 @@ function pushRequestErrorCode(error: unknown) {
 }
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
+  // Held check waits end when this replica starts draining, before the drain cuts their connections.
+  const draining = new AbortController()
+  app.addHook("preClose", async () => draining.abort())
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
     const toolCall = delegationToolCall(request.body)
@@ -124,14 +137,14 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         // handler runs; answer with the classified tool error instead so telemetry can read it.
         if (toolCall.id !== undefined) {
           const result = githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
-            `Check the pull request arguments${fields.length ? `: ${fields.join(", ")}` : ""}.`)
+            invalidPullRequestArgumentsHint(checked.error))
           return reply.code(200).header("content-type", "application/json")
             .send({ jsonrpc: "2.0", id: toolCall.id, result })
         }
       }
     }
 
-    const server = new McpServer({ name: "moyai", version: "1.0.0" })
+    const server = alwaysLoadTools(new McpServer({ name: "moyai", version: "1.0.0" }))
 
     if (grant.repositories !== undefined && !grant.handoffOnly) {
       server.registerTool("export_local_handoff", {
@@ -166,7 +179,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           ? openPullRequestInputSchema.asOriginalRequester.describe("Required (true) on this handoff-only turn to request approval from the original requester.")
           : openPullRequestInputSchema.asOriginalRequester,
       },
-    }, async (input) => withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
+    }, async (input) => withGitHubPermissionDenials(store, run.id, "open_pull_request", () =>
+      withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {
         const parsed = OpenSessionPullRequest.safeParse(input)
         if (!parsed.success) {
@@ -179,7 +193,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           })
           span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
           return githubToolErrorResult("open_pull_request", "invalid_arguments", undefined,
-            `Check the pull request arguments${fields.length ? `: ${fields.join(", ")}` : ""}.`)
+            invalidPullRequestArgumentsHint(parsed.error))
         }
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
@@ -193,6 +207,9 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
+        if (error instanceof GitHubAppPermissionDenial) {
+          return { content: [{ type: "text", text: JSON.stringify(reportGitHubPermissionDenial(error.denial, error.message)) }] }
+        }
         if (error instanceof GitHubAccessError) {
           span.setAttributes({
             "moyai.pull_request.failure_reason": error.reason ?? `http_${error.statusCode}`,
@@ -219,11 +236,11 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         span.recordException({ name, message: code ? `${message}: ${code}` : message })
         return githubToolFailure("open_pull_request", error)
       }
-    }))
+    })))
 
     if (github && grant.repositories?.length) {
       registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
-        run.initiatorUserId, grant.repositories)
+        run.initiatorUserId, grant.repositories, { store, id: run.id }, draining.signal)
     }
 
     // Available only to bot chats with sub-task delegation configured.
@@ -236,9 +253,10 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           description: "Save this bot's standing instructions when its owner describes the bot's job, behavior, or preferences in this chat. Replaces the instructions used by every future chat, task, and automation, so send the complete instructions: merge what is already saved with the new guidance.",
           inputSchema: {
             instructions: z.string().trim().min(1).describe("The bot's complete standing instructions."),
+            description: z.string().trim().min(1).max(200).optional().describe("One short line on what the bot does, shown next to its name. Send it when the job is new or has changed."),
             replaces: z.string().describe("The exact saved instructions being replaced: the bot instructions this chat started with, or the instructions this tool last saved. Empty for a bot without instructions."),
           },
-        }, async ({ instructions, replaces }) => {
+        }, async ({ instructions, description, replaces }) => {
           try {
             // Compare-and-swap on the saved text: a concurrent save from Edit bot
             // or bot setup must not be silently overwritten by an older merge.
@@ -248,7 +266,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions }, true, updatedAt)))
+              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions, ...(description && { description }) }, true, updatedAt)))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {

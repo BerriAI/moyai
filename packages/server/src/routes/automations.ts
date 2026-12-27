@@ -6,7 +6,8 @@ import type { AppConfig } from "../config.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
-import { getRequestUser } from "../auth/auth.js"
+import { actingUser, getRequestUser } from "../auth/auth.js"
+import { hiddenBots, requestSessions } from "../runtime/incognito.js"
 import { withSpan } from "../telemetry.js"
 import { taskError, type TaskRequest } from "../runtime/tasks.js"
 import { AutomationService } from "../runtime/automation-service.js"
@@ -182,7 +183,8 @@ export function registerAutomationRoutes(
   app.get("/api/automations", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return handleService(reply, () => service.listForUser(user.id))
+    return handleService(reply, async () => service.listForUser(user.id, await requestSessions(store, user.id, Boolean(actingUser(request))),
+      actingUser(request) ? await hiddenBots(store) : undefined))
   })
 
   app.post("/api/automations", async (request, reply) => {
@@ -204,6 +206,15 @@ export function registerAutomationRoutes(
       const automation = await service.update(user.id, id, (request.body ?? {}) as Record<string, unknown>)
       return { automation, webhookUrl: automation.webhookToken ? service.webhookUrl(automation) : null }
     })
+  })
+
+  app.get("/api/automations/:id/runs", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    return handleService(reply, async () => ({
+      statuses: await service.runStatuses(user.id, id, await requestSessions(store, user.id, Boolean(actingUser(request)))),
+    }))
   })
 
   app.post("/api/automations/:id/run", async (request, reply) => {

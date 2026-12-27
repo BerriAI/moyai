@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto"
 import Fastify from "fastify"
-import { GitHubAccess } from "./github.js"
+import { GitHubAccess, githubRejectedFields } from "./github.js"
 import { loadConfig } from "./config.js"
 import { registerGitHubRoutes } from "./routes/github.js"
 import { MemoryStore, PostgresStore } from "./db/store.js"
@@ -608,6 +608,18 @@ describe("organization GitHub App access", () => {
     ] as const) {
       const github = new GitHubAccess(config, async () => json({ message }, 403), () => now)
       await assert.rejects(github.sessionPullRequestDetails("alice", "example/repo-1", 19), { statusCode })
+    }
+  })
+
+  it("tells a merged pull request from a closed one", async () => {
+    for (const [pull, state] of [[{ state: "open" }, "open"], [{ state: "closed" }, "closed"], [{ state: "closed", merged: true }, "merged"]] as const) {
+      const github = new GitHubAccess(config, async input => {
+        const url = String(input)
+        if (url.endsWith("/installation")) return json(installation)
+        if (url.endsWith("/pulls/19")) return json({ number: 19, mergeable: null, head: { sha: "a".repeat(40) }, ...pull })
+        return json({ token: "token", expires_at: new Date(now + 3600_000).toISOString() })
+      }, () => now)
+      assert.equal((await github.sessionPullRequestDetails("alice", "example/repo-1", 19)).state, state)
     }
   })
 
@@ -1379,6 +1391,8 @@ describe("organization GitHub App access", () => {
       assert.match(request.workspaceInstructions ?? "", /Most replies are the TLDR alone, with no attachment/)
       assert.match(request.workspaceInstructions ?? "", /Attach a file only when the user needs evidence that does not fit in a few short lines/)
       assert.match(request.workspaceInstructions ?? "", /Before your first tool call on a turn, write one short sentence/)
+      assert.match(request.workspaceInstructions ?? "", /you can already answer one of them, give that answer in full first, before the status sentence and the first tool call for the longer work/)
+      assert.match(request.workspaceInstructions ?? "", /Do not hold it for the end of the turn behind work that would not change it/)
       assert.match(request.workspaceInstructions ?? "", /Put detailed verification in the PR description or attached artifacts/)
       assert.match(request.workspaceInstructions ?? "", /attach visual proof/)
       assert.match(request.prompt, /Review checkout behavior$/)
@@ -1521,5 +1535,22 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /Keep PR descriptions brief and high-signal/)
     assert.match(promptPrefix, /share captured screenshots or recordings in the conversation alongside the PR link/)
     assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
+  })
+})
+
+describe("GitHub validation error reporting", () => {
+  it("keeps only identifier-like rejected fields from a validation body", () => {
+    assert.equal(githubRejectedFields({
+      message: "Validation Failed",
+      errors: [
+        { resource: "PullRequest", field: "base", code: "invalid" },
+        { resource: "Issue", code: "missing_field", field: "title" },
+        { resource: "bad resource!", field: "se cret", code: "al so" },
+        { message: "free text that could carry user data" },
+      ],
+    }), "PullRequest.base: invalid; Issue.title: missing_field")
+    assert.equal(githubRejectedFields({ message: "Not Found" }), undefined)
+    assert.equal(githubRejectedFields({ errors: "nope" }), undefined)
+    assert.equal(githubRejectedFields(undefined), undefined)
   })
 })

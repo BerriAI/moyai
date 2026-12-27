@@ -23,6 +23,18 @@ test("parses catalog shapes, drops unsafe URLs and duplicate names", () => {
   assert.deepEqual(parseCatalogEntries({ data: rows }), expected)
 })
 
+test("reads which connectors need an admin's OAuth client", () => {
+  const oauth_client = { vendor: "google", vendor_name: "Google", setup_url: "https://vendor.example/setup?tab=oauth#clients", scopes: ["mail.read", 4] }
+  const rows = [{ name: "gmail", oauth_client }, { name: "linear" }]
+  const oauthClient = { vendor: "Google", setupUrl: "https://vendor.example/setup?tab=oauth#clients", scopes: ["mail.read"] }
+  assert.deepEqual(parseCatalogEntries({ servers: rows, oauth_callback_url: "https://gateway.example/callback" }),
+    [{ name: "gmail", oauthClient: { ...oauthClient, redirectUri: "https://gateway.example/callback" } }, { name: "linear" }])
+  // Members don't get the callback, and neither address may be a script link.
+  assert.deepEqual(parseCatalogEntries({ servers: rows }), [{ name: "gmail", oauthClient }, { name: "linear" }])
+  assert.deepEqual(parseCatalogEntries({ servers: [{ name: "x", oauth_client: { vendor: "x", setup_url: "javascript:alert(1)" } }], oauth_callback_url: "javascript:alert(1)" }),
+    [{ name: "x", oauthClient: { vendor: "x", scopes: [] } }])
+})
+
 test("a response that isn't a catalog reads as no catalog, an empty one as empty", () => {
   assert.equal(parseCatalogEntries({ detail: "Not found" }), undefined)
   assert.equal(parseCatalogEntries("nope"), undefined)

@@ -233,11 +233,11 @@ it("keeps the owner's authority only for timers chained from an owner-authorized
   }
 })
 
-it("rechecks idle watches on a retry of the same close without waking an open PR", async () => {
+for (const finished of ["closed", "merged"] as const) it(`rechecks idle watches on a retry of the same close without waking an open PR, and retires them once ${finished}`, async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
   const pr = { repository: "example/project", prNumber: 19 }
-  const live = { state: "open" as "open" | "closed", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+  const live = { state: "open" as "open" | "closed" | "merged", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
   let unavailable = false
   const owners: string[] = []
   const wakes = new SessionWakes(store, {
@@ -265,7 +265,7 @@ it("rechecks idle watches on a retry of the same close without waking an open PR
   unavailable = false
   await wakes.tick(retry)
   assert.deepEqual((await rows()).map(row => row.dueAt), [null, null, null])
-  live.state = "closed"
+  live.state = finished
   // A publish can invalidate the tracked status update but keep the same close check pending.
   await verify()
   assert.equal((await store.sessionWakes({ due: new Date().toISOString() })).length, 2)

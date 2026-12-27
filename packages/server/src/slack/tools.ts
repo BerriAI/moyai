@@ -92,7 +92,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const text = z.string().trim().min(1)
   const message = z.object({ ...target, text })
   const requestTs = z.string().regex(/^\d+\.\d+$/).optional().describe(
-    "Message ts of the latest Slack request. Include it when posting in the current channel after any live follow-up.",
+    "Message ts of the latest Slack request. Include it when posting after any live follow-up.",
   )
   const input = message.extend({ requestTs })
   const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
@@ -120,7 +120,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe(
-      access.wake ? "Originating channel ID" : "Current channel ID, a channel ID tagged or named in the request (find named ones with list_channels), or requested DM recipient’s user ID",
+      access.wake ? "Originating channel ID" : "Current channel ID, the ID of the channel the request asks for (find it with list_channels), or requested DM recipient’s user ID",
     )
     server.registerTool(slackToolNames.sendMessage, {
       description: access.wake
@@ -133,9 +133,9 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   }
   if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {
     server.registerTool(slackToolNames.startThread, {
-      description: "Post a top-level message in a channel tagged or named in the request and start a new Moyai session in that thread, owned by the requester. Replies in the new thread steer that session, not this one. Use only when the request asks for a new thread with its own session; for a plain top-level post, use send_message.",
+      description: "Post a top-level message in the channel the request asks for and start a new Moyai session in that thread, owned by the requester. Replies in the new thread steer that session, not this one. Use only when the request asks for a new thread with its own session; for a plain top-level post, use send_message.",
       inputSchema: z.object({
-        channel: z.string().regex(/^[CG][A-Z0-9]+$/).describe("Channel ID tagged or named in the request"),
+        channel: z.string().regex(/^[CG][A-Z0-9]+$/).describe("ID of the channel the request asks for"),
         text: text.describe("The thread's opening message. It is also the new session's opening request."),
         requestTs,
       }).strict(),

@@ -15,6 +15,7 @@ import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
 import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import { Accounts, directoryId } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 
@@ -539,6 +540,43 @@ describe("delegated LiteLLM sign-in", () => {
     }
   })
 
+  it("leaves an unpersonalized chat without its owner's memory, preferences and connections", async t => {
+    const { app, store, orchestrator, userId, task } = await taskMcpFixture(t)
+    await writeResponsePreference(store, userId, "Answer in haiku")
+    await writeOrganizationInstructions(store, "Cite sources")
+    const slack = t.mock.method(orchestrator.credentials.slack, "forTurn", async () => ({ slackToken: "slack" }))
+    const vault = t.mock.method(orchestrator.credentials.onePassword, "forTurn", async () => "vault")
+    const turn = async (unpersonalized: boolean) => {
+      const session = await orchestrator.createSession({ userId, incognito: true, unpersonalized })
+      await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true, initiator: { source: "web", userId } })
+      return task(session.id, true)
+    }
+    const usual = await turn(false)
+    assert.match(usual.prompt, /Answer in haiku/)
+    assert.ok(usual.gatewayMcpToken && usual.skills && usual.sessionLookup && usual.slackToken && usual.onePasswordGrant)
+    const calls = [slack.mock.callCount(), vault.mock.callCount()]
+
+    const clean = await turn(true)
+    assert.doesNotMatch(clean.prompt, /Answer in haiku/)
+    assert.match(clean.prompt, /Cite sources/)
+    assert.match(clean.prompt, /started this chat as unpersonalized/)
+    for (const key of ["gatewayMcpToken", "skills", "sessionLookup", "slackToken", "onePasswordGrant", "knowledge"] as const) {
+      assert.equal(clean[key], undefined, key)
+    }
+    assert.deepEqual([slack.mock.callCount(), vault.mock.callCount()], calls)
+    // Connectors declared inline in a model request are off too, for the harness and for scripts.
+    const infer = (key: string | undefined, path: string, tools?: object[]) => app.inject({
+      method: "POST", url: `/api/internal/gateway${path}`, headers: { authorization: `Bearer ${key}` }, payload: { model: "test", input: "hi", tools },
+    })
+    const inline = [{ type: "mcp", server_url: "litellm_proxy" }]
+    assert.equal((await infer(usual.gatewayApiKey, "/v1/responses", inline)).statusCode, 200)
+    assert.match((await infer(clean.gatewayApiKey, "/v1/responses", inline)).body, /Connectors are off/)
+    assert.match((await infer(clean.gatewayScriptToken, "/scripts/v1/responses", inline)).body, /Connectors are off/)
+    assert.equal((await infer(clean.gatewayApiKey, "/v1/responses")).statusCode, 200)
+    // It can still work: models, the computer and child sessions stay.
+    assert.ok(clean.gatewayApiKey && clean.computerKey && clean.orchestration)
+  })
+
   async function taskMcpFixture(t: TestContext) {
     const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
     const { app, store, orchestrator, scheduler, close } = await createServer({ config, sandboxes })
@@ -812,7 +850,7 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   it("continues an automation as its creator when a child its task turn started reports back", async t => {
-    const { app, store, orchestrator, creator, userId, post, task } = await taskMcpFixture(t)
+    const { app, store, orchestrator, creator, userId, post, task, automate } = await taskMcpFixture(t)
     t.mock.method(orchestrator.credentials.personalSecrets, "read", async () => ({ TEST: "test value" }))
     const finish = async (turn: Awaited<ReturnType<typeof task>>) => {
       turn.finish()
@@ -832,7 +870,8 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(created.statusCode, 200, created.body)
       const childId = /sess-[0-9a-f-]{36}/.exec(created.body)?.[0]
       assert.ok(childId, created.body)
-      await finish(await task(childId))
+      // The child holds the creator's tools too, as main already grants.
+      await finish(await task(childId, true))
       for (let i = 0; i < 400 && !(await store.listEvents(turn.sessionId)).some(event => event.kind === "task_result"); i++) {
         await new Promise(resolve => setTimeout(resolve, 5))
       }
@@ -862,6 +901,20 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(refused.gatewayMcpToken, undefined)
     assert.equal(refused.delegation, undefined)
     assert.deepEqual(refused.personalSecrets, {})
+    await finish(refused)
+    await store.updateUser(directoryId(creator), { disabled: false })
+
+    // A result without the mark orchestration sets for the task turn's own children holds nothing.
+    const third = await automate()
+    await store.appendEvent(third.sessionId, null, "task_result", {
+      taskId: "sess-other", status: "completed", text: "done",
+      followup: { sessionId: third.sessionId, parentRunId: third.runId, operationKey: "delegation-result:unmarked" },
+    })
+    await finish(third)
+    const unmarked = await task(third.sessionId)
+    assert.equal((await store.getRun(unmarked.runId))?.initiatorSource, "system")
+    assert.equal(unmarked.gatewayMcpToken, undefined)
+    assert.deepEqual(unmarked.personalSecrets, {})
   })
 
   it("withholds MCP on a session wake and rejects the completed automation's token", async t => {

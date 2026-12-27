@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { KnowledgeScope, type KnowledgeEntry, type Run, type Session } from "@moyai/shared"
+import { KnowledgeScope, toolErrorContent, type KnowledgeEntry, type KnowledgeToolErrorClass, type Run, type Session } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
@@ -9,7 +9,7 @@ import type { AppConfig } from "../config.js"
 import { automationCreator } from "../credentials/grants.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
-import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
+import { Knowledge, KnowledgeRejected, knowledgeFor } from "../gateway/knowledge.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
@@ -29,6 +29,17 @@ function failure(error: unknown) {
   return new AccountError("Couldn’t reach LiteLLM memory. Check the gateway and try again.", 502)
 }
 
+// What a failed tool call tells the agent, by cause.
+function toolFailure(error: unknown): { errorClass: KnowledgeToolErrorClass; message: string } {
+  if (error instanceof KnowledgeRejected) {
+    return { errorClass: "knowledge.invalid_arguments", message: "LiteLLM memory rejected this request. Change the arguments before retrying." }
+  }
+  const { statusCode, message } = failure(error)
+  if (statusCode === 400 || statusCode === 422) return { errorClass: "knowledge.invalid_arguments", message }
+  if (statusCode >= 400 && statusCode < 500) return { errorClass: "knowledge.access_denied", message }
+  return { errorClass: "knowledge.unavailable", message }
+}
+
 async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string) {
   const principal = run.initiatorUserId
   if (!principal || session.userId !== principal || !gateway.login?.connectorRequest) return
@@ -39,7 +50,7 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
   if (session.botId && !await BotPolicy.load(store, session)) return
   const account = await gateway.login.account(principal, revision, "task")
   if (account.user.teamId !== session.teamId) return
-  const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision)
+  const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision, session.incognito)
   return { knowledge, revision: account.revision }
 }
 
@@ -116,12 +127,14 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
 
 function tools(knowledge: Knowledge) {
   const server = new McpServer({ name: "knowledge", version: "1.0.0" })
-  const scope = knowledge.defaultScope
+  const defaultsTo = knowledge.defaultScope === "agent" ? "this bot, shared with its users"
+    : knowledge.personalOnly ? "personal" : "your team, or personal without one"
   const result = async (operation: Promise<unknown>) => {
     try {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
     } catch (error) {
-      return { isError: true, content: [{ type: "text" as const, text: failure(error).message }] }
+      const { errorClass, message } = toolFailure(error)
+      return { isError: true, content: [toolErrorContent(errorClass, message)] }
     }
   }
   server.registerTool("search_knowledge", {
@@ -129,7 +142,7 @@ function tools(knowledge: Knowledge) {
     inputSchema: { query, ...destination },
   }, args => result(knowledge.search({ ...args, page_size: 10 })))
   server.registerTool("save_knowledge", {
-    description: "Save a fact. Defaults to " + (scope === "agent" ? "this bot, shared with its users" : "your team, or personal without one") +
+    description: (knowledge.personalOnly ? "Save a fact, only when asked: other sessions can read it. Defaults to " : "Save a fact. Defaults to ") + defaultsTo +
       ". Set personal or org only when asked. If several match, use scope_id from search_knowledge.",
     inputSchema: { content, ...destination },
   }, args => result(knowledge.save(args.content, args.scope, args.scope_id)))

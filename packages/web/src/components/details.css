@@ -65,10 +65,15 @@ html[data-theme="light"] .session-details { box-shadow: var(--ui-shadow); border
   .workspace.details-open .chat { padding-right: calc(var(--ui-details-width) + 12px); }
 }
 @container conversation (width < 872px) {
-  .session-details { box-shadow: var(--ui-shadow); }
+  /* Stack the card above chat so it cannot cover reply actions. */
+  .workspace.details-open { display: flex; flex-direction: column; }
+  .workspace.details-open .session-details {
+    position: static; order: -1; align-self: flex-end; margin: 12px 12px 0;
+    max-height: 40%; box-shadow: var(--ui-shadow);
+  }
 }
 @media (max-width: 720px) {
-  .session-details { left: 12px; right: 12px; width: auto; }
+  .session-details { width: calc(100% - 24px); }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .session-toggles button { min-width: var(--ui-control-height); min-height: var(--ui-control-height); }

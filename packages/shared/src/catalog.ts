@@ -58,6 +58,7 @@ export const BlueprintSchema = z.object({
   // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.
   cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
+  memoryRequest: z.string().optional(),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
@@ -88,6 +89,7 @@ export const BlueprintSchema = z.object({
   }).optional(),
   cleanupMode: z.enum(["idle_timeout", "after_turn"]).optional(),
   pluginSource: z.enum(["builtin", "custom"]).optional(),
+  inheritsDefaultImage: z.boolean().optional(),
   computerUseEnabled: z.boolean().optional(),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
@@ -116,6 +118,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     cpuLimit: "1",
     cpuRequest: "500m",
     memoryLimit: "4Gi",
+    memoryRequest: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
     idleTimeoutSeconds: 900,

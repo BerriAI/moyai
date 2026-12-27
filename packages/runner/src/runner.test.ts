@@ -2,11 +2,12 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto"
-import { ReadStream } from "node:fs"
-import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { existsSync, ReadStream } from "node:fs"
+import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, stat, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
+import { Readable } from "node:stream"
 import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 import { trace } from "@opentelemetry/api"
@@ -19,7 +20,7 @@ import {
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, streamBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
@@ -123,7 +124,9 @@ describe("@moyai/runner", () => {
       "/busy": [503, '{"error":"Checkpoint not found"}'],
       "/denied": [401, '{"error":"Unauthorized"}'],
     }
+    const requests: string[] = []
     const server = createServer((req, res) => {
+      requests.push(req.url!)
       const [status, body] = responses[req.url!]!
       res.writeHead(status).end(body)
     })
@@ -131,16 +134,118 @@ describe("@moyai/runner", () => {
     t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
     const allowed = checkpointOrigins([url])
-    const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
+    const retry = { attempts: 3, baseDelayMs: 1, maxDelayMs: 2 }
+    const download = (path: string) => downloadBundle(url + path, allowed, async () => {}, undefined, retry)
     await assert.rejects(download("/relay"), CheckpointObjectMissing)
     await assert.rejects(download("/s3"), CheckpointObjectMissing)
-    const stream = (path: string) => streamBundle(url + path, allowed, async () => assert.fail("must not start restore"))
+    const stream = (path: string) => streamBundle(url + path, allowed, async () => assert.fail("must not start restore"), undefined, retry)
     await assert.rejects(stream("/relay"), CheckpointObjectMissing)
     await assert.rejects(stream("/s3"), CheckpointObjectMissing)
     for (const path of ["/unrouted", "/busy", "/denied"]) {
       await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
       await assert.rejects(stream(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
     }
+    // Missing objects and client errors fail on the first response; only transient
+    // statuses (the 503) are retried, and the retry is bounded by the policy.
+    assert.equal(requests.filter(path => path === "/relay").length, 2)
+    assert.equal(requests.filter(path => path === "/unrouted").length, 2)
+    assert.equal(requests.filter(path => path === "/denied").length, 2)
+    assert.equal(requests.filter(path => path === "/busy").length, 2 * retry.attempts)
+  })
+
+  it("retries a transient checkpoint download failure without re-acquiring the sandbox, bounded by the policy", async t => {
+    // The production failure from trace 394fcbfa27573acef2de21d9354afbc1: the relay's
+    // database connection timed out and the GET answered 500 once, failing the run.
+    const transientBody = '{"error":"Connection terminated due to connection timeout"}'
+    const root = await mkdtemp(join(tmpdir(), "moyai-retry-restore-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    const workspace = join(root, "workspace")
+    await mkdir(source)
+    await mkdir(workspace)
+    await writeFile(join(source, "work.txt"), "restored work")
+    execFileSync("tar", ["-czf", join(root, "checkpoint.tar.gz"), "-C", source, "work.txt"])
+    const checkpoint = await readFile(join(root, "checkpoint.tar.gz"))
+    let failures = 2
+    let served = 0
+    const server = createServer((_req, res) => {
+      if (failures-- > 0) {
+        res.writeHead(500).end(transientBody)
+        return
+      }
+      served++
+      res.writeHead(200, { "content-length": checkpoint.length }).end(checkpoint)
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const retry = { attempts: 4, baseDelayMs: 1, maxDelayMs: 2 }
+    const restored = await streamBundle(origin, checkpointOrigins([origin]),
+      body => extractWorkspaceStream(workspace, body), undefined, retry)
+    assert.equal(restored.bytes, checkpoint.length)
+    assert.equal(served, 1)
+    assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+
+    // A persistent failure still fails the download after the bounded attempts run out.
+    failures = Infinity
+    served = 0
+    await assert.rejects(
+      streamBundle(origin, checkpointOrigins([origin]), async () => assert.fail("must not start restore"), undefined, retry),
+      new RegExp("Checkpoint download failed \\(500\\): .*connection timeout"))
+    assert.equal(served, 0)
+  })
+
+  it("retries dropped connections and interrupted error bodies, and stops retrying on abort", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-network-retry-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    await mkdir(source)
+    await writeFile(join(source, "work.txt"), "restored work")
+    execFileSync("tar", ["-czf", join(root, "checkpoint.tar.gz"), "-C", source, "work.txt"])
+    const checkpoint = await readFile(join(root, "checkpoint.tar.gz"))
+    const modes = ["drop", "truncated-500", "ok"]
+    let requests = 0
+    const server = createServer((req, res) => {
+      const mode = modes[requests++] ?? "500"
+      if (mode === "drop") {
+        req.socket.destroy()
+      } else if (mode === "truncated-500") {
+        // The relay answered 500 but the connection dropped mid error body.
+        res.writeHead(500, { "content-length": 60 })
+        res.write('{"error":')
+        setTimeout(() => res.destroy(), 10)
+      } else if (mode === "ok") {
+        res.writeHead(200, { "content-length": checkpoint.length }).end(checkpoint)
+      } else {
+        res.writeHead(500).end('{"error":"persistent"}')
+      }
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    }))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([origin])
+    const retry = { attempts: 4, baseDelayMs: 1, maxDelayMs: 2 }
+    const workspace = join(root, "workspace")
+    await mkdir(workspace)
+    const restored = await streamBundle(origin, allowed, body => extractWorkspaceStream(workspace, body), undefined, retry)
+    assert.equal(restored.bytes, checkpoint.length)
+    assert.equal(requests, 3)
+    assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+
+    // An abort during the backoff between attempts stops the retry loop immediately.
+    const controller = new AbortController()
+    const slow = { attempts: 4, baseDelayMs: 60_000, maxDelayMs: 60_000 }
+    const pending = assert.rejects(
+      streamBundle(origin, allowed, async () => assert.fail("must not start restore"), controller.signal, slow),
+      { name: "AbortError" })
+    await delay(50)
+    const requestsBeforeAbort = requests
+    controller.abort()
+    await pending
+    assert.equal(requests, requestsBeforeAbort)
   })
 
   describe("streaming workspace restore", () => {
@@ -157,6 +262,105 @@ describe("@moyai/runner", () => {
       return { source, workspace, path, archive: (...names: string[]) => execFileSync("tar", ["-czf", path, "-C", source, "work.txt", ...names]) }
     }
 
+    it("excludes package-manager caches from checkpoints", async t => {
+      const { source, workspace } = await fixture(t)
+      await mkdir(join(source, ".npm", "_cacache"), { recursive: true })
+      await writeFile(join(source, ".npm", "_cacache", "blob"), "cached tarball")
+      await mkdir(join(source, ".cache", "uv"), { recursive: true })
+      await writeFile(join(source, ".cache", "uv", "wheel"), "cached wheel")
+      await writeFile(join(source, ".cache", "notes.txt"), "keep me")
+      await createWorkspaceBundle(source, [], async bundle => {
+        await extractWorkspaceBundle(workspace, bundle)
+        assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+        assert.equal(await readFile(join(workspace, ".cache", "notes.txt"), "utf8"), "keep me")
+        assert.equal(existsSync(join(workspace, ".npm", "_cacache")), false)
+        assert.equal(existsSync(join(workspace, ".cache", "uv")), false)
+      })
+    })
+
+    it("round-trips the default zstd checkpoint with magic bytes split across stream chunks", async t => {
+      try {
+        execFileSync("zstd", ["--version"], { stdio: "ignore" })
+      } catch {
+        return t.skip("zstd is unavailable")
+      }
+      const { source, workspace } = await fixture(t)
+      const key = randomBytes(32).toString("base64url")
+      await createWorkspaceBundle(source, [], async bundle => {
+        const bytes = await readFile(bundle.path)
+        assert.equal(bytes.subarray(0, 4).toString("hex"), "28b52ffd")
+        const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1, 3), bytes.subarray(3)])
+        const result = await extractWorkspaceStream(workspace, input, key)
+        assert.equal(result.bytes, bundle.bytes)
+        assert.equal(result.codec, "zstd")
+        assert.equal(result.nativeRestored, false)
+        assert.equal(await restoreNativeState(bundle, key), false)
+        assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+        await clearWorkspace(workspace)
+        await extractWorkspaceBundle(workspace, bundle)
+        assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+      })
+    })
+
+    it("reads legacy gzip checkpoints from a stream and from a file", async t => {
+      const { workspace, path, archive } = await fixture(t)
+      archive()
+      const bytes = await readFile(path)
+      const result = await extractWorkspaceStream(workspace, Readable.from([bytes.subarray(0, 2), bytes.subarray(2)]))
+      assert.equal(result.bytes, bytes.length)
+      assert.equal(result.codec, "gzip")
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+      await clearWorkspace(workspace)
+      await extractWorkspaceBundle(workspace, { path, bytes: bytes.length })
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+    })
+
+    it("reads a checkpoint from a web stream that preserves plain Uint8Array chunks", async t => {
+      const { workspace, path, archive } = await fixture(t)
+      archive()
+      const checkpoint = await readFile(path)
+      const bytes = new Uint8Array(checkpoint.buffer, checkpoint.byteOffset, checkpoint.byteLength)
+      const stream = Readable.fromWeb(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, 2))
+          controller.enqueue(bytes.subarray(2))
+          controller.close()
+        },
+      }), { objectMode: true })
+      const result = await extractWorkspaceStream(workspace, stream)
+      assert.equal(result.bytes, bytes.length)
+      assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+    })
+
+    it("reads the first native-state member in a large zstd checkpoint", async t => {
+      try {
+        execFileSync("zstd", ["--version"], { stdio: "ignore" })
+      } catch {
+        return t.skip("zstd is unavailable")
+      }
+      const { source, path } = await fixture(t)
+      await writeFile(join(source, nativeEntry), randomBytes(64))
+      await writeFile(join(source, "large.bin"), randomBytes(3 * 1024 * 1024))
+      execFileSync("tar", ["-I", "zstd -1 -T0", "-cf", path, "-C", source, nativeEntry, "large.bin"])
+      const { size: bytes } = await stat(path)
+      assert.ok(bytes > 2 * 1024 * 1024)
+      assert.equal(await restoreNativeState({ path, bytes }, randomBytes(32).toString("base64url")), false)
+    })
+
+    it("rejects an empty or truncated checkpoint stream", async t => {
+      const { workspace } = await fixture(t)
+      await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))
+      await assert.rejects(extractWorkspaceStream(workspace, Readable.from([Buffer.from([0x28, 0xb5])])))
+    })
+
+    it("aborts while waiting for the archive signature", { timeout: 5_000 }, async t => {
+      const { workspace } = await fixture(t)
+      const controller = new AbortController()
+      const input = new Readable({ read() { this.push(Buffer.from([0x28])); controller.abort() } })
+      await assert.rejects(extractWorkspaceStream(workspace, input, undefined, controller.signal), { name: "AbortError" })
+      assert.equal(input.destroyed, true)
+    })
+
     it("starts extraction before an HTTP download finishes and counts bytes without exposing native state", async t => {
       const { source, workspace, path, archive } = await fixture(t)
       await writeFile(join(source, nativeEntry), randomBytes(64))
@@ -171,16 +375,44 @@ describe("@moyai/runner", () => {
       t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
       const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
       const signal = AbortSignal.timeout(5_000)
-      const restored = await streamBundle(origin, checkpointOrigins([origin]), body => {
+      const restored = await streamBundle(origin, checkpointOrigins([origin]), (body, timing) => {
         sendBody()
-        return extractWorkspaceStream(workspace, body, undefined, signal)
+        return extractWorkspaceStream(workspace, body, undefined, signal, timing)
       }, signal)
       assert.equal(restored.bytes, checkpoint.length)
+      assert.equal(restored.codec, "gzip")
       assert.equal(restored.nativeRestored, false)
       assert.ok(restored.extractMs >= 0)
       assert.equal(restored.nativeMs, 0)
+      assert.ok(restored.responseHeadersMs > 0)
+      assert.ok(restored.firstByteMs >= restored.responseHeadersMs)
+      assert.ok(restored.streamReadWaitMs > 0)
+      assert.ok(restored.tarWriteWaitMs >= 0)
+      assert.ok(restored.tarFinalizeMs >= 0)
       assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
       assert.deepEqual(await readdir(workspace), ["work.txt"])
+    })
+
+    it("closes an unread HTTP restore stream when the download is aborted", { timeout: 5_000 }, async t => {
+      const server = createServer((_req, res) => {
+        res.writeHead(200).write("checkpoint")
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }))
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const controller = new AbortController()
+      await assert.rejects(streamBundle(origin, checkpointOrigins([origin]), async (body, timing) => {
+        assert.ok(timing)
+        while (timing.firstByteMs === 0) await delay(1, undefined, { signal: t.signal })
+        const closed = new Promise<void>(resolve => body.once("close", resolve))
+        controller.abort()
+        await closed
+        assert.equal(body.readableDidRead, false)
+        assert.equal(body.errored?.name, "AbortError")
+      }, controller.signal), { name: "AbortError" })
     })
 
     it("rejects an HTTP restore aborted during workspace cleanup", { timeout: 5_000 }, async t => {
@@ -564,11 +796,13 @@ createInterface({ input: process.stdin }).on("line", line => {
   const changedWhileReadTar = (failedAttempts: number | "every", exitCode = 1) => [
     "#!/bin/sh",
     'bin=$(dirname "$0")',
-    'if [ "$1" = -czf ]; then',
+    'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
+    '  out=$2',
+    '  if [ "$1" = -I ]; then out=$4; fi',
     '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
     '  echo "$count" > "$bin/attempts"',
     failedAttempts === "every" ? '  if true; then' : `  if [ "$count" -le ${failedAttempts} ]; then`,
-    '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+    '    echo "unfaithful snapshot, not an archive" > "$out"',
     '    if [ "${LC_ALL:-}" = C ]; then',
     '      echo "tar: ./qa-archive-probe/volatile: file changed as we read it" >&2',
     "    else",
@@ -602,20 +836,32 @@ createInterface({ input: process.stdin }).on("line", line => {
     "#!/bin/sh",
     'echo 1 > "$(dirname "$0")/attempts"',
     `echo "$$" > "${started}"`,
-    "exec sleep 3",
+    "exec sleep 30",
   ].join("\n")
+
+  // The abort rejects as soon as the signal is sent, before the kernel has reaped the process.
+  async function assertExits(pid: number) {
+    const deadline = performance.now() + 5_000
+    while (performance.now() < deadline) {
+      try { process.kill(pid, 0) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return
+        throw error
+      }
+      await yieldToEventLoop()
+    }
+    assert.fail(`Process ${pid} is still running`)
+  }
 
   it("stops an in-flight workspace archive when the archive deadline expires", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-tar-deadline-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const started = join(root, "started")
     const { attempts } = await withStubTar(t, slowTar(started), () => assert.rejects(
-      createWorkspaceBundle(root, [], async () => assert.fail("unexpected archive"), performance.now() + 500),
+      createWorkspaceBundle(root, [], async () => assert.fail("unexpected archive"), performance.now() + 2_000),
       { name: "TimeoutError" },
     ))
     assert.equal(attempts, 1)
-    const pid = Number(await readFile(started, "utf8"))
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+    await assertExits(Number(await readFile(started, "utf8")))
   })
 
   for (const command of ["find", "git"]) {
@@ -639,23 +885,14 @@ createInterface({ input: process.stdin }).on("line", line => {
           error => error === reason,
         )
         try {
-          const deadline = performance.now() + 1_000
+          const deadline = performance.now() + 5_000
           while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
           await access(started)
         } finally {
           controller.abort(reason)
           await cancelled
         }
-        const pid = Number(await readFile(started, "utf8"))
-        const exitDeadline = performance.now() + 1_000
-        while (performance.now() < exitDeadline) {
-          try { process.kill(pid, 0) } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ESRCH") break
-            throw error
-          }
-          await yieldToEventLoop()
-        }
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assertExits(Number(await readFile(started, "utf8")))
       } finally {
         if (path === undefined) delete process.env.PATH
         else process.env.PATH = path
@@ -769,11 +1006,13 @@ createInterface({ input: process.stdin }).on("line", line => {
     const mixedTar = [
       "#!/bin/sh",
       'bin=$(dirname "$0")',
-      'if [ "$1" = -czf ]; then',
+      'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
+      '  out=$2',
+      '  if [ "$1" = -I ]; then out=$4; fi',
       '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
       '  echo "$count" > "$bin/attempts"',
       '  if [ "$count" -le 2 ]; then',
-      '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+      '    echo "unfaithful snapshot, not an archive" > "$out"',
       ...hermesTraceStderr.map(line => `    echo "${line}" >&2`),
       "    exit 1",
       "  fi",
@@ -794,7 +1033,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const unrelatedTar = [
       "#!/bin/sh",
       'bin=$(dirname "$0")',
-      'if [ "$1" = -czf ]; then',
+      'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
       '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
       '  echo "$count" > "$bin/attempts"',
       ...hermesTraceStderr.slice(0, 2).map(line => `  echo "${line}" >&2`),
@@ -833,7 +1072,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const fatalTar = [
       "#!/bin/sh",
       'bin=$(dirname "$0")',
-      'if [ "$1" = -czf ]; then',
+      'if [ "$1" = -czf ] || { [ "$1" = -I ] && [ "${3:-}" = -cf ]; }; then',
       '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
       '  echo "$count" > "$bin/attempts"',
       '  echo "tar: ./volatile: Cannot open: Permission denied" >&2',
@@ -1263,7 +1502,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       await withStubTar(t, slowTar(started), async () => {
         if (cancellation === "budget expiry") {
           const result = await app.inject({
-            method: "POST", url: "/checkpoint", headers, payload: { ...payload, archiveBudgetMs: 500 },
+            method: "POST", url: "/checkpoint", headers, payload: { ...payload, archiveBudgetMs: 2_000 },
           })
           assert.equal(result.statusCode, 500)
           assert.match(result.json().error, /timeout|timed out/i)
@@ -1275,7 +1514,7 @@ createInterface({ input: process.stdin }).on("line", line => {
             body: JSON.stringify(payload), signal: controller.signal,
           }), { name: "AbortError" })
           try {
-            const deadline = performance.now() + 1_000
+            const deadline = performance.now() + 5_000
             while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
             await access(started)
           } finally {
@@ -1291,8 +1530,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         }
         assert.equal(turn.statusCode, 200, turn.body)
         assert.match(turn.body, /"type":"complete"/)
-        const pid = Number(await readFile(started, "utf8"))
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assertExits(Number(await readFile(started, "utf8")))
         await assert.rejects(access(uploadPath), { code: "ENOENT" })
       })
     })
