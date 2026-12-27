@@ -7,6 +7,8 @@ import { Readable } from "node:stream"
 import { describe, it } from "node:test"
 import { isDeepStrictEqual } from "node:util"
 import Fastify from "fastify"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { ALWAYS_LOAD_TOOL_META, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -80,6 +82,7 @@ function toolCaller(
     })
     return {
       statusCode: response.statusCode,
+      body: response.body,
       result: response.statusCode === 200 ? (JSON.parse(response.body).result as ToolResult) : undefined,
     }
   }
@@ -1146,6 +1149,61 @@ describe("control plane orchestration MCP", () => {
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
     // The automation mark chains with the grant.
     assert.equal((grandchildStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
+  })
+
+  it("classifies rejected sends on the server span without exposing target existence", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const parent = await orchestrator.createSession({ userId: "alex" })
+    const caller = await orchestrator.createSession({ userId: "alex", parentSessionId: parent.id })
+    const foreign = await orchestrator.createSession({ userId: "sam" })
+    await activeRun(store, caller.id, "run-send")
+    const call = toolCaller(app, config, store)
+    const start = t.mock.method(orchestrator, "startWebTurn")
+    const steer = t.mock.method(orchestrator, "steerWebTurn")
+    const log = t.mock.method(console, "info", () => {})
+
+    const send = async (sessionId: string) => {
+      exporter.reset()
+      const response = await call("run-send", undefined, "send_message", { sessionId, prompt: "Do not deliver" })
+      assert.equal(response.statusCode, 200)
+      const span = exporter.getFinishedSpans().find(s => s.name === "POST /api/internal/orchestration/:runId")
+      assert.ok(span)
+      return { ...response, failure: span.attributes["moyai.tool.error.type"] }
+    }
+    const missing = await send("missing-session")
+    const foreignOwner = await send(foreign.id)
+    const outOfScope = await send(parent.id)
+    t.mock.method(store, "sessionExists", async () => { throw new Error("Private lookup diagnostic") })
+    const lookupFailed = await send("missing-session")
+
+    assert.equal(start.mock.callCount(), 0)
+    assert.equal(steer.mock.callCount(), 0)
+    const responses = [missing, foreignOwner, outOfScope, lookupFailed]
+    assert.ok(responses.every(response => response.body === missing.body))
+    const classes = [
+      "orchestration.target_not_found", "orchestration.target_access_denied", "orchestration.target_access_denied",
+      "orchestration.target_lookup_failed",
+    ]
+    assert.deepEqual(responses.map(response => response.failure), classes)
+    assert.deepEqual(log.mock.calls.map(call => JSON.parse(String(call.arguments[0]))), classes.map(failure => ({
+      message: "Orchestration send rejected", runId: "run-send", failure,
+    })))
+    const { result } = missing
+    assert.equal(result?.isError, true)
+    assert.match(result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+    const payload = parseJson(result)
+    assert.equal(payload.error, "Session not found.")
+    assert.match(payload.message, /Call list_sessions/)
+    assert.match(payload.message, /Do not retry this session ID/)
   })
 
   it("returns a terminal read_session result for missing and inaccessible targets", async t => {
