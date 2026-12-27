@@ -125,6 +125,21 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
   return githubToolErrorResult(action, reason, status, hint)
 }
 
+// GitHub refuses to enable auto-merge for a few ordinary reasons and reports them only as
+// free text on a 200 response. Its text is not agent-safe, so each known refusal maps to
+// fixed guidance; anything else keeps the generic hint.
+const autoMergeRefusals: Array<[RegExp, string]> = [
+  [/\bin (?:clean|unstable) status\b/i, "GitHub has no pending merge requirement to wait for on this pull request, so auto-merge cannot be enabled. Check its state with view_pr, then call merge_pr without autoMerge to merge it now."],
+  [/\bauto.?merge is not allowed\b/i, "Auto-merge is turned off for this repository. Ask a repository admin to allow it. If the base branch does not use a merge queue, merge_pr without autoMerge also works once the pull request is mergeable."],
+  [/\bprotected branch rules not configured\b/i, "The base branch has no required checks or reviews, so GitHub has nothing to wait for. Call merge_pr without autoMerge once the pull request is mergeable."],
+]
+
+function autoMergeRefusal(error: unknown) {
+  if (!(error instanceof GitHubApiError) || error.failureStatus !== 422) return
+  const hint = autoMergeRefusals.find(([pattern]) => pattern.test(error.message))?.[1]
+  return hint && new GitHubToolGuidanceError(hint, 422, "validation_failed", error.upstream)
+}
+
 export function githubToolErrorResult(action: GitHubToolAction, reason: string, status?: number, hint = recoveryHints.get(reason)) {
   const operation = status === undefined ? "GitHub operation failed" : `GitHub HTTP ${status}`
   const errorClass = `github.${action}_${status === undefined ? "" : `http_${status}_`}${reason}`
@@ -735,7 +750,7 @@ export function registerGitHubTools(
         { id: pr.node_id, method: mergeMethod.toUpperCase() },
         repository,
         "auto-merge",
-      )
+      ).catch(error => { throw autoMergeRefusal(error) ?? error })
       const updated = data.enablePullRequestAutoMerge?.pullRequest
       if (updated?.number !== prNumber || !updated.autoMergeRequest) {
         throw new GitHubAccessError("GitHub did not confirm auto-merge was enabled.")
