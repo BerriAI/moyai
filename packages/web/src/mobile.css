@@ -9,6 +9,8 @@
     .mobile-menu button { position: relative; display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--ui-radius); }
     .mobile-menu button:active { background: var(--ui-hover); }
     .mobile-menu-dot { position: absolute; top: 9px; right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-warning); }
+    /* A page still loading says so beside the menu button, where its title will be. */
+    .main > p[role="status"] { margin: 0; padding: 19px 24px 0 60px; color: var(--ui-muted); font-size: 16px; line-height: 22px; }
 
     .app-alerts, .action-toast { inset: 64px 12px auto; }
     .app-alerts { align-items: stretch; }
