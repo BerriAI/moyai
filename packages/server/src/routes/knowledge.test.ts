@@ -197,8 +197,10 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
   } as unknown as DelegatedGatewayLogin
   const gateway = new LiteLLMGateway(config, login)
   let saved
+  let outage: number | undefined
   gateway.botKnowledge = { forBot: async () => ({
     id: agent.scope_id, request: async (_path: string, init: RequestInit) => {
+      if (outage) return new Response("", { status: outage })
       if (init.method === "POST") {
         saved = JSON.parse(String(init.body))
         return Response.json(fact)
@@ -230,6 +232,16 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
   const save = { name: "save_knowledge", arguments: { content: fact.value } }
   assert.equal((await call("tools/call", save)).statusCode, 200)
   assert.deepEqual(saved, { content: fact.value, scope: "agent", scope_id: agent.scope_id })
+  // A failed call names its cause, so an outage is not mistaken for a tool bug.
+  for (const [status, errorClass] of [[502, "knowledge.unavailable"], [403, "knowledge.access_denied"]] as const) {
+    outage = status
+    const failed = (await call("tools/call", { name: "search_knowledge", arguments: {} })).json().result
+    assert.equal(failed.isError, true)
+    assert.ok(failed.content[0].text.startsWith(`Moyai tool error: ${errorClass}\n`), failed.content[0].text)
+  }
+  outage = undefined
+  const rejected = (await call("tools/call", { name: "search_knowledge", arguments: { scope_id: "anything" } })).json().result
+  assert.ok(rejected.content[0].text.startsWith("Moyai tool error: knowledge.invalid_arguments\n"), rejected.content[0].text)
   await store.upsertBot({ ...bot, visibility: "private" })
   assert.equal((await call("tools/call", save)).statusCode, 403)
   await store.upsertBot(bot)

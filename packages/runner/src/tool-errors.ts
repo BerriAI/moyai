@@ -1,5 +1,5 @@
 import { getSystemErrorMap } from "node:util"
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, knowledgeToolErrorClasses, knowledgeToolNames, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
@@ -131,6 +131,13 @@ const slackClasses = new Set<string>(slackToolErrorClasses)
 for (const name of Object.values(slackToolNames)) {
   toolClasses.set("mcp__slack__" + name, slackClasses)
   toolClasses.set("slack: " + name, slackClasses)
+}
+
+const knowledgeClasses = new Set<string>(knowledgeToolErrorClasses)
+for (const name of knowledgeToolNames) {
+  toolClasses.set("mcp__knowledge__" + name, knowledgeClasses)
+  toolClasses.set("knowledge: " + name, knowledgeClasses)
+  toolClasses.set("knowledge · " + name, knowledgeClasses)
 }
 
 const orchestrationClasses = new Set<string>(orchestrationToolErrorClasses)

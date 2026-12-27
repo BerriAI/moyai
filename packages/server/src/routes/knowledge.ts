@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { KnowledgeScope, type KnowledgeEntry, type Run, type Session } from "@moyai/shared"
+import { KnowledgeScope, toolErrorContent, type KnowledgeEntry, type KnowledgeToolErrorClass, type Run, type Session } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
@@ -27,6 +27,13 @@ function failure(error: unknown) {
   if (error instanceof AccountError) return error
   if (error instanceof SignInRequired) return new AccountError("Sign in to your gateway again.", 403)
   return new AccountError("Couldn’t reach LiteLLM memory. Check the gateway and try again.", 502)
+}
+
+// 401 and 404 are how the gateway reports a space the caller cannot use.
+function failureClass(statusCode: number): KnowledgeToolErrorClass {
+  if (statusCode === 400 || statusCode === 422) return "knowledge.invalid_arguments"
+  if (statusCode >= 400 && statusCode < 500) return "knowledge.access_denied"
+  return "knowledge.unavailable"
 }
 
 async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string) {
@@ -122,7 +129,8 @@ function tools(knowledge: Knowledge) {
     try {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
     } catch (error) {
-      return { isError: true, content: [{ type: "text" as const, text: failure(error).message }] }
+      const problem = failure(error)
+      return { isError: true, content: [toolErrorContent(failureClass(problem.statusCode), problem.message)] }
     }
   }
   server.registerTool("search_knowledge", {

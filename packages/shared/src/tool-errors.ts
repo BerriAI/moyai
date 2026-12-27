@@ -19,3 +19,9 @@ export function toolUnavailableResult(name: string) {
       `${name.slice(0, 128)} is unavailable in this turn. A turn can call only the tools in its own tool list, and an earlier turn in this session may have had more. Retrying will not help: finish without it and say what was left undone.`)],
   }
 }
+
+// Knowledge tool failures keep their cause: the gateway's memory store did not
+// answer, the caller cannot use that space, or the arguments were rejected.
+export const knowledgeToolNames = ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge"] as const
+export const knowledgeToolErrorClasses = ["knowledge.unavailable", "knowledge.access_denied", "knowledge.invalid_arguments"] as const
+export type KnowledgeToolErrorClass = typeof knowledgeToolErrorClasses[number]
