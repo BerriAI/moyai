@@ -227,7 +227,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
     mcp = server.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
     delegation = params.mcpServers.find(server => server.name === "moyai")?.url
-    if (mode === "gated" || mode === "gated-refuse") {
+    if (mode === "gated-cleanup") {
+      const response = await fetch(mcp, { method: "POST", body: JSON.stringify({ method: "initialize" }) })
+      await response.arrayBuffer()
+    }
+    if (mode === "gated" || mode === "gated-refuse" || mode === "gated-cleanup") {
       while (!fs.existsSync(join(process.cwd(), "release-attach"))) await new Promise(resolve => setTimeout(resolve, 10))
     }
     if (mode === "gated-refuse") { reply({ attached: false }); return }
@@ -1711,13 +1715,14 @@ describe("ACP process reuse", () => {
     assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
     const idle = (await messages()).slice(start)
     const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
-    const req = request()
+    const slack = { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" }
+    const req = { ...request(), gatewayBaseUrl: origin + "/api/internal/gateway/v1", additionalServers: { slack } }
     const early = bridge.earlyAttachPreparedMcp({
       runId: req.runId,
       sessionId: req.sessionId,
       writerEpoch: req.writerEpoch,
-      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
-      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+      gatewayBaseUrl: req.gatewayBaseUrl,
+      slack,
     })
     for (let attempt = 0; attempt < 100; attempt++) {
       if ((await messages()).slice(start + idle.length).some(line => line.method === "_moyai/attach_prepared_mcp")) break
@@ -1734,6 +1739,129 @@ describe("ACP process reuse", () => {
     assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
       "a fresh process should receive the prompt instead")
     await waitForExit(prepared.pid)
+  })
+
+  for (const [rejection, cleanup] of [["early_attach_timeout", "clear"], ["early_attach_mismatch", "close"]] as const) {
+    it(`${rejection} falls back with background disposal and ${cleanup} waits for it`, { timeout: 15_000 }, async t => {
+      const bridge = new AcpBridge({ maxProcesses: 1 })
+      const exporter = new InMemorySpanExporter()
+      const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+      provider.register()
+      let markInitialized!: () => void
+      let markCleanupStarted!: () => void
+      let releaseCleanup!: () => void
+      const upstreamInitialized = new Promise<void>(resolve => { markInitialized = resolve })
+      const cleanupStarted = new Promise<void>(resolve => { markCleanupStarted = resolve })
+      const cleanupReleased = new Promise<void>(resolve => { releaseCleanup = resolve })
+      let cleanupFinished = false
+      const upstream = createServer(async (request, response) => {
+        if (request.method === "DELETE") {
+          response.once("close", () => { cleanupFinished = true })
+          markCleanupStarted()
+          await cleanupReleased
+          response.writeHead(204).end()
+          return
+        }
+        request.resume()
+        response.writeHead(200, { "mcp-session-id": "slack", "content-type": "application/json" }).end("{}")
+        markInitialized()
+      })
+      const previous = process.env.ACP_TEST_LOG
+      process.env.ACP_TEST_LOG = log
+      t.after(async () => {
+        releaseCleanup()
+        upstream.closeAllConnections()
+        upstream.close()
+        await bridge.close()
+        await provider.shutdown()
+        trace.disable()
+        if (previous === undefined) delete process.env.ACP_TEST_LOG
+        else process.env.ACP_TEST_LOG = previous
+      })
+      const workspace = await mkdtemp(join(root, "stalled-attach-"))
+      await writeFile(join(workspace, "attach-mcp"), "gated-cleanup")
+      await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+      const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+      const start = (await messages()).length
+      assert.equal(await bridge.prewarm(workspace, false, t.signal), true)
+      const prepared = (await messages()).slice(start).find(line => line.method === "session/new")!
+      const slack = { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" }
+      let turnStartedAt = 0
+      let setupMs: number | undefined
+      let cleanupFinishedAtPrompt: boolean | undefined
+      const req = {
+        ...request(), gatewayBaseUrl: origin + "/api/internal/gateway/v1", additionalServers: { slack },
+        ...(rejection === "early_attach_mismatch" && {
+          history: [{ role: "user" as const, content: "Earlier request" }], priorContext: "handoff" as const,
+        }),
+        onPromptStart: () => {
+          setupMs = Math.round(performance.now() - turnStartedAt)
+          cleanupFinishedAtPrompt = cleanupFinished
+        },
+      }
+      const early = bridge.earlyAttachPreparedMcp({
+        runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch, gatewayBaseUrl: req.gatewayBaseUrl, slack,
+      })
+      await upstreamInitialized
+      turnStartedAt = performance.now()
+      const native = await turn(bridge, req, workspace)
+      t.diagnostic(`${rejection}: harness setup ${setupMs} ms; MCP DELETE finished at prompt: ${cleanupFinishedAtPrompt}`)
+      assert.ok(native && native !== `native-${prepared.pid}`, "a fresh process must receive the prompt")
+      assert.equal(cleanupFinishedAtPrompt, false, "the prompt must not wait for MCP DELETE")
+      assert.ok(setupMs !== undefined && setupMs < (rejection === "early_attach_timeout" ? 4_500 : 2_000))
+      const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
+      assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], rejection)
+      await cleanupStarted
+      let cleaned = false
+      const cleaning = bridge[cleanup]().then(() => { cleaned = true })
+      await delay(20)
+      assert.equal(cleaned, false, `${cleanup} must wait for the background disposal`)
+      releaseCleanup()
+      await cleaning
+      assert.deepEqual(await early, { attached: false, servers: [] })
+      await waitForExit(prepared.pid)
+    })
+  }
+
+  it("awaits a detached restored adapter and skips preparation until disposal finishes", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    const workspace = await mkdtemp(join(root, "disposing-restore-"))
+    const req = {
+      ...request(), nativeSessionId: "restored-native", gatewayBaseUrl: "http://127.0.0.1:1/api/internal/gateway/v1",
+    }
+    let releaseCleanup!: () => void
+    const cleanup = new Promise<void>(resolve => { releaseCleanup = resolve })
+    let markCleanupStarted!: () => void
+    const cleanupStarted = new Promise<void>(resolve => { markCleanupStarted = resolve })
+    const closeRelay = AcpRelaySession.prototype.close
+    t.mock.method(AcpRelaySession.prototype, "close", async function (this: AcpRelaySession) {
+      markCleanupStarted()
+      await cleanup
+      await closeRelay.call(this)
+    })
+    t.after(async () => {
+      releaseCleanup()
+      await bridge.close()
+    })
+    const start = (await messages()).length
+    await bridge.prepareRestoredResume(req, workspace, false, t.signal)
+    assert.equal((await messages()).slice(start).filter(line => line.method === "initialize").length, 1)
+    const disposing = bridge.discardRestoredResume(req.runId)
+    await cleanupStarted
+    let discarded = false
+    const discardAgain = bridge.discardRestoredResume(req.runId).then(() => { discarded = true })
+    const next = { ...req, runId: "next" }
+    await bridge.discardRestoredResume(next.runId)
+    assert.equal(discarded, false)
+
+    await bridge.prepareRestoredResume(next, workspace, false, t.signal)
+    assert.equal(await bridge.prewarm(workspace, false, t.signal), false)
+    assert.equal((await messages()).slice(start).filter(line => line.method === "initialize").length, 1)
+    releaseCleanup()
+    await Promise.all([disposing, discardAgain])
+    assert.equal(discarded, true)
+    await bridge.prepareRestoredResume(next, workspace, false, t.signal)
+    assert.equal((await messages()).slice(start).filter(line => line.method === "initialize").length, 2)
   })
 
   it("falls back to a fresh Slack turn with live slack_files while early attach is stalled", async t => {
