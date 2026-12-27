@@ -31,6 +31,7 @@ import { AgentChatSurface } from "../agentchat/surface.js"
 import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import { slackDefinition } from "./definition.js"
 import { signInBlocks, slackBlocks } from "./cards.js"
+import { postWithTables, slackTableBlocks } from "./tables.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -205,15 +206,19 @@ export async function deliverSlackReply(
   if (!blocks && !hasVisibleText(text)) return
   const client = slackClient(botToken)
   const body = formatSlackBody(text)
-  const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
+  // Slack shows blocks instead of the text, so the session link needs its own block.
+  const tables = blocks ? undefined : slackTableBlocks(text, formatSlackBody)
+  if (tables && link) tables.push({ type: "section", text: { type: "mrkdwn", text: link } })
+  const sent = await withSlackAuthorship(author, identity => postWithTables(tables, tables => client.chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: withSessionLink(body, link),
     ...(blocks && { blocks }),
+    ...(tables && { blocks: tables }),
     ...dmSessionTag(target.channel, target.threadTs, sessionId),
     ...identity,
     unfurl_links: false, unfurl_media: false,
-  }))
+  })))
   slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(blocks?.length))
   return sent.ts
 }

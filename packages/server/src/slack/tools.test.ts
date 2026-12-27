@@ -26,7 +26,7 @@ import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { slackThreadContext, threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
-import { deliverSlackReply, SlackWorkspace } from "./workspace.js"
+import { deliverSlackReply, formatSlackReply, SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -2166,6 +2166,26 @@ test("signed file-only mentions and thread history expose references and support
   assert.equal((await download()).statusCode, 403)
   assert.equal((await upload(4)).statusCode, 403)
   assert.equal(sends.length, 0)
+})
+
+test("send_message posts a Markdown table as a native table and leaves other text alone", async t => {
+  const { start, call, sends, controls } = await fixture(t)
+  controls.question = "Post the summary in <#C5|release>."
+  await start()
+  const text = "**Summary**\n\n| Issue | Link |\n|---|---|\n| Login | [PR](https://example.com/pull/1) |\n\nDone."
+  assert.equal((await call(1, "send_message", { channel: "C5", text })).isError, undefined)
+  assert.equal((await call(2, "send_message", { channel: "C5", text: "No table, `a | b`." })).isError, undefined)
+  assert.equal(sends.length, 2)
+  const blocks = sends[0].blocks as Array<{ type: string; text?: { text: string }; column_settings?: unknown; rows?: unknown[][] }>
+  assert.deepEqual(blocks.map(block => block.type), ["section", "table", "section"])
+  assert.deepEqual([blocks[0].text?.text, blocks[2].text?.text], ["\u200b*Summary*\u200b", "Done."])
+  assert.deepEqual(blocks[1].column_settings, [{ is_wrapped: true }, { is_wrapped: true }])
+  assert.deepEqual(blocks[1].rows?.[1][1], { type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+    { type: "link", url: "https://example.com/pull/1", text: "PR" },
+  ] }] })
+  assert.equal(sends[0].text, formatSlackReply(text))
+  assert.equal(sends[1].text, "No table, `a | b`.")
+  assert.equal("blocks" in sends[1], false)
 })
 
 test("explicit sends replay once and never suppress a later assistant message", async t => {
