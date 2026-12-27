@@ -266,15 +266,19 @@ describe("automation management", () => {
     await context.store.upsertBot({ ...bot, schedulePaused: false })
     await fire()
     assert.equal(context.calls.length, 3)
-    // Paused between the first check and admission, which then refuses the changed bot.
+    // Paused after the scheduler read the bot: admission skips the occurrence and still refuses other changes.
+    const paused = await context.store.upsertBot({ ...bot, updatedAt: "2026-01-02T00:00:00.000Z" })
+    const task = { userId: bot.ownerId, bot: { ...bot, schedulePaused: false }, automation: auto, prompt: auto.prompt }
+    assert.equal(await admitTask(context.store, { ...task, scheduled: true }), "rejected")
+    await assert.rejects(() => admitTask(context.store, task), /Bot settings changed/)
+    // A real failure is recorded even if the bot was paused meanwhile.
     await context.store.upsertBot({ ...bot, schedulePaused: false })
-    const outcome = (await context.store.getAutomation(auto.id))?.lastRunStatus
     t.mock.method(context.orchestrator, "startTask", async () => {
-      await context.store.upsertBot(bot)
-      throw new Error("Bot changed.")
+      await context.store.upsertBot(paused)
+      throw new Error("Sandbox allocation timed out.")
     })
-    await fire()
-    assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, outcome)
+    await assert.rejects(fire, /Sandbox allocation timed out/)
+    assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "failed")
   })
 
   it("stores, edits and clears a condition script, normalizing blanks to null", async () => {

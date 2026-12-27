@@ -138,8 +138,6 @@ export class AutomationScheduler {
         if (background) return null
         throw error
       }
-      // Pausing changes the bot, so a run already being admitted is refused. That is a skip, not a failure.
-      if (scheduled && auto.botId && (await this.store.getBot(auto.botId))?.schedulePaused) return null
       await recordFailure("failed", (error instanceof Error ? error.message : String(error)).slice(0, 500))
       throw error
     }
