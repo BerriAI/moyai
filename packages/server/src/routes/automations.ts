@@ -14,6 +14,9 @@ import { AutomationService } from "../runtime/automation-service.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
+// While a run's ask stands, a schedule starts one run per window instead of one per occurrence.
+export const OWNER_WAIT_MS = 6 * 60 * 60 * 1000
+
 export class AutomationScheduler {
   private jobs = new Map<string, Cron>()
 
@@ -70,6 +73,7 @@ export class AutomationScheduler {
     // Allocate before async admission so late failures cannot win by
     // finishing last. The sequence is shared by all server replicas.
     const attempt = await this.store.nextAutomationAttempt()
+    if (scheduled && await this.waitingOnOwner(auto, attempt)) return null
     const bot = auto.botId ? await this.store.getBot(auto.botId) : null
     const recordFailure = async (status: "failed" | "auth_required", message: string) => {
       await this.store.withTaskLock(auto.botId ?? null, auto.id, async store => {
@@ -140,6 +144,26 @@ export class AutomationScheduler {
       await recordFailure("failed", (error instanceof Error ? error.message : String(error)).slice(0, 500))
       throw error
     }
+  }
+
+  // A scheduled run that ended by asking its owner for something would only
+  // meet the same wall on the next occurrence. Until they answer in that run,
+  // which clears the ask, occurrences inside the window are skipped. A run the
+  // owner starts by hand, or a webhook, always starts.
+  private waitingOnOwner(auto: Automation, attempt: number) {
+    return this.store.withTaskLock(auto.botId ?? null, auto.id, async store => {
+      const current = await store.getAutomation(auto.id)
+      if (!current?.lastRunSessionId || !current.lastRunAt) return false
+      if (current.lastRunStatus !== "succeeded" && current.lastRunStatus !== "waiting_on_owner") return false
+      if (Date.now() - Date.parse(current.lastRunAt) >= OWNER_WAIT_MS) return false
+      const ask = (await store.getSession(current.lastRunSessionId))?.needsYou
+      if (!ask) return false
+      await store.recordAutomationOutcome(auto.id, {
+        attempt, lastRunStatus: "waiting_on_owner",
+        lastRunError: `Skipped because the last run is waiting on you: ${ask} Reply in that run to resume the schedule. It checks again ${OWNER_WAIT_MS / 3_600_000} hours after that run started.`,
+      })
+      return true
+    })
   }
 
   stopAll(): void {
