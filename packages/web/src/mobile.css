@@ -172,7 +172,7 @@
     .automation-title b { font-size: 16px; }
     .automation-when, .automation-last, .automation-last .run-state { font-size: 14px; }
     .automation-list small, .automation-facts dt, .automation-runs time, .automation-error-note { font-size: 13px; }
-    .knowledge-toolbar nav button { flex: none; min-width: 44px; padding: 11px 0; font-size: 14px; }
+    .knowledge-toolbar nav button { flex: 0 1 44px; min-width: max-content; padding: 11px 0; font-size: 14px; }
     .panel-content > :is(.automation-back, .skill-back, .outcome-back):first-child, .panel-content > div:first-child:has(> [data-slot="button"]:only-child) { align-self: flex-start; min-height: 44px; margin-left: 36px; }
     .panel-content h2 { font-size: 17px; }
     .management-row-copy :is(strong, h2, button), .bot-row strong { font-size: 16px; }
