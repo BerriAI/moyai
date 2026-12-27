@@ -347,6 +347,36 @@ describe("@moyai/runner", () => {
       assert.equal(await restoreNativeState({ path, bytes }, randomBytes(32).toString("base64url")), false)
     })
 
+    for (const [codec, args] of [["gzip", ["-z"]], ["zstd", ["-I", "zstd -1"]]] as const) {
+      it(`restores padded ${codec} checkpoints and rejects ones cut off mid-archive`, async t => {
+        if (codec === "zstd") try {
+          execFileSync("zstd", ["--version"], { stdio: "ignore" })
+        } catch {
+          return t.skip("zstd is unavailable")
+        }
+        const { source, workspace, path } = await fixture(t)
+        const large = randomBytes(3 * 1024 * 1024)
+        await writeFile(join(source, "large.bin"), large)
+        // A 4 MiB record leaves padding behind the end-of-archive marker for tar to drain.
+        execFileSync("tar", [...args, "-b", "8192", "-cf", path, "-C", source, "large.bin", "work.txt"])
+        const checkpoint = await readFile(path)
+        const result = await extractWorkspaceStream(workspace, Readable.from([checkpoint]))
+        assert.equal(result.codec, codec)
+        assert.ok((await readFile(join(workspace, "large.bin"))).equals(large))
+        await clearWorkspace(workspace)
+        await assert.rejects(extractWorkspaceStream(workspace, Readable.from([checkpoint.subarray(0, checkpoint.length / 2)])))
+
+        await clearWorkspace(workspace)
+        const controller = new AbortController()
+        const stalled = new Readable({ read() {} })
+        stalled.push(checkpoint.subarray(0, checkpoint.length / 2))
+        const aborted = assert.rejects(extractWorkspaceStream(workspace, stalled, undefined, controller.signal), { name: "AbortError" })
+        while (!(await readdir(workspace)).includes("large.bin")) await yieldToEventLoop()
+        controller.abort()
+        await aborted
+      })
+    }
+
     it("rejects an empty or truncated checkpoint stream", async t => {
       const { workspace } = await fixture(t)
       await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))

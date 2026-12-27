@@ -434,7 +434,10 @@ async function extractTar(destination: string, source: Readable, args: string[],
       length += signature.length
     }
     codec = checkpointCodec(prefix.subarray(0, length))
-    const tar = isolatedHarness("tar", [...argsForCodec(codec), "-", "-C", destination, ...args])
+    // Given -I and a stdin archive, GNU tar feeds the decompressor in 512-byte writes.
+    // cat drains the record padding tar leaves unread, which would otherwise SIGPIPE the decompressor.
+    const tar = isolatedHarness("bash", ["--norc", "-o", "pipefail", "-c", `${codec} -dc | { tar "$@" && cat >/dev/null; }`, "bash",
+      "-B", "-b", "512", "-xf", "-", "-C", destination, ...args])
     const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
     async function* archive() {
       for (const chunk of first) {
