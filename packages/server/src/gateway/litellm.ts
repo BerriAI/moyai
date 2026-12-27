@@ -25,8 +25,9 @@ export interface ModelEntry {
   isAutoRouter?: boolean
 }
 
-interface ModelCapabilities extends ModelPolicy {
+interface ModelCapabilities extends Pick<ModelPolicy, "maxOutputTokens" | "adaptiveThinking"> {
   chat: boolean | undefined
+  reasoning: boolean
   /** Effort levels the model accepts, in ascending order. Absent when unknown or unsupported. */
   supportedEfforts?: ReasoningEffort[]
 }
@@ -104,7 +105,7 @@ function modelCapabilities(body: unknown) {
       : typeof mode === "string" && nonChatModes.has(mode) ? false : undefined
     const entry: ModelCapabilities = {
       chat,
-      reasoningEffort: reasoning === true ? "medium" : undefined,
+      reasoning: reasoning === true,
       ...(adaptive === true && { adaptiveThinking: true }),
       maxOutputTokens: typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined,
       supportedEfforts: deploymentEfforts(record(model_info), reasoning, adaptive),
@@ -119,8 +120,7 @@ function modelCapabilities(body: unknown) {
     const limits = eligible.flatMap(entry => entry.maxOutputTokens ?? [])
     models.set(id, {
       chat: eligible.some(entry => entry.chat) ? true : eligible.length ? undefined : false,
-      reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort && entry.supportedEfforts?.includes("medium"))
-        ? "medium" : undefined,
+      reasoning: eligible.length > 0 && eligible.every(entry => entry.reasoning),
       ...(eligible.length > 0 && eligible.every(entry => entry.adaptiveThinking) && { adaptiveThinking: true }),
       maxOutputTokens: limits.length ? Math.min(...limits) : undefined,
       supportedEfforts: sharedEfforts(eligible),
@@ -170,13 +170,16 @@ function userConnectionState(rec: Record<string, unknown>, id: string, connected
 // display names, these selectors do not match ordinary aliases such as "Lens".
 const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"]
 
-function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): ModelPolicy | undefined {
+const DEFAULT_EFFORT: ReasoningEffort = "medium"
+
+function policyFor(model?: ModelCapabilities, picked?: ReasoningEffort | null): ModelPolicy | undefined {
   if (!model || model.chat === false) return
-  const { chat: _, supportedEfforts, ...policy } = model
-  if (effort && supportedEfforts?.includes(effort)) {
-    return { ...policy, reasoningEffort: effort, reasoningEffortPinned: true }
+  const { chat: _, reasoning, supportedEfforts, ...policy } = model
+  if (picked && supportedEfforts?.includes(picked)) {
+    return { ...policy, reasoningEffort: picked, reasoningEffortPinned: true }
   }
-  if (policy.maxOutputTokens || policy.reasoningEffort || policy.adaptiveThinking) return policy
+  const reasoningEffort = reasoning && supportedEfforts?.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : undefined
+  if (policy.maxOutputTokens || reasoningEffort || policy.adaptiveThinking) return { ...policy, reasoningEffort }
 }
 
 export class LiteLLMGateway {
