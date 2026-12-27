@@ -176,9 +176,9 @@ export interface SlackTarget {
   senderId: string
 }
 
-function formatSlackBody(text: string) {
+function formatSlackBody(text: string, empty = text) {
   try {
-    return slackifyMarkdown(text).trimEnd() || text
+    return slackifyMarkdown(text).trimEnd() || empty
   } catch {
     // An unparseable link must not prevent delivery of the reply.
     return text
@@ -197,6 +197,9 @@ export function formatSlackReply(text: string, link?: string) {
   return withSessionLink(formatSlackBody(text), link)
 }
 
+/** One part of a reply around a table. Unlike a whole reply, a part the formatter empties stays empty. */
+export const formatSlackPart = (text: string) => formatSlackBody(text, "")
+
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
   sessionId?: string,
@@ -207,19 +210,22 @@ export async function deliverSlackReply(
   const client = slackClient(botToken)
   const body = formatSlackBody(text)
   // Slack shows blocks instead of the text, so the session link needs its own block.
-  const tables = blocks ? undefined : slackTableBlocks(text, formatSlackBody)
+  const tables = blocks ? undefined : slackTableBlocks(text, formatSlackPart)
   if (tables && link) tables.push({ type: "section", text: { type: "mrkdwn", text: link } })
-  const sent = await withSlackAuthorship(author, identity => postWithTables(tables, tables => client.chat.postMessage({
-    channel: target.channel,
-    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: withSessionLink(body, link),
-    ...(blocks && { blocks }),
-    ...(tables && { blocks: tables }),
-    ...dmSessionTag(target.channel, target.threadTs, sessionId),
-    ...identity,
-    unfurl_links: false, unfurl_media: false,
-  })))
-  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(blocks?.length))
+  let posted = blocks
+  const sent = await withSlackAuthorship(author, identity => postWithTables(tables, tables => {
+    posted = blocks ?? tables
+    return client.chat.postMessage({
+      channel: target.channel,
+      ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+      text: withSessionLink(body, link),
+      ...(posted && { blocks: posted }),
+      ...dmSessionTag(target.channel, target.threadTs, sessionId),
+      ...identity,
+      unfurl_links: false, unfurl_media: false,
+    })
+  }))
+  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(posted?.length))
   return sent.ts
 }
 

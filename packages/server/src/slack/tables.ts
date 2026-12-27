@@ -31,8 +31,12 @@ function spans(node: Inline, style: Style): Span[] {
     case "inlineCode": return [{ type: "text", text: node.value, style: { ...style, code: true } }]
     case "break": return [{ type: "text", text: "\n" }]
     // Rich text shows mrkdwn literally, so a mention needs its own element. Broadcasts stay literal.
-    case "text": return node.value.split(/<@([UW][A-Z0-9]+)>/).flatMap((part, index): Span[] =>
-      index % 2 ? [{ type: "user", user_id: part }] : part ? [{ type: "text", text: part, ...styled }] : [])
+    case "text": return node.value.split(/(<[@#][A-Z0-9]+(?:\|[^<>]*)?>)/).flatMap((part, index): Span[] => {
+      if (!part) return []
+      if (index % 2 === 0) return [{ type: "text", text: part, ...styled }]
+      const id = part.slice(2, -1).split("|")[0]
+      return [part[1] === "@" ? { type: "user", user_id: id } : { type: "channel", channel_id: id }]
+    })
     case "link": {
       const text = plain(node) || node.url
       // Slack rejects the whole message for a link it cannot open.
@@ -43,6 +47,10 @@ function spans(node: Inline, style: Style): Span[] {
       return text ? [{ type: "text", text, ...styled }] : []
     }
   }
+}
+
+function defines(nodes: readonly { type: string; children?: unknown }[]): boolean {
+  return nodes.some(node => node.type === "definition" || (Array.isArray(node.children) && defines(node.children)))
 }
 
 /** A native table, or undefined when Slack would reject it. `budget` is the characters left for this message. */
@@ -70,15 +78,18 @@ function tableBlock(table: Table, budget: { chars: number }): TableBlock | undef
 
 /**
  * Blocks that show a reply's Markdown tables as native Slack tables, with the
- * text around them formatted by `format` and kept in order. Undefined when the
- * reply has no table or Slack would reject the result, so it posts as text.
+ * text around them formatted by `format` and kept in order. `format` must
+ * return nothing for a part it empties. Undefined when the reply has no table
+ * or Slack would reject the result, so it posts as text.
  */
 export function slackTableBlocks(text: string, format: (markdown: string) => string): KnownBlock[] | undefined {
   if (!text.includes("|")) return
   try {
     // Only top-level tables: one inside a list or a quote stays in its text.
-    const tables = parser.parse(text).children.filter((node): node is Table => node.type === "table")
-    if (!tables.length) return
+    const { children } = parser.parse(text)
+    const tables = children.filter((node): node is Table => node.type === "table")
+    // A reference link is resolved against the whole reply, which the parts no longer are.
+    if (!tables.length || defines(children)) return
     const blocks: KnownBlock[] = []
     const budget = { chars: maxTableChars }
     let oversized = false

@@ -12,7 +12,7 @@ import { result } from "./result.js"
 import { registerSearch } from "./search.js"
 import { postWithTables, slackTableBlocks } from "./tables.js"
 import { pageInfo, replyPage, threadMessage } from "./thread.js"
-import { formatSlackReply } from "./workspace.js"
+import { formatSlackPart, formatSlackReply } from "./workspace.js"
 
 const cursor = z.string().optional().describe("nextCursor from the previous page")
 const connectorCardTtlMs = 30 * 60_000
@@ -104,14 +104,12 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
         ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
-      const format = (markdown: string) => {
-        const formatted = formatSlackReply(markdown)
-        return access.wake
-          ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
-          : formatted
-      }
-      const safeText = format(body)
-      const sent = await withSlackAuthorship(publisher.author, author => postWithTables(slackTableBlocks(body, format), blocks => publisher.client.chat.postMessage({
+      const safe = (formatted: string) => access.wake
+        ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
+        : formatted
+      const safeText = safe(formatSlackReply(body))
+      const tables = slackTableBlocks(body, part => safe(formatSlackPart(part)))
+      const sent = await withSlackAuthorship(publisher.author, author => postWithTables(tables, blocks => publisher.client.chat.postMessage({
         ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
         channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
       })))

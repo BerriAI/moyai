@@ -2,9 +2,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { WebAPIPlatformError, WebClient, type KnownBlock } from "@slack/web-api"
 import { postWithTables, slackTableBlocks } from "./tables.js"
-import { deliverSlackReply, formatSlackReply } from "./workspace.js"
+import { deliverSlackReply, formatSlackPart, formatSlackReply } from "./workspace.js"
 
-const format = (markdown: string) => formatSlackReply(markdown)
+const format = formatSlackPart
 const cell = (...elements: unknown[]) => ({ type: "rich_text", elements: [{ type: "rich_text_section", elements }] })
 const text = (text: string, style?: Record<string, true>) => ({ type: "text", text, ...(style && { style }) })
 const section = (text: string) => ({ type: "section", text: { type: "mrkdwn", text } })
@@ -41,6 +41,7 @@ test("links, bold, italic, strikethrough and inline code keep their formatting i
     "| [PR 12](https://example.com/pull/12) | **urgent** and *soon*, ~~old~~ `npm test` |",
     "| [**bold link**](https://example.com/a) | [relative](/docs) a \\| b |",
     "| <@U2ABC> owns it | <!here> |",
+    "| <@W3DEF\\|ana> in <#C4GHI\\|release> | <#C5JKL> |",
   ].join("\n"), format)!
   assert.deepEqual((table as { rows: unknown[][] }).rows.slice(1), [
     [
@@ -55,6 +56,10 @@ test("links, bold, italic, strikethrough and inline code keep their formatting i
     ],
     // A mention still notifies its user; a broadcast in a cell is shown, never sent.
     [cell({ type: "user", user_id: "U2ABC" }, text(" owns it")), cell(text("<!here>"))],
+    [
+      cell({ type: "user", user_id: "W3DEF" }, text(" in "), { type: "channel", channel_id: "C4GHI" }),
+      cell({ type: "channel", channel_id: "C5JKL" }),
+    ],
   ])
 })
 
@@ -65,7 +70,15 @@ test("text without a table, and pipes in code, are left to the plain formatter",
     "```\n| a | b |\n|---|---|\n| 1 | 2 |\n```",
     "- item\n  | a | b |\n  |---|---|\n  | 1 | 2 |",
     "| not | a table |",
+    // A reference link needs its definition, which may sit on the other side of the table.
+    "See [the PR][p].\n\n| a | b |\n|---|---|\n| [x][p] | 2 |\n\n[p]: https://example.com/pull/1",
   ]) assert.equal(slackTableBlocks(markdown, format), undefined, markdown)
+})
+
+test("text the formatter empties around a table is not posted raw", () => {
+  const blocks = slackTableBlocks("<!-- note -->\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter", format)!
+  assert.deepEqual(blocks.map(block => block.type), ["table", "section"])
+  assert.deepEqual(blocks[1], section("After"))
 })
 
 test("a table Slack would reject is left as text", () => {
@@ -101,6 +114,21 @@ test("a reply with a table posts blocks with the usual text as fallback, and oth
     channel: "C1", thread_ts: "1700.100", text: `No table, just a | pipe. ${link}`, unfurl_links: false, unfurl_media: false,
   })
   assert.deepEqual(native.blocks, [{ type: "divider" }])
+})
+
+test("the delivery log records the blocks a table reply was posted with", async t => {
+  let refuse = false
+  t.mock.method(WebClient.prototype, "apiCall", async (_method: string, payload: { blocks?: unknown }) => {
+    if (payload.blocks && refuse) throw new WebAPIPlatformError({ ok: false, error: "invalid_blocks" })
+    return { ok: true, ts: "1700.101" }
+  })
+  const log = t.mock.method(console, "info", (_line: string) => {})
+  const markdown = "| A | B |\n|---|---|\n| 1 | 2 |"
+  await deliverSlackReply("bot-oauth-token", target, markdown)
+  refuse = true
+  await deliverSlackReply("bot-oauth-token", target, markdown)
+  await deliverSlackReply("bot-oauth-token", target, "No table.")
+  assert.deepEqual(log.mock.calls.map(call => JSON.parse(call.arguments[0])["slack.post.has_blocks"]), [true, false, false])
 })
 
 test("a table Slack refuses is posted again as text, and other failures are not retried", async t => {
