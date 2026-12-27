@@ -3990,6 +3990,8 @@ describe("ACP process reuse", () => {
       ["PostComment", "401: MCP server 'linear' requires authorization before tool 'linear-PostComment' can be called (upstream HTTP 401)", "upstream_auth", "HTTP 401: upstream_auth", 401],
       ["ListIssues", "MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "upstream_auth"],
       ["ListIssues", "403: MCP server 'linear' requires authorization before tool 'linear-ListIssues' can be called", "upstream_auth", "HTTP 403: upstream_auth", 403],
+      // GitHub words a single sign-on denial without a status any other pattern reads.
+      ["Search", "failed to get pull request: GET https://api.github.com/repos/acme/widgets/pulls/7: 403 Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "upstream_auth", "HTTP 403: upstream_auth", 403],
       ["Search", "Search timed out", "upstream_timeout", "request timed out"],
       ["Search", "Search timed out", "upstream_timeout", "request timed out", undefined, "HTTP 500 Internal Server Error"],
       ["Search", "HTTP 504 Gateway Timeout", "upstream_timeout", "request timed out", 504],
