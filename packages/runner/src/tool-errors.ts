@@ -23,6 +23,16 @@ const imageClasses = new Set<string>([
 const slackFileClasses = new Set<string>(slackFileErrorClasses)
 const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 
+// Publication failures split validation (the caller can fix the request),
+// auth (the grant was refused) and delivery (Moyai chat did not store it).
+const publicationErrorClasses = [
+  "publication.invalid_path", "publication.unreadable", "publication.too_large", "publication.unsupported_type",
+  "publication.invalid_metadata", "publication.file_changed", "publication.unavailable", "publication.auth_failed",
+  "publication.rejected", "publication.delivery_unconfirmed", "publication.transfer_failed",
+] as const
+export type PublicationErrorClass = typeof publicationErrorClasses[number]
+const publicationClasses = new Set<string>(publicationErrorClasses)
+
 const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
 export type WaitErrorClass = typeof waitErrorClasses[number]
 const waitClasses = new Set<string>(waitErrorClasses)
@@ -97,7 +107,7 @@ export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass | PublicationErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
@@ -120,6 +130,8 @@ const toolClasses = new Map([
     [["mcp__skills__" + name, skillsClasses], ["skills: " + name, skillsClasses], ["skills · " + name, skillsClasses]] as const),
   ...["list_onepassword", "use_onepassword_field"].flatMap(name =>
     [["mcp__onepassword__" + name, onePasswordClasses], ["onepassword: " + name, onePasswordClasses], ["onepassword · " + name, onePasswordClasses]] as const),
+  ...["attach_file", "send_file", "publish_preview"].flatMap(name =>
+    [["mcp__publications__" + name, publicationClasses], ["publications: " + name, publicationClasses], ["publications · " + name, publicationClasses]] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
