@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
-import { mcpOperation, safeManagementErrorDetail, skillOperation, toolUnavailableResult } from "@moyai/shared"
+import { mcpOperation, safeManagementErrorDetail, skillManagementErrorClass, skillOperation, toolErrorContent, toolUnavailableResult } from "@moyai/shared"
 import { readSkillZip } from "@moyai/shared/skill-archive"
 import { isNetworkError, NetworkHttpError, retryNetworkRead } from "./network-errors.js"
 
@@ -17,28 +17,54 @@ const safeSkillReads = new Set([
 ])
 
 class ManagementHttpError extends NetworkHttpError {
-  constructor(status: number, readonly detail?: string) {
+  constructor(status: number, readonly detail?: string, readonly retryAfterSeconds?: number) {
     super(status)
   }
 }
 
-function message(text: string, isError = false) {
-  return { content: [{ type: "text" as const, text }], isError }
+function message(text: string) {
+  return { content: [{ type: "text" as const, text }], isError: false }
 }
 
-function managementErrorText(error: unknown, discovery = false) {
+function retryAfterSeconds(header: string | null) {
+  if (!header) return
+  const seconds = /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000)
+  return seconds > 0 ? seconds : undefined
+}
+
+function managementGuidance(status: number, retryAfter?: number) {
+  if (status === 429) {
+    const wait = retryAfter ? `Retry after ${retryAfter} seconds, not sooner.` : "Wait before retrying."
+    return wait + " Calls that share this limit fail until then, so send them one at a time instead of in parallel."
+  }
+  if (status === 400 || status === 413 || status === 422) return "Check the supplied fields or archive. Do not repeat this call unchanged."
+  if (status === 401) return "Sign in with SSO again. Do not retry until then."
+  if (status === 403) return "Check your gateway permissions. Do not repeat this call unchanged."
+  if (status === 404) return "List to find the correct name or ID. Do not repeat this call unchanged."
+  if (status === 409) return "Do not repeat this call unchanged. Reload the current state, then update the existing item or use its latest revision."
+  return "Check the current gateway state before retrying."
+}
+
+function managementError(error: unknown, discovery = false) {
   if (error instanceof ManagementHttpError) {
     const { status, detail } = error
-    if (detail) return `HTTP ${status}: ${detail}`
-    const reason = status === 409 ? "Reload the latest revision before editing or reviewing."
-      : status === 403 ? "Check your gateway permissions."
-      : status === 401 ? "Sign in with SSO again."
-      : status === 400 || status === 422 ? "Check the supplied fields or archive."
-      : "Check the current gateway state before retrying."
-    return "Gateway returned HTTP " + status + ". " + reason
+    const guidance = managementGuidance(status, error.retryAfterSeconds)
+    return {
+      errorClass: skillManagementErrorClass(status),
+      text: detail ? `HTTP ${status}: ${detail}\n${guidance}` : `Gateway returned HTTP ${status}. ${guidance}`,
+    }
   }
+  const network = isNetworkError(error)
   const failure = discovery ? "Could not check gateway management permissions" : "Could not verify the outcome"
-  return failure + (isNetworkError(error) ? " due to a network error." : ".") + " Check gateway state before retrying."
+  return {
+    errorClass: network ? "skills.management_network_error" : "skills.management_failed",
+    text: failure + (network ? " due to a network error." : ".") + " Check gateway state before retrying.",
+  }
+}
+
+function failure(error: unknown, alternative?: string) {
+  const { errorClass, text } = managementError(error, alternative !== undefined)
+  return { content: [toolErrorContent(errorClass, alternative ? text + "\n" + alternative : text)], isError: true }
 }
 
 async function execute(send: Send, body: object, save: Save, safe = false) {
@@ -54,7 +80,7 @@ async function execute(send: Send, body: object, save: Save, safe = false) {
     const path = await save(result.name, result.bytes)
     return message("Downloaded to " + path + " for this turn.")
   } catch (error) {
-    return message(managementErrorText(error), true)
+    return failure(error)
   }
 }
 
@@ -77,7 +103,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
   const { method, params } = parsed.data
   const name = method === "tools/call" && (params?.name === "manage_skills" || params?.name === "manage_mcp") ? params.name : undefined
   if (method !== "tools/list" && !name) return
-  const refuse = (name: keyof typeof deniedManagement, handler: () => ReturnType<typeof message>) => {
+  const refuse = (name: keyof typeof deniedManagement, handler: () => ReturnType<typeof failure | typeof toolUnavailableResult>) => {
     server.registerTool(name, { inputSchema: { operation: z.unknown().optional() } }, handler)
   }
   const send: Send = (request, read, safe) => {
@@ -91,7 +117,8 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
       })
       if (response.ok) return read(response)
       const parsed = relayError.safeParse(await response.json().catch(() => undefined))
-      throw new ManagementHttpError(response.status, parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined)
+      throw new ManagementHttpError(response.status, parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined,
+        retryAfterSeconds(response.headers.get("retry-after")))
     }
     return safe ? retryNetworkRead(active, attempt) : attempt()
   }
@@ -99,7 +126,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
   try {
     allowed = await send({ group: "discover" }, async response => catalog.parse(await response.json()), true)
   } catch (error) {
-    if (name) refuse(name, () => message(managementErrorText(error, true) + "\n" + deniedManagement[name].alternative, true))
+    if (name) refuse(name, () => failure(error, deniedManagement[name].alternative))
     return
   }
   const mcp = mcpOperation.options.filter(option => allowed.mcp.includes(option.shape.action.value))
