@@ -17,6 +17,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable"
 import {
   applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  skillManagementErrorClass, skillManagementErrorClasses,
   TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
@@ -507,6 +508,26 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
   }
 }
 
+const SKILL_MANAGEMENT_HEADER = new RegExp(`^(?:\`\`\`\\n)?${TOOL_ERROR_CLASS_PREFIX}(skills\\.management_\\w+)\\n`)
+
+function skillManagementFailure(signal: string | undefined) {
+  const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
+  const header = SKILL_MANAGEMENT_HEADER.exec(text)
+  const errorClass = skillManagementErrorClasses.find(name => name === header?.[1])
+  const body = errorClass ? text.slice(header![0].length) : text
+  const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(body)
+  if (match) {
+    const httpStatus = Number(match[1])
+    const detail = safeManagementErrorDetail(match[2])
+    const reason = detail ? `HTTP ${httpStatus}: ${redactRunnerText(detail)}` : `HTTP ${httpStatus}`
+    return { reason, type: errorClass ?? skillManagementErrorClass(httpStatus), httpStatus }
+  }
+  if (body.startsWith("Could not verify the outcome due to a network error.") ||
+      body.startsWith("Could not check gateway management permissions due to a network error.") ||
+      isNetworkError(new Error(body))) return { reason: "network error", type: errorClass ?? "skills.management_network_error" }
+  if (errorClass) return { reason: errorClass, type: errorClass }
+}
+
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
 }, permissionDenial?: string): {
@@ -516,18 +537,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
   if (tool.skillsManagement) {
-    const type = "skills.management_network_error"
     for (const signal of signals) {
-      const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
-      const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(text)
-      const status = Number(match?.[1])
-      const detail = safeManagementErrorDetail(match?.[2])
-      const reason = detail ? `HTTP ${status}: ${redactRunnerText(detail)}` : `HTTP ${status}`
-      if (isNetworkStatus(status)) return { reason, type, httpStatus: status }
-      if (match && detail) return { reason }
-      if (text.startsWith("Could not verify the outcome due to a network error.") ||
-        text.startsWith("Could not check gateway management permissions due to a network error.") ||
-        isNetworkError(new Error(text))) return { reason: "network error", type }
+      const failure = skillManagementFailure(signal)
+      if (failure) return failure
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)

@@ -3772,6 +3772,25 @@ describe("ACP process reuse", () => {
         ] } } } },
       { name: "mcp__skills__manage_mcp", reason: "network error", errorClass: "skills.management_network_error",
         terminal: { content: content("Could not check gateway management permissions due to a network error. Check gateway state before retrying.\nUse already-connected MCP tools, or ask a gateway admin for management access.") } },
+      ...([
+        [429, "rate_limited", "Skills Hub allows 10 uploads or imports per minute per user"],
+        [422, "invalid_request", "Unable to download the repository at the requested ref. If it is private, provide a read-only access token."],
+        [409, "conflict", "A skill named notes already exists. Update the existing skill instead."],
+        [400, "invalid_request"], [401, "access_denied"], [403, "access_denied"], [404, "not_found"], [500, "failed"],
+      ] as const).flatMap(([httpStatus, code, detail]) => {
+        const errorClass = "skills.management_" + code
+        const reason = detail ? `HTTP ${httpStatus}: ${detail}` : `HTTP ${httpStatus}`
+        const line = detail ? reason : `Gateway returned HTTP ${httpStatus}. Check the current gateway state before retrying.`
+        return [
+          { name: "mcp__skills__manage_skills", reason, errorClass, httpStatus, terminal: { content: content(line) } },
+          { name: "mcp__skills__manage_skills", reason, errorClass, httpStatus,
+            terminal: { content: content(`\`\`\`\nMoyai tool error: ${errorClass}\n${line}\n\`\`\``) } },
+        ]
+      }),
+      { name: "skills: manage_skills", reason: "skills.management_failed", errorClass: "skills.management_failed",
+        terminal: { content: content("Moyai tool error: skills.management_failed\nCould not verify the outcome. Check gateway state before retrying.") } },
+      { name: "skills: manage_skills", reason: "network error", errorClass: "skills.management_network_error",
+        terminal: { content: content("Moyai tool error: skills.management_network_error\nCould not verify the outcome due to a network error. Check gateway state before retrying.") } },
       { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
         action: "navigate", route: "grafana.example", operation: "page.goto", browserCause: "HTTP 504",
         start: { rawInput: { action: "navigate" } },

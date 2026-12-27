@@ -26,6 +26,25 @@ export function toolUnavailableResult(name: string, options?: {
   }
 }
 
+// manage_skills and manage_mcp failures keep the gateway's answer, so a caller
+// can tell a limit to wait out from a request to change.
+export const skillManagementErrorClasses = [
+  "skills.management_invalid_request", "skills.management_access_denied", "skills.management_not_found",
+  "skills.management_conflict", "skills.management_rate_limited", "skills.management_network_error",
+  "skills.management_failed",
+] as const
+export type SkillManagementErrorClass = typeof skillManagementErrorClasses[number]
+
+export function skillManagementErrorClass(status: number): SkillManagementErrorClass {
+  if (status === 400 || status === 413 || status === 422) return "skills.management_invalid_request"
+  if (status === 401 || status === 403) return "skills.management_access_denied"
+  if (status === 404) return "skills.management_not_found"
+  if (status === 409) return "skills.management_conflict"
+  if (status === 429) return "skills.management_rate_limited"
+  if (status === 502 || status === 503 || status === 504) return "skills.management_network_error"
+  return "skills.management_failed"
+}
+
 // Knowledge tool failures keep their cause: the gateway's memory store did not
 // answer, the caller cannot use that space, or the arguments were rejected.
 export const knowledgeToolNames = ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge"] as const
