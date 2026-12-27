@@ -230,7 +230,7 @@ it("keeps an incognito bot's automations and outcomes from other sessions, howev
     assert.equal(count((await call(session, "orchestration", "list_automations")).automations, automation.id), visible)
     assert.equal(count((await call(session, "orchestration", "list_outcomes")).outcomes, outcome.id), visible)
   }
-  assert.match((await call(plain.id, "orchestration", "read_feed", { outcomeId: outcome.id })).error, /not found or inaccessible/i)
+  assert.equal((await call(plain.id, "orchestration", "read_feed", { outcomeId: outcome.id })).error, "Outcome not found.")
   assert.match((await call(plain.id, "orchestration", "outcome_state", { outcomeId: outcome.id })).error, /outcome/i)
   // Bots only read automations, so an unrelated chat is the one that could change or run this one.
   for (const tool of ["update_automation", "run_automation", "delete_automation"]) {
