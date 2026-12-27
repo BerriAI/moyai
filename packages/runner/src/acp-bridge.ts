@@ -911,7 +911,7 @@ const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
 // A turn arriving mid-attach gets a fresh adapter (initialize + session/new,
 // ~1-2s) sooner than a wedged attach reaches its 10s disposal deadline.
-const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 5_000
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 2_500
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
@@ -1420,10 +1420,13 @@ export class AcpBridge {
   private readonly earlyAttachTurnWaitMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
+  private readonly pendingDisposals = new Set<Promise<void>>()
+  private readonly disposingEntries = new Set<LiveProcess>()
   /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
   harnessPids(): number[] {
     const pids = new Set<number>()
-    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry), ...this.earlyAttaches.values()]
+    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry),
+      ...this.earlyAttaches.values(), ...this.disposingEntries]
     for (const { child } of entries) if (child.pid && child.exitCode === null && child.signalCode === null) pids.add(child.pid)
     return [...pids]
   }
@@ -1456,6 +1459,7 @@ export class AcpBridge {
 
   async clear(): Promise<void> {
     await Promise.all([
+      ...this.pendingDisposals,
       ...[...this.prepared.values()].map(({ entry }) => this.dispose(entry)),
       ...[...this.processes.values()].map(entry => this.dispose(entry)),
     ])
@@ -1540,7 +1544,7 @@ export class AcpBridge {
       const timer = setTimeout(() => this.cancelledAttaches.delete(key), 60_000).unref()
       this.cancelledAttaches.set(key, timer)
     }
-    const entry = this.earlyAttaches.get(key)
+    const entry = this.earlyAttaches.get(key) ?? [...this.disposingEntries].find(entry => entry.earlyAttach?.key === key)
     if (!entry) return { disposed: false }
     await entry.earlyAttach?.settled
     await this.dispose(entry)
@@ -1549,6 +1553,13 @@ export class AcpBridge {
 
   private dispose(entry: LiveProcess): Promise<void> {
     if (entry.disposal) return entry.disposal
+    if (entry.earlyAttach && this.earlyAttaches.get(entry.earlyAttach.key) === entry) {
+      this.earlyAttaches.delete(entry.earlyAttach.key)
+    }
+    for (const [id, prepared] of this.prepared) {
+      if (prepared.entry === entry) this.prepared.delete(id)
+    }
+    this.disposingEntries.add(entry)
     clearTimeout(entry.idleTimer)
     const relayClosed = Promise.resolve().then(() => entry.relay?.close())
     const gitClosed = Promise.resolve().then(() => entry.git?.close())
@@ -1561,13 +1572,13 @@ export class AcpBridge {
     })
     const profileRemoved = exited.then(() => Promise.all([entry.hermesRelayProfile?.directory, entry.piAgentDirectory]
       .map(directory => directory && rm(directory, { recursive: true, force: true }))))
-    entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => {
-      if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
-      for (const [id, prepared] of this.prepared) {
-        if (prepared.entry === entry) this.prepared.delete(id)
-      }
+    const disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => undefined).finally(() => {
+      this.pendingDisposals.delete(disposal)
+      this.disposingEntries.delete(entry)
     })
-    return entry.disposal
+    entry.disposal = disposal
+    this.pendingDisposals.add(disposal)
+    return disposal
   }
 
   private async initialize(entry: LiveProcess, harnessId: string): Promise<InitializeResponse> {
@@ -1769,26 +1780,8 @@ export class AcpBridge {
         const { entry } = prepared
         if (Object.keys(req.personalSecrets ?? {}).length) {
           reportPrewarmRejection("relay_ineligible")
-          await this.dispose(entry)
+          void this.dispose(entry)
           continue
-        }
-        const early = entry.earlyAttach
-        if (early) {
-          let timer: NodeJS.Timeout | undefined
-          const settled = await Promise.race([
-            early.settled,
-            new Promise<"timeout">(resolve => {
-              timer = setTimeout(() => resolve("timeout"), this.earlyAttachTurnWaitMs).unref()
-            }),
-          ]).finally(() => clearTimeout(timer))
-          if (settled === "timeout") {
-            reportPrewarmRejection("early_attach_timeout")
-            await this.dispose(entry)
-            signal.throwIfAborted()
-            continue
-          }
-          signal.throwIfAborted()
-          if (this.prepared.get(req.harness.id) !== prepared) continue
         }
         const restore = prepared.restore
         const resumeMatches = restore
@@ -1815,11 +1808,37 @@ export class AcpBridge {
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, expectedEnvironment())
-        if (!rejection && early) {
-          let finalizeRejection: PrewarmRejection | undefined
+        if (rejection) {
+          reportPrewarmRejection(rejection)
+          void this.dispose(entry)
+          continue
+        }
+        const early = entry.earlyAttach
+        if (early) {
           const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
           const additions = routeAdditions(early.routes, routes)
           if (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) || !additions) {
+            reportPrewarmRejection("early_attach_mismatch")
+            void this.dispose(entry)
+            continue
+          }
+          let timer: NodeJS.Timeout | undefined
+          const settled = await Promise.race([
+            early.settled,
+            new Promise<"timeout">(resolve => {
+              timer = setTimeout(() => resolve("timeout"), this.earlyAttachTurnWaitMs).unref()
+            }),
+          ]).finally(() => clearTimeout(timer))
+          if (settled === "timeout") {
+            reportPrewarmRejection("early_attach_timeout")
+            void this.dispose(entry)
+            signal.throwIfAborted()
+            continue
+          }
+          signal.throwIfAborted()
+          if (this.prepared.get(req.harness.id) !== prepared) continue
+          let finalizeRejection: PrewarmRejection | undefined
+          if (this.cancelledAttaches.has(early.key)) {
             finalizeRejection = "early_attach_mismatch"
           } else if (additions.length) {
             if (!routes.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
@@ -1837,42 +1856,37 @@ export class AcpBridge {
           }
           if (finalizeRejection) {
             reportPrewarmRejection(finalizeRejection)
-            await this.dispose(entry)
+            void this.dispose(entry)
             continue
           }
         }
-        if (!rejection) {
-          if (entry.busy) {
-            const abort = () => this.dispose(entry)
-            const abortPreparation = () => void abort()
-            waitForPreparation.addEventListener("abort", abortPreparation, { once: true })
-            try {
-              if (waitForPreparation.aborted) await abort()
-              await prepared.ready
-            } finally {
-              waitForPreparation.removeEventListener("abort", abortPreparation)
-            }
-            signal.throwIfAborted()
-            if (waitForPreparation.aborted) {
-              reportPrewarmRejection("not_ready")
-              throw new Error(`ACP adapter '${req.harness.command}' timed out during setup`)
-            }
-            continue
+        if (entry.busy) {
+          const abort = () => this.dispose(entry)
+          const abortPreparation = () => void abort()
+          waitForPreparation.addEventListener("abort", abortPreparation, { once: true })
+          try {
+            if (waitForPreparation.aborted) await abort()
+            await prepared.ready
+          } finally {
+            waitForPreparation.removeEventListener("abort", abortPreparation)
           }
-          this.prepared.delete(req.harness.id)
-          clearTimeout(entry.idleTimer)
-          entry.fingerprint = fingerprint
-          entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
-          entry.busy = true
-          this.processes.set(key, entry)
-          for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
-          void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
-          reportCache("prewarmed")
-          return entry
+          signal.throwIfAborted()
+          if (waitForPreparation.aborted) {
+            reportPrewarmRejection("not_ready")
+            throw new Error(`ACP adapter '${req.harness.command}' timed out during setup`)
+          }
+          continue
         }
-        reportPrewarmRejection(rejection)
-        await this.dispose(entry)
-        continue
+        this.prepared.delete(req.harness.id)
+        clearTimeout(entry.idleTimer)
+        entry.fingerprint = fingerprint
+        entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
+        entry.busy = true
+        this.processes.set(key, entry)
+        for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
+        void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
+        reportCache("prewarmed")
+        return entry
       }
       if (this.prepared.size + this.processes.size >= this.maxProcesses) {
         const oldestIdle = [...this.prepared.values()].find(({ claim }) => !claim)?.entry ??
