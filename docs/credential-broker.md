@@ -1,6 +1,6 @@
 # Per-turn credential broker
 
-A session owns the workspace and reply destination. A run owns execution authority. Web admission uses the authenticated user; Slack admission uses the verified message author's linked Moyai account. An unlinked participant in an eligible thread is prompted to link and can run without personal credentials. An automation's task turn acts as its stored creator and holds the credentials of the creator's own turn; see [Automation credentials](automation-credentials.md). Other automatic turns, including PR-review wakes, have no personal credentials. Web session access remains owner-only.
+A session owns the workspace and reply destination. A run owns execution authority. Web admission uses the authenticated user; Slack admission uses the verified message author's linked Moyai account. An unlinked participant in an eligible thread is prompted to link and can run without personal credentials. An automation's task turn acts as its stored creator and holds the credentials of the creator's own turn; see [Automation credentials](automation-credentials.md). A message the owner's own turn sends to another of their top-level sessions, or to their own bot's chat, starts a turn there as the owner. Other automatic turns, including PR-review wakes, have no personal credentials. Web session access remains owner-only.
 
 ## Architecture
 

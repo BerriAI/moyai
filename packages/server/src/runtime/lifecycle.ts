@@ -4059,7 +4059,7 @@ export class SessionOrchestrator {
   }
 
   /** The owner's own session: not a task, automation run or child, and not another person's bot chat. */
-  private async keepsOwnerAccess(store: Store, session: Session) {
+  async keepsOwnerAccess(store: Store, session: Session) {
     return !session.taskKey && !session.automationId && !session.parentSessionId
       && (session.botId ? (await BotPolicy.load(store, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
   }

@@ -311,7 +311,7 @@ export function registerOrchestration(
     // The result of a child that the owner's own full-access turn started wakes
     // this session with that turn's access. Restricted, shared and delegated
     // turns leave their children's results unauthorized.
-    const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
+    const reportToParent: { parentRunId: string; ownerTurn?: true } = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
     // A turn that cannot mint that mark must not inject into a running child
     // turn that carries it, or its input would return here with the owner's access.
     const mayInject = async (target: Session, activeRunId?: string) => {
@@ -933,7 +933,14 @@ export function registerOrchestration(
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
+        const inSubtree = collectDescendantIds(caller.id, owned).has(target.id)
+        // The owner's own turn may ask another of their sessions, or their bot's
+        // chat, to work with the access they would have by writing there. The
+        // agent wrote the message, so taskOrigin keeps that turn from steering
+        // further sessions or setting timers that carry the owner's access.
+        const ownerMessage = !inSubtree && reportToParent.ownerTurn === true && await orchestrator.keepsOwnerAccess(store, target)
+        const interactive = ownerMessage
+          || (!background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true)))
         // Steering is bound to the run that was checked, so a marked turn that
         // starts in between cannot receive this message.
         const activeRunId = steerIfRunning && interactive ? (await store.openTurn(target.id))?.run.id : undefined
@@ -966,8 +973,12 @@ export function registerOrchestration(
           interactive, background,
           // A turn started in a plain direct child reports its result back here.
           ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent }),
-          // Only sessions in the caller's own subtree inherit its grant.
-          ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
+          // Sessions in the caller's own subtree inherit its grant.
+          ...(inSubtree ? childGrant(!!target.botId) : {}),
+          ...(ownerMessage && {
+            taskOrigin: { parentRunId: run.id, agentStarted: true },
+            initiator: { source: "web" as const, userId: principal },
+          }),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.
           ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })
