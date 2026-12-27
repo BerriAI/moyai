@@ -1132,6 +1132,9 @@ describe("control plane orchestration MCP", () => {
     assert.equal((autoStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
     // The worker still runs in the background.
     assert.equal(autoStart?.background, true)
+    // The task turn acts as its creator, so this child's result may continue
+    // the automation as the creator. A grandchild's result gets no such mark.
+    assert.equal((autoStart?.reportToParent as { ownerTurn?: boolean })?.ownerTurn, true)
 
     // The inherited mark is what lets a grandchild spawn keep the grant too.
     // Wait out the (sandbox-less) child turn before staging it as active.
@@ -1149,6 +1152,15 @@ describe("control plane orchestration MCP", () => {
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
     // The automation mark chains with the grant.
     assert.equal((grandchildStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
+    assert.equal((grandchildStart?.reportToParent as { ownerTurn?: boolean })?.ownerTurn, undefined)
+
+    // A continuation after a child result never orchestrates, even with a valid token.
+    await store.updateRun("run-auto", { status: "completed", finishedAt: new Date().toISOString() })
+    await store.createRun({
+      ...(await store.getRun("run-auto"))!, id: "run-auto-result", operationKey: "delegation-result:run-child",
+      status: "running", finishedAt: null,
+    })
+    assert.equal((await call("run-auto-result", undefined, "list_sessions")).statusCode, 403)
   })
 
   it("classifies rejected sends on the server span without exposing target existence", async t => {

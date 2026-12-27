@@ -149,7 +149,7 @@ export async function reportTask(store: Store, task: Session, parent: Session, r
   const followup = origin && wakes
     ? {
         sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id,
-        // Set by orchestration only when the owner's own full-access turn started this child turn.
+        // Set by orchestration only when the owner's own full-access turn, or an automation's task turn acting as its creator, started this child turn.
         ...((start?.reportToParent as { ownerTurn?: boolean } | undefined)?.ownerTurn === true && { authorized: true }),
       }
     : undefined

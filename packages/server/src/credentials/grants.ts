@@ -1,6 +1,7 @@
 import type { Run, Session } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostgresStore, type Store } from "../db/store.js"
+import { taskFollowupPrefix } from "../runtime/tasks.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 
 export type CredentialGrant = {
@@ -61,13 +62,28 @@ export function humanRunPrincipal(run: Run) {
 }
 
 /**
- * The stored creator of an automation, for its admitted task turn only. The
- * creator comes from the automation record, never webhook data, and must
+ * The turns an automation runs itself: its admitted task turn and, without a
+ * bot, the continuation queued when a child that task turn started reports
+ * back. Only enqueueTaskFollowup records a continuation as the automation's,
+ * so a timer wake, a GitHub watch or any other later turn never matches.
+ */
+export function automationTurn(run: Run, session: Session) {
+  return run.initiatorSource === "automation" && !!session.taskKey
+    && (session.taskKey === run.operationKey || (!session.botId && automationContinuation(run)))
+}
+
+/** An automation's continuation after a child result. It acts as the creator but never orchestrates. */
+export function automationContinuation(run: Run) {
+  return run.initiatorSource === "automation" && run.operationKey.startsWith(taskFollowupPrefix)
+}
+
+/**
+ * The stored creator of an automation, for the automation's own turns only.
+ * The creator comes from the automation record, never webhook data, and must
  * still own the automation and be active in the run's team.
  */
 export async function automationCreator(store: Store, run: Run, session: Session) {
-  if (run.initiatorSource !== "automation" || !run.initiatorUserId || !session.automationId ||
-      run.sessionId !== session.id || session.taskKey !== run.operationKey) return
+  if (!run.initiatorUserId || !session.automationId || run.sessionId !== session.id || !automationTurn(run, session)) return
   const [automation, creator] = await Promise.all([
     store.getAutomation(session.automationId), findDirectoryUser(store, run.initiatorUserId),
   ])
@@ -77,7 +93,7 @@ export async function automationCreator(store: Store, run: Run, session: Session
 }
 
 /**
- * Whose credentials a run may use. An automation's task turn acts as its
+ * Whose credentials a run may use. An automation's own turn acts as its
  * creator, with the same GitHub, Slack, skills and secrets as the creator's
  * own turn. A bot's automation stays on the bot's policy and gets none here.
  */

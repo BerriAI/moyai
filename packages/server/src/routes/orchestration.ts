@@ -10,7 +10,7 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { MoyaiApiDenial, Store } from "../db/store.js"
-import { activeCredentialGrant } from "../credentials/grants.js"
+import { activeCredentialGrant, automationContinuation } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
@@ -270,6 +270,8 @@ export function registerOrchestration(
     const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
+    // An automation's continuation after a child result never orchestrates.
+    if (automationContinuation(run)) return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -311,7 +313,12 @@ export function registerOrchestration(
     // The result of a child that the owner's own full-access turn started wakes
     // this session with that turn's access. Restricted, shared and delegated
     // turns leave their children's results unauthorized.
-    const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
+    // An automation's own task turn without a bot acts as its creator, so the
+    // results of the children it starts carry the same mark and continue the
+    // job as the creator (enqueueTaskFollowup). A bot's automation does not.
+    const creatorTurn = run.initiatorSource === "automation" && caller.taskKey === run.operationKey
+      && !!caller.automationId && !caller.botId && !delegated
+    const reportToParent = { parentRunId: run.id, ...(((inheritInteractive && !delegated) || creatorTurn) && { ownerTurn: true }) }
     // A turn that cannot mint that mark must not inject into a running child
     // turn that carries it, or its input would return here with the owner's access.
     const mayInject = async (target: Session, activeRunId?: string) => {

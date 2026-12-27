@@ -6,7 +6,7 @@ import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } fro
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
+import { activeCredentialGrant, automationContinuation, automationTurn, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -2308,9 +2308,10 @@ export class SessionOrchestrator {
     // An automation's task turn has a principal only when it acts as its
     // creator, and then holds the tools of the creator's own turn.
     const allowTools = !!userId && (interactive || automation || delegatedAutomation) && (!session.botId || policy?.canUseTools(userId) === true)
-    // Only the admitted task turn gets this grant. A result notification or
-    // later session wake must not inherit the automation's authority.
-    const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
+    // Only the admitted task turn gets this grant, plus an automation's
+    // continuation after a child it started reports back. Any other result
+    // notification or session wake must not inherit the task's authority.
+    const taskMcp = (automationTurn(run, session) || (session.taskKey === run.operationKey && delegateMcp))
       && (!session.botId || policy?.isOwnedBy(run.initiatorUserId) === true)
     // A turn a parent started in a child session keeps the parent turn's owner
     // MCP grant: orchestration marks those runs with taskOrigin.delegateMcp
@@ -2507,12 +2508,16 @@ export class SessionOrchestrator {
     // (verified at admission) and the grant check matches run.initiatorUserId.
     const orchestrationUserId = userId
       ?? (automation && session.automationId && session.taskKey === run.operationKey ? run.initiatorUserId : null)
-    const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
+    // An automation's continuation writes up a child's result. It holds no
+    // orchestration tools or peer token, so that untrusted result cannot start or steer
+    // further sessions while the turn acts as the creator.
+    const continuation = automationContinuation(run)
+    const orchestration = !continuation && session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
       ? internalMcpAccess(this.config, "orchestration", {
         sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
-    const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
+    const peerAcp = userId && !continuation ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.allowsTestServices ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
@@ -4075,9 +4080,19 @@ export class SessionOrchestrator {
     // still untrusted, as any tool output in that turn would be. A child that a
     // restricted, shared or delegated turn started never carries the mark, and
     // Slack must still hold the owner's tool consent for this destination.
-    const origin = authorized === true && parentRunId && await this.keepsOwnerAccess(store, parent)
-      ? await store.getRun(parentRunId) : undefined
-    const owned = origin?.sessionId === parent.id && origin.initiatorUserId === parent.userId
+    const personal = authorized === true && !!parentRunId && await this.keepsOwnerAccess(store, parent)
+    // An automation without a bot has nobody to send the next message, and its
+    // task turn already reads outside text as its creator. So the result of a
+    // child that task turn started continues the job as the stored creator,
+    // who is rechecked on every grant (automationCreator). That turn holds no
+    // orchestration tools, so the result cannot start or steer more sessions.
+    const unattended = authorized === true && !!parentRunId && !!parent.automationId && !!parent.taskKey
+      && !parent.botId && !parent.parentSessionId
+    const origin = parentRunId && (personal || unattended) ? await store.getRun(parentRunId) : undefined
+    const owned = personal && origin?.sessionId === parent.id && origin.initiatorUserId === parent.userId
+    const creator = unattended && origin?.sessionId === parent.id && origin.operationKey === parent.taskKey
+      && origin.initiatorSource === "automation" && origin.initiatorUserId === parent.userId
+      ? { source: "automation" as const, userId: parent.userId } : undefined
     // An authorized Slack result also replays the owner's own request from that
     // turn, as a timer wake does, so the recipients they chose there still apply.
     const continuation = await slackContinuation(store, this.box, parent, parentRunId,
@@ -4097,7 +4112,7 @@ export class SessionOrchestrator {
         sessionId: parent.id, userId: parent.userId, operationKey, prompt, followup: true, interactive: !!source,
         ...(source && { initiator: { source, userId: parent.userId } }),
         ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
-      })
+      }, undefined, undefined, creator)
     } catch (error) {
       if (!(error instanceof HarnessDisabledError)) throw error
     }
