@@ -11,7 +11,7 @@ export function safeMcpErrorDetail(value: unknown): string | undefined {
   const line = value.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]
     .split(/\b(?:authorization|cookie|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|password)\s*[:=]|\b(?:bearer|basic)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i, 1)[0]
     .replace(/^failed to [a-z ]{1,60}:\s*/i, "")
-    .replace(/\s+$/, "")
+    .trimEnd()
   const detail = safeManagementErrorDetail(line)
   return detail && (detail.length > 200 ? detail.slice(0, 199) + "…" : detail)
 }
