@@ -1236,8 +1236,8 @@ export function registerOrchestration(
           getActiveRecordingSpan()?.setAttributes({ "moyai.tool.name": tool, "moyai.tool.error.type": failure })
           console.info(JSON.stringify({ message: "Orchestration outcome rejected", runId, tool, failure }))
           if (failure === "orchestration.target_lookup_failed") {
-            const message = "Could not check which outcome to read. Do not retry the unchanged call."
-            return textResult({ error: failed, message, retryable: false }, "orchestration.operation_failed", failed)
+            const message = "Could not check which outcome to read due to a temporary lookup error. Retry shortly."
+            return textResult({ error: failed, message, retryable: true }, "orchestration.operation_failed", failed)
           }
           const error = id ? "Outcome not found." : "This session isn't working on an outcome."
           const message = id ? "Do not retry this outcomeId. Call list_outcomes to find an outcome in your scope."

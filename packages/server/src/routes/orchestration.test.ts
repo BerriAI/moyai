@@ -2250,7 +2250,9 @@ describe("platform tools catalog and conversational automations", () => {
           const failed = await read("missing-outcome")
           assert.equal(failed.result?.isError, true)
           assert.match(failed.result.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
-          assert.equal(parseJson(failed.result).retryable, false)
+          const failure = parseJson(failed.result)
+          assert.equal(failure.retryable, true)
+          assert.equal(failure.message, "Could not check which outcome to read due to a temporary lookup error. Retry shortly.")
           assert.doesNotMatch(failed.body, /Private lookup diagnostic/)
           assertCause(failed, "orchestration.target_lookup_failed")
         } finally { lookup.mock.restore() }
