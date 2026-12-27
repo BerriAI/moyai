@@ -57,7 +57,9 @@ Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Use uprigh
 
 ## Bot chat
 
-A bot is a teammate with one job. Use four words everywhere: bot, outcome, automation and session. The left bar lists bots, with the selected bot's sessions under them. A bot and its work never appear in the personal session list. When a bot needs someone, its row and the Bots icon say so.
+A bot is a teammate with one job. Use four words everywhere: bot, outcome, automation and session. The left bar lists bots, with the selected bot's sessions under them. A bot and its work never appear in the personal session list. When a bot needs someone, its row and the Bots icon say so. The three dots on a row hold its everyday actions, one step each. Everything else stays in Settings.
+
+Each message from the bot carries its portrait, name and time, and a label marks each new day. Scheduled runs have no prompt in the chat, so without these their replies read as one.
 
 Setup asks only what a person has to choose: name, avatar, access, tools and privacy. The bot works out its job, summary, outcome and schedule from the first message. Settings are edited where they are shown.
 

@@ -76,7 +76,10 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
   const selected = route.automationId ? items.find(item => item.id === route.automationId) : undefined
   const selectedTimer = route.automationId ? timers.find(wake => wake.id === route.automationId) : undefined
   const openList = (options?: { replace?: boolean }) => navigate({ ...route, automationId: null }, options)
-  const nextLabel = (item: Automation) => !item.enabled ? "Paused" : nextRuns[item.id] ? relativeTime(nextRuns[item.id]!) : ""
+  // Pausing a bot’s schedule holds back its recurring runs. Events still start the rest.
+  const botPaused = (item: Automation) => item.triggerType === "cron" && bots?.find(bot => bot.id === item.botId)?.schedulePaused === true
+  const timerNext = (wake: LiveSessionWake & { dueAt: string }) => timerBot(wake)?.schedulePaused ? "Paused" : relativeTime(wake.dueAt)
+  const nextLabel = (item: Automation) => !item.enabled ? "Paused" : botPaused(item) ? "Bot’s schedule is paused" : nextRuns[item.id] ? relativeTime(nextRuns[item.id]!) : ""
 
   const nextOf = (item: Automation) => nextLabel(item) || (item.triggerType === "webhook" ? "When triggered" : automations.isFetching ? "Updating…" : automations.isError ? "Unavailable" : "Not scheduled")
 
@@ -163,7 +166,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             <Button size="sm" variant="ghost" onClick={() => { timerRemoval.reset(); setRemovingTimer(selectedTimer) }}><Trash2 />Remove</Button></div></PanelHeader>
           <dl className="automation-facts">
             <div><dt>Schedule</dt><dd>{timerSchedule(selectedTimer)}</dd></div>
-            <div><dt>Next run</dt><dd>{relativeTime(selectedTimer.dueAt)}</dd></div>
+            <div><dt>Next run</dt><dd>{timerNext(selectedTimer)}</dd></div>
             <div><dt>Runs in</dt><dd><BotAvatar bot={timerBot(selectedTimer) ?? automationAgent({ botId: null } as Automation, bots)} />{timerName(selectedTimer)}’s chat</dd></div>
           </dl>
           <section className="automation-block"><h2>Prompt</h2><div className="automation-prompt">{selectedTimer.prompt}</div></section>
@@ -187,12 +190,12 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             const next = nextLabel(item)
             return <li key={item.id}><button className="automation-columns" data-paused={!item.enabled || undefined} onClick={() => navigate({ ...route, automationId: item.id })}>
               <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}</b><small>{agent.name}</small></span></span>
-              <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
+              <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled && !botPaused(item) ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
               <span className="automation-last"><LastRun auto={item} sessions={sessions} /></span>
             </button></li>
           })}{timerRows.map(wake => <li key={wake.id}><button className="automation-columns" onClick={() => navigate({ ...route, automationId: wake.id })}>
               <span className="automation-title"><BotAvatar bot={timerBot(wake) ?? automationAgent({ botId: null } as Automation, bots)} /><span><b>{firstLine(wake.prompt)}</b><small>{timerName(wake)}</small></span></span>
-              <span className="automation-when">{timerSchedule(wake)}<small>Next {relativeTime(wake.dueAt).replace(/^To/, "to")}</small></span>
+              <span className="automation-when">{timerSchedule(wake)}<small>{timerBot(wake)?.schedulePaused ? "Paused" : `Next ${timerNext(wake).replace(/^To/, "to")}`}</small></span>
               <span className="automation-last">Runs in chat</span>
             </button></li>)}</ul>
         </div>}

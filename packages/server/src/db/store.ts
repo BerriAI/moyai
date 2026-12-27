@@ -2053,6 +2053,7 @@ export class PostgresStore implements Store {
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
           githubIdentity: b.githubIdentity ?? "owner",
+          schedulePaused: b.schedulePaused ?? false,
           enabled: b.enabled,
           updatedAt: new Date(b.updatedAt),
         },

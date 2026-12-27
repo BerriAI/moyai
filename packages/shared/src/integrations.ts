@@ -158,6 +158,8 @@ export const BotSchema = z.object({
   // Who GitHub sees when this bot's automation runs call GitHub tools: the
   // bot owner's linked account, or the Moyai GitHub App.
   githubIdentity: BotGitHubIdentity.optional(),
+  // Holds back recurring runs until the owner resumes them. Chats, events and one-time timers still work.
+  schedulePaused: z.boolean().optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),

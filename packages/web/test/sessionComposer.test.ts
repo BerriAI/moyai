@@ -3011,6 +3011,92 @@ test("the left bar puts bots on top, says which one needs you, and shows Archive
   assert.equal(container.querySelector(".bot-archived"), null)
 })
 
+test("a bot's menu renames, pauses and archives it, and a shared bot offers no owner actions", async t => {
+  const { bot } = botChat()
+  let bots: Array<typeof bot> = [bot, { ...bot, id: "shared", ownerId: "sam", name: "Shared reviewer", visibility: "organization" },
+    { ...bot, id: "open", ownerId: "sam", name: "Open reviewer", visibility: "public" }]
+  const patches: object[] = []
+  let failing = false
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (init?.method !== "PATCH") return Response.json({ bots })
+    if (failing) return Response.json({ error: "Could not save." }, { status: 500 })
+    const { expectedUpdatedAt: _, ...change } = JSON.parse(String(init.body))
+    patches.push(change)
+    bots = bots.map(item => path.endsWith(`/${item.id}`) ? { ...item, ...change } : item)
+    return Response.json({ bot: bots[0] })
+  })
+  const { window, container, renderBotSidebar } = await sessionView(t)
+  await renderBotSidebar()
+  const open = async (name: string) => {
+    const trigger = container.querySelector<HTMLButtonElement>(`[aria-label="Actions for ${name}"]`)!
+    await act(async () => { trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+    return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+  }
+  const choose = async (name: string, label: string) => {
+    const item = (await open(name)).find(item => item.textContent === label)
+    assert.ok(item, label)
+    await act(async () => item.click())
+  }
+  const labels = async (name: string) => {
+    const found = (await open(name)).map(item => item.textContent)
+    await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+    return found
+  }
+  assert.deepEqual(await labels("Scout"), ["Rename", "Change avatar", "Edit job", "Share", "Pause scheduled runs", "Archive"])
+  assert.deepEqual(await labels("Shared reviewer"), ["About this bot"])
+  assert.deepEqual(await labels("Open reviewer"), ["Rename", "Change avatar", "Edit job"])
+
+  await choose("Scout", "Pause scheduled runs")
+  assert.match(container.textContent, /ScoutSchedule paused/)
+  await choose("Scout", "Resume scheduled runs")
+  assert.doesNotMatch(container.textContent, /Schedule paused/)
+
+  await choose("Scout", "Rename")
+  const input = container.querySelector<HTMLInputElement>('[aria-label="Bot name"]')!
+  await act(async () => { input.value = "Ranger"; input.focus(); input.blur() })
+  assert.match(container.textContent, /Ranger/)
+
+  failing = true
+  await choose("Ranger", "Pause scheduled runs")
+  assert.match(container.textContent, /Could not save/)
+  failing = false
+
+  await choose("Ranger", "Archive")
+  await clickButton(document.querySelector('[role="dialog"]')!, "Archive bot")
+  assert.match(container.querySelector(".bot-archived")!.textContent!, /Ranger/)
+  assert.deepEqual(patches, [{ schedulePaused: true }, { schedulePaused: false }, { name: "Ranger" }, { enabled: false }])
+})
+
+test("a job edited from the bot's menu shows what the bot wrote since before replacing it", async t => {
+  const { bot: original } = botChat()
+  let bot: typeof original = { ...original, systemPrompt: "Old job", updatedAt: "1" }
+  t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
+    if (init?.method !== "PATCH") return Response.json({ bots: [bot] })
+    const { expectedUpdatedAt, ...body } = JSON.parse(String(init.body))
+    if (expectedUpdatedAt !== bot.updatedAt) return Response.json({ error: "This bot changed while you were editing." }, { status: 409 })
+    bot = { ...bot, ...body, updatedAt: `${Number(bot.updatedAt) + 1}` }
+    return Response.json({ bot })
+  })
+  const { window, container, renderBotSidebar } = await sessionView(t)
+  await renderBotSidebar()
+  await act(async () => { container.querySelector('[aria-label="Actions for Scout"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Edit job")!.click())
+  const dialog = document.querySelector('[role="dialog"]')!
+  const areas = () => [...dialog.querySelectorAll("textarea")].map(area => area.value)
+  await act(async () => {
+    const area = dialog.querySelector("textarea")!
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(area, "My job")
+    area.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  bot = { ...bot, systemPrompt: "The bot's job", updatedAt: "2" }
+  await clickButton(dialog, "Save")
+  assert.equal(bot.systemPrompt, "The bot's job")
+  assert.deepEqual(areas(), ["My job", "The bot's job"])
+  await clickButton(dialog, "Save")
+  assert.equal(bot.systemPrompt, "My job")
+  assert.equal(document.querySelector('[role="dialog"]'), null)
+})
+
 test("an unread Slack list never counts as empty, so access can't look more private than it is", async t => {
   const { bot: original, chat } = botChat()
   const bot = { ...original, visibility: "organization" as const }

@@ -324,7 +324,10 @@ export class SessionWakes {
   private async deliver(row: SessionWake, now: Date) {
     try {
       const session = await this.store.getSession(row.sessionId)
-      if (!session || await this.store.hasUnfinishedRun(session.id) || this.stopping) return
+      if (!session) return
+      // A paused schedule skips its occurrence even while the chat is busy, so it can't run late after a resume.
+      const paused = row.cron && session.botId && (await this.store.getBot(session.botId))?.schedulePaused
+      if ((!paused && await this.store.hasUnfinishedRun(session.id)) || this.stopping) return
       // Never hold a database lock during a GitHub request. Recheck local
       // eligibility under the lock even if GitHub is unreachable.
       const pr = row.watch && await this.github.sessionPullRequestDetails(row.userId, row.watch.repository, row.watch.prNumber)
@@ -334,10 +337,13 @@ export class SessionWakes {
       const dispatch = await this.store.withSession(session.id, async (tx, current) => {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
         if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
+        const bot = current.botId ? await tx.getBot(current.botId) : null
         if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
-          (pr && pr.state !== "open") || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
+          (pr && pr.state !== "open") || (current.botId && !bot?.enabled)) {
           return tx.removeWake(current.id, wake.id)
         }
+        // Skip this occurrence rather than let missed ones pile up for when the owner resumes.
+        if (wake.cron && bot?.schedulePaused) return tx.saveWake({ ...wake, dueAt: nextTime(wake.cron, wake.timezone!, now) })
         if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
         if (pr === null) {
           await tx.saveWake({ ...wake, dueAt: new Date(now.getTime() + 60_000).toISOString() })
