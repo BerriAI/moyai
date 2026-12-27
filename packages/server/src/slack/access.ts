@@ -1,5 +1,5 @@
 import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
-import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
+import { SlackAccessDenied, SlackUploadBadRequest, type SlackRoomDenial } from "./denial.js"
 import { WebAPIPlatformError, type ConversationsInfoResponse, type UsersConversationsResponse, type WebClient } from "@slack/web-api"
 import type { Run, Session } from "@moyai/shared"
 import { z } from "zod"
@@ -67,7 +67,8 @@ const sourceSchema = z.object({
 }).catchall(z.string())
 const denied = () => new WorkspaceError("Slack access is no longer available for this turn.", 403)
 const originOnly = () => new SlackAccessDenied("destination_mismatch", "Reply in the originating Slack conversation.")
-const roomDenied = () => new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.")
+const roomDenied = (room: SlackRoomDenial) =>
+  new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", room)
 
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
 
@@ -84,9 +85,10 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
   if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new SlackUploadBadRequest("invalid_destination", "Choose a shared Slack channel.")
   const info = await bot.conversations.info({ channel })
   const room = info.channel
-  if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
-    || !(room.is_channel || room.is_group)) throw roomDenied()
-  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw roomDenied()
+  if (!info.ok || !room || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
+    || !(room.is_channel || room.is_group)) throw roomDenied("unsupported_room")
+  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw roomDenied("restricted_room")
+  if (!room.is_member) throw roomDenied("not_in_channel")
   await checkMembership(bot, channel, ...senders)
   return room
 }
@@ -94,7 +96,7 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
 // Anyone in the workspace can see a public channel's name. A private one is only for its members.
 export async function visibleRoom(bot: WebClient, channel: string, senders: [string, ...string[]]) {
   const { channel: room } = await bot.conversations.info({ channel })
-  if (room?.id !== channel || room.is_im || room.is_mpim) throw roomDenied()
+  if (room?.id !== channel || room.is_im || room.is_mpim) throw roomDenied("unsupported_room")
   if (room.is_private !== false) await checkMembership(bot, channel, ...senders)
   return room
 }
@@ -366,7 +368,7 @@ export class SlackToolAccess {
   private async botApp() {
     const botId = this.grant.botId
     const app = botId ? await this.workspace.managed.get(this.binding.installation, botId) : undefined
-    if (!app?.botToken) throw roomDenied()
+    if (!app?.botToken) throw roomDenied("bot_app_missing")
     return { client: slackClient(app.botToken), picked: app.access?.allowedChannels ?? [] }
   }
 
@@ -374,8 +376,11 @@ export class SlackToolAccess {
     if (!this.grant.botApp) return
     const { client, picked } = await this.botApp()
     if (picked.includes(channel)) return
-    const room = await client.conversations.info({ channel }).then(info => info.channel, () => undefined)
-    if (room?.id !== channel || !room.is_member) throw roomDenied()
+    const room = await client.conversations.info({ channel }).then(info => info.channel, error => {
+      if (error instanceof WebAPIPlatformError && error.data.error === "channel_not_found") return undefined
+      throw error
+    })
+    if (room?.id !== channel || !room.is_member) throw roomDenied("bot_not_in_channel")
   }
 
   private async botAppChannels() {
@@ -433,9 +438,9 @@ export class SlackToolAccess {
   async channel(channel: string) {
     const { bot } = await this.clients()
     const source = await this.sourceRoom(bot, channel)
-    if (source && !localRoom(source, this.binding.workspaceId)) throw roomDenied()
-    await this.botAppRoom(channel)
+    if (source && !localRoom(source, this.binding.workspaceId)) throw roomDenied("shared_origin")
     await this.memberRoom(bot, channel, Boolean(source))
+    await this.botAppRoom(channel)
     await this.validate()
     return bot
   }

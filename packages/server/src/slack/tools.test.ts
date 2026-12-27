@@ -59,8 +59,9 @@ async function fixture(
     joined: [] as unknown[],
     // The app each write went out through, and the channels a managed bot is missing from.
     writers: [] as Array<{ method: string; token?: string }>,
-    botAbsent: new Set<string>(), botMissingScope: false,
+    botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
     managedApproval: false,
+    platformError: undefined as { method: string; code: string } | undefined,
     beforeExport: undefined as (() => Promise<void>) | undefined,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
     channels: new Map<string, Record<string, unknown>>(),
@@ -159,9 +160,11 @@ async function fixture(
   const apiCall = WebClient.prototype.apiCall
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
+    if (method === controls.platformError?.method) throw new WebAPIPlatformError({ ok: false, error: controls.platformError.code })
     const managed = this.token === "example-managed"
     if (method.startsWith("files.") || method === "chat.postMessage") controls.writers.push({ method, token: this.token })
     if (managed && controls.botMissingScope && method.startsWith("files.")) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+    if (managed && method === "conversations.info" && controls.botRateLimited) throw new WebAPIRateLimitedError(15)
     if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
       return { ok: true, channel: { id: args.channel, is_member: false } }
     }
@@ -329,6 +332,54 @@ test("Slack tools classify platform access denials without exposing provider cod
     assert.equal(carrier, "Moyai tool error: slack." + expected, error)
     assert.ok(!guidance.includes(error))
   }
+})
+
+test("Slack tools name why a conversation is unreachable and what to do next", async t => {
+  const { start, call, controls } = await fixture(t)
+  await start(false)
+  let id = 0
+  const check = async (name: string, args: object, expected: string, guidance: RegExp) => {
+    const response = await call(++id, name, args)
+    assert.equal(response.isError, true)
+    const [carrier, message] = response.content[0].text.split("\n")
+    assert.equal(carrier, "Moyai tool error: slack." + expected)
+    assert.match(message, guidance)
+    if (controls.platformError) assert.ok(!message.includes(controls.platformError.code))
+  }
+  const search = (channel: string) => ({ channel, query: "evidence" })
+  const thread = (channel: string) => ({ channel, threadTs: "1700.202" })
+
+  await check("search_messages", search("C3"), "not_in_channel", /\/invite/)
+  await check("read_thread", thread("C3"), "not_in_channel", /\/invite/)
+  await check("search_messages", search("C2"), "requester_not_in_channel", /join/)
+  controls.platformError = { method: "conversations.history", code: "not_in_channel" }
+  await check("search_messages", search("C5"), "not_in_channel", /\/invite/)
+  controls.platformError = { method: "conversations.info", code: "channel_not_found" }
+  await check("search_messages", search("C5"), "channel_not_found", /channel ID/)
+  controls.platformError = { method: "conversations.replies", code: "thread_not_found" }
+  await check("read_thread", thread("C5"), "thread_not_found", /root/)
+  for (const code of ["invalid_auth", "token_revoked"]) {
+    controls.platformError = { method: "conversations.info", code }
+    await check("search_messages", search("C5"), "access_denied", /reconnect Slack/)
+  }
+  controls.platformError = { method: "conversations.info", code: "restricted_action" }
+  await check("search_messages", search("C5"), "access_denied", /Slack admin/)
+  controls.platformError = undefined
+  controls.channels.set("C5", { is_archived: true })
+  await check("search_messages", search("C5"), "access_denied", /archived/)
+})
+
+test("Slack tools tell a channel policy denial apart from a missing invite", async t => {
+  const { start, call, controls } = await fixture(t)
+  await start()
+  controls.channels.set("C3", { is_private: true })
+  const private_ = await call(1, "search_messages", { channel: "C3", query: "evidence" })
+  assert.equal(private_.content[0].text.split("\n")[0], "Moyai tool error: slack.access_denied")
+  assert.match(private_.content[0].text, /only public channels/)
+  assert.doesNotMatch(private_.content[0].text, /\/invite/)
+  controls.channels.set("C1", { is_ext_shared: true })
+  const shared = await call(2, "search_messages", { channel: "C5", query: "evidence" })
+  assert.match(shared.content[0].text, /shared outside the workspace, so other channels/)
 })
 
 test("Slack tools classify installation loss after access validation as access denied", async t => {
@@ -4398,8 +4449,13 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   assert.equal(await refused(4, "D1"), true)
   // The bot's app must be in the channel; the workspace app cannot stand in.
   controls.botAbsent.add("C1")
-  assert.equal(await refused(5, "C1"), true)
+  const failure = async (id: number) => (await rpc(id, "send_message", { channel: "C1", text: "summary" }, turn.slackToken))
+    .json().result.content[0].text as string
+  assert.match(await failure(5), /^Moyai tool error: slack\.not_in_channel\nThis bot’s Slack app/)
   controls.botAbsent.delete("C1")
+  controls.botRateLimited = true
+  assert.match(await failure(6), /^Moyai tool error: slack\.rate_limited\n/)
+  controls.botRateLimited = false
   // Every call rechecks the automation behind the grant.
   await store.deleteAutomation(automation.id)
   assert.equal(await refused(8, "C1"), true)

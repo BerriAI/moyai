@@ -85,7 +85,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
     inputSchema: { ...target, cursor },
   }, ({ channel, threadTs, cursor }) => result(async () => {
     const dest = await access.resolve({ channel, threadTs }, "read")
-    if (!dest.threadTs || dest.channel.startsWith("D")) throw new WorkspaceError("Choose a Slack channel thread.")
+    if (!dest.threadTs || dest.channel.startsWith("D")) throw new WorkspaceError("read_thread needs a channel thread. Pass a C or G channel ID and threadTs, the thread root timestamp.")
     const { messages, nextCursor, partial } = await replyPage(dest.bot, dest.channel, dest.threadTs, access.binding.botUserId, cursor)
     await access.channel(dest.channel)
     return { messages, nextCursor, partial }
