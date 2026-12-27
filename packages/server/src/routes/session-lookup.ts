@@ -80,7 +80,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     })
 
     server.registerTool("read_session", {
-      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. " + terminalSessionLookupInstruction,
+      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. A user message with automatic: true is a scheduled wake or delegated result the platform queued, not something the person typed then; in Slack sessions its text repeats their earlier request. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1),
         limit: z.number().int().min(1).max(200).optional(),

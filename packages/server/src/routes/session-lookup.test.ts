@@ -120,6 +120,12 @@ describe("session lookup MCP", () => {
     const paged = await call("run-mine", undefined, "read_session", { sessionId: other.id, beforeSeq: transcript.messages[1].seq })
     assert.deepEqual(JSON.parse(paged.result!.content[0].text).messages.map((m: { role: string }) => m.role), ["user"])
 
+    // A wake is stored as a user message that replays the owner's earlier text. It is marked so a
+    // reader does not take it for a new request; typed messages carry no mark.
+    await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky", automatic: true, background: true })
+    const woken = JSON.parse((await call("run-mine", undefined, "read_session", { sessionId: other.id })).result!.content[0].text)
+    assert.deepEqual(woken.messages.map((m: { automatic?: boolean }) => m.automatic), [undefined, undefined, true])
+
     // Another user's session reads as missing, exactly like a nonexistent one.
     for (const sessionId of [foreign.id, secret.id, "sess-missing"]) {
       const denied = await call("run-mine", undefined, "read_session", { sessionId })

@@ -137,6 +137,8 @@ interface ConversationMessage {
   role: "user" | "assistant"
   text: string
   at: string
+  /** A wake or delegated result the platform queued. Its text is not something the person just typed. */
+  automatic?: true
 }
 
 export interface SessionTextMatch {
@@ -1393,7 +1395,8 @@ export class PostgresStore implements Store {
   async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
     const result = await this.db.execute(sql`
       SELECT seq, CASE WHEN kind = 'user_message' THEN 'user' ELSE 'assistant' END AS role,
-             left(payload->>'text', ${maxChars}) AS text, created_at
+             left(payload->>'text', ${maxChars}) AS text, created_at,
+             kind = 'user_message' AND payload->'automatic' = 'true'::jsonb AS automatic
       FROM session_events
       WHERE session_id = ${sessionId}
         ${beforeSeq === undefined ? sql`` : sql`AND seq < ${beforeSeq}`}
@@ -1401,6 +1404,7 @@ export class PostgresStore implements Store {
       ORDER BY seq DESC LIMIT ${limit}`)
     return result.rows.map(row => ({
       seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
+      ...(row.automatic === true && { automatic: true as const }),
     }))
   }
 
@@ -2880,7 +2884,10 @@ export class MemoryStore implements Store {
       const { seq, kind, payload, createdAt } = events[i]
       if (beforeSeq !== undefined && seq >= beforeSeq) continue
       if ((kind !== "user_message" && kind !== "assistant_message") || typeof payload.text !== "string") continue
-      page.push({ seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt })
+      page.push({
+        seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt,
+        ...(kind === "user_message" && payload.automatic === true && { automatic: true as const }),
+      })
     }
     return page
   }
