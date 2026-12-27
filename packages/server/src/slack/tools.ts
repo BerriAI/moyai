@@ -10,8 +10,9 @@ import { withSlackAuthorship } from "./avatar.js"
 import { dmSessionTag } from "./dm-metadata.js"
 import { result } from "./result.js"
 import { registerSearch } from "./search.js"
+import { postWithTables, slackTableBlocks } from "./tables.js"
 import { pageInfo, replyPage, threadMessage } from "./thread.js"
-import { formatSlackReply } from "./workspace.js"
+import { formatSlackPart, formatSlackReply } from "./workspace.js"
 
 const cursor = z.string().optional().describe("nextCursor from the previous page")
 const connectorCardTtlMs = 30 * 60_000
@@ -103,14 +104,15 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
         ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
-      const formatted = formatSlackReply(body)
-      const safeText = access.wake
+      const safe = (formatted: string) => access.wake
         ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
         : formatted
-      const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
+      const safeText = safe(formatSlackReply(body))
+      const tables = slackTableBlocks(body, part => safe(formatSlackPart(part)))
+      const sent = await withSlackAuthorship(publisher.author, author => postWithTables(tables, blocks => publisher.client.chat.postMessage({
         ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
-        channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, unfurl_links: false, unfurl_media: false,
-      }))
+        channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
+      })))
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
     }, async () => {
