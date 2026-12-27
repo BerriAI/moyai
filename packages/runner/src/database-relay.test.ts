@@ -29,7 +29,7 @@ async function setup(t: TestContext) {
   const services = {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway/apis/`, token: new Secret("the run's credential"),
     available: (["analytics", "payroll"] as const).map(name =>
-      ({ name, type: "postgres" as const, url: `postgres://db.internal/${name}`, howToUse: "", allow: [] })),
+      ({ name, type: "postgres" as const, url: `postgres://db.internal/${name}`, hosts: [], howToUse: "", allow: [] })),
   }
   return { relay, services, reached, sockets, ports: await relay.begin(services) }
 }

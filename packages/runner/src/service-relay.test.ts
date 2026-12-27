@@ -35,9 +35,9 @@ async function setup(t: TestContext, answerWaitMs?: number) {
   const begun = await relay.begin({
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway/apis/`, token: new Secret("the run's credential"),
     available: [
-      { name: "stripe", type: "http", url: "https://api.example.test", howToUse: "Amounts are in cents.", allow: [{ methods: ["POST"], paths: ["/refunds"], asks: true }] },
-      { name: "notion", type: "http", url: "https://notes.example.test", howToUse: "", connectUrl: "https://litellm.example.test/connect/notion", allow: [{ methods: ["GET"], paths: ["/*"], asks: false }] },
-      { name: "analytics", type: "postgres", url: "postgres://db.internal:5432/warehouse", howToUse: "Orders are in orders.", allow: [] },
+      { name: "stripe", type: "http", url: "https://api.example.test", hosts: [], howToUse: "Amounts are in cents.", allow: [{ methods: ["POST"], paths: ["/refunds"], asks: true }] },
+      { name: "notion", type: "http", url: "https://notes.example.test", hosts: [], howToUse: "", connectUrl: "https://litellm.example.test/connect/notion", allow: [{ methods: ["GET"], paths: ["/*"], asks: false }] },
+      { name: "analytics", type: "postgres", url: "postgres://db.internal:5432/warehouse", hosts: [], howToUse: "Orders are in orders.", allow: [] },
     ],
   }, turn.signal)
   assert.ok(begun)
