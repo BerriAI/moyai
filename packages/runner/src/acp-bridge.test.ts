@@ -107,7 +107,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       "OPENROUTER_API_KEY", "HF_TOKEN"].filter(name => process.env[name] !== undefined),
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
-    claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
+    claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL, claudeAutoMemoryDisabled: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
     codexLimits: basename(process.argv[1]) === "codex-acp" && method === "initialize"
       ? (({ model_context_window, model_auto_compact_token_limit }) =>
           ({ model_context_window, model_auto_compact_token_limit }))(JSON.parse(process.env.CODEX_CONFIG || "{}"))
@@ -756,7 +756,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; claudeAutoMemoryDisabled?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
   }
 
   async function permissionAnswer(mark: number) {
@@ -2572,6 +2572,43 @@ describe("ACP process reuse", () => {
     const explicit = request()
     await turn(bridge, { ...explicit, env: { ...explicit.env, CLAUDE_CODE_EFFORT_LEVEL: "high" } })
     assert.equal((await messages()).at(-1)?.claudeEffort, "high")
+  })
+
+  it("disables Claude auto-memory on prewarm and claim without overriding turn or runner settings", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const key = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldAutoMemory = process.env[key]
+    process.env.ACP_TEST_LOG = log
+    delete process.env[key]
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldAutoMemory === undefined) delete process.env[key]
+      else process.env[key] = oldAutoMemory
+    })
+
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(before)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    assert.equal(prepared.claudeAutoMemoryDisabled, "1")
+    assert.equal(idle.find(line => line.command === codex.command && line.method === "session/new")?.claudeAutoMemoryDisabled, undefined)
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    await turn(bridge, req)
+    const claimed = (await messages()).at(-1)!
+    assert.equal(claimed.pid, prepared.pid)
+    assert.equal(claimed.claudeAutoMemoryDisabled, "1")
+
+    process.env[key] = "0"
+    await turn(bridge, request())
+    assert.equal((await messages()).at(-1)?.claudeAutoMemoryDisabled, "0")
+
+    process.env[key] = "1"
+    const explicit = request()
+    await turn(bridge, { ...explicit, env: { ...explicit.env, [key]: "0" } })
+    assert.equal((await messages()).at(-1)?.claudeAutoMemoryDisabled, "0")
   })
 
   it("adopts prepared adapter for a no-grant turn under the uniform 900 s Claude default", async t => {
