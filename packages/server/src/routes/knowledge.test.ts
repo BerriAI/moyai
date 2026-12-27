@@ -233,7 +233,10 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
   assert.equal((await call("tools/call", save)).statusCode, 200)
   assert.deepEqual(saved, { content: fact.value, scope: "agent", scope_id: agent.scope_id })
   // A failed call names its cause, so an outage is not mistaken for a tool bug.
-  for (const [status, errorClass] of [[502, "knowledge.unavailable"], [403, "knowledge.access_denied"]] as const) {
+  for (const [status, errorClass] of [
+    [502, "knowledge.unavailable"], [403, "knowledge.access_denied"],
+    [400, "knowledge.invalid_arguments"], [422, "knowledge.invalid_arguments"],
+  ] as const) {
     outage = status
     const failed = (await call("tools/call", { name: "search_knowledge", arguments: {} })).json().result
     assert.equal(failed.isError, true)
