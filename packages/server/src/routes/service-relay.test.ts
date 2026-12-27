@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test"
 import websocket from "@fastify/websocket"
 import Fastify from "fastify"
 import { WebSocket, WebSocketServer } from "ws"
-import type { Approval } from "@moyai/shared"
+import { BotSchema, type Approval } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { AgentSessions } from "../gateway/agent-sessions.js"
@@ -99,6 +99,17 @@ test("only the credential of a run in progress is accepted", async t => {
   await store.updateRun(run.id, { status: "completed", finishedAt: now() })
   assert.equal((await send("/apis/stripe/x")).status, 403)
   assert.equal(called().length, 0)
+})
+
+test("a bot's calls stop as soon as its owner picks its tools by hand", async t => {
+  const { send, store, called } = await setup(t)
+  const bot = BotSchema.parse({ id: "11111111-1111-4111-8111-111111111111", ownerId: "alice", name: "Helper", createdAt: now(), updatedAt: now() })
+  await store.upsertBot(bot)
+  await store.updateSession("chat-1", { botId: bot.id, isBotChat: true })
+  assert.equal((await send("/apis/stripe/x")).status, 418)
+  await store.upsertBot({ ...bot, mcpAccess: [] })
+  assert.equal((await send("/apis/stripe/x")).status, 403)
+  assert.equal(called().length, 1)
 })
 
 test("a database connection is carried both ways with the run's session, and ends with either side", async t => {

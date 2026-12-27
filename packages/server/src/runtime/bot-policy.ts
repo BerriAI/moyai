@@ -113,6 +113,14 @@ export class BotPolicy {
   }
 
   /**
+   * The APIs and databases LiteLLM holds the keys for. They come with the connector tools, except when
+   * the owner picked the bot's tools by hand: that list is a limit, and services are not on it.
+   */
+  canUseServices(principal: string | null | undefined, ownedTaskGrant = false) {
+    return !Array.isArray(this.mcpSelection) && this.canUseMcp(principal, ownedTaskGrant)
+  }
+
+  /**
    * The owner's Slack tools (read the thread, post to channels they are in),
    * posted through the bot's own Slack app when it has one. The owner's own bot thread gets
    * the same tools as their other Slack threads; the turn must still be theirs.

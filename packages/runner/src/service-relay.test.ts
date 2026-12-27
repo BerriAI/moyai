@@ -7,7 +7,7 @@ import { Secret } from "@moyai/shared"
 import { ServiceRelay, type AskPerson } from "./service-relay.js"
 
 /** The Moyai server. A refund needs a yes, and goes through once an answer was reported. */
-async function setup(t: TestContext) {
+async function setup(t: TestContext, answerWaitMs?: number) {
   const reached: { line: string; headers: IncomingMessage["headers"]; body: string }[] = []
   let answered = false
   const server = createServer(async (request, response) => {
@@ -29,7 +29,7 @@ async function setup(t: TestContext) {
   })
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
-  const relay = new ServiceRelay()
+  const relay = new ServiceRelay(answerWaitMs)
   t.after(() => { relay.close(); server.close(); server.closeAllConnections() })
   const turn = new AbortController()
   const begun = await relay.begin({
@@ -93,6 +93,28 @@ test("a call that needs a yes waits for the person once, and is then sent again 
   assert.equal(lines().filter(line => line === "POST /gateway/approvals").length, 1)
   assert.deepEqual(JSON.parse(reached.find(({ line }) => line.endsWith("/approvals"))!.body), { approvalId: "asked-1", requestId: "ap-1" })
   assert.ok(reached.filter(({ line }) => line.endsWith("/refunds")).every(({ body }) => body === "amount=5"))
+})
+
+test("a call nobody answers comes back saying it was not sent, and goes through once they do", { timeout: 5000 }, async t => {
+  const { relay, send, lines } = await setup(t, 20)
+  let asked = 0
+  let decide = (_id: string) => {}
+  relay.askWith(() => {
+    asked++
+    return new Promise(resolve => { decide = resolve })
+  })
+  const refund = () => send("/stripe/refunds", { method: "POST", body: "amount=5" })
+  for (const response of [await refund(), await refund()]) {
+    assert.equal(response.status, 403)
+    assert.match(await response.text(), /was not sent.*other steps.*same request again.*prompt expires.*reply here/s)
+  }
+  assert.equal(asked, 1)
+  assert.ok(!lines().includes("POST /gateway/approvals"))
+
+  decide("asked-1")
+  while (!lines().includes("POST /gateway/approvals")) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal((await refund()).status, 200)
+  assert.equal(asked, 1)
 })
 
 test("nobody is asked when the API itself says so, or when the turn has nobody to ask", async t => {
