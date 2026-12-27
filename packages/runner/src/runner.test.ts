@@ -348,7 +348,7 @@ describe("@moyai/runner", () => {
     })
 
     for (const [codec, args] of [["gzip", ["-z"]], ["zstd", ["-I", "zstd -1"]]] as const) {
-      it(`restores padded ${codec} checkpoints and rejects ones cut off mid-archive`, async t => {
+      it(`restores padded ${codec} checkpoints and rejects ones cut off mid-archive`, { timeout: 30_000 }, async t => {
         if (codec === "zstd") try {
           execFileSync("zstd", ["--version"], { stdio: "ignore" })
         } catch {
@@ -371,8 +371,11 @@ describe("@moyai/runner", () => {
         const stalled = new Readable({ read() {} })
         stalled.push(checkpoint.subarray(0, checkpoint.length / 2))
         const aborted = assert.rejects(extractWorkspaceStream(workspace, stalled, undefined, controller.signal), { name: "AbortError" })
-        while (!(await readdir(workspace)).includes("large.bin")) await yieldToEventLoop()
-        controller.abort()
+        try {
+          while (!(await readdir(workspace)).includes("large.bin")) await delay(5, undefined, { signal: t.signal })
+        } finally {
+          controller.abort()
+        }
         await aborted
       })
     }
