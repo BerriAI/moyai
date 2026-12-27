@@ -347,6 +347,84 @@ describe("@moyai/runner", () => {
       assert.equal(await restoreNativeState({ path, bytes }, randomBytes(32).toString("base64url")), false)
     })
 
+    for (const [codec, args] of [["gzip", ["-z"]], ["zstd", ["-I", "zstd -1"]]] as const) {
+      it(`restores padded ${codec} checkpoints and rejects ones cut off mid-archive`, { timeout: 30_000 }, async t => {
+        if (codec === "zstd") try {
+          execFileSync("zstd", ["--version"], { stdio: "ignore" })
+        } catch {
+          return t.skip("zstd is unavailable")
+        }
+        const { source, workspace, path } = await fixture(t)
+        const large = randomBytes(3 * 1024 * 1024)
+        await writeFile(join(source, "large.bin"), large)
+        // A 4 MiB record leaves padding behind the end-of-archive marker for tar to drain.
+        execFileSync("tar", [...args, "-b", "8192", "-cf", path, "-C", source, "large.bin", "work.txt"])
+        const checkpoint = await readFile(path)
+        const result = await extractWorkspaceStream(workspace, Readable.from([checkpoint]))
+        assert.equal(result.codec, codec)
+        assert.ok((await readFile(join(workspace, "large.bin"))).equals(large))
+        await clearWorkspace(workspace)
+        await assert.rejects(extractWorkspaceStream(workspace, Readable.from([checkpoint.subarray(0, checkpoint.length / 2)])))
+
+        await clearWorkspace(workspace)
+        const controller = new AbortController()
+        const stalled = new Readable({ read() {} })
+        stalled.push(checkpoint.subarray(0, checkpoint.length / 2))
+        const aborted = assert.rejects(extractWorkspaceStream(workspace, stalled, undefined, controller.signal), { name: "AbortError" })
+        try {
+          while (!(await readdir(workspace)).includes("large.bin")) await delay(5, undefined, { signal: t.signal })
+        } finally {
+          controller.abort()
+        }
+        await aborted
+      })
+    }
+
+    for (const [phase, script, ended] of [
+      ["mid-archive", ': > "$0.ready"; exec sleep 60', false],
+      ["after the last byte", 'cat >/dev/null; : > "$0.ready"; exec sleep 60', true],
+    ] as const) {
+      it(`stops the whole extraction pipeline when aborted ${phase}`, { timeout: 10_000 }, async t => {
+        const { workspace } = await fixture(t)
+        const bin = await mkdtemp(join(tmpdir(), "moyai-stuck-gzip-"))
+        const path = process.env.PATH
+        process.env.PATH = `${bin}:${path}`
+        t.after(async () => {
+          process.env.PATH = path
+          await rm(bin, { recursive: true, force: true })
+        })
+        await writeFile(join(bin, "gzip"), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+
+        const controller = new AbortController()
+        const input = new Readable({ read() {} })
+        input.push(Buffer.from([0x1f, 0x8b, 0x08, 0x00]))
+        if (ended) input.push(null)
+        const aborted = assert.rejects(extractWorkspaceStream(workspace, input, undefined, controller.signal), { name: "AbortError" })
+        try {
+          while (!(await readdir(bin)).includes("gzip.ready")) await delay(5, undefined, { signal: t.signal })
+        } finally {
+          controller.abort()
+        }
+        await aborted
+      })
+    }
+
+    it("rejects instead of hanging when tar dies before the decompressor finishes", { timeout: 10_000 }, async t => {
+      const { source, workspace, path } = await fixture(t)
+      await writeFile(join(source, "large.bin"), randomBytes(3 * 1024 * 1024))
+      execFileSync("tar", ["-z", "-cf", path, "-C", source, "large.bin"])
+      const bin = await mkdtemp(join(tmpdir(), "moyai-broken-tar-"))
+      const searchPath = process.env.PATH
+      process.env.PATH = `${bin}:${searchPath}`
+      t.after(async () => {
+        process.env.PATH = searchPath
+        await rm(bin, { recursive: true, force: true })
+      })
+      await writeFile(join(bin, "tar"), "#!/bin/sh\necho broken-tar >&2\nexit 2\n", { mode: 0o755 })
+
+      await assert.rejects(extractWorkspaceStream(workspace, Readable.from([await readFile(path)])), /broken-tar|EPIPE/)
+    })
+
     it("rejects an empty or truncated checkpoint stream", async t => {
       const { workspace } = await fixture(t)
       await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))
