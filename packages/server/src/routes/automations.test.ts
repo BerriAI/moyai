@@ -28,7 +28,7 @@ function setup(onStart?: () => Promise<void>) {
   const scheduler = new AutomationScheduler(store, orchestrator)
   const app = Fastify()
   registerAutomationRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store, scheduler)
-  return { app, store, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
+  return { app, store, orchestrator, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
 }
 
 describe("automation management", () => {
@@ -266,6 +266,15 @@ describe("automation management", () => {
     await context.store.upsertBot({ ...bot, schedulePaused: false })
     await fire()
     assert.equal(context.calls.length, 3)
+    // Paused between the first check and admission, which then refuses the changed bot.
+    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    const outcome = (await context.store.getAutomation(auto.id))?.lastRunStatus
+    t.mock.method(context.orchestrator, "startTask", async () => {
+      await context.store.upsertBot(bot)
+      throw new Error("Bot changed.")
+    })
+    await fire()
+    assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, outcome)
   })
 
   it("stores, edits and clears a condition script, normalizing blanks to null", async () => {

@@ -3067,6 +3067,36 @@ test("a bot's menu renames, pauses and archives it, and a shared bot offers no o
   assert.deepEqual(patches, [{ schedulePaused: true }, { schedulePaused: false }, { name: "Ranger" }, { enabled: false }])
 })
 
+test("a job edited from the bot's menu shows what the bot wrote since before replacing it", async t => {
+  const { bot: original } = botChat()
+  let bot: typeof original = { ...original, systemPrompt: "Old job", updatedAt: "1" }
+  t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
+    if (init?.method !== "PATCH") return Response.json({ bots: [bot] })
+    const { expectedUpdatedAt, ...body } = JSON.parse(String(init.body))
+    if (expectedUpdatedAt !== bot.updatedAt) return Response.json({ error: "This bot changed while you were editing." }, { status: 409 })
+    bot = { ...bot, ...body, updatedAt: `${Number(bot.updatedAt) + 1}` }
+    return Response.json({ bot })
+  })
+  const { window, container, renderBotSidebar } = await sessionView(t)
+  await renderBotSidebar()
+  await act(async () => { container.querySelector('[aria-label="Actions for Scout"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Edit job")!.click())
+  const dialog = document.querySelector('[role="dialog"]')!
+  const areas = () => [...dialog.querySelectorAll("textarea")].map(area => area.value)
+  await act(async () => {
+    const area = dialog.querySelector("textarea")!
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(area, "My job")
+    area.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  bot = { ...bot, systemPrompt: "The bot's job", updatedAt: "2" }
+  await clickButton(dialog, "Save")
+  assert.equal(bot.systemPrompt, "The bot's job")
+  assert.deepEqual(areas(), ["My job", "The bot's job"])
+  await clickButton(dialog, "Save")
+  assert.equal(bot.systemPrompt, "My job")
+  assert.equal(document.querySelector('[role="dialog"]'), null)
+})
+
 test("an unread Slack list never counts as empty, so access can't look more private than it is", async t => {
   const { bot: original, chat } = botChat()
   const bot = { ...original, visibility: "organization" as const }

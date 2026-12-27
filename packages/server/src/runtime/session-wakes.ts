@@ -324,7 +324,10 @@ export class SessionWakes {
   private async deliver(row: SessionWake, now: Date) {
     try {
       const session = await this.store.getSession(row.sessionId)
-      if (!session || await this.store.hasUnfinishedRun(session.id) || this.stopping) return
+      if (!session) return
+      // A paused schedule skips its occurrence even while the chat is busy, so it can't run late after a resume.
+      const paused = row.cron && session.botId && (await this.store.getBot(session.botId))?.schedulePaused
+      if ((!paused && await this.store.hasUnfinishedRun(session.id)) || this.stopping) return
       // Never hold a database lock during a GitHub request. Recheck local
       // eligibility under the lock even if GitHub is unreachable.
       const pr = row.watch && await this.github.sessionPullRequestDetails(row.userId, row.watch.repository, row.watch.prNumber)

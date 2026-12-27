@@ -3,7 +3,7 @@ import { Archive, BriefcaseBusiness, Ellipsis, Info, Palette, Pause, Pencil, Pla
 import { DropdownMenu } from "radix-ui"
 import { canEditBot, type Bot } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, ApiError } from "../v2-api"
 import { BotAccessSettings } from "./BotAccess"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
@@ -11,10 +11,13 @@ import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./Management
 type Panel = "avatar" | "job" | "share" | "archive" | "about"
 
 /** One bot in the left bar, with the everyday actions behind three dots. */
-export function BotRow({ bot, accountId, state, current, disabled, canShareWithTeam, onOpen, onRefresh, onError }: {
+export function BotRow({ bot: listed, accountId, state, current, disabled, canShareWithTeam, onOpen, onRefresh, onError }: {
   bot: Bot; accountId?: string; state?: "Needs you" | "Working"; current: boolean; disabled: boolean; canShareWithTeam: boolean
   onOpen: () => void; onRefresh: () => Promise<void>; onError: (message: string) => void
 }) {
+  // What the last save returned, until the list has caught up, so the next change builds on it.
+  const [saved, setSaved] = React.useState(listed)
+  const bot = saved.updatedAt > listed.updatedAt ? saved : listed
   const mine = !accountId || bot.ownerId === accountId
   // An owner with a workspace version waiting picks between the two in Settings first.
   const editable = mine ? !bot.workspaceEdit : canEditBot(bot, accountId)
@@ -22,26 +25,32 @@ export function BotRow({ bot, accountId, state, current, disabled, canShareWithT
   const [renaming, setRenaming] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  // The version the job was opened from, so saving never undoes what the bot wrote since.
-  const [draft, setDraft] = React.useState({ bot, job: bot.systemPrompt })
+  // Edits start from the version they were opened on, so saving never undoes what the bot wrote since.
+  const [draft, setDraft] = React.useState(bot)
+  const [conflict, setConflict] = React.useState(false)
   const paused = bot.schedulePaused === true
   const input = React.useRef<HTMLInputElement>(null)
-  const show = (next: Panel) => { setError(""); setDraft({ bot, job: bot.systemPrompt }); setPanel(next) }
+  const show = (next: Panel) => { setError(""); setDraft(bot); setConflict(false); setPanel(next) }
   const close = () => { if (!busy) setPanel(undefined) }
   async function update(change: Parameters<typeof api.updateBot>[1], on = bot) {
     setBusy(true)
     setError("")
     onError("")
     try {
-      await api.updateBot(on, change)
+      setSaved((await api.updateBot(on, change)).bot)
       window.dispatchEvent(new Event("moyai:bots-updated"))
       return true
     } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409) { await onRefresh(); setConflict(true) }
       if (panel) setError(errorMessage(cause))
       else onError(errorMessage(cause))
       return false
     }
     finally { setBusy(false) }
+  }
+  async function saveDraft(change: Parameters<typeof api.updateBot>[1]) {
+    // After a conflict the latest version is on screen, so saving again replaces it on purpose.
+    if (await update(change, conflict ? bot : draft)) setPanel(undefined)
   }
   async function rename(name: string) {
     setRenaming(false)
@@ -80,13 +89,16 @@ export function BotRow({ bot, accountId, state, current, disabled, canShareWithT
         {!mine && !editable && <DropdownMenu.Item onSelect={() => show("about")}><Info size={15} />About this bot</DropdownMenu.Item>}
       </DropdownMenu.Content></DropdownMenu.Portal>
     </DropdownMenu.Root>}
-    {panel === "avatar" && <ManagementDialog open title="Change avatar" onOpenChange={close} footer={<Button onClick={close}>Done</Button>}>
-      <BotAvatarPicker bot={bot} onChange={next => void update(next)} />{error && <ErrorNotice>{error}</ErrorNotice>}
+    {panel === "avatar" && <ManagementDialog open title="Change avatar" onOpenChange={close} footer={<>
+      <Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
+      <Button disabled={busy} onClick={() => void saveDraft({ avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor })}>Save</Button></>}>
+      <BotAvatarPicker bot={draft} onChange={next => setDraft({ ...draft, ...next })} />{error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
     {panel === "job" && <ManagementDialog open title={`${bot.name}’s job`} onOpenChange={close} footer={<>
       <Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
-      <Button disabled={busy || draft.job === draft.bot.systemPrompt} onClick={() => void update({ systemPrompt: draft.job }, draft.bot).then(ok => { if (ok) setPanel(undefined) })}>Save</Button></>}>
-      <Field label="What it does"><textarea rows={8} value={draft.job} disabled={busy} onChange={event => setDraft({ ...draft, job: event.target.value })} /></Field>
+      <Button disabled={busy || draft.systemPrompt === bot.systemPrompt} onClick={() => void saveDraft({ systemPrompt: draft.systemPrompt })}>Save</Button></>}>
+      <Field label="What it does"><textarea rows={8} value={draft.systemPrompt} disabled={busy} onChange={event => setDraft({ ...draft, systemPrompt: event.target.value })} /></Field>
+      {conflict && <Field label="Latest saved version"><textarea rows={6} readOnly value={bot.systemPrompt} /></Field>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
     {panel === "share" && <ManagementDialog open title={`Share ${bot.name}`} onOpenChange={close} footer={<Button onClick={close}>Done</Button>}>

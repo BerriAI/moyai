@@ -26,6 +26,7 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   const [botError, setBotError] = React.useState("")
   const [view, setView] = React.useState<BotView | null>(null)
   const request = React.useRef(0)
+  const loaded = React.useRef<string>(undefined)
   const loadBot = React.useCallback(async () => {
     if (!botId) return
     const id = ++request.current
@@ -35,6 +36,7 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
       const found = result.bots.find(item => item.id === botId)
       if (!found) throw new Error("Bot not found.")
       setBot(found)
+      loaded.current = botId
       setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
     } catch (cause) {
@@ -43,11 +45,9 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   }, [botId])
   const owner = !!bot && bot.ownerId === session?.userId
   const { outcomes, reload } = useOutcomes(botId && owner ? session?.userId : undefined)
-  const read = React.useRef<string>(undefined)
   React.useEffect(() => {
     // Opened mid-turn, the chat still needs the bot’s name and portrait.
-    if (running && read.current === botId) return
-    read.current = botId
+    if (running && loaded.current === botId) return
     void loadBot()
     void reload()
     return () => { request.current++ }

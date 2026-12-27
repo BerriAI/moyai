@@ -82,6 +82,15 @@ it("skips recurring runs while the bot's schedule is paused and keeps one-time t
   await store.upsertBot({ ...bot, schedulePaused: false })
   await wakes.tick(new Date("2027-03-13T17:00:00Z"))
   assert.deepEqual(started, ["once", "daily"])
+
+  // Due while the chat is busy and paused: gone, not run late after a resume.
+  await store.upsertBot({ ...bot, schedulePaused: true })
+  await store.updateRun(run.id, { finishedAt: null, status: "running" })
+  await wakes.tick(new Date("2027-03-14T17:00:00Z"))
+  await store.upsertBot({ ...bot, schedulePaused: false })
+  await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-03-14T18:00:00Z"))
+  assert.deepEqual(started, ["once", "daily"])
 })
 
 it("persists timers across restart and atomically queues one durable command across replicas", { skip: !database }, async t => {
