@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from "node:child_process"
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import { promisify } from "node:util"
 import { constants, createReadStream, createWriteStream } from "node:fs"
@@ -89,6 +89,16 @@ function stopProcessGroup(pid: number | undefined) {
   if (!pid) return
   if (agentIsolation) return void signalIsolatedHarness(pid, "SIGKILL")
   try { process.kill(-pid, "SIGKILL") } catch { /* Already exited. */ }
+}
+
+function exited(child: ChildProcess) {
+  let stderr = ""
+  child.stderr!.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-64 * 1024) })
+  return new Promise<void>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("close", code => code === 0 ? resolve()
+      : reject(Object.assign(new Error(`Could not extract the workspace: ${stderr}`), { code, stderr })))
+  })
 }
 
 async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
@@ -441,21 +451,14 @@ async function extractTar(destination: string, source: Readable, args: string[],
     }
     codec = checkpointCodec(prefix.subarray(0, length))
     // Given -I and a stdin archive, GNU tar feeds the decompressor in 512-byte writes.
-    // cat drains the record padding tar leaves unread, which would otherwise SIGPIPE the decompressor.
-    const tar = isolatedHarness("bash", ["--norc", "-o", "pipefail", "-c", `${codec} -dc | { tar "$@" && cat >/dev/null; }`, "bash",
-      "-B", "-b", "512", "-xf", "-", "-C", destination, ...args])
-    const extracting = spawn(tar.executable, tar.args, {
-      detached: true,
-      env: { PATH: process.env.PATH },
-      stdio: ["pipe", "ignore", "pipe"],
-    })
-    let stderr = ""
-    extracting.stderr.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-64 * 1024) })
-    const exit = new Promise<void>((resolve, reject) => {
-      extracting.once("error", reject)
-      extracting.once("close", code => code === 0 ? resolve()
-        : reject(Object.assign(new Error(`Could not extract the workspace: ${stderr}`), { code, stderr })))
-    })
+    // --ignore-zeros makes tar read the record padding, so the decompressor never writes to a closed pipe.
+    const env = { PATH: process.env.PATH }
+    const decompress = isolatedHarness(codec, ["-dc"])
+    const decompressor = spawn(decompress.executable, decompress.args, { detached: true, env, stdio: "pipe" })
+    const tar = isolatedHarness("tar", ["-B", "-b", "512", "--ignore-zeros", "-xf", "-", "-C", destination, ...args])
+    const extractor = spawn(tar.executable, tar.args, { detached: true, env, stdio: [decompressor.stdout, "ignore", "pipe"] })
+    const exits = [exited(extractor), exited(decompressor)]
+    extractor.once("close", () => decompressor.stdout.destroy())
     async function* archive() {
       for (const chunk of first) {
         bytes += chunk.length
@@ -466,7 +469,7 @@ async function extractTar(destination: string, source: Readable, args: string[],
         yield chunk.value
       }
     }
-    const stdin = extracting.stdin
+    const stdin = decompressor.stdin
     const input = Readable.from(archive(), { objectMode: false, highWaterMark: 0 })
     let drainStarted: number | undefined
     let inputEnded: number | undefined
@@ -479,16 +482,19 @@ async function extractTar(destination: string, source: Readable, args: string[],
       drainStarted = undefined
     })
     input.once("end", () => { inputEnded = performance.now() })
-    extracting.once("exit", () => {
+    extractor.once("exit", () => {
       if (inputEnded !== undefined) tarFinalizeMs = performance.now() - inputEnded
     })
-    const stop = () => stopProcessGroup(extracting.pid)
+    const stop = () => {
+      stopProcessGroup(decompressor.pid)
+      stopProcessGroup(extractor.pid)
+    }
     signal?.addEventListener("abort", stop, { once: true })
     try {
-      await Promise.all([exit, pipeline(input, stdin, { signal })])
+      await Promise.all([...exits, pipeline(input, stdin, { signal })])
     } catch (error) {
       stop()
-      await exit.catch(() => {})
+      await Promise.allSettled(exits)
       signal?.throwIfAborted()
       throw error
     } finally {

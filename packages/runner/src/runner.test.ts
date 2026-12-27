@@ -409,6 +409,22 @@ describe("@moyai/runner", () => {
       })
     }
 
+    it("rejects instead of hanging when tar dies before the decompressor finishes", { timeout: 10_000 }, async t => {
+      const { source, workspace, path } = await fixture(t)
+      await writeFile(join(source, "large.bin"), randomBytes(3 * 1024 * 1024))
+      execFileSync("tar", ["-z", "-cf", path, "-C", source, "large.bin"])
+      const bin = await mkdtemp(join(tmpdir(), "moyai-broken-tar-"))
+      const searchPath = process.env.PATH
+      process.env.PATH = `${bin}:${searchPath}`
+      t.after(async () => {
+        process.env.PATH = searchPath
+        await rm(bin, { recursive: true, force: true })
+      })
+      await writeFile(join(bin, "tar"), "#!/bin/sh\necho broken-tar >&2\nexit 2\n", { mode: 0o755 })
+
+      await assert.rejects(extractWorkspaceStream(workspace, Readable.from([await readFile(path)])), /broken-tar|EPIPE/)
+    })
+
     it("rejects an empty or truncated checkpoint stream", async t => {
       const { workspace } = await fixture(t)
       await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))
