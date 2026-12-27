@@ -19,6 +19,7 @@ const Service = z.object({
   name: z.string().min(1),
   type: z.enum(["http", "postgres"]).default("http"),
   url: z.string(),
+  extra_hosts: z.array(z.string()).default([]),
   allow: z.array(z.object({ methods: z.array(z.string()), paths: z.array(z.string()), approval: z.literal("required").nullish() })),
   how_to_use: z.string().default(""),
   status: z.enum(["ready", "not_connected", "not_allowed"]),

@@ -183,6 +183,7 @@ export const RunnerTurnRequestSchema = z.object({
       name: z.string().min(1),
       type: z.enum(["http", "postgres"]).default("http"),
       url: z.string(),
+      hosts: z.array(z.string()).default([]),
       howToUse: z.string(),
       connectUrl: z.string().optional(),
       allow: z.array(z.object({ methods: z.array(z.string()), paths: z.array(z.string()), asks: z.boolean() })),

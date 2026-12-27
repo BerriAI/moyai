@@ -37,7 +37,7 @@ async function setup({ mcpAccess, refusal }: { mcpAccess?: Bot["mcpAccess"]; ref
     services: async (_run: Run, acting: ActingFor) => {
       if (refusal) throw Object.assign(new Error("refused"), { statusCode: refusal })
       askedAs.push(acting.email)
-      return [{ name: "stripe", type: "http", url: "https://api.stripe.test", allow: [], how_to_use: "", status: "ready" }]
+      return [{ name: "stripe", type: "http", url: "https://api.stripe.test", extra_hosts: [], allow: [], how_to_use: "", status: "ready" }]
     },
   } as unknown as AgentSessions
   const credentials = new GatewayCredentials(store, new LiteLLMGateway(loadConfig({}), login, undefined, undefined, agentSessions))
