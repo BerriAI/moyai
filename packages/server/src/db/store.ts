@@ -222,6 +222,7 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null>
   getSession(id: string, lock?: "update"): Promise<Session | null>
+  sessionExists(id: string): Promise<boolean>
   listFolders(userId: string): Promise<SessionFolder[]>
   setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
@@ -1274,6 +1275,11 @@ export class PostgresStore implements Store {
     const query = this.db.select().from(sessionsTable).where(eq(sessionsTable.id, id))
     const [row] = await (lock ? query.for(lock) : query)
     return row ? mapSession(row) : null
+  }
+
+  async sessionExists(id: string): Promise<boolean> {
+    const [row] = await this.db.select({ id: sessionsTable.id }).from(sessionsTable).where(eq(sessionsTable.id, id))
+    return Boolean(row)
   }
 
   async listFolders(userId: string) {
@@ -2835,6 +2841,9 @@ export class MemoryStore implements Store {
   async getSession(id: string): Promise<Session | null> {
     const s = this.sessions.get(id)
     return s ? { ...s } : null
+  }
+  async sessionExists(id: string): Promise<boolean> {
+    return this.sessions.has(id)
   }
   async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
     const sessions = [...this.sessions.values()]

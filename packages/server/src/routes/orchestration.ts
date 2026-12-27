@@ -25,6 +25,7 @@ import { isChatSurfaceId } from "../agentchat/types.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
+import { getActiveRecordingSpan } from "../telemetry.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const MAX_LIST_LIMIT = 50
@@ -917,7 +918,18 @@ export function registerOrchestration(
       const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        const failure = await store.sessionExists(sessionId)
+          .then(exists => exists ? "orchestration.target_access_denied" : "orchestration.target_not_found")
+          .catch(() => "orchestration.target_lookup_failed")
+        getActiveRecordingSpan()?.setAttributes({
+          "moyai.tool.name": "send_message",
+          "moyai.tool.error.type": failure,
+        })
+        console.info(JSON.stringify({ message: "Orchestration send rejected", runId, failure }))
+        return textResult({
+          error: "Session not found.",
+          message: "Do not retry this session ID. Call list_sessions to find a session in your scope.",
+        }, "orchestration.not_found_or_inaccessible")
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
