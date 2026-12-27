@@ -85,6 +85,12 @@ function stopIsolatedProcess(pid: number | undefined) {
   try { process.kill(pid, "SIGKILL") } catch { /* Already exited or running as the agent UID. */ }
 }
 
+function stopProcessGroup(pid: number | undefined) {
+  if (!pid) return
+  if (agentIsolation) return void signalIsolatedHarness(pid, "SIGKILL")
+  try { process.kill(-pid, "SIGKILL") } catch { /* Already exited. */ }
+}
+
 async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
   try {
     const { stdout } = await execFileAsync("find", [
@@ -438,7 +444,18 @@ async function extractTar(destination: string, source: Readable, args: string[],
     // cat drains the record padding tar leaves unread, which would otherwise SIGPIPE the decompressor.
     const tar = isolatedHarness("bash", ["--norc", "-o", "pipefail", "-c", `${codec} -dc | { tar "$@" && cat >/dev/null; }`, "bash",
       "-B", "-b", "512", "-xf", "-", "-C", destination, ...args])
-    const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
+    const extracting = spawn(tar.executable, tar.args, {
+      detached: true,
+      env: { PATH: process.env.PATH },
+      stdio: ["pipe", "ignore", "pipe"],
+    })
+    let stderr = ""
+    extracting.stderr.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-64 * 1024) })
+    const exit = new Promise<void>((resolve, reject) => {
+      extracting.once("error", reject)
+      extracting.once("close", code => code === 0 ? resolve()
+        : reject(Object.assign(new Error(`Could not extract the workspace: ${stderr}`), { code, stderr })))
+    })
     async function* archive() {
       for (const chunk of first) {
         bytes += chunk.length
@@ -449,7 +466,7 @@ async function extractTar(destination: string, source: Readable, args: string[],
         yield chunk.value
       }
     }
-    const stdin = extracting.child.stdin!
+    const stdin = extracting.stdin
     const input = Readable.from(archive(), { objectMode: false, highWaterMark: 0 })
     let drainStarted: number | undefined
     let inputEnded: number | undefined
@@ -462,15 +479,20 @@ async function extractTar(destination: string, source: Readable, args: string[],
       drainStarted = undefined
     })
     input.once("end", () => { inputEnded = performance.now() })
-    extracting.child.once("exit", () => {
+    extracting.once("exit", () => {
       if (inputEnded !== undefined) tarFinalizeMs = performance.now() - inputEnded
     })
+    const stop = () => stopProcessGroup(extracting.pid)
+    signal?.addEventListener("abort", stop, { once: true })
     try {
-      await Promise.all([extracting, pipeline(input, stdin, { signal })])
+      await Promise.all([exit, pipeline(input, stdin, { signal })])
     } catch (error) {
-      extracting.child.kill()
-      await extracting.catch(() => {})
+      stop()
+      await exit.catch(() => {})
+      signal?.throwIfAborted()
       throw error
+    } finally {
+      signal?.removeEventListener("abort", stop)
     }
   }, { signal })
   return { bytes, codec, tarWriteWaitMs, tarFinalizeMs }

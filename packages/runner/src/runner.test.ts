@@ -380,6 +380,35 @@ describe("@moyai/runner", () => {
       })
     }
 
+    for (const [phase, script, ended] of [
+      ["mid-archive", ': > "$0.ready"; exec sleep 60', false],
+      ["after the last byte", 'cat >/dev/null; : > "$0.ready"; exec sleep 60', true],
+    ] as const) {
+      it(`stops the whole extraction pipeline when aborted ${phase}`, { timeout: 10_000 }, async t => {
+        const { workspace } = await fixture(t)
+        const bin = await mkdtemp(join(tmpdir(), "moyai-stuck-gzip-"))
+        const path = process.env.PATH
+        process.env.PATH = `${bin}:${path}`
+        t.after(async () => {
+          process.env.PATH = path
+          await rm(bin, { recursive: true, force: true })
+        })
+        await writeFile(join(bin, "gzip"), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+
+        const controller = new AbortController()
+        const input = new Readable({ read() {} })
+        input.push(Buffer.from([0x1f, 0x8b, 0x08, 0x00]))
+        if (ended) input.push(null)
+        const aborted = assert.rejects(extractWorkspaceStream(workspace, input, undefined, controller.signal), { name: "AbortError" })
+        try {
+          while (!(await readdir(bin)).includes("gzip.ready")) await delay(5, undefined, { signal: t.signal })
+        } finally {
+          controller.abort()
+        }
+        await aborted
+      })
+    }
+
     it("rejects an empty or truncated checkpoint stream", async t => {
       const { workspace } = await fixture(t)
       await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))
