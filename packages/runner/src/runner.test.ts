@@ -292,6 +292,7 @@ describe("@moyai/runner", () => {
         const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1, 3), bytes.subarray(3)])
         const result = await extractWorkspaceStream(workspace, input, key)
         assert.equal(result.bytes, bundle.bytes)
+        assert.equal(result.codec, "zstd")
         assert.equal(result.nativeRestored, false)
         assert.equal(await restoreNativeState(bundle, key), false)
         assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
@@ -307,6 +308,7 @@ describe("@moyai/runner", () => {
       const bytes = await readFile(path)
       const result = await extractWorkspaceStream(workspace, Readable.from([bytes.subarray(0, 2), bytes.subarray(2)]))
       assert.equal(result.bytes, bytes.length)
+      assert.equal(result.codec, "gzip")
       assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
       await clearWorkspace(workspace)
       await extractWorkspaceBundle(workspace, { path, bytes: bytes.length })
@@ -373,16 +375,44 @@ describe("@moyai/runner", () => {
       t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
       const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
       const signal = AbortSignal.timeout(5_000)
-      const restored = await streamBundle(origin, checkpointOrigins([origin]), body => {
+      const restored = await streamBundle(origin, checkpointOrigins([origin]), (body, timing) => {
         sendBody()
-        return extractWorkspaceStream(workspace, body, undefined, signal)
+        return extractWorkspaceStream(workspace, body, undefined, signal, timing)
       }, signal)
       assert.equal(restored.bytes, checkpoint.length)
+      assert.equal(restored.codec, "gzip")
       assert.equal(restored.nativeRestored, false)
       assert.ok(restored.extractMs >= 0)
       assert.equal(restored.nativeMs, 0)
+      assert.ok(restored.responseHeadersMs > 0)
+      assert.ok(restored.firstByteMs >= restored.responseHeadersMs)
+      assert.ok(restored.streamReadWaitMs > 0)
+      assert.ok(restored.tarWriteWaitMs >= 0)
+      assert.ok(restored.tarFinalizeMs >= 0)
       assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
       assert.deepEqual(await readdir(workspace), ["work.txt"])
+    })
+
+    it("closes an unread HTTP restore stream when the download is aborted", { timeout: 5_000 }, async t => {
+      const server = createServer((_req, res) => {
+        res.writeHead(200).write("checkpoint")
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }))
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const controller = new AbortController()
+      await assert.rejects(streamBundle(origin, checkpointOrigins([origin]), async (body, timing) => {
+        assert.ok(timing)
+        while (timing.firstByteMs === 0) await delay(1, undefined, { signal: t.signal })
+        const closed = new Promise<void>(resolve => body.once("close", resolve))
+        controller.abort()
+        await closed
+        assert.equal(body.readableDidRead, false)
+        assert.equal(body.errored?.name, "AbortError")
+      }, controller.signal), { name: "AbortError" })
     })
 
     it("rejects an HTTP restore aborted during workspace cleanup", { timeout: 5_000 }, async t => {
