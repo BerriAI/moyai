@@ -8,8 +8,7 @@ import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { steeringPending } from "../runtime/steering.js"
-import { activeCredentialGrant, automationCreator, delegatedAutomationCreator } from "../credentials/grants.js"
-import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
+import { activeCredentialGrant, automationCreator, delegatedAutomationCreator, turnGrantExpiry } from "../credentials/grants.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import type { SlackAuthorship } from "./avatar.js"
@@ -38,6 +37,7 @@ interface Publisher {
   check: () => Promise<void>
 }
 interface Grant {
+  renews?: true
   expires: number
   runId: string
   sessionId: string
@@ -175,7 +175,7 @@ export class SlackTools {
     const binding = { ...profile, installation, workspaceId, botUserId, userId: run.initiatorUserId,
       teamId: linkedParticipant ? linkedParticipant.account.teamId : session.teamId }
     return {
-      expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
+      ...turnGrantExpiry(),
       binding, conversationLinkId: owner.linkId, sessionTeamId: session.teamId, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       origin: origin ? { channel: origin.channel, threadTs: origin.threadTs } : undefined,
       botId: managedOrigin || !origin ? session.botId ?? undefined : undefined,
@@ -275,7 +275,7 @@ export class SlackToolAccess {
     const { sessionId, writerEpoch, sandboxId } = this.grant
     const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision, senderRevision } = this.binding
     const [live, current] = await Promise.all([
-      activeCredentialGrant(this.store, { runId: this.runId, sessionId, userId, writerEpoch, sandboxId, expires: this.grant.expires }),
+      activeCredentialGrant(this.store, { runId: this.runId, sessionId, userId, writerEpoch, sandboxId, expires: this.grant.expires, renews: this.grant.renews }),
       this.workspace.current(),
     ])
     if (!live) throw new SlackAccessDenied("turn_inactive", "Slack access is no longer available for this turn.")
