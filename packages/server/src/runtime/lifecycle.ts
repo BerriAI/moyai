@@ -415,6 +415,13 @@ export function formatInlineHandoffTranscript(
   return `${omission}${body}`.trim()
 }
 
+const checkoutMismatchGuidance: Record<RunnerGitCheckoutMismatch, string> = {
+  checkout_path: "The requested path is not a directory in the workspace. Pass the workspace-relative directory that contains .git and try again.",
+  checkout_origin: "The checkout at the requested path belongs to a different repository than the one requested. Pass that checkout's own repository, or the path of the right checkout.",
+  checkout_branch: "The checkout is on a different branch than the one requested. Run `git branch --show-current` in it and pass that branch, or switch to the branch you want to publish.",
+  checkout_head: "The requested commit is not the checkout's HEAD. Run `git rev-parse HEAD` in it and pass that commit.",
+}
+
 export class SessionBusy extends Error {
   readonly statusCode = 409
   constructor() { super("This session is busy. Check its progress or pending approvals in Moyai.") }
@@ -1816,6 +1823,10 @@ export class SessionOrchestrator {
       if (reason.success) {
         const mismatch = reason.data === "checkout_changed" ? RunnerGitCheckoutMismatch.safeParse(body?.checkoutMismatch) : undefined
         onPushConflict(reason.data, mismatch?.success ? mismatch.data : undefined)
+        // Say which part of the request did not match, so the caller can correct it instead of repeating the call.
+        if (path === "/git/push" && mismatch?.success) {
+          throw new GitHubToolGuidanceError(checkoutMismatchGuidance[mismatch.data], 409, reason.data)
+        }
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
