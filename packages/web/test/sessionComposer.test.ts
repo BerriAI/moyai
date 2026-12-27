@@ -3032,14 +3032,21 @@ test("a bot's menu renames, pauses and archives it, and a shared bot offers no o
     await act(async () => { trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
     return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
   }
+  // A closed menu returns focus on a timer, which would close a menu opened before it fires.
+  const closed = async () => {
+    for (let n = 0; n < 200 && document.activeElement === document.body; n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+    assert.notEqual(document.activeElement, document.body)
+  }
   const choose = async (name: string, label: string) => {
     const item = (await open(name)).find(item => item.textContent === label)
     assert.ok(item, label)
     await act(async () => item.click())
+    await closed()
   }
   const labels = async (name: string) => {
     const found = (await open(name)).map(item => item.textContent)
     await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+    await closed()
     return found
   }
   assert.deepEqual(await labels("Scout"), ["Rename", "Change avatar", "Edit job", "Share", "Pause scheduled runs", "Archive"])
