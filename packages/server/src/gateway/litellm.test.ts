@@ -289,10 +289,10 @@ describe("gateway model metadata", () => {
     assert.deepEqual(await gateway.modelPolicy("adaptive"),
       { reasoningEffort: undefined, adaptiveThinking: true, maxOutputTokens: undefined })
     const adaptive = { maxOutputTokens: undefined, adaptiveThinking: true, reasoningEffort: "max", reasoningEffortPinned: true }
-    assert.deepEqual(await gateway.modelPolicy("adaptive", undefined, undefined, "max"), adaptive)
+    assert.deepEqual(await gateway.modelPolicy("adaptive", undefined, undefined, { kind: "agent", picked: "max" }), adaptive)
     assert.deepEqual((await gateway.directModelMetadata("adaptive", "max"))?.policy, adaptive)
     assert.equal((await gateway.directModelMetadata("declared", "max"))?.policy?.reasoningEffortPinned, undefined)
-    assert.equal((await gateway.modelPolicy("split", undefined, undefined, "low"))?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("split", undefined, undefined, { kind: "agent", picked: "low" }))?.reasoningEffortPinned, undefined)
     assert.equal((await gateway.modelPolicy("declared"))?.reasoningEffort, undefined)
     assert.deepEqual(await gateway.supportedEfforts("plain"), [])
     assert.equal(await gateway.supportedEfforts("unknown"), undefined)

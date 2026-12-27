@@ -12,6 +12,8 @@ export const ModelPolicySchema = z.object({
   // on its own requests, instead of only filling it in when absent.
   reasoningEffortPinned: z.literal(true).optional(),
   adaptiveThinking: z.literal(true).optional(),
+  // The model can reason. Only needed when the policy has no effort to show it.
+  reasoning: z.literal(true).optional(),
 })
 export type ModelPolicy = z.infer<typeof ModelPolicySchema>
 
@@ -85,7 +87,7 @@ function outputLimits({ limits }: Endpoint, body: Fields, policy: ModelPolicy): 
   const max = policy.maxOutputTokens
   if (!max) return {}
   const present = limits.filter(field => field in body)
-  if (!present.length) return { [limits.at(policy.reasoningEffort ? 0 : -1)!]: max }
+  if (!present.length) return { [limits.at(policy.reasoningEffort || policy.reasoning ? 0 : -1)!]: max }
   return Object.fromEntries(present.filter(field => {
     const value = body[field]
     return typeof value === "number" && value > max
