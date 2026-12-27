@@ -12,6 +12,8 @@ Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select
 
 Select a skill to preview it, then choose **Use in chat**. You can also type `/` to pick a skill or `@` to mention a connector. Check that its name appears in blue before sending.
 
+You can keep a personal version of a shared skill. If **Add skill** says the name already exists, choose **Save as my override**. Your version then answers to the shared name for you only, in the library, in `/` and when an agent loads the skill. The library marks it **Your override**. Everyone else keeps getting the shared skill. LiteLLM allows one skill per name, so Moyai stores the override as `<name>--<your key>` and treats it as yours only when LiteLLM records you as its creator. Moyai never lists or loads another person's override, but the stored skill follows LiteLLM's own visibility rules, so don't put secrets in one. Delete it under **Manage** or in LiteLLM Skills Hub to go back to the shared skill. Overrides need LiteLLM sign-in and, like any skill, wait for admin approval when you aren't a proxy admin.
+
 In a regular chat, Claude Code and Codex can search for a relevant skill even if you don’t name it. A selected skill applies to that message. If a skill is missing, check access for the current LiteLLM team and confirm that the skill has a downloadable `SKILL.md`.
 
 OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static runner, set it to the same HTTPS address as the Moyai server and restart the runner. It must be able to reach Moyai at that address.

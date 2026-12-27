@@ -1922,6 +1922,11 @@ describe("delegated LiteLLM Skills Hub", () => {
   }
   const ref = { id: skill.id, name: skill.name, version: skill.version, updatedAt: skill.updated_at }
   const pack = (text: string) => zipSync({ "SKILL.md": strToU8(text), "notes.txt": strToU8("notes") })
+  // Where the signed-in test account ("one") keeps its personal override of a skill.
+  const key = createHash("sha256").update(`litellm-${digest(JSON.stringify([issuer, token.user_id]))}`).digest("hex").slice(0, 12)
+  const override = `${root}/ops-handoff--${key}`
+  const overrides = `${root}?query=--${key}&offset=0&limit=100`
+  const none = () => Response.json({ detail: "Skill not found" }, { status: 404 })
 
   it("browses and previews only through the user's signed requests and does not expose upstream errors", async t => {
     const server = await createServer({ config })
@@ -1936,6 +1941,8 @@ describe("delegated LiteLLM Skills Hub", () => {
       paths.push(url)
       checkProof(init, url.split("?")[0], token.access_token)
       if (status !== 200) return new Response("upstream detail", { status })
+      if (url === override) return none()
+      if (url === overrides) return Response.json({ skills: [], next_offset: null })
       if (url === root + "/ops-handoff/archive") return new Response(zip)
       if (url === root + "/ops-handoff") return Response.json(skill)
       assert.equal(url, root + "?query=team+%26+ops&offset=2")
@@ -1956,7 +1963,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     const detail = preview.json()
     assert.equal(detail.instructions, "Follow the template")
     assert.deepEqual(detail.files, ["SKILL.md", "notes.txt"])
-    assert.deepEqual(paths.slice(1), [root + "/ops-handoff", root + "/ops-handoff/archive", root + "/ops-handoff"])
+    assert.deepEqual(paths.filter(path => !path.includes("?")), [override, root + "/ops-handoff", root + "/ops-handoff/archive", root + "/ops-handoff"])
     const hub = new LiteLLMGateway(config, login).skills
     zip = pack("Replaced")
     const auth = { userId: id, revision: (await login.account(id)).revision }
@@ -1972,6 +1979,38 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.equal(paths.length, count)
   })
 
+  it("serves the signed-in account's override under the shared name and ignores one it did not create", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    const flow = await login.begin()
+    const mine = { ...skill, id: "b", name: `ops-handoff--${key}`, description: "My format", visibility: "public", created_by: token.user_id }
+    let creator = token.user_id
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === issuer + "/token") return Response.json(token)
+      if (url === override) return Response.json({ ...mine, created_by: creator })
+      if (url === override + "/archive") return new Response(pack("My template"))
+      if (url === root + "/ops-handoff") return Response.json(skill)
+      if (url === root + "/ops-handoff/archive") return new Response(pack("Team template"))
+      assert.ok(url === overrides || url === root + "?query=&offset=0", url)
+      return Response.json({ skills: [skill, { ...mine, created_by: creator }], next_offset: null })
+    })
+    const session = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const get = (path: string) => server.app.inject({ url: "/api/skills" + path, cookies: { [login.sessionCookie]: session } })
+    const personal = { ...ref, id: "b", description: "My format", visibility: "public", portable: true, override: mine.name }
+    assert.deepEqual((await get("")).json(), { skills: [personal], nextOffset: null })
+    const preview = (await get("/ops-handoff")).json()
+    assert.equal(preview.instructions, "My template")
+    assert.deepEqual({ ...preview.skill, digest: undefined }, { ...personal, digest: undefined })
+    assert.equal((await get("/" + mine.name)).statusCode, 404)
+
+    // The same stored name, created by another gateway user, is not this account's override.
+    creator = "two"
+    assert.deepEqual((await get("")).json(), { skills: [{ ...ref, description: skill.description, visibility: "private", portable: true }], nextOffset: null })
+    assert.equal((await get("/ops-handoff")).json().instructions, "Team template")
+    assert.equal((await get("/" + mine.name)).statusCode, 404)
+  })
+
   it("binds archives to a live run and never lets inference or connector credentials read skills", async t => {
     const server = await createServer({ config })
     t.after(() => server.close())
@@ -1984,6 +2023,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     t.mock.method(globalThis, "fetch", async (url: string) => {
       if (url === issuer + "/token") return Response.json(token)
       if (url === issuer + "/revoke") return new Response()
+      if (url === override) return none()
       if (url === root + "/ops-handoff") return Response.json({ ...skill, version })
       assert.equal(url, root + "/ops-handoff/archive")
       return new Response(pack("Instructions"))
@@ -2029,6 +2069,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     let lookups = 0
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === issuer + "/token") return Response.json(token)
+      if (url === override) return none()
       if (url === root + "/ops-handoff") { lookups++; return Response.json(skill) }
       assert.equal(url, "https://runner.example/turns")
       const request = JSON.parse(String(init.body)) as RunnerTurnRequest

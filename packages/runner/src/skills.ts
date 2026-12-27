@@ -159,7 +159,8 @@ class TurnSkills {
         throw new SkillsError("skills.hub_unavailable", "Skills Hub returned an unexpected response. Try again shortly.")
       }
       const { skills, nextOffset } = page
-      const remote = skills.filter(s => s.portable).map(({ name, description }) => ({ name, description }))
+      const remote = skills.filter(s => s.portable)
+        .map(({ name, description, override }) => ({ name, description, ...(override && { personalOverride: true }) }))
       const seen = new Set(remote.map(s => s.name))
       return JSON.stringify({
         skills: [...builtins.filter(s => !seen.has(s.name)), ...remote],

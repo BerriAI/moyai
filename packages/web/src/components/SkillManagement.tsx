@@ -44,7 +44,7 @@ export function SkillEditor({ detail, actions, close, done }: Props & { detail?:
       const archive = writing ? { markdown } : { zip_base64: await readZip(file) }
       if (detail) {
         if (!detail.skill.updatedAt) throw new Error("Missing revision. Refresh the skill before editing.")
-        operation = { action: "replace_archive", name: detail.skill.name, expected_updated_at: detail.skill.updatedAt, archive, version: next }
+        operation = { action: "replace_archive", name: detail.skill.override ?? detail.skill.name, expected_updated_at: detail.skill.updatedAt, archive, version: next }
       } else operation = { action: "upload", archive, version: next }
     }
     const result = await skillAction(operation)
@@ -134,7 +134,8 @@ export function SkillSubmissions({ actions, done, close }: Props) {
 }
 
 export function SkillOptions({ skill, actions, done, close }: Props & { skill: Skill }) {
-  const { name } = skill
+  // A personal override is managed under the name the hub stores it by, never the shared skill's.
+  const name = skill.override ?? skill.name
   const [versions, setVersions] = React.useState<Version[]>([])
   const [offset, setOffset] = React.useState<number | null>(0)
   const [confirm, setConfirm] = React.useState<"delete" | Version>()
