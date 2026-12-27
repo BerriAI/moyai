@@ -142,6 +142,8 @@ interface TurnInput {
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null; ownerTurn?: boolean }
   followup?: boolean
+  /** A timer started this turn, so the chat can say so. */
+  scheduled?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
@@ -1370,6 +1372,7 @@ export class SessionOrchestrator {
       const event = await store.appendEvent(session.id, run.id, "user_message", {
         ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
         ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
+        ...(params.scheduled && { scheduled: true }),
         ...((params.background || params.followup) && { background: true }),
         ...(params.userAuthored && { userAuthored: true }),
         // Restart recovery rebuilds the actor from this event, so an interactive
@@ -4043,7 +4046,7 @@ export class SessionOrchestrator {
     ].filter(Boolean).join("\n\n")
     if (continuation) continuation.message.text = interactive ? continuation.ownerText : prompt
     const queued = await this.enqueueTurn(tx, session, {
-      sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive,
+      sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive, scheduled: !wake.watch && !wake.goalId,
       initiator: interactive ? { source: wake.slack ? "slack" : "web", userId: wake.userId } : undefined,
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),

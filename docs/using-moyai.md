@@ -43,6 +43,7 @@ A bot is a teammate with one job. **Bots** opens the last one you talked to, wit
 - To make one, pick a name, an avatar, who can use it and its tools. Then tell it what you want. It writes its own job from your messages, which you can read and change in **Settings**.
 - A bot has one **outcome**: what it is for, tracked as one number over time. The number is either a count of finished work per day, such as questions answered, or a reading, such as failing tests. The bot sets it from what you tell it. Choose **Outcome** at the top of its chat to see it, or tell the bot to track something else. A target is optional.
 - A bot can work on a schedule, when an event arrives, or whenever someone asks. Anything on a schedule is listed under **Automations**.
+- The three dots beside a bot rename it, change its avatar or job, share it, pause its scheduled runs or archive it. While paused, recurring runs are skipped, not saved up. Chats, events, one-time timers and **Run now** still work.
 - Work the bot starts runs in its own session and reports back to the chat. ACP adapters that advertise HTTP MCP can call `delegate_task` for this. The runner must be able to reach `MOYAI_PUBLIC_URL`.
 
 ## Automations

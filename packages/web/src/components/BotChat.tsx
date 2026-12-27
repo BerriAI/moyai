@@ -43,12 +43,21 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   }, [botId])
   const owner = !!bot && bot.ownerId === session?.userId
   const { outcomes, reload } = useOutcomes(botId && owner ? session?.userId : undefined)
+  const read = React.useRef<string>(undefined)
   React.useEffect(() => {
-    if (running) return
+    // Opened mid-turn, the chat still needs the bot’s name and portrait.
+    if (running && read.current === botId) return
+    read.current = botId
     void loadBot()
     void reload()
     return () => { request.current++ }
-  }, [loadBot, reload, running])
+  }, [botId, loadBot, reload, running])
+  React.useEffect(() => {
+    // Its menu in the left bar can rename it while this chat is open.
+    const update = () => void loadBot()
+    window.addEventListener("moyai:bots-updated", update)
+    return () => window.removeEventListener("moyai:bots-updated", update)
+  }, [loadBot])
   React.useEffect(() => { if (botId) rememberBot(botId) }, [botId])
   const mine = outcomes?.filter(item => item.botId === botId) ?? []
   const outcome = currentOutcome(mine) ?? mine[0]

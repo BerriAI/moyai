@@ -250,6 +250,24 @@ describe("automation management", () => {
     assert.equal(context.calls[0].operationKey, "tick")
   })
 
+  it("holds back scheduled runs while the bot's schedule is paused, but not Run now or events", async t => {
+    const context = setup()
+    t.after(context.close)
+    const bot = BotSchema.parse({ id: "paused", name: "Paused", ownerId: automation().ownerId, schedulePaused: true, createdAt: timestamp, updatedAt: timestamp })
+    await context.store.upsertBot(bot)
+    const auto = automation({ cronExpression: "* * * * *", botId: bot.id })
+    await context.store.upsertAutomation(auto)
+    const fire = () => context.scheduler.fire(auto.id, timestamp, "tick", new Date(timestamp))
+    await fire()
+    assert.equal(context.calls.length, 0)
+    await context.scheduler.trigger(auto)
+    await context.scheduler.trigger(auto, "{}", undefined, false, true)
+    assert.equal(context.calls.length, 2)
+    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    await fire()
+    assert.equal(context.calls.length, 3)
+  })
+
   it("stores, edits and clears a condition script, normalizing blanks to null", async () => {
     const context = setup()
     try {

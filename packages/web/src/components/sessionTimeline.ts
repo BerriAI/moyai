@@ -190,6 +190,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let tail: string | undefined
   const compactions = new Map<string, { callId: string; startedAt: string; sessionId: string }>()
   const runTimes = new Map<string, { startedAt: string; endedAt?: string }>()
+  const scheduledRuns = new Set<string>()
   const runQueueStates = new Map<string, { sessionId: string; state: "queued" | "started" | "finished" }>()
 
   function insert(key: string, entry: Entry) {
@@ -271,7 +272,10 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
     let taskStartedAt: string | undefined
-    if (kind === "user_message" && payload.automatic === true) return false
+    if (kind === "user_message" && payload.automatic === true) {
+      if (runId && payload.scheduled === true) scheduledRuns.add(runId)
+      return false
+    }
     if (kind === "artifact_published") {
       const artifact = ArtifactPublication.safeParse(payload)
       if (!artifact.success) return false
@@ -500,7 +504,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       })]
     })
     return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
-      compactions: new Map(compactions), runTimes: new Map(runTimes), runQueueStates: new Map(runQueueStates) }
+      compactions: new Map(compactions), runTimes: new Map(runTimes), scheduledRuns: new Set(scheduledRuns), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }
 }
