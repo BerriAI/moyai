@@ -25,6 +25,7 @@
     .mobile-sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 12px 24px; outline: 0; }
     .mobile-sidebar .recent-sessions { width: 100%; padding: 0; background: none; animation: none; }
     .mobile-sidebar .bot-sidebar { display: flex; flex-direction: column; gap: 4px; }
+    .mobile-sidebar :is(.bot-sidebar-list h3, .bot-sidebar-sessions > h3) { font-size: 13px; }
     .mobile-sidebar :is(.bot-sidebar-list, .session-list) { overflow: visible; margin: 0; }
     .mobile-sidebar .sidebar-search-row { background: var(--ui-secondary); border-radius: 10px; }
     .mobile-sidebar .sidebar-search { min-height: 44px; padding: 0 12px; background: none; }
@@ -87,7 +88,8 @@
     .home .incognito-intro h1 { margin: 0 0 12px; }
     .incognito-intro p { font-size: 15px; }
     .incognito-intro ~ .home-prompt { margin-top: 0; }
-    .incognito-footnote { margin-top: 12px; }
+    .incognito-footnote { margin-top: 12px; font-size: 13px; }
+    .incognito-menu small { font-size: 13px; line-height: 18px; }
     .home .session-access { margin-left: -9px; }
     .session-access button { font-size: 14px; }
 
@@ -167,6 +169,12 @@
     .management-heading-actions:has(.management-search) { display: contents; }
     .management-heading-actions .management-search { order: 1; flex: 1 0 100%; }
     .automations-page .management-heading-actions { flex: none; width: auto; }
+    .automation-title b { font-size: 16px; }
+    .automation-when, .automation-last, .automation-last .run-state { font-size: 14px; }
+    .automation-list small, .automation-facts dt, .automation-runs time, .automation-error-note { font-size: 13px; }
+    /* Knowledge tabs: readable labels, with a tap area wider than a short word like All. */
+    .knowledge-toolbar nav button { padding: 11px 0; font-size: 14px; }
+    .knowledge-toolbar nav button::before { content: ""; position: absolute; inset: 0 -9px; }
     .panel-content > :is(.automation-back, .skill-back, .outcome-back):first-child, .panel-content > div:first-child:has(> [data-slot="button"]:only-child) { align-self: flex-start; min-height: 44px; margin-left: 36px; }
     .panel-content h2 { font-size: 17px; }
     .management-row-copy :is(strong, h2, button), .bot-row strong { font-size: 16px; }
@@ -226,7 +234,7 @@
     .kanban-card:active { background: var(--ui-hover); }
     .kanban-card-title { font-size: 16px; line-height: 22px; }
     .kanban-card-reason { font-size: 14px; line-height: 20px; }
-    .kanban-card-meta, .kanban-status-tag, .kanban-pr { font-size: 13px; }
+    .kanban-card-meta, .kanban-status-tag, .kanban-pr, .kanban-card-time { font-size: 13px; }
     .kanban-column-empty { padding: 48px 12px; font-size: 16px; text-align: center; }
 
     /* Dialogs and pickers rise from the bottom edge, within reach of a thumb. */
