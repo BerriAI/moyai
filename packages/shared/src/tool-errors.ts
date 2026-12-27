@@ -12,11 +12,17 @@ export function toolErrorContent(errorClass: string, message: string) {
 // that remembers a tool from an earlier turn can call one that isn't there.
 export const TOOL_UNAVAILABLE_ERROR_CLASS = "mcp.tool_unavailable"
 
-export function toolUnavailableResult(name: string) {
+export function toolUnavailableResult(name: string, options?: {
+  reason?: string; alternative?: string; availableTools?: readonly string[]
+}) {
+  const reason = options?.reason ?? "It is not registered on this MCP server for this turn. It may belong to another server or have been available in an earlier turn."
+  const alternative = options?.alternative ?? (options?.availableTools?.length
+    ? "Available tools on this server: " + options.availableTools.join(", ") + "."
+    : "Use another tool from the current turn's tool list, or finish without this tool and say what was left undone.")
   return {
     isError: true,
     content: [toolErrorContent(TOOL_UNAVAILABLE_ERROR_CLASS,
-      `${name.slice(0, 128)} is unavailable in this turn. A turn can call only the tools in its own tool list, and an earlier turn in this session may have had more. Retrying will not help: finish without it and say what was left undone.`)],
+      `${name.slice(0, 128)} is unavailable in this turn. ${reason} ${alternative}`)],
   }
 }
 

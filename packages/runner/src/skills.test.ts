@@ -187,10 +187,12 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   let statuses: number[] = []
   let disconnect = false
   let discoveryUnavailable = false
+  let denied: { detail?: string } | undefined
   app.post("/api/internal/gateway/v1/management", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer test-management")
     const body = request.body as { group: string }
     if (body.group === "discover") {
+      if (denied) return reply.code(403).send(denied)
       if (discoveryUnavailable) {
         discoveryUnavailable = false
         return reply.code(503).send({ error: "Unavailable" })
@@ -236,6 +238,46 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.match(JSON.stringify(await mcpSchema()), /"approve"/)
   const create = { action: "create", server: { server_name: "docs", url: "https://example.org/mcp" } }
   const manage = (operation = create) => client.callTool({ name: "manage_mcp", arguments: { operation } })
+  await t.test("reports a discovery denial at call time without advertising either management tool", async () => {
+    try {
+      for (const [body, expected] of [
+        [{ detail: "This account cannot manage gateway MCP servers" }, "HTTP 403: This account cannot manage gateway MCP servers"],
+        [{}, "Gateway returned HTTP 403. Check your gateway permissions."],
+      ] as const) {
+        assert.ok(await mcpSchema())
+        denied = body
+        const result = await manage()
+        assert.equal(result.isError, true)
+        assert.deepEqual(result.content, [{ type: "text", text: expected + "\nUse already-connected MCP tools, or ask a gateway admin for management access." }])
+        const names = (await client.listTools()).tools.map(tool => tool.name)
+        assert.deepEqual(names, ["search_skills", "load_skill"])
+        denied = undefined
+      }
+      assert.equal(calls.length, 0)
+    } finally {
+      denied = undefined
+    }
+  })
+  await t.test("suggests supported alternatives after management permissions are revoked", async () => {
+    try {
+      assert.ok(await mcpSchema())
+      assert.ok(await schema())
+      allowed = mcp = []
+      for (const [result, explanation] of [
+        [await manage(), /lacks gateway MCP management permissions.*already-connected MCP tools/s],
+        [await client.callTool({ name: "manage_skills", arguments: { operation: { action: "upload" } } }),
+          /lacks Skills Hub management permissions.*search_skills.*load_skill/s],
+      ] as const) {
+        assert.equal(result.isError, true)
+        assert.match(JSON.stringify(result.content), /Moyai tool error: mcp\.tool_unavailable/)
+        assert.match(JSON.stringify(result.content), explanation)
+      }
+      assert.equal(calls.length, 0)
+    } finally {
+      allowed = ["upload", "get"]
+      mcp = ["create", "approve"]
+    }
+  })
   assert.ok((await manage({ ...create, server: { server_name: "blender", url: "https://github.com/blender/blender" } })).isError)
   assert.equal(calls.length, 0)
   assert.equal((await manage()).isError, false)

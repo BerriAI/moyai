@@ -526,6 +526,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
       if (isNetworkStatus(status)) return { reason, type, httpStatus: status }
       if (match && detail) return { reason }
       if (text.startsWith("Could not verify the outcome due to a network error.") ||
+        text.startsWith("Could not check gateway management permissions due to a network error.") ||
         isNetworkError(new Error(text))) return { reason: "network error", type }
     }
   }
