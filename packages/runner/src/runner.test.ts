@@ -393,6 +393,28 @@ describe("@moyai/runner", () => {
       assert.deepEqual(await readdir(workspace), ["work.txt"])
     })
 
+    it("closes an unread HTTP restore stream when the download is aborted", { timeout: 5_000 }, async t => {
+      const server = createServer((_req, res) => {
+        res.writeHead(200).write("checkpoint")
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }))
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const controller = new AbortController()
+      await assert.rejects(streamBundle(origin, checkpointOrigins([origin]), async (body, timing) => {
+        assert.ok(timing)
+        while (timing.firstByteMs === 0) await delay(1, undefined, { signal: t.signal })
+        const closed = new Promise<void>(resolve => body.once("close", resolve))
+        controller.abort()
+        await closed
+        assert.equal(body.readableDidRead, false)
+        assert.equal(body.errored?.name, "AbortError")
+      }, controller.signal), { name: "AbortError" })
+    })
+
     it("rejects an HTTP restore aborted during workspace cleanup", { timeout: 5_000 }, async t => {
       const { workspace } = await fixture(t)
       await writeFile(join(workspace, "stale.txt"), "stale")

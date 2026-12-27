@@ -745,6 +745,9 @@ export async function streamBundle<T>(
   const reader = response.body.getReader()
   let firstByte = true
   const measured = new ReadableStream<Uint8Array>({
+    start(controller) {
+      void reader.closed.catch(error => controller.error(error))
+    },
     async pull(controller) {
       const started = performance.now()
       const chunk = await reader.read()
