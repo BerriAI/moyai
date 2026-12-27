@@ -17,7 +17,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable"
 import {
   applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
-  skillManagementErrorClass, skillManagementErrorClasses,
+  isMcpArgumentParseFailure, safeMcpErrorDetail, skillManagementErrorClass, skillManagementErrorClasses,
   TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
@@ -371,9 +371,9 @@ function isMcpToolCall(update: ToolCall | ToolCallUpdate, name: string) {
 
 const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 
-// Connectors behind the gateway report failures as {"error":{"code","status",...}}. Export
-// only the identifier-like code and HTTP status; the free-text message can carry user data.
+// Connectors behind the gateway report failures as {"error":{"code","status",...}}.
 const MAX_STRUCTURED_ERROR_LENGTH = 65_536
+const MCP_ERROR_DETAIL_UNAVAILABLE = "Connector did not provide a safe error detail"
 
 function structuredMcpError(body: unknown) {
   const error = field(body, "error")
@@ -381,11 +381,18 @@ function structuredMcpError(body: unknown) {
   if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) return
   const status = integerField(error, "status")
   const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+  const detail = mcpErrorDetail(field(error, "detail")) ?? mcpErrorDetail(field(error, "message")) ??
+    (code === "tool_failed" ? MCP_ERROR_DETAIL_UNAVAILABLE : undefined)
   return {
     reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
     type: "mcp." + code,
     ...(httpStatus !== undefined && { httpStatus }),
+    ...(detail && { detail }),
   }
+}
+
+function mcpErrorDetail(value: unknown) {
+  return typeof value === "string" ? safeMcpErrorDetail(redactRunnerText(value)) : undefined
 }
 
 function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
@@ -608,7 +615,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     // string, and says the fault is the client's. Only a first line counts.
     // Without that statement the parse failure may be the connector's own
     // (an upstream reply it could not read), which keeps its class.
-    if (mcpCall && /\bfailed to parse [a-z][\w.-]{0,63}: Client error: /i.test(head.trimStart().split(/\r?\n/, 1)[0])) return failure("invalid arguments", "invalid_arguments")
+    if (mcpCall && isMcpArgumentParseFailure(head)) return failure("invalid arguments", "invalid_arguments")
     // The connector answered, but its reply was over the size it will relay.
     // The caller has to narrow the request; retrying the same call cannot work.
     if (mcpCall && /\bresponse(?: body)? exceeds (?:the )?maximum size\b/i.test(text)) return failure("response too large", "response_too_large")
@@ -645,7 +652,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   if (mcpCall && nonemptySignals.some(text => MCP_TRANSPORT_FAILURE.test(text.slice(0, FAILURE_SIGNAL_WINDOW).trimStart()))) {
     return failure("network error", "upstream_connection_error")
   }
-  return failure("tool call failed", "tool_failed")
+  if (!mcpCall) return failure("tool call failed", "tool_failed")
+  const detail = nonemptySignals.map(mcpErrorDetail).find(value => value !== undefined) ?? MCP_ERROR_DETAIL_UNAVAILABLE
+  return { ...failure("tool call failed", "tool_failed"), detail }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()

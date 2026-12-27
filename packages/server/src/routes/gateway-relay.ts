@@ -7,8 +7,9 @@ import { BotPolicy } from "../runtime/bot-policy.js"
 import { botMcpServers, hasInlineMcp, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
+import { createParser } from "eventsource-parser"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -51,6 +52,139 @@ function mcpHttpErrorCode(status: number) {
   if (status === 504 || status === 408) return "upstream_timeout"
   if (status === 401 || status === 403) return "upstream_auth"
   if (status >= 500) return "upstream_error"
+}
+
+function mcpToolHttpErrorCode(status: number) {
+  return mcpHttpErrorCode(status) ?? (status === 429 ? "rate_limited"
+    : status === 404 ? "not_found" : status === 400 || status === 422 ? "invalid_arguments"
+    : status === 413 ? "response_too_large" : "http_error")
+}
+
+const mcpToolCauses = {
+  invalid_arguments: "Invalid connector arguments",
+  not_found: "Connector resource not found",
+  permission_denied: "Connector access denied",
+  upstream_auth: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+  response_too_large: "Connector response exceeded the size limit",
+  upstream_timeout: "Connector request timed out",
+  upstream_connection_error: "Connector connection failed",
+  upstream_error: "Upstream connector request failed",
+  rate_limited: "Connector rate limit exceeded",
+  tool_unavailable: "Connector tool is unavailable in this turn",
+  cancelled: "Connector request was cancelled",
+  credential_handoff_required: "The original requester must start a fresh turn",
+  http_error: "Connector HTTP request failed",
+  tool_failed: "Connector did not provide a safe error detail",
+}
+type McpToolCode = keyof typeof mcpToolCauses
+
+function mcpToolRetryable(code: McpToolCode, status: number | undefined) {
+  return code === "upstream_timeout" || code === "upstream_connection_error" || code === "rate_limited" ||
+    (code === "upstream_error" && (status === 502 || status === 503 || status === 504))
+}
+
+function parseMcpJson(text: string): unknown {
+  try { return JSON.parse(text) } catch { return undefined }
+}
+
+function mcpErrorFields(value: unknown) {
+  if (!value || typeof value !== "object") return
+  return value as { code?: unknown; status?: unknown; detail?: unknown; message?: unknown }
+}
+
+function classifyMcpToolError(error: unknown, text: unknown) {
+  const fields = mcpErrorFields(error)
+  const candidates = [fields?.detail, fields?.message, typeof error === "string" ? error : undefined, text]
+  const signals = candidates.filter((candidate): candidate is string => typeof candidate === "string")
+    .map(candidate => candidate.trimStart())
+  const head = signals[0] ?? ""
+  const status = typeof fields?.status === "number" && Number.isInteger(fields.status) && fields.status >= 400 && fields.status <= 599
+    ? fields.status
+    : Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/i
+      .exec(head.split(/\r?\n/, 1)[0])?.slice(1).find(Boolean)) || undefined
+  const code = typeof fields?.code === "string" && Object.hasOwn(mcpToolCauses, fields.code) ? fields.code as McpToolCode
+    : fields?.code === -32601 ? "tool_unavailable"
+    : status !== undefined ? mcpToolHttpErrorCode(status)
+    : fields?.code === -32602 && /\bTool [\w.-]{1,128} not found\b/i.test(head) ? "tool_unavailable"
+    : fields?.code === -32602 || isMcpArgumentParseFailure(head) ||
+      /^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(head) ? "invalid_arguments"
+    : /\bresponse(?: body)? exceeds (?:the )?maximum size\b/i.test(head) ? "response_too_large"
+    : /\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i.test(head) ? "upstream_auth"
+    : /\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(head) ? "permission_denied"
+    : fields?.code === -32001 || /\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(head) ? "upstream_timeout"
+    : /\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(head) ? "cancelled"
+    : /\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(head) ? "credential_handoff_required"
+    : /\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(head) ? "not_found"
+    : /\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|quota exceeded|too many requests)\b/i.test(head) ? "rate_limited"
+    : /\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN)\b/i.test(head) ? "upstream_connection_error"
+    : "tool_failed"
+  const detail = code === "invalid_arguments" && isMcpArgumentParseFailure(head) && /\bfailed to parse filter_json:/i.test(head)
+    ? "Invalid filter JSON in filter_json."
+    : code === "upstream_auth" ? undefined : signals.map(safeMcpErrorDetail).find(Boolean)
+  return { code, status, detail }
+}
+
+function mcpToolError(message: unknown, id: string | number) {
+  if (!message || typeof message !== "object") return
+  const envelope = message as { jsonrpc?: unknown; id?: unknown; error?: unknown; result?: {
+    isError?: unknown; content?: unknown; structuredContent?: { error?: unknown }
+  } }
+  if (envelope.jsonrpc !== "2.0" || envelope.id !== id) return
+  if (envelope.error !== undefined) return { failure: classifyMcpToolError(envelope.error, undefined) }
+  if (envelope.result?.isError !== true) return { failure: undefined }
+  const content = envelope.result.content
+  const text = Array.isArray(content) ? content.find(block => block?.type === "text" && typeof block.text === "string")?.text : undefined
+  const parsed = typeof text === "string" ? parseMcpJson(text) as { error?: unknown } | undefined : undefined
+  return { failure: classifyMcpToolError(envelope.result.structuredContent?.error ?? parsed?.error, text) }
+}
+
+async function inspectMcpToolReply(source: Readable, id: string | number, sse: boolean) {
+  const chunks: Buffer[] = []
+  let bytes = 0
+  let matched: ReturnType<typeof mcpToolError>
+  const decoder = new TextDecoder()
+  const parser = sse ? createParser({
+    maxBufferSize: GATEWAY_REQUEST_BYTES,
+    onEvent: event => { matched ??= mcpToolError(parseMcpJson(event.data), id) },
+  }) : undefined
+  const iterator = source[Symbol.asyncIterator]()
+  try {
+    for (;;) {
+      const { done, value } = await iterator.next()
+      if (done) {
+        if (!parser && bytes <= GATEWAY_REQUEST_BYTES) matched = mcpToolError(parseMcpJson(Buffer.concat(chunks).toString("utf8")), id)
+        break
+      }
+      const chunk = value as Buffer
+      chunks.push(chunk)
+      bytes += chunk.length
+      if (bytes > GATEWAY_REQUEST_BYTES) break
+      if (parser) {
+        parser.feed(decoder.decode(chunk, { stream: true }))
+        if (matched) break
+      }
+    }
+  } catch (error) {
+    source.destroy()
+    throw error
+  }
+  if (matched?.failure) {
+    source.destroy()
+    return { failure: matched.failure }
+  }
+  // Replay the untouched prefix, then resume the original stream.
+  return { source: Readable.from((async function* () {
+    try {
+      yield* chunks
+      for (;;) {
+        const { done, value } = await iterator.next()
+        if (done) break
+        yield value
+      }
+    } finally {
+      source.destroy()
+    }
+  })(), { objectMode: false }) }
 }
 
 function mcpConnectionErrorCode(error: unknown) {
@@ -557,15 +691,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
           .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
         const mcpToolCallId = rpc?.method === "tools/call" && !isArtifactTool(rpc.params?.name) ? rpc.id : undefined
-        const mcpToolFailure = (code: string, status?: number) => {
+        const mcpToolFailure = (code: McpToolCode, status?: number, detail = mcpToolCauses[code]) => {
+          relaySpan.setAttributes({
+            "moyai.tool.error.type": "mcp." + code,
+            "moyai.tool.error.detail": detail,
+          })
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: "mcp." + code })
           endSpan()
           return reply.code(200).header("cache-control", "no-store").send({
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
               type: "text", text: JSON.stringify({ error: {
-                code, status, ...(code === "upstream_auth" && {
-                  message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
-                }),
+                code, status, message: detail, retryable: mcpToolRetryable(code, status),
               } }),
             }] },
           })
@@ -898,9 +1034,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             relaySpan.setAttribute("moyai.gateway.upstream_request_id", upstreamRequestId)
           }
           const mcpErrorCode = mcp ? mcpHttpErrorCode(response.status) : undefined
-          if (mcpToolCallId !== undefined && mcpErrorCode) {
+          // A 404 can also mean the upstream MCP session expired.
+          if (mcpToolCallId !== undefined && response.status >= 400 && response.status <= 599 &&
+            !(response.status === 404 && mcpSession !== undefined)) {
             void response.body?.cancel().catch(() => {})
-            return mcpToolFailure(mcpErrorCode, response.status)
+            return mcpToolFailure(mcpToolHttpErrorCode(response.status), response.status)
           }
           if (!response.ok || (!mcp && !script && !response.body)) {
             stopKeepAlive()
@@ -992,6 +1130,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           let source = Readable.fromWeb(response.body)
+          if (mcpToolCallId !== undefined && response.status === 200) {
+            const inspected = await inspectMcpToolReply(source, mcpToolCallId, isEventStream)
+            if (inspected.failure) {
+              const { code, status, detail } = inspected.failure
+              return mcpToolFailure(code, status, detail)
+            }
+            source = inspected.source
+          }
           if (streamingModel) {
             const upstream = source
             const chunks = upstream.iterator()
