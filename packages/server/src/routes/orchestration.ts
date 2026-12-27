@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomeMetricSchema, OutcomePointSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, type Outcome, OutcomeMetricSchema, OutcomePointSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -370,8 +370,12 @@ export function registerOrchestration(
     async function scheduled(action: () => Promise<unknown>) {
       try { return textResult(await action()) }
       catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." },
-          error instanceof SessionWakeError ? error.errorClass : "orchestration.operation_failed")
+        const detail = error instanceof Error ? error.message : "Scheduling failed."
+        if (!(error instanceof SessionWakeError)) return textResult({ error: detail }, "orchestration.operation_failed")
+        const message = error.errorClass === "orchestration.invalid_schedule"
+          ? "Fix the rejected field before calling this tool again. Do not retry the unchanged call."
+          : undefined
+        return textResult({ error: detail, ...error.details, message }, error.errorClass, detail)
       }
     }
 
@@ -1199,13 +1203,7 @@ export function registerOrchestration(
 
     if (outcomes) {
       const service = outcomes
-      // Bots only write to the outcome their session works on. Reads may also
-      // name any outcome the session's owner has.
-      const readable = async (outcomeId?: string) => {
-        if (!outcomeId) return service.forSession(caller)
-        const outcome = await store.getOutcome(outcomeId)
-        return outcome?.ownerId === caller.userId && !(await hiddenBots(store, caller)).has(outcome.botId) ? outcome : null
-      }
+      // Bots only write to the outcome their session works on.
       const writable = async () => {
         const outcome = await service.forSession(caller)
         return outcome && outcome.botId === caller.botId && outcome.state !== "done" ? outcome : null
@@ -1213,14 +1211,51 @@ export function registerOrchestration(
       const noSessionOutcome = "This session isn't working on an outcome. Pass outcomeId, or call list_outcomes."
       const noOutcome = (message = noSessionOutcome) =>
         textResult({ error: message }, "orchestration.not_found_or_inaccessible", message)
-      async function outcomeTool(action: () => Promise<unknown>, options?: { missing?: string; failed: string }) {
+      const invalidOutcomeInput = (error: string, field?: string) => {
+        const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
+        return textResult({ error, field, retryable: false, message }, "orchestration.invalid_input", error)
+      }
+      async function outcomeTool(action: () => Promise<unknown>, options?: { missing?: string; failed?: string }) {
         try {
           const result = await action()
           return result === null ? noOutcome(options?.missing ?? "Outcome not found or inaccessible.") : textResult(result)
         } catch (error) {
+          if (!options?.failed && error instanceof Error && "statusCode" in error && error.statusCode === 400) {
+            return invalidOutcomeInput(error.message, "field" in error && typeof error.field === "string" ? error.field : undefined)
+          }
           return textResult({ error: options?.failed ?? (error instanceof Error ? error.message : String(error)) },
             "orchestration.operation_failed", options?.failed)
         }
+      }
+      async function readOutcome(
+        tool: "outcome_state" | "read_feed", id: string | undefined, action: (outcome: Outcome) => Promise<unknown>,
+      ) {
+        const failed = tool === "read_feed" ? "Couldn't read the outcome feed." : "Couldn't read the outcome state."
+        const reject = (failure: "orchestration.no_session_outcome" | "orchestration.target_not_found"
+          | "orchestration.target_access_denied" | "orchestration.target_lookup_failed") => {
+          getActiveRecordingSpan()?.setAttributes({ "moyai.tool.name": tool, "moyai.tool.error.type": failure })
+          console.info(JSON.stringify({ message: "Orchestration outcome rejected", runId, tool, failure }))
+          if (failure === "orchestration.target_lookup_failed") {
+            const message = "Could not check which outcome to read due to a temporary lookup error. Retry shortly."
+            return textResult({ error: failed, message, retryable: true }, "orchestration.operation_failed", failed)
+          }
+          const error = id ? "Outcome not found." : "This session isn't working on an outcome."
+          const message = id ? "Do not retry this outcomeId. Call list_outcomes to find an outcome in your scope."
+            : "Do not retry without outcomeId. Pass outcomeId or call list_outcomes."
+          return textResult({ error, message, retryable: false }, "orchestration.not_found_or_inaccessible", error)
+        }
+        let outcome: Outcome
+        try {
+          const target = id ? await store.getOutcome(id) : await service.forSession(caller)
+          if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
+          if (id && (target.ownerId !== caller.userId || (await hiddenBots(store, caller)).has(target.botId))) {
+            return reject("orchestration.target_access_denied")
+          }
+          outcome = target
+        } catch {
+          return reject("orchestration.target_lookup_failed")
+        }
+        return outcomeTool(() => action(outcome), { failed })
       }
       const outcomeId = z.string().trim().min(1).optional().describe("Outcome id. Defaults to the outcome this session works on.")
 
@@ -1237,10 +1272,7 @@ export function registerOrchestration(
         title: "Read outcome state",
         description: "Read an outcome: its statement and its metrics with recent points. Call this first on every check-in.",
         inputSchema: { outcomeId, recentPoints: z.number().int().min(1).max(200).optional().describe("Points per metric to return (default 12).") },
-      }, async ({ outcomeId: id, recentPoints }) => {
-        const outcome = await readable(id)
-        return outcome ? outcomeTool(() => service.state(outcome, recentPoints)) : noOutcome()
-      })
+      }, async ({ outcomeId: id, recentPoints }) => readOutcome("outcome_state", id, outcome => service.state(outcome, recentPoints)))
 
       registerTool("read_feed", {
         title: "Read outcome feed",
@@ -1250,10 +1282,9 @@ export function registerOrchestration(
           limit: z.number().int().min(1).max(100).optional(),
           before: z.string().optional().describe("Only posts created before this ISO timestamp, for paging."),
         },
-      }, async ({ outcomeId: id, limit, before }) => outcomeTool(async () => {
-        const outcome = await readable(id)
-        return outcome ? { posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before) } : null
-      }, { missing: id ? undefined : noSessionOutcome, failed: "Couldn't read the outcome feed." }))
+      }, async ({ outcomeId: id, limit, before }) => readOutcome("read_feed", id, async outcome => ({
+        posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before),
+      })))
 
       const metricKind = OutcomeMetricSchema.shape.kind.removeDefault()
         .describe("count adds up finished work per day, such as questions answered. level is a reading, such as failing tests or downloads.")
@@ -1274,12 +1305,17 @@ export function registerOrchestration(
               target: z.number().nullable().optional().describe("Only when the owner gave one."),
             }),
           },
-        }, async (input) => outcomeTool(async () => {
+        }, async (input) => {
           const parsed = SetOutcomeInput.safeParse(input)
-          if (!parsed.success) throw new Error(`${parsed.error.issues[0]?.message} at ${parsed.error.issues[0]?.path.join(".")}`)
-          const outcome = await service.set(caller.userId, caller.botId!, parsed.data)
-          return { ok: true, outcomeId: outcome.id }
-        }))
+          if (!parsed.success) {
+            const issue = parsed.error.issues[0]
+            return invalidOutcomeInput(issue?.message ?? "Check the outcome.", issue?.path.join("."))
+          }
+          return outcomeTool(async () => {
+            const outcome = await service.set(caller.userId, caller.botId!, parsed.data)
+            return { ok: true, outcomeId: outcome.id }
+          })
+        })
       }
 
       // Anyone allowed to use the bot can give it work, so any of its sessions
@@ -1295,13 +1331,18 @@ export function registerOrchestration(
           },
         }, async (input) => {
           const parsed = CountMetricInput.safeParse(input)
-          if (!parsed.success) return textResult({ error: parsed.error.issues[0]?.message ?? "Check the count." }, "orchestration.operation_failed")
-          const bot = await store.getBot(caller.botId!)
-          // Access can end while a turn runs, so check it now, in Slack by the same rules that let the message in.
-          const allowed = !!bot?.enabled && (source?.kind === "slack" ? await slackAccess?.(caller, source) === true
-            : await canUseBot(store, bot, caller.userId, caller.teamId))
-          const outcome = !allowed ? null : bot.ownerId === caller.userId ? await writable() : await service.forBot(bot.ownerId, bot.id)
-          return outcome ? outcomeTool(() => service.count(outcome, parsed.data)) : noOutcome("This bot has no outcome to count toward.")
+          if (!parsed.success) {
+            const issue = parsed.error.issues[0]
+            return invalidOutcomeInput(issue?.message ?? "Check the count.", issue?.path.join("."))
+          }
+          return outcomeTool(async () => {
+            const bot = await store.getBot(caller.botId!)
+            // Access can end while a turn runs, so check it now, in Slack by the same rules that let the message in.
+            const allowed = !!bot?.enabled && (source?.kind === "slack" ? await slackAccess?.(caller, source) === true
+              : await canUseBot(store, bot, caller.userId, caller.teamId))
+            const outcome = !allowed ? null : bot.ownerId === caller.userId ? await writable() : await service.forBot(bot.ownerId, bot.id)
+            return outcome ? service.count(outcome, parsed.data) : null
+          }, { missing: "This bot has no outcome to count toward." })
         })
       }
 
