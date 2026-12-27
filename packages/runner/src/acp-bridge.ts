@@ -1421,12 +1421,12 @@ export class AcpBridge {
   private readonly toolUpdateIntervalMs: number
   private closed = false
   private readonly pendingDisposals = new Set<Promise<void>>()
-  private readonly disposingEntries = new Set<LiveProcess>()
+  private readonly disposingEntries = new Map<LiveProcess, string | undefined>()
   /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
   harnessPids(): number[] {
     const pids = new Set<number>()
     const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry),
-      ...this.earlyAttaches.values(), ...this.disposingEntries]
+      ...this.earlyAttaches.values(), ...this.disposingEntries.keys()]
     for (const { child } of entries) if (child.pid && child.exitCode === null && child.signalCode === null) pids.add(child.pid)
     return [...pids]
   }
@@ -1544,7 +1544,7 @@ export class AcpBridge {
       const timer = setTimeout(() => this.cancelledAttaches.delete(key), 60_000).unref()
       this.cancelledAttaches.set(key, timer)
     }
-    const entry = this.earlyAttaches.get(key) ?? [...this.disposingEntries].find(entry => entry.earlyAttach?.key === key)
+    const entry = this.earlyAttaches.get(key) ?? [...this.disposingEntries.keys()].find(entry => entry.earlyAttach?.key === key)
     if (!entry) return { disposed: false }
     await entry.earlyAttach?.settled
     await this.dispose(entry)
@@ -1556,10 +1556,13 @@ export class AcpBridge {
     if (entry.earlyAttach && this.earlyAttaches.get(entry.earlyAttach.key) === entry) {
       this.earlyAttaches.delete(entry.earlyAttach.key)
     }
+    let restoreRunId: string | undefined
     for (const [id, prepared] of this.prepared) {
-      if (prepared.entry === entry) this.prepared.delete(id)
+      if (prepared.entry !== entry) continue
+      restoreRunId = prepared.restore?.runId
+      this.prepared.delete(id)
     }
-    this.disposingEntries.add(entry)
+    this.disposingEntries.set(entry, restoreRunId)
     clearTimeout(entry.idleTimer)
     const relayClosed = Promise.resolve().then(() => entry.relay?.close())
     const gitClosed = Promise.resolve().then(() => entry.git?.close())
@@ -1601,13 +1604,13 @@ export class AcpBridge {
   }
 
   async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
-    if (this.closed || this.processes.size || this.prepared.size) return false
+    if (this.closed || this.processes.size || this.prepared.size || this.disposingEntries.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
     const cwd = await repositoryCwd(workspaceDir)
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
-    if (this.closed || this.processes.size || this.prepared.size) return false
+    if (this.closed || this.processes.size || this.prepared.size || this.disposingEntries.size) return false
     const preparation = new AbortController()
     const onAbort = () => preparation.abort(signal.reason)
     signal.addEventListener("abort", onAbort, { once: true })
@@ -1633,18 +1636,19 @@ export class AcpBridge {
   async prepareRestoredResume(req: RunnerTurnRequest, workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<void> {
     if (!req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
       || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
-      || this.closed || this.prepared.size || this.processes.size) return
+      || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
     const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
     if (!available || signal.aborted || this.closed) return
     const relayBase = await this.relay.listen()
-    if (signal.aborted || this.closed || this.prepared.size || this.processes.size) return
+    if (signal.aborted || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
     await this.prepare(req.harness, req.modelId, cwd, resolve(workspaceDir), computer, signal, relayBase, false, req)
   }
 
   async discardRestoredResume(runId: string): Promise<void> {
-    await Promise.all([...this.prepared.values()]
-      .filter(prepared => prepared.restore?.runId === runId)
-      .map(({ entry }) => this.dispose(entry)))
+    await Promise.all([
+      ...[...this.disposingEntries].filter(([, restoreRunId]) => restoreRunId === runId).map(([entry]) => this.dispose(entry)),
+      ...[...this.prepared.values()].filter(prepared => prepared.restore?.runId === runId).map(({ entry }) => this.dispose(entry)),
+    ])
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,

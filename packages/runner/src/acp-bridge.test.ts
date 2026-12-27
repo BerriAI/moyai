@@ -1823,6 +1823,47 @@ describe("ACP process reuse", () => {
     })
   }
 
+  it("awaits a detached restored adapter and skips preparation until disposal finishes", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    const workspace = await mkdtemp(join(root, "disposing-restore-"))
+    const req = {
+      ...request(), nativeSessionId: "restored-native", gatewayBaseUrl: "http://127.0.0.1:1/api/internal/gateway/v1",
+    }
+    let releaseCleanup!: () => void
+    const cleanup = new Promise<void>(resolve => { releaseCleanup = resolve })
+    let markCleanupStarted!: () => void
+    const cleanupStarted = new Promise<void>(resolve => { markCleanupStarted = resolve })
+    const closeRelay = AcpRelaySession.prototype.close
+    t.mock.method(AcpRelaySession.prototype, "close", async function (this: AcpRelaySession) {
+      markCleanupStarted()
+      await cleanup
+      await closeRelay.call(this)
+    })
+    t.after(async () => {
+      releaseCleanup()
+      await bridge.close()
+    })
+    const start = (await messages()).length
+    await bridge.prepareRestoredResume(req, workspace, false, t.signal)
+    assert.equal((await messages()).slice(start).filter(line => line.method === "initialize").length, 1)
+    const disposing = bridge.discardRestoredResume(req.runId)
+    await cleanupStarted
+    let discarded = false
+    const discardAgain = bridge.discardRestoredResume(req.runId).then(() => { discarded = true })
+    const next = { ...req, runId: "next" }
+    await bridge.discardRestoredResume(next.runId)
+    assert.equal(discarded, false)
+
+    await bridge.prepareRestoredResume(next, workspace, false, t.signal)
+    assert.equal(await bridge.prewarm(workspace, false, t.signal), false)
+    assert.equal((await messages()).slice(start).filter(line => line.method === "initialize").length, 1)
+    releaseCleanup()
+    await Promise.all([disposing, discardAgain])
+    assert.equal(discarded, true)
+    await bridge.prepareRestoredResume(next, workspace, false, t.signal)
+    assert.equal((await messages()).slice(start).filter(line => line.method === "initialize").length, 2)
+  })
+
   it("falls back to a fresh Slack turn with live slack_files while early attach is stalled", async t => {
     const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS: "200",
       MOYAI_INTERNAL_URL: "http://127.0.0.1:1" }
