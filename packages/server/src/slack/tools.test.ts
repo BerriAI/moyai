@@ -61,6 +61,7 @@ async function fixture(
     writers: [] as Array<{ method: string; token?: string }>,
     botAbsent: new Set<string>(), botMissingScope: false,
     managedApproval: false,
+    platformError: undefined as { method: string; code: string } | undefined,
     beforeExport: undefined as (() => Promise<void>) | undefined,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
     channels: new Map<string, Record<string, unknown>>(),
@@ -159,6 +160,7 @@ async function fixture(
   const apiCall = WebClient.prototype.apiCall
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
+    if (method === controls.platformError?.method) throw new WebAPIPlatformError({ ok: false, error: controls.platformError.code })
     const managed = this.token === "example-managed"
     if (method.startsWith("files.") || method === "chat.postMessage") controls.writers.push({ method, token: this.token })
     if (managed && controls.botMissingScope && method.startsWith("files.")) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
@@ -329,6 +331,41 @@ test("Slack tools classify platform access denials without exposing provider cod
     assert.equal(carrier, "Moyai tool error: slack." + expected, error)
     assert.ok(!guidance.includes(error))
   }
+})
+
+test("Slack tools name why a conversation is unreachable and what to do next", async t => {
+  const { start, call, controls } = await fixture(t)
+  await start(false)
+  let id = 0
+  const check = async (name: string, args: object, expected: string, guidance: RegExp) => {
+    const response = await call(++id, name, args)
+    assert.equal(response.isError, true)
+    const [carrier, message] = response.content[0].text.split("\n")
+    assert.equal(carrier, "Moyai tool error: slack." + expected)
+    assert.match(message, guidance)
+    if (controls.platformError) assert.ok(!message.includes(controls.platformError.code))
+  }
+  const search = (channel: string) => ({ channel, query: "evidence" })
+  const thread = (channel: string) => ({ channel, threadTs: "1700.202" })
+
+  await check("search_messages", search("C3"), "not_in_channel", /\/invite/)
+  await check("read_thread", thread("C3"), "not_in_channel", /\/invite/)
+  await check("search_messages", search("C2"), "requester_not_in_channel", /join/)
+  controls.platformError = { method: "conversations.history", code: "not_in_channel" }
+  await check("search_messages", search("C5"), "not_in_channel", /\/invite/)
+  controls.platformError = { method: "conversations.info", code: "channel_not_found" }
+  await check("search_messages", search("C5"), "channel_not_found", /list_channels/)
+  controls.platformError = { method: "conversations.replies", code: "thread_not_found" }
+  await check("read_thread", thread("C5"), "thread_not_found", /root/)
+  for (const code of ["invalid_auth", "token_revoked"]) {
+    controls.platformError = { method: "conversations.info", code }
+    await check("search_messages", search("C5"), "access_denied", /reconnect Slack/)
+  }
+  controls.platformError = { method: "conversations.info", code: "restricted_action" }
+  await check("search_messages", search("C5"), "access_denied", /Slack admin/)
+  controls.platformError = undefined
+  controls.channels.set("C5", { is_archived: true })
+  await check("search_messages", search("C5"), "access_denied", /list_channels/)
 })
 
 test("Slack tools classify installation loss after access validation as access denied", async t => {

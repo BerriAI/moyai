@@ -1,5 +1,5 @@
 import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
-import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
+import { SlackAccessDenied, SlackUploadBadRequest, type SlackMembershipGap } from "./denial.js"
 import { WebAPIPlatformError, type ConversationsInfoResponse, type UsersConversationsResponse, type WebClient } from "@slack/web-api"
 import type { Run, Session } from "@moyai/shared"
 import { z } from "zod"
@@ -67,7 +67,8 @@ const sourceSchema = z.object({
 }).catchall(z.string())
 const denied = () => new WorkspaceError("Slack access is no longer available for this turn.", 403)
 const originOnly = () => new SlackAccessDenied("destination_mismatch", "Reply in the originating Slack conversation.")
-const roomDenied = () => new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.")
+const roomDenied = (gap?: SlackMembershipGap) =>
+  new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", gap)
 
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
 
@@ -84,8 +85,9 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
   if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new SlackUploadBadRequest("invalid_destination", "Choose a shared Slack channel.")
   const info = await bot.conversations.info({ channel })
   const room = info.channel
-  if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
+  if (!info.ok || !room || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
     || !(room.is_channel || room.is_group)) throw roomDenied()
+  if (!room.is_member) throw roomDenied("not_in_channel")
   if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw roomDenied()
   await checkMembership(bot, channel, ...senders)
   return room
@@ -375,7 +377,8 @@ export class SlackToolAccess {
     const { client, picked } = await this.botApp()
     if (picked.includes(channel)) return
     const room = await client.conversations.info({ channel }).then(info => info.channel, () => undefined)
-    if (room?.id !== channel || !room.is_member) throw roomDenied()
+    if (room?.id !== channel) throw roomDenied()
+    if (!room.is_member) throw roomDenied("not_in_channel")
   }
 
   private async botAppChannels() {

@@ -15,6 +15,7 @@ export const slackToolNames = {
 export const slackToolErrorClasses = [
   "slack.access_denied", "slack.request_rejected", "slack.missing_scope", "slack.rate_limited",
   "slack.delivery_unconfirmed", "slack.delivery_rejected", "slack.unavailable",
+  "slack.not_in_channel", "slack.requester_not_in_channel", "slack.channel_not_found", "slack.thread_not_found",
 ] as const
 export type SlackToolErrorClass = typeof slackToolErrorClasses[number]
 
