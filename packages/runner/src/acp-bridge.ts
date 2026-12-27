@@ -912,10 +912,16 @@ function spawnEnvironment(
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
   }
+  if (harness.id === "claude-code" && moyaiGateway && spawnEnv.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
+    spawnEnv.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
+  }
   return harness.command === "pi-acp" ? piEnvironment(spawnEnv, model, gateway, overrides) : spawnEnv
 }
 
-const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
+// Claude Code holds the first model request this long while MCP servers connect. It covers
+// Moyai's own servers; a slower gateway keeps connecting while the model works, and
+// Claude Code tells the model to search for those tools.
+const DEFAULT_MCP_STARTUP_WAIT_MS = "500"
 
 // The early attach is a serial gateway MCP handshake that often takes longer than 3s.
 // Disposing the prepared process mid-handshake makes the turn start a cold process and
@@ -1109,9 +1115,6 @@ function relaySpawnEnvironment(
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
-  if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
-    env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
-  }
   if (harness.command === "codex-acp" && process.env.MOYAI_CODEX_BUILTIN_CATALOG) {
     const config = JSON.parse(env.CODEX_CONFIG || "{}")
     // Keep the app-server catalog fixed when the authenticated model list arrives.

@@ -2907,9 +2907,14 @@ describe("ACP process reuse", () => {
     delete process.env[key]
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await turn(bridge, req)
-    assert.equal((await messages()).at(-1)!.mcpStartupWait, "5000")
-    await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
+    await turn(bridge, { ...req, env: { ...req.env, [key]: "2000" } })
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "2000")
+    // A run with personal secrets gets its own process without the gateway relay.
+    await turn(bridge, { ...req, personalSecrets: { TOKEN: "value" } })
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
+    await turn(bridge, { ...req, gatewayBaseUrl: "http://127.0.0.1/v1" })
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, undefined)
   })
 
   it("strips the runner's NODE_ENV from directly launched adapters unless the turn overrides it", async t => {
