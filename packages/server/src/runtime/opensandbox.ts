@@ -11,7 +11,7 @@ import {
   type SandboxInfo,
 } from "@alibaba-group/opensandbox"
 import type { Blueprint, RunnerActivity, RuntimeProfile, SandboxPoolsConfig } from "@moyai/shared"
-import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type RunnerReset } from "@moyai/shared"
+import { allowedHosts, RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type RunnerReset } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import { emptySandboxPoolsConfig, resolveSandboxBlueprint } from "./sandbox-pools.js"
@@ -229,10 +229,11 @@ function extractHostTarget(raw?: string): string | undefined {
 
 export function buildPluginNetworkPolicy(
   blueprint: Blueprint,
-  config: Pick<AppConfig, "publicUrl" | "internalUrl" | "litellmApiUrl">,
+  config: Pick<AppConfig, "publicUrl" | "internalUrl" | "litellmApiUrl" | "sandboxNetwork">,
   checkpointOrigins: readonly string[] = [],
 ): NetworkPolicy | undefined {
-  const network = blueprint.network
+  const own = blueprint.network
+  const network = own && own.mode !== "default" ? own : config.sandboxNetwork
   if (!network || network.mode === "default") return undefined
   if (network.mode === "airgapped") {
     return { defaultAction: "deny", egress: [] }
@@ -242,9 +243,7 @@ export function buildPluginNetworkPolicy(
     const host = extractHostTarget(url)
     if (host) targets.add(host)
   }
-  for (const target of network.egressAllowlist) {
-    if (target) targets.add(target)
-  }
+  for (const host of allowedHosts(network)) targets.add(host)
   return {
     defaultAction: "deny",
     egress: [...targets].map(target => ({ action: "allow" as const, target })),

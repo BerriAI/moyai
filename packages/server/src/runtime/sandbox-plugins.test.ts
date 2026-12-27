@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
-import { DEFAULT_SANDBOX_PLUGINS, sandboxPluginToBlueprint, type Blueprint, type RunnerActivity } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, DEFAULT_SANDBOX_PLUGINS, sandboxPluginToBlueprint, type Blueprint, type RunnerActivity } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -509,6 +509,21 @@ security:
       ["https://checkpoints.s3.amazonaws.com"],
     )
     assert.deepEqual(airgapped, { defaultAction: "deny", egress: [] })
+  })
+
+  it("applies the deployment's network rules to every sandbox type that has none of its own", () => {
+    const registry = new SandboxRegistry(new MemoryStore())
+    const config = {
+      publicUrl: "https://moyai.example.com", internalUrl: "https://moyai.example.com",
+      sandboxNetwork: { mode: "restricted" as const, egressAllowlist: ["npm", "internal-api.example.com"] },
+    }
+    const reach = (blueprint: Parameters<typeof buildPluginNetworkPolicy>[0], from: Parameters<typeof buildPluginNetworkPolicy>[1] = config) =>
+      buildPluginNetworkPolicy(blueprint, from)?.egress?.map(rule => rule.target)
+    const withoutRules = ["moyai.example.com", "registry.npmjs.org", "internal-api.example.com"]
+    assert.deepEqual(reach(registry.getBlueprint("minimal")!), withoutRules)
+    assert.deepEqual(reach(DEFAULT_BLUEPRINTS[0]!), withoutRules)
+    assert.deepEqual(reach(registry.getBlueprint("ubuntu-restricted")!), ["moyai.example.com"], "its own rules win")
+    assert.equal(reach(registry.getBlueprint("minimal")!, { ...config, sandboxNetwork: undefined }), undefined, "no rules, no limit")
   })
 
   it("enforces plugin team access when switching harnesses on a bot chat", async () => {

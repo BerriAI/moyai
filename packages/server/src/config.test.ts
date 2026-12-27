@@ -131,3 +131,9 @@ it("keeps the Teams home tenant when more tenants are allowed", () => {
   assert.deepEqual(loadConfig({ ...teams, TEAMS_ALLOWED_TENANTS: "partner" }).teams?.allowedTenants, ["partner"])
   assert.deepEqual(loadConfig(teams).teams?.allowedTenants, [])
 })
+
+it("stops the server on network rules it can't read, so sandboxes never start without them", () => {
+  assert.deepEqual(loadConfig({ MOYAI_SANDBOX_NETWORK: '{"mode":"restricted"}' }).sandboxNetwork, { mode: "restricted", egressAllowlist: [] })
+  assert.throws(() => loadConfig({ MOYAI_SANDBOX_NETWORK: '{"mode":"restrictd"}' }))
+  assert.throws(() => loadConfig({ MOYAI_SANDBOX_NETWORK: '{"mode":"restricted","allow":["npm"]}' }))
+})

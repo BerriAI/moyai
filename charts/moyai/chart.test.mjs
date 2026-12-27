@@ -72,6 +72,13 @@ it("renders the database pool environment value only when configured", () => {
   assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
 })
 
+it("passes the sandbox network rules to the server only when there are some", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_SANDBOX_NETWORK/)
+  const rendered = renderDeployment(["opensandbox.network.mode=restricted", "opensandbox.network.egressAllowlist={github,npm}"])
+  const value = JSON.parse(rendered.match(/name: MOYAI_SANDBOX_NETWORK\n\s+value: (".+")/)[1])
+  assert.deepEqual(JSON.parse(value), { mode: "restricted", egressAllowlist: ["github", "npm"] })
+})
+
 it("makes strict OpenSandbox runner identity opt-in", () => {
   const domain = "opensandbox.domain=opensandbox.example.test"
   assert.match(renderDeployment([domain]), /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)

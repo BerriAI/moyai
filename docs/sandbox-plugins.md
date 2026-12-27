@@ -68,6 +68,24 @@ lifecycle:
   warmPoolMax: 0
 ```
 
+`network` says what the sandbox may reach:
+
+| `mode` | The sandbox reaches |
+| --- | --- |
+| `default` | What `opensandbox.network` in the Helm values says. Without that, everything |
+| `restricted` | Moyai, LiteLLM, the checkpoint store, and `egressAllowlist`. This replaces the deployment's rules |
+| `airgapped` | Nothing |
+
+An `egressAllowlist` entry is a host such as `repo.maven.apache.org`, a pattern such as `*.example.com`, a CIDR, or one of these names:
+
+| Name | Hosts |
+| --- | --- |
+| `github` | `github.com`, `api.github.com`, `codeload.github.com`, `*.githubusercontent.com` |
+| `npm` | `registry.npmjs.org` |
+| `pypi` | `pypi.org`, `files.pythonhosted.org` |
+
+An allowed host can still receive data. For example, an agent that reaches `github.com` can push to any repository it has a login for.
+
 `allowSudo: false` is enforced twice, so it holds on bring-your-own images: `allowPrivilegeEscalation` is forced to `false` on the pod (`no_new_privs`, so setuid `sudo` cannot elevate), and the Moyai runner strips any passwordless `sudo` grant baked into the image at startup, refusing to start if `sudo` can still elevate afterward.
 
 For a private image, set `image.imagePullSecret` to the name of a Kubernetes image pull secret that already exists in the sandbox namespace. Moyai forwards the name to the OpenSandbox provisioner as the `moyai.imagePullSecret` extension; the credential itself never passes through Moyai.
