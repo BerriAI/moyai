@@ -2254,6 +2254,7 @@ describe("platform tools catalog and conversational automations", () => {
     const unavailable = (await call(wakeRunId, undefined, "moyai_api_routes")).result
     assert.equal(unavailable?.isError, true)
     assert.match(unavailable.content[0].text, /^Moyai tool error: mcp\.tool_unavailable\nmoyai_api_routes is unavailable in this turn\./)
+    assert.match(unavailable.content[0].text, /not registered.*Available tools on this server:.*list_automations/s)
     // It can read the automations it may edit, but not the owner's other sessions' saved wakes.
     const wakeList = parseJson((await call(wakeRunId, undefined, "list_automations")).result)
     assert.equal(wakeList.automations[0].prompt, "Summarize open PRs and failing checks")

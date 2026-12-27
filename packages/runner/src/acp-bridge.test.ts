@@ -3770,6 +3770,8 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { content: [
           { type: "text", text: "Could not verify the outcome due to a network error. Check gateway state before retrying." },
         ] } } } },
+      { name: "mcp__skills__manage_mcp", reason: "network error", errorClass: "skills.management_network_error",
+        terminal: { content: content("Could not check gateway management permissions due to a network error. Check gateway state before retrying.\nUse already-connected MCP tools, or ask a gateway admin for management access.") } },
       { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
         action: "navigate", route: "grafana.example", operation: "page.goto", browserCause: "HTTP 504",
         start: { rawInput: { action: "navigate" } },
