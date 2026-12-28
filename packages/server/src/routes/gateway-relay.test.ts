@@ -856,12 +856,13 @@ it("returns safe connector failure causes and retryability in tool results and r
       headers: { "content-type": sse ? "text/event-stream" : "application/json" },
     })
   })
-  const { send } = await mcpRelay(t)
+  const { caller } = await mcpRelay(t)
   const exporter = new InMemorySpanExporter()
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   provider.register()
   t.after(async () => { await provider.shutdown(); trace.disable() })
   for (const [id, { code, retryable, sse, http, status, detail }] of cases.entries()) await t.test(String(id), async () => {
+    const send = await caller("classification-run-" + id)
     exporter.reset()
     const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pylon-search_issues" } })
     assert.equal(response.statusCode, 200)
@@ -890,6 +891,70 @@ it("returns safe connector failure causes and retryability in tool results and r
     assert.equal(span.attributes["moyai.tool.error.detail"], error.message)
     assert.ok(!JSON.stringify([span.status, span.attributes, span.events]).includes(secret))
   })
+})
+
+it("honors Retry-After for resolved connectors without replaying calls", async t => {
+  const upstream: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    assert.equal(url, issuer + "/mcp")
+    const { id, params } = JSON.parse(String(init?.body))
+    upstream.push(params.name)
+    if (id === 1) return new Response(null, { status: 429, headers: { "Retry-After": "30" } })
+    return Response.json({ jsonrpc: "2.0", id, result: { content: [] } })
+  })
+  const { caller } = await mcpRelay(t)
+  const send = await caller("cooldown-run", "fixture-connector")
+  const nextRun = await caller("next-run", "fixture-connector")
+  const now = Date.now()
+  const clock = t.mock.method(Date, "now", () => now)
+  const call = (id: number, name: string) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name } })
+  const first = await send(call(1, "fixture-search"))
+  const blocked = await send(call(2, "fixture-read"))
+  assert.deepEqual(upstream, ["fixture-search"], "do not send another tool from the same connector")
+  for (const [id, response] of [[1, first], [2, blocked]] as const) {
+    const result = response.json()
+    assert.equal(result.id, id)
+    assert.equal(result.result.isError, true)
+    const { error } = JSON.parse(result.result.content[0].text)
+    assert.equal(error.code, "rate_limited")
+    assert.equal(error.retryAfterMs, 30_000)
+    assert.match(error.message, /do not retry/i)
+  }
+  await nextRun(call(3, "fixture-read"))
+  clock.mock.mockImplementation(() => now + 30_000)
+  await send(call(4, "fixture-read"))
+  assert.deepEqual(upstream, ["fixture-search", "fixture-read", "fixture-read"])
+})
+
+it("backs off in-band SSE rate limits without blocking unrelated tools", async t => {
+  const upstream: number[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    assert.equal(url, issuer + "/mcp")
+    const { id } = JSON.parse(String(init?.body))
+    upstream.push(id)
+    if (id !== 1) return Response.json({ jsonrpc: "2.0", id, result: { content: [] } })
+    const message = { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Too many requests" }] } }
+    return new Response("event: message\ndata: " + JSON.stringify(message) + "\n\n", {
+      headers: { "content-type": "text/event-stream", "Retry-After": "invalid" },
+    })
+  })
+  const { send } = await mcpRelay(t)
+  const call = (id: number, name: string) => send({ jsonrpc: "2.0", id, method: "tools/call", params: { name } })
+  const first = await call(1, "fixture-search")
+  const blocked = await call(2, "fixture-search")
+  const unrelated = await call(3, "other-read")
+  assert.deepEqual(upstream, [1, 3], "only the exact limited tool should be blocked")
+  assert.equal(unrelated.json().result.isError, undefined)
+  const event = JSON.parse(first.body.split("\n").find(line => line.startsWith("data: "))!.slice(6))
+  for (const result of [event, blocked.json()]) {
+    const { error } = JSON.parse(result.result.content[0].text)
+    assert.equal(error.code, "rate_limited")
+    assert.ok(error.retryAfterMs > 0 && error.retryAfterMs <= 60_000)
+  }
 })
 
 it("forwards SSE keepalives and progress before the matching connector error", { timeout: 10_000 }, async t => {

@@ -82,6 +82,30 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(await reader.getMoyaiApiDenial(id, "request"), undefined)
   })
 
+  it(`retains the longest connector cooldown across store readers (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const reader = pool ? new PostgresStore(pool) : store
+    const id = randomUUID()
+    t.after(async () => {
+      try { await pool?.query("DELETE FROM runs WHERE id = $1", [id]) } finally { await store.close() }
+    })
+    await store.init()
+    const now = Date.now()
+    await store.createRun(RunSchema.parse({
+      id, sessionId: randomUUID(), operationKey: randomUUID(), status: "running", prompt: "work",
+      harnessId: "codex", modelId: "m", writerEpoch: 1, startedAt: new Date(now).toISOString(),
+    }))
+    await store.recordMcpCooldown(id, "expired", now - 1)
+    await Promise.all([
+      store.recordMcpCooldown(id, "a", now + 30_000),
+      reader.recordMcpCooldown(id, "a", now + 15_000),
+      reader.recordMcpCooldown(id, "b", now + 60_000),
+    ])
+    assert.deepEqual((await reader.getRun(id, true))?.mcpCooldowns, { a: now + 30_000, b: now + 60_000 })
+    assert.ok(!Object.hasOwn((await reader.getRun(id))!, "mcpCooldowns"))
+  })
+
   it(`serializes concurrent updates to an unset setting (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()

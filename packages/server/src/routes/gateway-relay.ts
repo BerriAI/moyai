@@ -1,6 +1,7 @@
 import { publishedArtifact } from "./artifacts.js"
 import { adminMcpSession } from "../credentials/gateway.js"
 import { manageGateway } from "../gateway/management.js"
+import { createHash } from "node:crypto"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
@@ -51,6 +52,8 @@ interface RunAccess extends LoginRef {
 // and every request is fully authorized before the cache is consulted.
 const MCP_TOOL_LIST_FRESH_MS = 60_000
 const MCP_TOOL_LIST_CACHE_LIMIT = 256
+const MCP_DEFAULT_COOLDOWN_MS = 15_000
+const MCP_MAX_COOLDOWN_MS = 24 * 60 * 60_000
 
 function mcpHttpErrorCode(status: number) {
   if (status === 504 || status === 408) return "upstream_timeout"
@@ -93,7 +96,16 @@ function parseMcpJson(text: string): unknown {
 
 function mcpErrorFields(value: unknown) {
   if (!value || typeof value !== "object") return
-  return value as { code?: unknown; status?: unknown; detail?: unknown; message?: unknown }
+  return value as { code?: unknown; status?: unknown; detail?: unknown; message?: unknown; retryAfterMs?: unknown }
+}
+
+function mcpRetryAfterMs(header: string | null, hint?: number, now = Date.now()) {
+  const date = header && new Date(header)
+  const delay = header && /^\d+$/.test(header) ? Number(header) * 1000
+    : date && Number.isFinite(date.getTime()) && date.toUTCString() === header ? Math.max(0, date.getTime() - now)
+    : undefined
+  const validDelay = delay !== undefined && Number.isFinite(delay) ? delay : undefined
+  return Math.min(MCP_MAX_COOLDOWN_MS, Math.max(validDelay ?? hint ?? MCP_DEFAULT_COOLDOWN_MS, hint ?? 0))
 }
 
 function mcpSignalStatus(signal: string) {
@@ -138,7 +150,9 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : code === "upstream_auth" ? undefined : safeMcpErrorDetail(fields?.detail) ??
       safeMcpErrorDetail(status === undefined ? undefined : signals[statuses.indexOf(status)]) ??
       signals.map(safeMcpErrorDetail).find(Boolean)
-  return { code, status, detail }
+  const hint = fields?.retryAfterMs
+  const retryAfterMs = typeof hint === "number" && Number.isSafeInteger(hint) && hint >= 0 ? hint : undefined
+  return { code, status, detail, retryAfterMs }
 }
 
 function mcpToolError(message: unknown, id: string | number) {
@@ -196,7 +210,7 @@ async function inspectMcpToolReply(source: Readable, id: string | number) {
   })(), { objectMode: false }) }
 }
 
-function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: ReturnType<typeof classifyMcpToolError>) => object) {
+function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: ReturnType<typeof classifyMcpToolError>) => Promise<object>) {
   async function* events() {
     let pending = ""
     let record: string[] = []
@@ -229,7 +243,7 @@ function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (f
           failure = undefined
           parser.feed(record.join("").replace(/\r\n?/g, "\n"))
           if (failure) {
-            const payload = "data: " + JSON.stringify(rewrite(failure)) + ending
+            const payload = "data: " + JSON.stringify(await rewrite(failure)) + ending
             const data = record.findIndex(field => dataField.test(field))
             for (const [index, field] of record.entries()) {
               if (index === data) yield payload
@@ -504,7 +518,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           console.warn(`[moyai-gateway] expired run credential refused run=${access.runId} path=${path}`)
           return reply.code(401).send({ error: "Run credential expired" })
         }
-        const run = await store.getRun(access.runId)
+        const run = await store.getRun(access.runId, mcp)
         const session = run && await store.getSession(run.sessionId)
         const closing = mcp && request.method === "DELETE"
         const refuseInactive = (reason: string) => {
@@ -773,7 +787,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
           .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
         const mcpToolCallId = rpc?.method === "tools/call" && !isArtifactTool(rpc.params?.name) ? rpc.id : undefined
-        const mcpToolFailurePayload = (code: McpToolCode, status?: number, detail = mcpToolCauses[code]) => {
+        const toolName = rpc?.params?.name
+        const connector = servers ?? access.connectorId
+        const cooldownKey = mcpToolCallId !== undefined && typeof toolName === "string"
+          ? createHash("sha256").update(JSON.stringify(connector ? ["connector", connector] : ["tool", toolName])).digest("hex")
+          : undefined
+        const mcpToolFailurePayload = (code: McpToolCode, status?: number, detail = mcpToolCauses[code], retryAfterMs?: number) => {
+          if (retryAfterMs !== undefined) detail = `${mcpToolCauses.rate_limited}. Do not retry for ${Math.ceil(retryAfterMs / 1000)} seconds.`
           relaySpan.setAttributes({
             "moyai.tool.error.type": "mcp." + code,
             "moyai.tool.error.detail": detail,
@@ -783,13 +803,20 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return {
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
               type: "text", text: JSON.stringify({ error: {
-                code, status, message: detail, retryable: mcpToolRetryable(code, status),
+                code, status, message: detail, retryable: mcpToolRetryable(code, status), retryAfterMs,
               } }),
             }] },
           }
         }
-        const mcpToolFailure = (code: McpToolCode, status?: number, detail?: string) =>
-          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(code, status, detail))
+        const mcpToolFailure = (code: McpToolCode, status?: number, detail?: string, retryAfterMs?: number) =>
+          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(code, status, detail, retryAfterMs))
+        const noteMcpLimit = async (code: McpToolCode, response: Response, hint?: number) => {
+          if (code !== "rate_limited") return
+          const now = Date.now()
+          const retryAfterMs = mcpRetryAfterMs(response.headers.get("retry-after"), hint, now)
+          if (cooldownKey && retryAfterMs > 0) await store.recordMcpCooldown(run.id, cooldownKey, now + retryAfterMs)
+          return retryAfterMs
+        }
         const mcpFailure = (status: number, code: string | undefined, cause: string, retryable: boolean) => {
           relaySpan.setAttribute("http.response.status_code", status)
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
@@ -988,6 +1015,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             const revision = access.runRevision
               ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
             if (revision === null) throw new SignInRequired()
+            const remaining = cooldownKey ? (run.mcpCooldowns?.[cooldownKey] ?? 0) - Date.now() : 0
+            if (remaining > 0) {
+              relaySpan.setAttribute("moyai.gateway.mcp_cooldown_hit", true)
+              return mcpToolFailure("rate_limited", 429, undefined, remaining)
+            }
             // Only stateless, cursor-free discovery is cacheable: a request
             // bound to an MCP session or paging a cursor always goes upstream.
             // The key carries the credential revision, the effective server
@@ -1122,7 +1154,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           if (mcpToolCallId !== undefined && response.status >= 400 && response.status <= 599 &&
             !(response.status === 404 && mcpSession !== undefined)) {
             void response.body?.cancel().catch(() => {})
-            return mcpToolFailure(mcpToolHttpErrorCode(response.status), response.status)
+            const code = mcpToolHttpErrorCode(response.status)
+            return mcpToolFailure(code, response.status, undefined, await noteMcpLimit(code, response))
           }
           if (!response.ok || (!mcp && !script && !response.body)) {
             stopKeepAlive()
@@ -1216,12 +1249,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           let source = Readable.fromWeb(response.body)
           if (mcpToolCallId !== undefined && response.status === 200) {
             if (isEventStream) {
-              source = rewriteMcpToolEvents(source, mcpToolCallId, ({ code, status, detail }) => mcpToolFailurePayload(code, status, detail))
+              source = rewriteMcpToolEvents(source, mcpToolCallId, async ({ code, status, detail, retryAfterMs }) =>
+                mcpToolFailurePayload(code, status, detail, await noteMcpLimit(code, response, retryAfterMs)))
             } else {
               const inspected = await inspectMcpToolReply(source, mcpToolCallId)
               if (inspected.failure) {
-                const { code, status, detail } = inspected.failure
-                return mcpToolFailure(code, status, detail)
+                const { code, status, detail, retryAfterMs } = inspected.failure
+                return mcpToolFailure(code, status, detail, await noteMcpLimit(code, response, retryAfterMs))
               }
               source = inspected.source
             }

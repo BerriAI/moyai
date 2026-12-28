@@ -59,6 +59,8 @@ export type MoyaiApiDenial = {
   errorClass: `orchestration.moyai_api.${string}`
 }
 const MAX_RUN_API_DENIALS = 128
+const MAX_RUN_MCP_COOLDOWNS = 128
+type RunWithMcpCooldowns = Run & { mcpCooldowns?: Record<string, number> }
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -267,7 +269,8 @@ export interface Store {
 
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
-  getRun(id: string): Promise<Run | null>
+  getRun(id: string, includeMcpCooldowns?: boolean): Promise<RunWithMcpCooldowns | null>
+  recordMcpCooldown(runId: string, key: string, until: number): Promise<void>
   githubPermissionDenials(runId: string): Promise<Record<string, string>>
   recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
   getMoyaiApiDenial(runId: string, key: string): Promise<MoyaiApiDenial | undefined>
@@ -1538,9 +1541,21 @@ export class PostgresStore implements Store {
     return r
   }
 
-  async getRun(id: string): Promise<Run | null> {
+  async getRun(id: string, includeMcpCooldowns = false): Promise<RunWithMcpCooldowns | null> {
     const [row] = await this.db.select().from(runsTable).where(eq(runsTable.id, id))
-    return row ? mapRun(row) : null
+    return row ? { ...mapRun(row), ...(includeMcpCooldowns && { mcpCooldowns: row.mcpCooldowns }) } : null
+  }
+
+  async recordMcpCooldown(runId: string, key: string, until: number) {
+    const cooldowns = runsTable.mcpCooldowns
+    await this.db.update(runsTable).set({ mcpCooldowns: sql`
+      COALESCE((SELECT jsonb_object_agg(key, value) FROM (
+        SELECT key, value FROM jsonb_each(${cooldowns})
+        WHERE key <> ${key}::text AND value::bigint > ${Date.now()}
+        ORDER BY value DESC LIMIT ${MAX_RUN_MCP_COOLDOWNS - 1}
+      ) AS active), '{}'::jsonb)
+      || jsonb_build_object(${key}::text, GREATEST(${until}::bigint, (${cooldowns} ->> ${key}::text)::bigint))
+    ` }).where(and(eq(runsTable.id, runId), isNull(runsTable.finishedAt)))
   }
 
   async githubPermissionDenials(runId: string) {
@@ -2728,6 +2743,7 @@ export class MemoryStore implements Store {
   private runTimings = new Map<string, Set<string>>()
   private runGitHubDenials = new Map<string, Record<string, string>>()
   private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
+  private runMcpCooldowns = new Map<string, Record<string, number>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
   /** Pins on other people's sessions, by user and then session. */
   private memberPins = new Map<string, Map<string, boolean>>()
@@ -2987,9 +3003,18 @@ export class MemoryStore implements Store {
     if (r.initiatorUserId) this.notifyUserSessions(r.initiatorUserId)
     return { ...r }
   }
-  async getRun(id: string): Promise<Run | null> {
+  async getRun(id: string, includeMcpCooldowns = false): Promise<RunWithMcpCooldowns | null> {
     const r = this.runs.get(id)
-    return r ? { ...r } : null
+    return r ? { ...r, ...(includeMcpCooldowns && { mcpCooldowns: this.runMcpCooldowns.get(id) }) } : null
+  }
+  async recordMcpCooldown(runId: string, key: string, until: number) {
+    const run = this.runs.get(runId)
+    if (!run || run.finishedAt) return
+    const cooldowns = this.runMcpCooldowns.get(runId) ?? {}
+    const now = Date.now()
+    const active = Object.entries(cooldowns).filter(([name, deadline]) => name !== key && deadline > now)
+      .sort((a, b) => b[1] - a[1]).slice(0, MAX_RUN_MCP_COOLDOWNS - 1)
+    this.runMcpCooldowns.set(runId, { ...Object.fromEntries(active), [key]: Math.max(until, cooldowns[key] ?? 0) })
   }
   async githubPermissionDenials(runId: string) {
     return this.runGitHubDenials.get(runId) ?? {}
@@ -3091,7 +3116,10 @@ export class MemoryStore implements Store {
       executingAt: existing.executingAt ?? patch.executingAt ?? null,
     }
     this.runs.set(id, next)
-    if (patch.finishedAt) this.runApiDenials.delete(id)
+    if (patch.finishedAt) {
+      this.runApiDenials.delete(id)
+      this.runMcpCooldowns.delete(id)
+    }
     return { ...next }
   }
 
@@ -3668,7 +3696,8 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
-  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
+  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, moyaiApiDenials: _moyaiApiDenials,
+    mcpCooldowns: _mcpCooldowns, ...run } = r
   return {
     ...run,
     status: r.status as Run["status"],
