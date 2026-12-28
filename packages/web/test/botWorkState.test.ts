@@ -1,43 +1,42 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { botState, groupBotWork, outcomeProgress, workStatus, type BotWork } from "../src/components/botWorkState"
+import { SessionSchema } from "@moyai/shared"
+import { dailyCounts, outcomeHeadline } from "../src/components/outcomeNumbers"
+import { botState } from "../src/components/botWorkState"
 
-test("work lands in exactly one group: open pull requests to review, live work, or finished", () => {
-  const pr = (status: string) => [{ repository: "acme/app", prNumber: 1, branch: "fix", status }]
-  const item = (id: string, status: BotWork["status"], pullRequests?: BotWork["pullRequests"]): BotWork =>
-    ({ id, title: id, status, automationId: null, updatedAt: "", pullRequests })
-  const groups = groupBotWork([
-    item("queued", "queued"), item("asks", "waiting_approval"), item("draft", "not_started"),
-    item("open", "completed", pr("open")), item("still-pushing", "running", pr("open")),
-    item("merged", "completed", pr("merged")), item("failed", "failed"), item("stopped", "interrupted"),
-  ])
-  const ids = (work: BotWork[]) => work.map(row => row.id)
-  assert.deepEqual(ids(groups.review), ["open"])
-  assert.deepEqual(ids(groups.working), ["queued", "asks", "draft", "still-pushing"])
-  assert.deepEqual(ids(groups.done), ["merged", "failed", "stopped"])
-  assert.equal(workStatus.waiting_approval, "Needs approval")
+const at = "2026-12-01T12:00:00Z"
+const session = (change: object) => SessionSchema.parse({
+  id: "chat", userId: "alex", botId: "bot", isBotChat: true, title: "Bot", harnessId: "h", modelId: "m", blueprintId: "b", createdAt: at, updatedAt: at, lastActiveAt: at, ...change,
 })
 
-test("a goal's progress comes only from its recorded numbers, in whichever direction it started", () => {
-  const label = (values: number[], target: number | null) =>
-    outcomeProgress("active", { target, points: values.map((value, day) => ({ date: `2026-12-0${day + 1}`, value })) }).label
-  assert.equal(label([1.9, 0.9], 0.5), "Getting closer to target")
-  assert.equal(label([1.9, 2.4], 0.5), "Moving away from target")
-  assert.equal(label([10, 40], 50), "Getting closer to target")
-  assert.equal(label([10, 4], 50), "Moving away from target")
-  assert.equal(label([1.9, 0.3], 0.5), "Target reached")
-  assert.equal(label([10, 60], 50), "Target reached")
-  assert.equal(label([10, 10], 50), "No change yet")
-  assert.equal(label([10], 50), "Not at target yet")
-  assert.equal(label([10, 20], null), "No target set")
-  assert.equal(label([], 50), "Not measured yet")
-  assert.equal(outcomeProgress("active").label, "Not measured yet")
-  assert.equal(outcomeProgress("paused").label, "Paused")
+test("a bot needs you when it or anything it started is waiting, ahead of running work", () => {
+  const chat = session({})
+  const task = session({ id: "task", isBotChat: false, taskKey: "t", parentSessionId: "chat", status: "running" })
+  // A session a task started may not name the bot itself.
+  const child = session({ id: "child", isBotChat: false, botId: null, parentSessionId: "task" })
+  assert.equal(botState("bot", [chat]), undefined)
+  assert.equal(botState("bot", [chat, task]), "Working")
+  assert.equal(botState("bot", [chat, task, { ...child, status: "waiting_approval" }]), "Needs you")
+  assert.equal(botState("bot", [{ ...chat, needsYou: "Pick a region" }]), "Needs you")
+  assert.equal(botState("bot", [{ ...chat, needsYou: "Pick a region", sharedBy: "Sam" }]), undefined)
+  assert.equal(botState("other", [chat, task]), undefined)
 })
 
-test("a bot's sidebar line puts a waiting approval ahead of running work", () => {
-  assert.equal(botState([{ status: "running" }, { status: "waiting_approval" }]), "Needs you")
-  assert.equal(botState([{ status: "idle" }, { status: "running" }]), "Working")
-  assert.equal(botState([{ status: "checkpointing" }]), undefined)
-  assert.equal(botState([{ status: "idle" }]), undefined)
+const metric = (change: object) => ({
+  id: "m", name: "issues fixed", unit: "", howComputed: "x", kind: "count" as const, target: null, isPrimary: true, counted: [], updatedAt: at, points: [], ...change,
+})
+
+test("a count shows today and the week, with a day of no work as zero", () => {
+  const points = [{ date: "2026-12-20", value: 9 }, { date: "2026-12-24", value: 3 }, { date: "2026-12-26", value: 2 }]
+  assert.deepEqual(dailyCounts(points, "2026-12-26", 4).map(point => point.value), [0, 3, 0, 2])
+  assert.deepEqual(outcomeHeadline(metric({ points }), "2026-12-26"), { value: "2", detail: "issues fixed today, 14 in the last 7 days" })
+  assert.deepEqual(outcomeHeadline(metric({ points }), "2026-12-27"), { value: "0", detail: "issues fixed today, 5 in the last 7 days" })
+  assert.equal(dailyCounts([], "2026-12-26").length, 1)
+})
+
+test("a level shows its latest reading and what it was a week before", () => {
+  const level = metric({ name: "failing tests", kind: "level", points: [{ date: "2026-12-10", value: 9 }, { date: "2026-12-18", value: 6 }, { date: "2026-12-26", value: 1 }] })
+  assert.deepEqual(outcomeHeadline(level, "2026-12-26"), { value: "1", detail: "failing tests, was 6 on Dec 18" })
+  assert.equal(outcomeHeadline(metric({ name: "failing tests", kind: "level", points: [{ date: "2026-12-26", value: 4 }] }), "2026-12-26").detail, "failing tests")
+  assert.equal(outcomeHeadline(metric({ kind: "level" }), "2026-12-26").value, "–")
 })

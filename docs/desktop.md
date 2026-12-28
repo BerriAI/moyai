@@ -31,6 +31,8 @@ If the deployment is behind Cloudflare Access, the browser's Access session is p
 
 Password accounts can also sign in directly in the app.
 
+Connecting an MCP server opens your browser too, so it can reuse the identity provider session there. That browser must be signed in to Moyai.
+
 ## Build a package
 
 ```sh

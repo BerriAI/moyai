@@ -126,6 +126,7 @@ export const botsTable = pgTable("bots", {
   systemPrompt: text("system_prompt").notNull().default(""),
   maxChildSessions: integer("max_child_sessions").notNull().default(5),
   githubIdentity: text("github_identity").$type<NonNullable<Bot["githubIdentity"]>>().notNull().default("owner"),
+  schedulePaused: boolean("schedule_paused").notNull().default(false),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -608,6 +609,7 @@ WHERE kind IN ('artifact_published', 'preview_published')`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS github_identity TEXT NOT NULL DEFAULT 'owner'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -758,4 +760,17 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   visitors INTEGER NOT NULL,
   PRIMARY KEY (day, page)
 )`,
+// Work already counted toward an outcome, so counting the same work again changes nothing.
+`CREATE TABLE IF NOT EXISTS outcome_counts (
+  outcome_id TEXT NOT NULL REFERENCES outcomes(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  PRIMARY KEY (outcome_id, key)
+)`,
+// An outcome no longer needs a schedule. Its old check-in prompts named two
+// tools that are gone, so drop just those lines and keep any edits.
+`ALTER TABLE outcomes ALTER COLUMN cron_expression DROP NOT NULL`,
+`UPDATE automations SET prompt = REPLACE(REPLACE(prompt,
+  E'\\nKeep one to three simple dashboards current with upsert_dashboard so a person can see how it''s going at a glance.', ''),
+  E'\\nPost to your feed with post_feed when there''s something worth saying: what you did, what you''re seeing, what''s blocking you, or what you learned. Keep posts short and specific.', '')
+  WHERE (prompt LIKE '%upsert_dashboard%' OR prompt LIKE '%post_feed%') AND id IN (SELECT automation_id FROM outcomes)`,
 ]

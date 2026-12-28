@@ -7,8 +7,11 @@ import { Readable } from "node:stream"
 import { describe, it } from "node:test"
 import { isDeepStrictEqual } from "node:util"
 import Fastify from "fastify"
-import { ALWAYS_LOAD_TOOL_META, type RunnerTurnRequest } from "@moyai/shared"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { ALWAYS_LOAD_TOOL_META, type Run, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
+import { githubPrincipal } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -33,7 +36,7 @@ function fixture(mode = "dev", endpoints: string[] = [], store?: Store) {
   })
 }
 
-async function activeRun(store: Store, sessionId: string, id: string) {
+async function activeRun(store: Store, sessionId: string, id: string, initiatorSource: Run["initiatorSource"] = "web") {
   const original = (await store.getSession(sessionId))!
   const session = original.sandboxId ? original : (await store.updateSession(sessionId, { sandboxId: `sbx-${sessionId}`, writerEpoch: 1 }))!
   await store.createRun({
@@ -47,7 +50,7 @@ async function activeRun(store: Store, sessionId: string, id: string) {
     sandboxId: session.sandboxId,
     writerEpoch: session.writerEpoch,
     initiatorUserId: session.userId,
-    initiatorSource: "web",
+    initiatorSource,
     traceId: null,
     error: null,
     startedAt: new Date().toISOString(),
@@ -80,6 +83,7 @@ function toolCaller(
     })
     return {
       statusCode: response.statusCode,
+      body: response.body,
       result: response.statusCode === 200 ? (JSON.parse(response.body).result as ToolResult) : undefined,
     }
   }
@@ -1084,6 +1088,41 @@ describe("control plane orchestration MCP", () => {
     assert.equal(start?.taskOrigin, undefined)
   })
 
+  it("starts the owner's other sessions and bot chats with the owner's access when their own turn messages them", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const userId = "user-dev"
+    const bot = async () => (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Mobile" } })).json().bot
+    const chat = async () => (await app.inject({ method: "POST", url: `/api/bots/${(await bot()).id}/chat` })).json().session.id as string
+    const session = async () => (await orchestrator.createSession({ userId, title: "Other" })).id
+    const caller = await orchestrator.createSession({ userId, title: "Caller" })
+    await activeRun(store, caller.id, "run-owner")
+    const send = async (sessionId: string) => {
+      const sent = parseJson((await call("run-owner", undefined, "send_message", { sessionId, prompt: "Audit the repo" })).result)
+      assert.equal(sent.delivery, "started")
+      return (await store.getRun(sent.run.id))!
+    }
+    for (const target of [await chat(), await session()]) {
+      const run = await send(target)
+      assert.equal(run.initiatorSource, "web")
+      assert.equal(await githubPrincipal(store, run), userId)
+      // The agent wrote the message, so that turn cannot pass the owner's access on.
+      assert.equal(((await store.turnStart(target, run.id))?.taskOrigin as { agentStarted?: boolean })?.agentStarted, true)
+    }
+
+    // An automation's session keeps the automation's own access.
+    const automated = await session()
+    await store.updateSession(automated, { automationId: "auto-other", taskKey: "task-other" })
+    assert.equal(await githubPrincipal(store, await send(automated)), null)
+
+    // Someone else steered this turn, so it cannot reach the owner's other sessions at all.
+    const other = await session()
+    await store.updateGatewayGrant("slack:turn:run-owner:participant:1", async () => "test-marker")
+    assert.equal((await call("run-owner", undefined, "send_message", { sessionId: other, prompt: "Audit the repo" })).result?.isError, true)
+    assert.equal((await store.listRuns(other)).length, 0)
+  })
+
   it("passes the owner's grant from an interactive wake and an automation task turn to spawned children", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
@@ -1146,6 +1185,61 @@ describe("control plane orchestration MCP", () => {
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
     // The automation mark chains with the grant.
     assert.equal((grandchildStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
+  })
+
+  it("classifies rejected sends on the server span without exposing target existence", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const parent = await orchestrator.createSession({ userId: "alex" })
+    const caller = await orchestrator.createSession({ userId: "alex", parentSessionId: parent.id })
+    const foreign = await orchestrator.createSession({ userId: "sam" })
+    await activeRun(store, caller.id, "run-send")
+    const call = toolCaller(app, config, store)
+    const start = t.mock.method(orchestrator, "startWebTurn")
+    const steer = t.mock.method(orchestrator, "steerWebTurn")
+    const log = t.mock.method(console, "info", () => {})
+
+    const send = async (sessionId: string) => {
+      exporter.reset()
+      const response = await call("run-send", undefined, "send_message", { sessionId, prompt: "Do not deliver" })
+      assert.equal(response.statusCode, 200)
+      const span = exporter.getFinishedSpans().find(s => s.name === "POST /api/internal/orchestration/:runId")
+      assert.ok(span)
+      return { ...response, failure: span.attributes["moyai.tool.error.type"] }
+    }
+    const missing = await send("missing-session")
+    const foreignOwner = await send(foreign.id)
+    const outOfScope = await send(parent.id)
+    t.mock.method(store, "sessionExists", async () => { throw new Error("Private lookup diagnostic") })
+    const lookupFailed = await send("missing-session")
+
+    assert.equal(start.mock.callCount(), 0)
+    assert.equal(steer.mock.callCount(), 0)
+    const responses = [missing, foreignOwner, outOfScope, lookupFailed]
+    assert.ok(responses.every(response => response.body === missing.body))
+    const classes = [
+      "orchestration.target_not_found", "orchestration.target_access_denied", "orchestration.target_access_denied",
+      "orchestration.target_lookup_failed",
+    ]
+    assert.deepEqual(responses.map(response => response.failure), classes)
+    assert.deepEqual(log.mock.calls.map(call => JSON.parse(String(call.arguments[0]))), classes.map(failure => ({
+      message: "Orchestration send rejected", runId: "run-send", failure,
+    })))
+    const { result } = missing
+    assert.equal(result?.isError, true)
+    assert.match(result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+    const payload = parseJson(result)
+    assert.equal(payload.error, "Session not found.")
+    assert.match(payload.message, /Call list_sessions/)
+    assert.match(payload.message, /Do not retry this session ID/)
   })
 
   it("returns a terminal read_session result for missing and inaccessible targets", async t => {
@@ -2033,6 +2127,175 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(parseJson(admin.result).actingRole, "member")
   })
 
+  it("names the rejected schedule field and tells the caller not to retry unchanged", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const session = await orchestrator.createSession({ userId: "alice" })
+    await activeRun(store, session.id, "run-schedule-invalid")
+    const call = toolCaller(app, config, store)
+    for (const [schedule, field] of [
+      [{ cron: "0 9 * * *", timezone: "Not/A_Zone" }, "timezone"],
+      [{ cron: "bad cron", timezone: "UTC" }, "cron"],
+      [{ cron: "99 9 * * *", timezone: "UTC" }, "cron"],
+      [{ delaySeconds: 60, timezone: "UTC" }, "timezone"],
+      [{ at: "2099-01-01T00:00:00Z", timezone: "UTC" }, "timezone"],
+      [{ at: "2020-01-01T00:00:00Z" }, "at"],
+      [{ delaySeconds: Number.MAX_SAFE_INTEGER }, "delaySeconds"],
+      [{}, "schedule"],
+      [{ cron: "0 9 * * *", delaySeconds: 60 }, "schedule"],
+    ] as const) {
+      await t.test(`${field}: ${JSON.stringify(schedule)}`, async () => {
+        const { result } = await call("run-schedule-invalid", undefined, "schedule_task", { prompt: "Check in", ...schedule })
+        assert.equal(result?.isError, true)
+        const payload = parseJson(result)
+        assert.match(result.content[0].text, /^Moyai tool error: orchestration\.invalid_schedule\n/)
+        assert.ok(result.content[0].text.includes(payload.error))
+        assert.equal(payload.field, field)
+        assert.equal(payload.retryable, false)
+        assert.match(payload.message, /do not retry the unchanged call/i)
+      })
+    }
+  })
+
+  it("distinguishes invalid metric input from storage failures", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Metric bot" } })).json().bot
+    const session = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
+    await activeRun(store, session.id, "run-metric")
+    const call = toolCaller(app, config, store)
+    const invoke = async (tool: string, input: Record<string, unknown>) => {
+      const { result } = await call("run-metric", undefined, tool, input)
+      assert.ok(result)
+      return result
+    }
+    const setup = { statement: "Track progress", metric: { id: "level", name: "remaining work", kind: "level", howComputed: "Open items" } }
+    const outcome = parseJson(await invoke("set_outcome", setup))
+    assert.equal(outcome.ok, true)
+    for (const [input, field] of [
+      [{ key: "" }, "key"],
+      [{ key: "example", amount: 0 }, "amount"],
+      [{ key: "example", id: "unknown" }, "id"],
+      [{ key: "example", id: "" }, "id"],
+      [{ key: "example", id: "level" }, "id"],
+      [{ key: "example" }, "id"],
+    ] as const) {
+      await t.test(`invalid count: ${JSON.stringify(input)}`, async () => {
+        const result = await invoke("count_metric", input)
+        assert.equal(result.isError, true)
+        assert.match(result.content[0].text, /^Moyai tool error: orchestration\.invalid_input\n/)
+        const payload = parseJson(result)
+        assert.equal(payload.field, field)
+        assert.equal(payload.retryable, false)
+        assert.match(payload.message, /do not retry the unchanged call/i)
+      })
+    }
+    await t.test("invalid set_outcome names the rejected field", async () => {
+      const result = await invoke("set_outcome", { ...setup, timezone: "Not/A_Zone" })
+      assert.equal(result.isError, true)
+      assert.match(result.content[0].text, /^Moyai tool error: orchestration\.invalid_input\n/)
+      const payload = parseJson(result)
+      assert.equal(payload.field, "timezone")
+      assert.equal(payload.retryable, false)
+      assert.match(payload.message, /do not retry the unchanged call/i)
+    })
+    assert.equal(parseJson(await invoke("set_outcome", { ...setup, metric: {
+      ...setup.metric, id: "done", kind: "count",
+    } })).ok, true)
+    assert.equal(parseJson(await invoke("count_metric", { key: "worked", id: "done" })).counted, true)
+    t.mock.method(store, "updateOutcomeData", async () => { throw new Error("Storage unavailable") })
+    const failed = await invoke("count_metric", { key: "example", id: "done" })
+    assert.equal(failed.isError, true)
+    assert.match(failed.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
+  })
+
+  it("classifies rejected outcome reads on the server span without exposing target existence", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const session = await orchestrator.createSession({ userId: "alice", automationId: "standalone-automation" })
+    assert.equal(session.botId, null)
+    await store.updateSession(session.id, { taskKey: "op-run-outcome-state" })
+    await activeRun(store, session.id, "run-outcome-state", "automation")
+    await store.appendEvent(session.id, "run-outcome-state", "user_message", { text: "Check in", background: true })
+    const call = toolCaller(app, config, store)
+    const log = t.mock.method(console, "info", () => {})
+    const now = new Date().toISOString()
+    const own = {
+      id: "own-outcome", ownerId: "alice", botId: "example-bot", statement: "Follow up",
+      state: "active" as const, automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now,
+    }
+    const hiddenBot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Hidden bot", incognito: true } })).json().bot
+    await store.upsertOutcome(own)
+    await store.upsertOutcome({ ...own, id: "foreign-outcome", ownerId: "bob" })
+    await store.upsertOutcome({ ...own, id: "hidden-outcome", botId: hiddenBot.id })
+
+    for (const tool of ["outcome_state", "read_feed"]) {
+      await t.test(tool, async () => {
+        const read = async (outcomeId?: string) => {
+          exporter.reset()
+          log.mock.resetCalls()
+          const response = await call("run-outcome-state", undefined, tool, outcomeId ? { outcomeId } : {})
+          assert.equal(response.statusCode, 200)
+          const span = exporter.getFinishedSpans().find(s => s.name === "POST /api/internal/orchestration/:runId")
+          assert.ok(span)
+          return { ...response, attributes: span.attributes, logs: log.mock.calls.map(call => JSON.parse(String(call.arguments[0]))) }
+        }
+        const assertCause = (response: Awaited<ReturnType<typeof read>>, failure: string) => {
+          assert.equal(response.attributes["moyai.tool.name"], tool)
+          assert.equal(response.attributes["moyai.tool.error.type"], failure)
+          assert.deepEqual(response.logs, [{ message: "Orchestration outcome rejected", runId: "run-outcome-state", tool, failure }])
+        }
+        const success = await read(own.id)
+        if (tool === "outcome_state") assert.equal(parseJson(success.result).outcome.id, own.id)
+        else assert.deepEqual(parseJson(success.result), { posts: [] })
+        const noSession = await read()
+        assert.equal(noSession.result?.isError, true)
+        assert.match(noSession.result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+        const absent = parseJson(noSession.result)
+        assert.match(absent.error, /This session isn't working on an outcome/)
+        assert.match(absent.message, /do not retry without outcomeId.*Pass outcomeId.*list_outcomes/i)
+        assert.equal(absent.retryable, false)
+        assertCause(noSession, "orchestration.no_session_outcome")
+
+        const missing = await read("missing-outcome")
+        const foreign = await read("foreign-outcome")
+        const hidden = await read("hidden-outcome")
+        assert.equal(foreign.body, missing.body)
+        assert.equal(hidden.body, missing.body)
+        assert.equal(missing.result?.isError, true)
+        assert.match(missing.result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+        assert.deepEqual(parseJson(missing.result), {
+          error: "Outcome not found.",
+          message: "Do not retry this outcomeId. Call list_outcomes to find an outcome in your scope.",
+          retryable: false,
+        })
+        assertCause(missing, "orchestration.target_not_found")
+        assertCause(foreign, "orchestration.target_access_denied")
+        assertCause(hidden, "orchestration.target_access_denied")
+
+        const lookup = t.mock.method(store, "getOutcome", async () => { throw new Error("Private lookup diagnostic") })
+        try {
+          const failed = await read("missing-outcome")
+          assert.equal(failed.result?.isError, true)
+          assert.match(failed.result.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
+          const failure = parseJson(failed.result)
+          assert.equal(failure.retryable, true)
+          assert.equal(failure.message, "Could not check which outcome to read due to a temporary lookup error. Retry shortly.")
+          assert.doesNotMatch(failed.body, /Private lookup diagnostic/)
+          assertCause(failed, "orchestration.target_lookup_failed")
+        } finally { lookup.mock.restore() }
+      })
+    }
+  })
+
   it("classifies missing, inaccessible and failed outcome feed reads", async (t) => {
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)
@@ -2196,6 +2459,7 @@ describe("platform tools catalog and conversational automations", () => {
     const unavailable = (await call(wakeRunId, undefined, "moyai_api_routes")).result
     assert.equal(unavailable?.isError, true)
     assert.match(unavailable.content[0].text, /^Moyai tool error: mcp\.tool_unavailable\nmoyai_api_routes is unavailable in this turn\./)
+    assert.match(unavailable.content[0].text, /not registered.*Available tools on this server:.*list_automations/s)
     // It can read the automations it may edit, but not the owner's other sessions' saved wakes.
     const wakeList = parseJson((await call(wakeRunId, undefined, "list_automations")).result)
     assert.equal(wakeList.automations[0].prompt, "Summarize open PRs and failing checks")
