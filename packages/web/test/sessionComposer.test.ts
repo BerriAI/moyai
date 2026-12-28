@@ -174,6 +174,7 @@ test("Customizations explains why Knowledge is unavailable without an account an
   assert.match(container.textContent ?? "", /Knowledge requires an account/)
   assert.equal(container.querySelector('a[href="/customizations/mcp"]')?.textContent, "MCPs")
 
+  assert.equal(container.querySelector('a[href="/customizations/agents"]')?.textContent, "Agents")
   await renderCustomizations(true, React.createElement("h1", null, "Your saved knowledge"))
   assert.equal(container.querySelector("h1")?.textContent, "Your saved knowledge")
   assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)

@@ -305,3 +305,12 @@ export type TeamsSetupView = { id: string } & (
   | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
   | { state: "failed"; error: string }
 )
+
+/** Public catalog fields only. Never expose the gateway's upstream configuration. */
+export interface GatewayAgent {
+  botId?: string
+  id: string
+  name: string
+  description: string
+  skills: string[]
+}

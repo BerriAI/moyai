@@ -21,3 +21,15 @@ export interface GatewayOptionsView {
   loginRegistrationSummary: GatewayLoginRegistrationSummary | null
   updatedAt: string | null
 }
+
+export interface A2AGatewayOptionsInput {
+  enabled?: boolean
+  /** Gateway agent name template with a {botId} placeholder, null to restore the default. */
+  agentTemplate?: string | null
+}
+
+export interface A2AGatewayOptionsView {
+  enabled: boolean
+  agentTemplate: string
+  updatedAt: string | null
+}

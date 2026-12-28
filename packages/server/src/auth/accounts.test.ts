@@ -11,6 +11,7 @@ import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 import { desktopKeyPair, openSignIn } from "@moyai/shared/desktop-sign-in"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { GatewayCredentials } from "../credentials/gateway.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import { ProfileStore } from "../profiles.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -669,6 +670,9 @@ describe("accounts, roles and settings", () => {
     let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      if (String(url).endsWith("/v1/agents")) return Response.json([{
+        agent_id: "reviewer", agent_name: "Reviewer", litellm_params: { api_key: "private" },
+      }])
       lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
@@ -726,7 +730,18 @@ describe("accounts, roles and settings", () => {
     assert.equal((await login.request(user.id, "/v1/models", {}, turn.revision, onUpstreamRequest)).status, 200)
     assert.equal(lastSignal, signal)
     assert.deepEqual(events, ["start", "finish"])
-    const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
+    const client = new LiteLLMGateway(config, login, gateway)
+    const access = await client.runnerAccess(user.id, "turn", "", true)
+    const credentials = new GatewayCredentials(store, client)
+    assert.ok(access.gatewayRevision)
+    const delegate = credentials.delegationRequest(user.id, access.gatewayRevision)!
+    last = ""
+    await delegate("/a2a/moyai-worker", { method: "POST" })
+    assert.equal(last, "Bearer " + first)
+    last = ""
+    const catalog = await call("GET", "/api/integrations/agents", member)
+    assert.deepEqual(catalog.json(), { agents: [{ id: "reviewer", name: "Reviewer", description: "", skills: [] }] })
+    assert.equal(last, "Bearer " + first)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
     const discover = () => call("POST", "/api/management", member, { group: "discover" })
@@ -742,6 +757,9 @@ describe("accounts, roles and settings", () => {
     assert.equal((await save(first)).statusCode, 409)
     revision = await currentRevision()
     assert.equal(await login.hasActiveGrant(user.id, turn.revision), false)
+    last = ""
+    await assert.rejects(delegate("/a2a/moyai-worker", { method: "POST" }))
+    assert.equal(last, "", "an old turn must not use the replacement key or deployment credential")
     assert.equal((await call("GET", "/api/models", member)).statusCode, 200)
     assert.ok(String(last) === "Bearer " + second)
     beforeValidation = async () => {
