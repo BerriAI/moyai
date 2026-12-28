@@ -3,20 +3,21 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import type { IncomingMessage, ServerResponse } from "node:http"
 import { connect, createServer as createTcpServer, type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import type { Duplex } from "node:stream"
+import { Readable, type Duplex } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { it, type TestContext } from "node:test"
 import { WebSocket } from "ws"
-import { CALLBACK_TARGET, ComputerCommand, ComputerId, LocalRunnerTarget, type Session, type SessionEvent } from "@moyai/shared"
+import { CALLBACK_TARGET, ComputerCommand, ComputerId, LocalRunnerTarget, UPLOAD_CONTENT_TYPE, type Session, type SessionEvent } from "@moyai/shared"
 import { Tunnel } from "@moyai/shared/tunnel"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
-import { accountComputerId, localizeRunnerRequest } from "./local-sessions.js"
+import { accountComputerId, LocalSessions, localizeRunnerRequest } from "./local-sessions.js"
 
 const runnerEntry = fileURLToPath(new URL("../../../runner/src/index.ts", import.meta.url))
 
@@ -183,7 +184,10 @@ it("stays off until an admin turns it on, and turning it off disconnects compute
   await assert.rejects(computer.connect(), /closed/)
   assert.equal(computer.closeCode, 4403)
   assert.equal((await start("hi")).status, 403)
-  await enable()
+  const saved = await enable()
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.body, (await api("GET", "/api/admin/settings/local-sessions")).body)
+  assert.equal(saved.body.enabled, true)
   assert.equal((await start("hi")).status, 404)
   await computer.connect()
   const { body } = await api("GET", "/api/computers")
@@ -191,6 +195,43 @@ it("stays off until an admin turns it on, and turning it off disconnects compute
   assert.equal((await api("POST", "/api/sessions", { prompt: "x", computer: { id: computer.id }, parentSessionId: "sess-1" })).status, 400)
   await enable({ enabled: false })
   assert.equal((await start("hi")).status, 403)
+})
+
+it("keeps valid output and the terminal event around a malformed journal entry", async () => {
+  const upstream = Readable.from([Buffer.from('{"type":"delta"}\nbad\n{"type":"complete"}\n')]) as IncomingMessage
+  let output = "", seen = 0
+  const response = { write(chunk: Buffer) { output += chunk.toString(); return true } } as ServerResponse
+  const result = await LocalSessions.prototype["pump"](upstream, response, () => { seen++ })
+  assert.equal(output, '{"type":"delta"}\n{"type":"complete"}\n')
+  assert.equal(seen, 3)
+  assert.equal(result, "finished")
+})
+
+it("reuses a local upload after disconnect and after local sessions are disabled", async t => {
+  const { server, computer, enable, api, settled } = await setup(t)
+  await enable()
+  await computer.connect()
+  const upload = await server.app.inject({ method: "POST", url: "/api/uploads?name=notes.md",
+    payload: Buffer.from("notes"), headers: { "content-type": UPLOAD_CONTENT_TYPE } })
+  assert.equal(upload.statusCode, 201, upload.body)
+  const operationKey = randomUUID()
+  const send = (key = operationKey) => api("POST", "/api/sessions", { computer: { id: computer.id }, prompt: "read notes",
+    harnessId: "custom", modelId: "model", operationKey: key, uploadIds: [upload.json().id] })
+  const first = await send()
+  assert.equal(first.status, 201, JSON.stringify(first.body))
+  await settled(first.body.session.id)
+  await computer.drop()
+  const checkRetry = async () => {
+    const retry = await send()
+    assert.equal(retry.status, 201, JSON.stringify(retry.body))
+    assert.equal(retry.body.session.id, first.body.session.id)
+    assert.equal(retry.body.run.id, first.body.run.id)
+  }
+  assert.equal((await send(randomUUID())).status, 409)
+  await checkRetry()
+  await enable({ enabled: false })
+  assert.equal((await send(randomUUID())).status, 403)
+  await checkRetry()
 })
 
 it("runs several sessions on the person's own files and keeps them across a restart", async t => {

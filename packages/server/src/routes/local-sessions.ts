@@ -39,7 +39,7 @@ export function registerLocalSessionRoutes(
       if (request.method === "GET") return readLocalSessionSettings(store)
       const settings = LocalSessionSettingsSchema.parse(request.body)
       await store.putSetting(LOCAL_SESSIONS_KEY, settings)
-      return settings
+      return readLocalSessionSettings(store)
     },
   })
 }

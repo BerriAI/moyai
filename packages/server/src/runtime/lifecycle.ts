@@ -66,7 +66,7 @@ import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
-import { sessionYoloAllowed } from "./local-sessions.js"
+import { readLocalSessionSettings, sessionYoloAllowed } from "./local-sessions.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -1077,6 +1077,12 @@ export class SessionOrchestrator {
   }
 
   private async resolveNewSession(params: NewSession, store = this.store) {
+    if (params.computer) {
+      if (!(await readLocalSessionSettings(store)).enabled) throw taskError(403, "An admin has not turned on local sessions.")
+      const [computer] = await store.listComputers({ id: params.computer.id })
+      if (computer?.userId !== params.userId) throw taskError(404, "Computer not found")
+      if (!computer.online) throw taskError(409, `${computer.name} is offline. Open the Moyai app there and try again.`)
+    }
     const parent = params.parentSessionId ? await store.getSession(params.parentSessionId) : undefined
     if (!params.permissionMode && parent?.permissionMode === "ask") {
       // A child must not auto-approve what its asking parent would have to ask for.
