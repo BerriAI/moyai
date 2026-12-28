@@ -5,7 +5,7 @@ import { useNotificationPreference } from "./Notifications"
 
 export function NotificationSettings() {
   const preference = useNotificationPreference()
-  const row = (key: "all" | "automations" | "bots", label: string, hint: string) => {
+  const row = (key: "all" | "automations" | "bots" | "focused", label: string, hint: string) => {
     const id = `notifications-${key}`
     return <div className="notification-row">
       <div><label htmlFor={id}>{label}</label><p id={`${id}-hint`}>{hint}</p></div>
@@ -21,6 +21,7 @@ export function NotificationSettings() {
       {row("all", "Notifications", "When a session finishes, fails or needs your approval.")}
       {row("automations", "Automations", "Sessions an automation started.")}
       {row("bots", "Bots", "Your chats with bots.")}
+      {row("focused", "While Moyai is focused", "Turn off to get notifications only when you’re in another app.")}
     </div>
     <p className="management-muted">To mute just one session, bot or automation, use its ••• menu. Unread dots still appear.</p>
   </section>

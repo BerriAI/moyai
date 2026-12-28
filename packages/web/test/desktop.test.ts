@@ -46,7 +46,7 @@ test("notification switches and mutes silence only what they name", () => {
   const chat = { id: "c", botId: "b", automationId: null }
   const run = { id: "r", botId: null, automationId: "a" }
   const allowed = (saved: object | null) =>
-    [plain, chat, run].filter(session => allowsAlert(parseNotificationPreference(JSON.stringify(saved)), session)).map(({ id }) => id)
+    [plain, chat, run].filter(session => allowsAlert(parseNotificationPreference(JSON.stringify(saved)), session, false)).map(({ id }) => id)
   assert.deepEqual(allowed(null), ["s", "c", "r"])
   assert.deepEqual(allowed({ all: false }), [])
   assert.deepEqual(allowed({ automations: false }), ["s", "c"])
@@ -55,7 +55,10 @@ test("notification switches and mutes silence only what they name", () => {
   assert.deepEqual(allowed({ muted: ["bot:b"] }), ["s", "r"])
   assert.deepEqual(allowed({ muted: ["automation:a"] }), ["s", "c"])
   assert.deepEqual(allowed({ muted: ["bot:s"] }), ["s", "c", "r"])
-  assert.equal(allowsAlert(parseNotificationPreference("{broken"), plain), true)
+  assert.equal(allowsAlert(parseNotificationPreference("{broken"), plain, true), true)
+  const quietInFront = parseNotificationPreference(JSON.stringify({ focused: false }))
+  assert.equal(allowsAlert(quietInFront, plain, true), false)
+  assert.equal(allowsAlert(quietInFront, plain, false), true)
 })
 
 test("the desktop app never loads the identity provider in its own window", () => {

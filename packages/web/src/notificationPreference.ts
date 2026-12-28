@@ -5,18 +5,21 @@ export type NotificationPreference = {
   all: boolean
   automations: boolean
   bots: boolean
+  /** Whether alerts still show while the app is in front. */
+  focused: boolean
   muted: readonly string[]
 }
 export type MuteKind = "session" | "automation" | "bot"
 
 const storageKey = "moyai-notifications"
-const defaults: NotificationPreference = { all: true, automations: true, bots: true, muted: [] }
+const defaults: NotificationPreference = { all: true, automations: true, bots: true, focused: true, muted: [] }
 
 export function parseNotificationPreference(raw: string | null): NotificationPreference {
   try {
     const saved = JSON.parse(raw ?? "null") as Partial<Record<keyof NotificationPreference, unknown>> | null
     if (saved && typeof saved === "object") return {
       all: saved.all !== false, automations: saved.automations !== false, bots: saved.bots !== false,
+      focused: saved.focused !== false,
       muted: Array.isArray(saved.muted) ? saved.muted.filter(key => typeof key === "string") : [],
     }
   } catch { /* An unreadable choice falls back to every alert. */ }
@@ -56,9 +59,9 @@ export function setMuted(kind: MuteKind, id: string, mute: boolean) {
 }
 
 /** An automation a bot runs answers to both switches and both mutes. */
-export function allowsAlert(preference: NotificationPreference, session: Pick<Session, "id" | "botId" | "automationId">) {
+export function allowsAlert(preference: NotificationPreference, session: Pick<Session, "id" | "botId" | "automationId">, appFocused: boolean) {
   const { id, botId, automationId } = session
-  if (!preference.all || isMuted(preference, "session", id)) return false
+  if (!preference.all || (appFocused && !preference.focused) || isMuted(preference, "session", id)) return false
   if (automationId && (!preference.automations || isMuted(preference, "automation", automationId))) return false
   return !(botId && (!preference.bots || isMuted(preference, "bot", botId)))
 }

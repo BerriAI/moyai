@@ -83,13 +83,14 @@ export function useDesktopApp(sessions: Session[], activeSessionId: string | nul
   const [unseen, setUnseen] = React.useState<ReadonlySet<string>>(() => new Set())
 
   React.useEffect(() => {
-    const viewed = document.hasFocus() ? activeSessionId : null
+    const focused = document.hasFocus()
+    const viewed = focused ? activeSessionId : null
     const alerts = sessionAlerts(statuses.current, sessions).filter(alert => alert.id !== viewed)
     const current = new Map(sessions.map(session => [session.id, session.status]))
     statuses.current = current
     const byId = new Map(sessions.map(session => [session.id, session]))
     for (const { id, title, body } of alerts) {
-      if (allowsAlert(notificationPreference(), byId.get(id)!)) desktop?.notify({ title, body, path: `/sessions/${encodeURIComponent(id)}` })
+      if (allowsAlert(notificationPreference(), byId.get(id)!, focused)) desktop?.notify({ title, body, path: `/sessions/${encodeURIComponent(id)}` })
     }
     setUnseen(previous => updateUnseen(previous, current, alerts, viewed))
 

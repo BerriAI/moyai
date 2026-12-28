@@ -25,7 +25,7 @@ Closing the window keeps the app running so it can notify you. Quit with Cmd+Q.
 
 ## Choose your notifications
 
-In the app, open **Settings > Notifications** to turn off every notification, or only those from automations or bots. To mute one session, bot or automation, choose **Mute notifications** in its menu. A crossed-out bell marks what you muted. Muting also hides approval requests, but unread dots still appear. These choices are saved in the app on that computer, and the browser version of Moyai does not show them.
+In the app, open **Settings > Notifications** to turn off every notification, or only those from automations or bots. Turn off **While Moyai is focused** to get notifications only when you are in another app. To mute one session, bot or automation, choose **Mute notifications** in its menu. A crossed-out bell marks what you muted. Muting also hides approval requests, but unread dots still appear. These choices are saved in the app on that computer, and the browser version of Moyai does not show them.
 
 ## How sign-in works
 
