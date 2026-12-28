@@ -4179,6 +4179,7 @@ export class SessionOrchestrator {
     isAdmin?: boolean
     loginRevision?: string
     preserveBotChat?: boolean
+    inPlace?: boolean
   }): Promise<Session> {
     await this.sandboxRegistry.refreshIfStale()
     const source = await this.store.getSession(params.sessionId)
@@ -4195,8 +4196,9 @@ export class SessionOrchestrator {
       harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
     })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
-    if (params.preserveBotChat && source.isBotChat && source.botId) {
-      return this.switchBotChat(source, params, blueprint)
+    if ((params.preserveBotChat && source.isBotChat && source.botId) ||
+        (params.inPlace && !source.botId && blueprint.id === source.blueprintId && blueprint.runtimeProfile === source.runtimeProfile)) {
+      return this.switchInPlace(source, params, blueprint)
     }
     const linked = this.newSession({
       ...resolved,
@@ -4261,35 +4263,39 @@ export class SessionOrchestrator {
     return (await this.store.getSession(linked.id))!
   }
 
-  private async switchBotChat(source: Session, params: {
-    userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
+  private async switchInPlace(source: Session, params: {
+    userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; inPlace?: boolean
   }, blueprint: Blueprint) {
     const harness = this.getHarness(params.harnessId)
-    const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
+    const changingSandbox = blueprint.id !== source.blueprintId || blueprint.runtimeProfile !== source.runtimeProfile
+    const changingRuntime = harness.id !== source.harnessId || changingSandbox
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
-    const patchFor = (bot: { harnessId: string; modelId: string }) => {
-      const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
+    const patchFor = (bot?: { harnessId: string; modelId: string }) => {
+      const modelId = params.modelId ?? (!bot || source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
         : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId)
       return {
-        harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
+        harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile,
+        ...(bot && { botChatModelOverride }),
         modelId, ...(modelId !== source.modelId && { reasoningEffort: null }),
       }
     }
     const authorize = async (store: Store, current: Session) => {
-      const bot = await store.getBot(source.botId!)
-      if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
+      if (current.userId !== params.userId || current.botId !== source.botId) throw taskError(404, "Session not found")
+      await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
+      if (!source.botId) return
+      const bot = await store.getBot(source.botId)
+      if (!bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
         throw taskError(404, "Bot not found")
       }
       if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
-      await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
       message: `Switched harness from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
       botChatPreviousHarness: current.harnessId,
     })
-    if (changingRuntime && source.sandboxId) {
+    if (changingRuntime && source.sandboxId && (!params.inPlace || changingSandbox)) {
       const patch = patchFor(await authorize(this.store, source))
       await this.checkpointAndRelease(source.id, { source, switchChat: patch, publish: async (store, current) => {
         await authorize(store, current)
@@ -4304,7 +4310,7 @@ export class SessionOrchestrator {
             current.modelId !== source.modelId || current.botChatModelOverride !== source.botChatModelOverride ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (changingRuntime) {
-          if (!current.latestCheckpointKey && current.writerEpoch > 0) {
+          if (!current.sandboxId && !current.latestCheckpointKey && current.writerEpoch > 0) {
             throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
           }
           await publish(store, current)

@@ -2734,7 +2734,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await server.store.appendEvent(session.id, run.id, "tool_call", { callId: "read", name: "Read" })
         await server.store.appendEvent(session.id, run.id, "tool_result", { callId: "read", isError: true })
         await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
-        const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
+        const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex", inPlace: true })
         assert.equal(switched.statusCode, 200, switched.body)
         assert.ok((await server.store.listEvents(session.id)).some(event =>
           event.kind === "status" && event.payload.message === "Switched harness from Claude Code to Codex"))
@@ -2748,7 +2748,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await send(session.id, "Continue on the same harness")
         assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
         const blueprintSwitch = await post(`/api/sessions/${session.id}/switch-harness`, {
-          harnessId: "codex", blueprintId: "fast-sandbox-kvm",
+          harnessId: "codex", blueprintId: "fast-sandbox-kvm", inPlace: true,
         })
         assert.equal(blueprintSwitch.statusCode, 200, blueprintSwitch.body)
         await send(session.id, "Continue on the new blueprint")
@@ -2803,6 +2803,25 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
         const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
         assert.match(handoff, /Tool call: Read[\s\S]+Queued prompt[\s\S]+Tool failed: Read[\s\S]+Tool call: Search[\s\S]+Tool completed: Search/)
+      })
+    }
+  })
+
+  it("keeps reply authors when forking after switching in place", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, index) => index === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { server, createSource, send } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const id = await createSource("First reply")
+        const url = `/api/sessions/${id}/switch-harness`
+        const switched = await server.app.inject({ method: "POST", url, payload: { harnessId: "codex", inPlace: true } })
+        assert.equal(switched.statusCode, 200, switched.body)
+        await send(id, "Second reply")
+        const fork = await server.app.inject({ method: "POST", url, payload: { harnessId: "claude-code" } })
+        assert.equal(fork.statusCode, 201, fork.body)
+        const events = await server.store.listEvents(fork.json().session.id)
+        const replies = events.filter(event => event.kind === "assistant_message")
+        assert.deepEqual(replies.map(event => event.payload.harnessId), ["claude-code", "codex"])
+        assert.deepEqual(replies.map(event => event.payload.harnessName), ["claude-code", "Codex"])
       })
     }
   })
@@ -3473,6 +3492,48 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await orchestrator.recoverTurn({ id: next.id, sessionId, runId: next.id, kind: "turn" }, signal)
     assert.equal((await store.getRun(next.id))?.status, "completed")
     assert.equal((await store.getSession(sessionId))?.writerEpoch, 2)
+  })
+
+  it("switches in place after a failed turn without checkpointing and hands off once per switch", async t => {
+    let checkpoints = 0
+    const { server, createSource, send, failures, workspaceFor, runnerRequests, prompts } = await harnessSwitchFixture(t, async () => {
+      checkpoints++
+      throw new Error("Checkpoint unavailable")
+    })
+    const id = await createSource("Remember the first turn")
+    failures.set("Attempt follow-up", "Credit balance is too low")
+    await send(id, "Attempt follow-up", "failed")
+    const before = (await server.store.getSession(id))!
+    const workspace = await workspaceFor(id)
+    await writeFile(join(workspace, "uncommitted.txt"), "Keep this edit")
+    for (const [harnessId, modelId] of [["codex", "test/astra"], ["claude-code", before.modelId]] as const) {
+      await server.store.updateSession(id, { nativeSessionId: "previous", checkpointNativeSessionId: "older" })
+      const response = await server.app.inject({
+        method: "POST", url: `/api/sessions/${id}/switch-harness`, payload: { harnessId, modelId, inPlace: true },
+      })
+      assert.equal(response.statusCode, 200, response.body)
+      const { session } = response.json()
+      assert.equal(session.id, id)
+      assert.equal(session.harnessId, harnessId)
+      assert.equal(session.modelId, modelId)
+      assert.equal(session.nativeSessionId, null)
+      assert.equal(session.checkpointNativeSessionId, null)
+      const run = await send(id, `Continue on ${harnessId}`)
+      assert.equal(run.harnessId, harnessId)
+      assert.equal(run.modelId, modelId)
+      assert.equal(run.sandboxId, before.sandboxId)
+      assert.equal(run.writerEpoch, before.writerEpoch)
+      const request = [...runnerRequests.values()].at(-1)!
+      assert.equal(request.harness.id, harnessId)
+      assert.equal(request.nativeSessionId, null)
+      assert.ok(!request.restoreUrl)
+      assert.match(prompts.at(-1)!, /Moyai Harness Handoff[\s\S]+Remember the first turn/)
+      assert.equal(await readFile(join(await workspaceFor(id), "uncommitted.txt"), "utf8"), "Keep this edit")
+      await send(id, `Again on ${harnessId}`)
+      assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+    }
+    assert.equal(checkpoints, 0)
+    assert.equal((await server.store.listSessions()).length, 1)
   })
 
   it("reports a failed checkpoint without publishing a linked session or losing the source workspace", async t => {

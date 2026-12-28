@@ -1802,10 +1802,10 @@ export class PostgresStore implements Store {
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
       SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
         kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
-          'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
+          'harnessId', COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text),
           'harnessName', COALESCE(payload->>'harnessName', CASE
-            WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
-            THEN ${harnessName}::text ELSE payload->>'harnessId' END)
+            WHEN COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text) = ${source.harnessId}
+            THEN ${harnessName}::text ELSE COALESCE(payload->>'harnessId', author.harness_id) END)
         ) || CASE WHEN kind = 'assistant_delta' AND run_id IS NOT NULL AND EXISTS (
           SELECT 1 FROM session_events completed
           WHERE completed.session_id = original.session_id AND completed.run_id = original.run_id
@@ -1814,6 +1814,8 @@ export class PostgresStore implements Store {
         || CASE WHEN run_id IS NOT NULL THEN jsonb_build_object('sourceRunId', run_id) ELSE '{}'::jsonb END,
         created_at
       FROM session_events original
+      LEFT JOIN (SELECT id AS author_run, harness_id FROM runs WHERE session_id = ${source.id}) author
+        ON author.author_run = original.run_id
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
@@ -3157,7 +3159,8 @@ export class MemoryStore implements Store {
         if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
       }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
-        const harnessId = String(payload.harnessId ?? source.harnessId)
+        const author = event.runId ? this.runs.get(event.runId) : undefined
+        const harnessId = String(payload.harnessId ?? (author?.sessionId === source.id ? author.harnessId : source.harnessId))
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
       }
       if (event.kind === "assistant_delta" && event.runId && completed.has(event.runId)) {

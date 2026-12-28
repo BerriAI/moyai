@@ -456,7 +456,7 @@ export const api = {
   switchHarness: (sessionId: string, harnessId: string, modelId?: string, fallbackModelId?: string) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}/switch-harness`, {
       method: "POST",
-      body: JSON.stringify({ harnessId, modelId, fallbackModelId }),
+      body: JSON.stringify({ harnessId, modelId, fallbackModelId, inPlace: true }),
     }),
   decideApproval: (approvalId: string, approved: boolean, always = false) =>
     req<{ approval: Approval }>(`/api/approvals/${approvalId}/decide`, {
