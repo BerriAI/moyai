@@ -104,6 +104,46 @@ test("a lookup miss, a refused grant, a dropped connection and a cancelled turn 
   assert.equal(await call("list_onepassword", {}), "onepassword.cancelled")
 })
 
+test("a described miss is an answer that names what is missing, not a tool failure", async t => {
+  const app = Fastify()
+  const runner = Fastify()
+  let answer: object = {}
+  app.post("/api/internal/onepassword", async (_request, reply) => reply.code(404).send(answer))
+  const url = await app.listen({ host: "localhost", port: 0 })
+  const tools = registerOnePassword(runner, url)
+  const client = new Client({ name: "test", version: "1" })
+  t.after(async () => {
+    tools.end()
+    await client.close()
+    await Promise.all([app.close(), runner.close()])
+  })
+  await runner.listen({ host: "localhost", port: 0 })
+  const redacted: string[] = []
+  const grant = tools.begin(randomUUID(), new AbortController().signal, value => redacted.push(value))
+  assert.ok(grant)
+  const headers = { authorization: `Bearer ${grant.token}` }
+  await client.connect(new StreamableHTTPClientTransport(new URL(grant.url), { requestInit: { headers } }))
+  const call = async (name: string, args: Record<string, string>) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.equal(result.isError, false)
+    const { text } = z.array(z.object({ text: z.string() })).parse(result.content)[0]
+    return z.object({ found: z.literal(false), message: z.string() }).passthrough().parse(JSON.parse(text))
+  }
+  answer = { missing: "vault", reason: "not_found" }
+  const vault = await call("list_onepassword", { vault: "nope" })
+  assert.equal(vault.missing, "vault")
+  assert.match(vault.message, /No vault .* visible to this 1Password connection.*Do not repeat/)
+  answer = { missing: "item", reason: "ambiguous", ids: ["a", "b"] }
+  const item = await call("list_onepassword", { vault: "v", item: "Example" })
+  assert.deepEqual(item.ids, ["a", "b"])
+  assert.match(item.message, /Do not repeat.*ID/)
+  answer = { missing: "field", reason: "empty" }
+  const field = await call("use_onepassword_field", { vault: "v", item: "i", field: "key" })
+  assert.equal(field.reason, "empty")
+  assert.match(field.message, /no value.*Do not repeat/)
+  assert.deepEqual(redacted, [])
+})
+
 test("a field read retires native history even on recovery, replay and a racing interrupt", async t => {
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-onepassword-test-"))
   const broker = Fastify()

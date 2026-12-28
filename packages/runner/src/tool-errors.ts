@@ -44,7 +44,7 @@ const skillsErrorClasses = [
 export type SkillsErrorClass = typeof skillsErrorClasses[number]
 const skillsClasses = new Set<string>(skillsErrorClasses)
 
-// A no_match is the agent naming a vault, item or field that does not resolve.
+// A no_match is a lookup 404 that does not say what is missing.
 // A cancelled lookup is the turn ending first.
 const onePasswordErrorClasses = [
   "onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled",

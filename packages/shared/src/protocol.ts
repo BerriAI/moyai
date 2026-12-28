@@ -66,7 +66,16 @@ export const OnePasswordList = z.object({
   offset: z.number().int().min(0).max(1_000_000).optional(),
 }).strict()
 export const OnePasswordField = z.object({ vault: OnePasswordName, item: OnePasswordName, field: OnePasswordName }).strict()
-export const OnePasswordRequest = z.union([OnePasswordList, OnePasswordField])
+export const OnePasswordRequest = z.union([
+  OnePasswordList.refine(list => !list.item || list.vault),
+  OnePasswordField,
+])
+export const OnePasswordMiss = z.object({
+  missing: z.enum(["vault", "item", "field"]),
+  reason: z.enum(["not_found", "ambiguous", "empty"]),
+  ids: z.array(z.string()).optional(),
+})
+export type OnePasswordMiss = z.infer<typeof OnePasswordMiss>
 
 // Only these public explanations may cross from the image relay to the agent.
 export const imageFailureReasons = {

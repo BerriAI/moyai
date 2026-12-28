@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { Item, ItemOverview, VaultOverview } from "@1password/sdk"
-import type { OnePasswordList, OnePasswordRequest, Run, Session } from "@moyai/shared"
+import type { OnePasswordList, OnePasswordMiss, OnePasswordRequest, Run, Session } from "@moyai/shared"
 import type { z } from "zod"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
@@ -27,11 +27,12 @@ async function connect(auth: string): Promise<Reader> {
   return createClient({ auth, integrationName: "Moyai", integrationVersion: "v2.0.0" })
 }
 
-function select<T extends Named>(entries: T[], name: string) {
+function select<T extends Named>(missing: OnePasswordMiss["missing"], entries: T[], name: string): T | OnePasswordMiss {
   const byId = entries.find(entry => entry.id === name)
   if (byId) return byId
   const matches = entries.filter(entry => entry.title === name)
-  if (matches.length !== 1) return
+  if (!matches.length) return { missing, reason: "not_found" }
+  if (matches.length > 1) return { missing, reason: "ambiguous", ids: matches.map(entry => entry.id) }
   return matches[0]
 }
 
@@ -50,17 +51,19 @@ function page(entries: Named[], request: z.infer<typeof OnePasswordList>) {
 
 async function lookup(client: Reader, request: Lookup) {
   const vaults = await client.vaults.list({ decryptDetails: true })
-  if (!request.vault) return request.item ? undefined : page(vaults, request)
-  const vault = select(vaults, request.vault)
-  if (!vault) return
+  if (!request.vault) return page(vaults, request)
+  const vault = select("vault", vaults, request.vault)
+  if ("missing" in vault) return vault
   const items = (await client.items.list(vault.id)).filter(item => item.state === "active")
   if (!request.item) return page(items, request)
-  const item = select(items, request.item)
-  if (!item) return
+  const item = select("item", items, request.item)
+  if ("missing" in item) return item
   const { fields } = await client.items.get(vault.id, item.id)
   if (!("field" in request)) return page(fields, request)
-  const field = select(fields, request.field)
-  if (field?.value) return { value: field.value }
+  const field = select("field", fields, request.field)
+  if ("missing" in field) return field
+  if (field.value) return { value: field.value }
+  return { missing: "field", reason: "empty" } satisfies OnePasswordMiss
 }
 
 export class OnePasswordSecrets {
@@ -133,6 +136,6 @@ export class OnePasswordSecrets {
     }
     const result = await lookup(await this.client.reader, request)
     // The run can end or the admin can replace the connection during an SDK request.
-    if (await this.authorized(grant)) return result ?? { missing: true }
+    if (await this.authorized(grant)) return result
   }
 }

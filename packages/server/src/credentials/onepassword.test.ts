@@ -3,8 +3,10 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { ItemFieldType, ItemState } from "@1password/sdk"
 import { RunSchema, SessionSchema } from "@moyai/shared"
+import Fastify from "fastify"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
+import { registerCredentialRoutes } from "../routes/credentials.js"
 import { SecretBox } from "../workspace/messages.js"
 import { OnePasswordSecrets } from "./onepassword.js"
 
@@ -28,7 +30,7 @@ async function fixture() {
     ...session, id: "run", sessionId: session.id, operationKey: "turn", initiatorUserId: user.id,
     initiatorSource: "slack", startedAt: now, prompt: "work",
   }))
-  const field = { id: "key", title: "API key", value: randomUUID(), fieldType: ItemFieldType.Concealed }
+  const field = { id: "key", title: "API key", value: randomUUID() as string, fieldType: ItemFieldType.Concealed }
   const reader = {
     vaults: { list: async () => vaults },
     items: {
@@ -85,8 +87,44 @@ test("one connection lists five vaults, only reveals the requested field, and se
   await assert.rejects(secrets.change("invalid"))
   assert.deepEqual(await secrets.request(grant, lookup), { value: field.value })
   reader.items.list = async () => ["a", "b"].map(id => ({ id, title: "Example", state: ItemState.Active }))
-  assert.deepEqual(await secrets.request(grant, lookup), { missing: true })
-  assert.deepEqual(await secrets.request(grant, { ...lookup, vault: "other" }), { missing: true })
+  assert.deepEqual(await secrets.request(grant, lookup), { missing: "item", reason: "ambiguous", ids: ["a", "b"] })
+  assert.deepEqual(await secrets.request(grant, { ...lookup, vault: "other" }), { missing: "vault", reason: "not_found" })
+})
+
+test("a miss names the level and why it did not resolve", async () => {
+  const { secrets, store, session, run, field, reader } = await fixture()
+  await secrets.change(randomUUID())
+  const grant = await secrets.forTurn(session, run)
+  assert.ok(grant)
+  assert.deepEqual(await secrets.request(grant, { vault: "nope" }), { missing: "vault", reason: "not_found" })
+  assert.deepEqual(await secrets.request(grant, { vault: "v4", item: "nope" }), { missing: "item", reason: "not_found" })
+  assert.deepEqual(await secrets.request(grant, { ...lookup, field: "nope" }), { missing: "field", reason: "not_found" })
+  field.value = ""
+  assert.deepEqual(await secrets.request(grant, lookup), { missing: "field", reason: "empty" })
+  reader.items.get = async () => ({ fields: [field, { ...field, id: "other" }] })
+  assert.deepEqual(await secrets.request(grant, lookup), { missing: "field", reason: "ambiguous", ids: ["key", "other"] })
+  reader.vaults.list = async () => ["a", "b"].map(id => ({ id, title: "Shared" }))
+  assert.deepEqual(await secrets.request(grant, { vault: "Shared" }), { missing: "vault", reason: "ambiguous", ids: ["a", "b"] })
+})
+
+test("the lookup route describes a miss and rejects an item without a vault", async t => {
+  const { config, secrets, store, session, run } = await fixture()
+  await secrets.change(randomUUID())
+  const grant = await secrets.forTurn(session, run)
+  assert.ok(grant)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerCredentialRoutes(app, config, { onePassword: secrets } as never)
+  const post = (payload: object) => app.inject({
+    method: "POST", url: "/api/internal/onepassword", headers: { authorization: `Bearer ${grant}` }, payload,
+  })
+  const miss = await post({ vault: "nope" })
+  assert.equal(miss.statusCode, 404)
+  assert.deepEqual(miss.json(), { missing: "vault", reason: "not_found" })
+  assert.equal((await post({ item: "Example" })).statusCode, 400)
+  assert.equal((await post({})).statusCode, 200)
+  await store.updateUser("member", { disabled: true })
+  assert.equal((await post({ vault: "nope" })).statusCode, 403)
 })
 
 test("turn grants stop on replacement, disconnect and loss of the current human's access", async () => {
