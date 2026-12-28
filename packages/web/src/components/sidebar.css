@@ -144,6 +144,9 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 .session-spinner { color: var(--ui-accent) !important; animation: session-spin 1s linear infinite; }
 @keyframes session-spin { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }
+/* The count and chevron sit beside the automation's name, as they do on a section heading. */
+.automation-heading .session-title { flex: 0 1 auto; }
+.automation-heading small { flex: none; color: var(--ui-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-actions, .sidebar-session-pin, .sidebar-session-ack { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
 .sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin, .sidebar-session-ack) { width: 30px; }
