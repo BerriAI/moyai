@@ -11,9 +11,28 @@ Moyai runs coding harnesses (**Claude Code, Codex, Hermes, OpenCode, Pi, GitHub 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](packages)
 [![Kubernetes](https://img.shields.io/badge/Deploy-Helm%20%2B%20Kubernetes-326CE5?logo=kubernetes&logoColor=white)](docs/deploy.md)
 
-[Deploy on Kubernetes](docs/deploy.md) · [macOS desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Docs](docs)
+[Run locally](#run-locally) · [Deploy on Kubernetes](docs/deploy.md) · [macOS desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Docs](docs)
 
 </div>
+
+## Run locally
+
+For a single-user session, clone this repository and run these commands from the root with Node.js 22 or newer. No Docker, Kubernetes, accounts, or separate gateway deployment are required.
+
+```bash
+npm ci --include=dev    # Once, to install and bundle the local app
+npm run moyai
+```
+
+Open the private `127.0.0.1` link printed in the terminal. Try `$ echo 'console.log(6 * 7)' > answer.js && js answer.js` in the composer. Press Ctrl+C in the terminal to stop the server.
+
+For AI chat, set `OPENAI_API_KEY` in the terminal before starting. The built-in gateway uses `gpt-5.4` by default. Set `MOYAI_LOCAL_MODEL` and `MOYAI_LOCAL_BASE_URL` to use another Chat Completions endpoint with tool support. The key stays on the server. Chat sends prompts, file names and model tool results to that endpoint. Without a key you can still run commands starting with `$ `.
+
+Each tab has its own in-memory `/workspace` with Bash utilities and QuickJS (`js file.js` or `js -e '...'`). Upload a file to work on it and download changes before reloading or closing the tab. The sandbox cannot access your disk, network, Git, Node.js or Python. For native tools, persistent sessions and team features, use the [Kubernetes deployment](docs/deploy.md).
+
+After editing the local web app, run `npm run prepare` and restart. To run the browser tests, set `CHROMIUM_PATH` to your Chromium executable and run `npm run test:e2e`.
+
+## Cloud architecture
 
 ```mermaid
 flowchart LR
@@ -45,7 +64,7 @@ flowchart LR
 
 ---
 
-## Quick start
+## Kubernetes quick start
 
 To evaluate Moyai, deploy it with Temporal, OpenSandbox, and a bundled PostgreSQL on any Kubernetes cluster with one command. The bundled PostgreSQL has one pod, one volume, and no backups; for production, use [external PostgreSQL](docs/deploy.md#deploy-for-production).
 

@@ -1,0 +1,15 @@
+.local { height: 100dvh; }
+.local .topbar { border-bottom: 1px solid var(--ui-border); padding-inline: 24px; }
+.local .session-heading, .local .composer-tools { color: var(--ui-muted); font-size: 13px; }
+.local .moyai-brand { color: var(--ui-foreground); }
+.local .session-status[data-status="idle"]::before { content: ""; background: var(--ui-success); width: 6px; height: 6px; border-radius: 50%; }
+.local .session-access { align-self: start; justify-content: center; margin-top: 16px; }
+.local .composer-tools span { overflow-wrap: anywhere; }
+.local .composer-tools { flex-shrink: 1; min-width: 0; }
+.local-command { background: var(--ui-secondary); border-radius: 14px; padding: 12px 16px; white-space: pre-wrap; }
+.local-command pre { margin: 0; }
+.local-files { display: flex; gap: 8px; overflow-x: auto; white-space: nowrap; padding-block: 10px; }
+.local-files button { display: flex; align-items: center; gap: 8px; border: 1px solid var(--ui-border); padding: 7px 12px; font-size: 13px; border-radius: 8px; }
+.local-files button:hover { background: var(--ui-hover); }
+.local .composer-wrap > small { text-align: center; margin-top: 10px; font-size: 12px; }
+.local [role=alert] { margin: 0 0 10px; color: var(--ui-danger); }

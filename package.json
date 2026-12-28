@@ -19,11 +19,19 @@
     "dev": "npm run dev -w @moyai/server",
     "dev:web": "npm run dev -w @moyai/web",
     "desktop": "npm --prefix packages/desktop ci --no-audit --no-fund && npm --prefix packages/desktop start",
-    "cli": "npm --prefix packages/cli ci --no-audit --no-fund && npm --prefix packages/cli start --"
+    "cli": "npm --prefix packages/cli ci --no-audit --no-fund && npm --prefix packages/cli start --",
+    "moyai": "node scripts/local/index.mjs",
+    "test:e2e": "node --test e2e/*.test.mjs",
+    "prepare": "node -e \"if (require('node:fs').existsSync('scripts/local/build.mjs') && process.env.npm_config_omit !== 'dev') import('./scripts/local/build.mjs')\""
   },
   "devDependencies": {
+    "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
     "@types/node": "^24.10.0",
+    "esbuild": "0.28.2",
     "fflate": "0.8.2",
+    "just-bash": "3.6.5",
+    "playwright-core": "1.66.0",
+    "quickjs-emscripten-core": "0.32.0",
     "tsx": "^4.19.2",
     "typescript": "^5.9.3"
   }
