@@ -4,7 +4,7 @@ import test from "node:test"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
-import { SessionSchema, type Session } from "@moyai/shared"
+import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
 import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
@@ -633,43 +633,44 @@ test("Home on a phone leads with two asks, links to the rest and counts running 
   assert.equal(render([first]), "", "nothing to say means no empty heading")
 })
 
-test("automation runs collect in one closed group per automation, headed by its name", () => {
+test("each section groups an automation's repeated runs under its name", () => {
   const run = { ...first, id: "run", title: "[Auto] Nightly sweep", automationId: "sweep" }
+  const run2 = { ...run, id: "run-2" }
   const child = { ...first, id: "run-child", title: "Sweep helper", parentSessionId: "run" }
   const triage = { ...first, id: "triage-run", title: "[Auto] Triage", automationId: "triage" }
-  const render = (sessions: Session[], { selected = null, flat = false, names }: { selected?: string | null; flat?: boolean; names?: Map<string, string> } = {}) =>
-    renderToStaticMarkup(createElement(SessionHistory, {
-      rows: historyRows(sessions, new Set()), flat, selected, automationNames: names,
-      onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
-    }))
-  const group = (html: string, label: string) => html.split("<details").find(part => part.includes(`data-group="${label}"`))
-  const heading = (html: string, label: string) => group(html, label)?.match(/<summary>(.*?)<svg/)?.[1].replace(/<[^>]+>/g, "|")
-  const html = render([first, run, child, { ...run, id: "run-2" }, triage])
-  assert.equal(heading(html, "automation:sweep"), "|Nightly sweep||2|")
-  assert.equal(heading(html, "automation:triage"), "|Triage||1|")
-  assert.doesNotMatch(group(html, "automation:sweep")!, /^[^>]*\sopen/)
-  assert.doesNotMatch(html, />\[Auto\]/)
-  assert.match(group(html, "Recent")!, /<summary>Recent<small>1</)
+  const render = (sessions: Session[], { selected = null, flat = false, names, folders }: {
+    selected?: string | null; flat?: boolean; names?: Map<string, string>; folders?: SessionFolder[]
+  } = {}) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows(sessions, new Set()), flat, selected, automationNames: names, folders,
+    onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  const section = (html: string, label: string) => html.split("<details").find(part => part.includes(`data-group="${label}"`)) ?? ""
+  const heading = (html: string) => [...html.matchAll(/aria-expanded="(true|false)" title="([^"]*)".*?<small>(\d+)</g)].map(match => match.slice(1).join(" "))
+  const recent = section(render([first, run, child, run2, triage]), "Recent")
+  assert.match(recent, /<summary>Recent<small>4</, "the section still counts every run")
+  assert.deepEqual(heading(recent), ["false Nightly sweep 2"], "a single run stays a plain row")
+  assert.match(recent, />\[Auto\] Triage</)
+  assert.doesNotMatch(recent, /Sweep helper/)
   // The automation's current name wins; without it, any run that still carries the name supplies it.
   const retitled = { ...run, id: "run-3", title: "Fixed two flaky tests", lastUserMessage: { at: later, text: "sweep" } }
-  assert.equal(heading(render([run, retitled], { names: new Map([["sweep", "Weekly sweep"]]) }), "automation:sweep"), "|Weekly sweep||2|")
-  assert.equal(heading(render([run, retitled]), "automation:sweep"), "|Nightly sweep||2|")
-  assert.equal(heading(render([retitled]), "automation:sweep"), "|Automation||1|")
-  // Only the group holding the open session opens.
-  for (const selected of ["run", "run-child"]) {
-    const opened = render([first, run, child, triage], { selected })
-    assert.match(group(opened, "automation:sweep")!, /^[^>]*\sopen/)
-    assert.doesNotMatch(group(opened, "automation:triage")!, /^[^>]*\sopen/)
-  }
-  // What the user has to see, or chose to keep, stays where it was.
-  assert.match(group(render([{ ...run, needsYou: "Pick" }]), "Needs you")!, /Nightly sweep/)
-  assert.match(group(render([{ ...run, status: "running" }]), "Working")!, /Nightly sweep/)
-  assert.match(group(render([{ ...run, pinned: true }]), "Pinned")!, /Nightly sweep/)
-  assert.equal(group(render([first, run], { flat: true }), "automation:sweep"), undefined, "search results stay in one ranked list")
+  assert.deepEqual(heading(render([run, retitled], { names: new Map([["sweep", "Weekly sweep"]]) })), ["false Weekly sweep 2"])
+  assert.deepEqual(heading(render([run, retitled])), ["false Nightly sweep 2"])
+  for (const selected of ["run", "run-child"]) assert.deepEqual(heading(render([run, child, run2], { selected })), ["true Nightly sweep 2"])
+  // Each section groups its own runs, and only history starts closed.
+  const both = (extra: Partial<Session>) => [run, run2].map(session => ({ ...session, ...extra }))
+  assert.deepEqual(heading(section(render(both({ needsYou: "Pick" })), "Needs you")), ["true Nightly sweep 2"])
+  assert.deepEqual(heading(section(render(both({ status: "running" })), "Working")), ["true Nightly sweep 2"])
+  assert.deepEqual(heading(section(render(both({ pinned: true })), "Pinned")), ["true Nightly sweep 2"])
+  assert.deepEqual(heading(section(render(both({ status: "archived" })), "Archive")), ["false Nightly sweep 2"])
+  const mixed = render([run, run2, ...both({ status: "running" }).map(session => ({ ...session, id: `${session.id}-live` }))])
+  assert.deepEqual([section(mixed, "Working"), section(mixed, "Recent")].map(heading), [["true Nightly sweep 2"], ["false Nightly sweep 2"]])
+  const folder: SessionFolder = { id: "folder", name: "Upkeep" }
+  assert.deepEqual(heading(render(both({ folderId: "folder" }), { folders: [folder], selected: "run" })), ["true Nightly sweep 2"], "projects group runs too")
+  assert.deepEqual(heading(render([run, run2], { flat: true })), [], "search results stay in one ranked list")
   // A run that leads the user's own session on the same pull request must not hide it.
   const pullRequests = [{ repository: "o/r", prNumber: 1, branch: "b", status: "open" }]
   const newer = { ...run, pullRequests, lastUserMessage: { at: later, text: "sweep" } }
-  assert.equal(group(render([newer, { ...first, pullRequests }]), "automation:sweep"), undefined)
+  assert.deepEqual(heading(render([newer, { ...first, pullRequests }, run2])), [])
 })
 
 test("bots and their work stay off the personal list and open beside their bot instead", () => {
