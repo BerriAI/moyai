@@ -429,12 +429,22 @@ export class LocalSessions {
         const lines = Buffer.concat([...partial, chunk.subarray(0, end + 1)])
         partial = [chunk.subarray(end + 1)]
         partialBytes = partial[0].length
+        const valid: string[] = []
+        let entries = 0, terminal = false
         for (const text of lines.toString("utf8").split("\n")) {
           if (!text) continue
-          counted()
-          finished ||= TERMINAL.has((JSON.parse(text) as { type: string }).type)
+          entries++
+          try {
+            const event = JSON.parse(text) as { type: string }
+            if (typeof event?.type !== "string") continue
+            terminal ||= TERMINAL.has(event.type)
+            valid.push(text)
+          } catch { continue }
         }
-        if (!response.write(lines) && !response.destroyed) {
+        const ready = !valid.length || response.write(valid.length === entries ? lines : Buffer.from(valid.join("\n") + "\n"))
+        for (let index = 0; index < entries; index++) counted()
+        finished ||= terminal
+        if (!ready && !response.destroyed) {
           await new Promise<void>(resolve => {
             const done = () => { response.off("drain", done); response.off("close", done); resolve() }
             response.once("drain", done)
