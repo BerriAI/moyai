@@ -110,6 +110,7 @@ export class AutomationScheduler {
       if (bot?.ownerId !== auto.ownerId) throw taskError(404, "Bot not found")
       throw taskError(400, message)
     }
+    if (scheduled && bot?.schedulePaused) return null
     try {
       return await withSpan(
         "moyai.automation.trigger",

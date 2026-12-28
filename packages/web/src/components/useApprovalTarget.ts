@@ -3,14 +3,10 @@ import type { Approval } from "@moyai/shared"
 import { api } from "../v2-api"
 
 export function useApprovalTarget(sessionId: string | undefined, approvals: Approval[],
-  initialApprovalId: string | undefined, openSession: (id: string, approvalId: string) => void) {
-  const [target, setTarget] = React.useState(initialApprovalId)
+  initialApprovalId: string | undefined) {
+  const [target] = React.useState(initialApprovalId)
   const [handled, setHandled] = React.useState(false)
   const [attempted, setAttempted] = React.useState<string>()
-  function review(id: string, approvalId: string) {
-    if (id === sessionId) { setHandled(false); setAttempted(undefined); setTarget(approvalId) }
-    else openSession(id, approvalId)
-  }
   React.useEffect(() => {
     if (!target || !sessionId || attempted === target) return
     const card = document.getElementById(`approval-${target}`)
@@ -28,5 +24,5 @@ export function useApprovalTarget(sessionId: string | undefined, approvals: Appr
     }).catch(() => {})
     return () => { active = false }
   }, [target, sessionId, attempted, approvals])
-  return { handled, dismiss: () => setHandled(false), review, active: Boolean(target) }
+  return { handled, dismiss: () => setHandled(false), active: Boolean(target) }
 }

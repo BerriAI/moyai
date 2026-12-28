@@ -25,7 +25,7 @@ it("reports share denials only a person can clear as plain outcomes", () => {
 
 it("keeps real faults and agent-correctable refusals as tool errors", () => {
   for (const errorClass of [
-    "artifact.unauthorized", "artifact.not_found_or_inaccessible", "artifact.rate_limited",
+    "artifact.unauthorized", "artifact.not_found_or_inaccessible", "artifact.rate_limited", "artifact.limit_reached",
     "artifact.request_rejected", "artifact.upstream_error", "artifact.upload_unavailable", "artifact.upload_missing",
     undefined,
   ] as const) {
@@ -58,4 +58,23 @@ it("passes through everything that is not a person-only share denial", () => {
   ]) {
     assert.equal(shareArtifactOutcome(data, 7), data)
   }
+})
+
+it("classes the gateway's other refusals instead of leaving them as a generic failure", () => {
+  const cases = [
+    ["You already have 200 artifacts, the most this gateway allows. Delete one, or update an existing artifact by passing its artifact_id.", "artifact.limit_reached"],
+    ["The upload declaration changed.", "artifact.request_rejected"],
+    ["The upload destination changed.", "artifact.request_rejected"],
+    ["This artifact changed. Reopen it and try again.", "artifact.request_rejected"],
+    ["The owner, the team or an invited user no longer exists. Check them and try again.", "artifact.request_rejected"],
+    ["One or more share_with entries are not gateway users you can invite. Pick people by name or email with Share on the dashboard's Artifacts tab.", "artifact.request_rejected"],
+    ["An artifact can be shared with at most 100 people.", "artifact.request_rejected"],
+    ["Nothing was changed. The same person is being added and removed.", "artifact.request_rejected"],
+    ["Artifacts need a key that belongs to a gateway user", "artifact.unauthorized"],
+    ["Only a proxy admin can manage all artifacts", "artifact.not_found_or_inaccessible"],
+    ["Artifacts need a connected database", "artifact.upstream_error"],
+    ["The page could not be stored. Ask the gateway admin to check artifact storage.", "artifact.upstream_error"],
+  ] as const
+  for (const [text, errorClass] of cases) assert.equal(artifactResultErrorClass(text), errorClass, text)
+  assert.equal(artifactResultErrorClass("Some refusal the gateway adds later"), undefined)
 })

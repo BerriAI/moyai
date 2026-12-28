@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { trace } from "@opentelemetry/api"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRejectedFields, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
 import type { Store } from "../db/store.js"
 import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 
@@ -121,8 +121,29 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
   // Only GitHubToolGuidanceError messages are agent-safe by construction. Other error
   // messages can embed upstream GitHub response text (GitHubApiError) or runner git
   // output (push failures), so those fall back to the static per-reason guidance.
-  const hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  let hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  // GitHub's structured validation errors name the rejected fields with
+  // identifier-like codes; pass them on so the caller can fix the arguments
+  // instead of retrying the same call.
+  if (error instanceof GitHubApiError && error.rejectedFields && (reason === "invalid_arguments" || reason === "validation_failed")) {
+    hint = `${hint ?? ""} Rejected: ${error.rejectedFields}.`.trimStart()
+  }
   return githubToolErrorResult(action, reason, status, hint)
+}
+
+// GitHub refuses to enable auto-merge for a few ordinary reasons and reports them only as
+// free text on a 200 response. Its text is not agent-safe, so each known refusal maps to
+// fixed guidance; anything else keeps the generic hint.
+const autoMergeRefusals: Array<[RegExp, string]> = [
+  [/\bin (?:clean|unstable) status\b/i, "GitHub has no pending merge requirement to wait for on this pull request, so auto-merge cannot be enabled. Check its state with view_pr, then call merge_pr without autoMerge to merge it now."],
+  [/\bauto.?merge is not allowed\b/i, "Auto-merge is turned off for this repository. Ask a repository admin to allow it. If the base branch does not use a merge queue, merge_pr without autoMerge also works once the pull request is mergeable."],
+  [/\bprotected branch rules not configured\b/i, "The base branch has no required checks or reviews, so GitHub has nothing to wait for. Call merge_pr without autoMerge once the pull request is mergeable."],
+]
+
+function autoMergeRefusal(error: unknown) {
+  if (!(error instanceof GitHubApiError) || error.failureStatus !== 422) return
+  const hint = autoMergeRefusals.find(([pattern]) => pattern.test(error.message))?.[1]
+  return hint && new GitHubToolGuidanceError(hint, 422, "validation_failed", error.upstream)
 }
 
 export function githubToolErrorResult(action: GitHubToolAction, reason: string, status?: number, hint = recoveryHints.get(reason)) {
@@ -165,6 +186,7 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       ? githubAppPermissionError(formatAcceptedPermissions(accepted) ?? requiredPermission, { errorClass: "http", statusCode: 403 })
       : new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
         response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
+    if (error instanceof GitHubApiError) error.rejectedFields = githubRejectedFields(parsed)
     if (response.status === 403) upstreamDenials.set(error, { detail, accepted })
     throw error
   }
@@ -735,7 +757,7 @@ export function registerGitHubTools(
         { id: pr.node_id, method: mergeMethod.toUpperCase() },
         repository,
         "auto-merge",
-      )
+      ).catch(error => { throw autoMergeRefusal(error) ?? error })
       const updated = data.enablePullRequestAutoMerge?.pullRequest
       if (updated?.number !== prNumber || !updated.autoMergeRequest) {
         throw new GitHubAccessError("GitHub did not confirm auto-merge was enabled.")

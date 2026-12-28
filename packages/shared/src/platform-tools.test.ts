@@ -3,12 +3,17 @@ import assert from "node:assert/strict"
 import {
   moyaiApiErrorClassPattern,
   moyaiApiErrorStatus,
+  orchestrationToolErrorClasses,
   PLATFORM_TOOLS_CATALOG,
   PlatformToolCatalogSchema,
   resolveAllowedPlatformTools,
 } from "./platform-tools.js"
 
 describe("platform tools JSON catalog", () => {
+  it("declares the orchestration input validation class", () => {
+    assert.ok(orchestrationToolErrorClasses.some(errorClass => String(errorClass) === "orchestration.invalid_input"))
+  })
+
   it("parses the declarative JSON catalog with all platform feature groups", () => {
     const parsed = PlatformToolCatalogSchema.parse(PLATFORM_TOOLS_CATALOG)
     assert.equal(parsed.version, "1.0")
@@ -46,7 +51,7 @@ describe("platform tools JSON catalog", () => {
     assert.ok(!resolved.allowedTools.includes("delegate_to_bot"))
   })
   it("lets every caller read outcomes but only bots and background turns write them", () => {
-    const writers = ["define_metric", "record_metric", "upsert_dashboard", "post_feed"]
+    const writers = ["set_outcome", "define_metric", "record_metric", "count_metric"]
     const person = resolveAllowedPlatformTools("interactive_user")
     for (const tool of ["list_outcomes", "outcome_state", "read_feed"]) assert.ok(person.allowedTools.includes(tool))
     for (const tool of writers) assert.ok(!person.allowedTools.includes(tool), `expected ${tool} to be denied for people`)

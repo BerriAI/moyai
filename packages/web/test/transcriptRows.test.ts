@@ -15,7 +15,7 @@ const say = (text: string, at: number, runId?: string | null) => event("assistan
 const tool = (at: number, runId?: string | null) => event("tool_call", { callId: `c${seq}`, name: "Read" }, at, runId)
 const answer = (at: number, runId?: string | null) => event("assistant_message", { text: "Done." }, at, runId)
 
-function rows(events: SessionEvent[], options: { shared?: boolean; activeRunId?: string } = {}) {
+function rows(events: SessionEvent[], options: { shared?: boolean; activeRunId?: string; headings?: boolean } = {}) {
   return transcriptRows(createSessionTimeline(events).snapshot(), { shared: false, ...options })
 }
 const shape = (list: ReturnType<typeof rows>): unknown[] => list.map(row =>
@@ -89,4 +89,22 @@ test("a Slack thread that has not loaded is shared only when two people wrote in
   const shared = (events: SessionEvent[]) => hasOtherSpeakers(createSessionTimeline(slackTimeline(events)).snapshot().items)
   assert.equal(shared([from("U2", "1"), from("U2", "2")]), false)
   assert.equal(shared([from("U2", "1"), from("U3", "2")]), true)
+})
+
+test("a bot chat heads each reply with its time, so scheduled runs in a row stay apart", () => {
+  const day = 86_400
+  const wake = (at: number, runId: string, scheduled = true) => event("user_message", { text: "Audit", automatic: true, ...(scheduled && { scheduled }) }, at, runId)
+  const list = rows([prompt(day, "a"), running(day + 1, "a"), tool(day + 2, "a"), answer(day + 9, "a"),
+    wake(day + 60, "b"), running(day + 60, "b"), answer(day + 70, "b"),
+    wake(3 * day, "c"), running(3 * day, "c"), answer(3 * day + 5, "c"),
+    wake(3 * day + 60, "d", false), running(3 * day + 60, "d"), answer(3 * day + 65, "d")], { headings: true })
+  assert.deepEqual(shape(list), ["heading", "user_message", "heading", { work: ["activity"] }, "assistant_message",
+    "heading", "assistant_message", "heading", "assistant_message", "heading", "assistant_message"])
+  assert.deepEqual(list.flatMap(row => row.kind === "heading" ? [[Date.parse(row.at) / 1000, row.newDay, row.prompt, row.scheduled]] : []), [
+    [day, true, true, false], [day + 1, false, false, false], [day + 60, false, false, true], [3 * day, true, false, true], [3 * day + 60, false, false, false]])
+})
+
+test("the rest of a steered turn is headed after the steer, and a second prompt that day needs no label", () => {
+  const list = rows([prompt(0), running(1), say("Looking.", 2), event("user_message", { text: "also this", steered: true }, 4), answer(9)], { headings: true })
+  assert.deepEqual(list.flatMap(row => row.kind === "heading" ? [Date.parse(row.at) / 1000] : []), [0, 1, 4])
 })

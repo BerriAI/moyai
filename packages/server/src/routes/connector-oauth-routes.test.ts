@@ -139,6 +139,13 @@ async function moyai(t: TestContext, delegated = true) {
   return { call, cookieFrom, admin, state }
 }
 
+/** The authorize page the gateway returns to after signing the browser in. */
+function authorizeUrl(location: string) {
+  const signIn = new URL(location)
+  assert.equal(signIn.pathname, "/sso/key/generate")
+  return new URL(signIn.searchParams.get("return_to")!, signIn)
+}
+
 describe("connector OAuth routes", () => {
   it("lists every page of gateway tool names for a visible, connected server", async t => {
     const { call, admin, state } = await moyai(t)
@@ -251,7 +258,7 @@ describe("connector OAuth routes", () => {
 
     const start = await call("GET", "/api/integrations/connectors/linear-1/oauth/start", admin)
     assert.equal(start.statusCode, 302)
-    const authorize = new URL(start.headers.location as string)
+    const authorize = authorizeUrl(start.headers.location as string)
     assert.equal(authorize.pathname, "/v1/mcp/server/oauth/linear-1/authorize")
     const sealedState = authorize.searchParams.get("state")!
     assert.ok(sealedState)
@@ -286,7 +293,7 @@ describe("connector OAuth routes", () => {
     assert.equal((await call("GET", "/api/integrations/connectors/unknown/oauth/start", admin)).statusCode, 404)
 
     const start = await call("GET", "/api/integrations/connectors/linear-1/oauth/start", admin)
-    const sealedState = new URL(start.headers.location as string).searchParams.get("state")!
+    const sealedState = authorizeUrl(start.headers.location as string).searchParams.get("state")!
 
     await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: "example-member-password" })
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: "example-member-password" }), "__Host-moyai_account")

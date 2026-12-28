@@ -1911,6 +1911,7 @@ describe("OIDC recovery during a running turn", () => {
               type: "text", text: JSON.stringify({ error: {
                 code: "upstream_auth", status: 401,
                 message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+                retryable: false,
               } }),
             }] } })
             assert.equal(refreshes, replay ? 1 : 0)
