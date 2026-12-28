@@ -221,42 +221,43 @@ test("a harness tried on the way does not pin a model, even when the default is 
   await view.settled()
 })
 
-test("a harness picked before the models load waits for one it can run", { timeout: 20000 }, async t => {
+for (const [missing, options] of [["models", { models: [] as ModelItem[] }], ["workspace defaults", { defaults: null }]] as const) {
+  test(`harness and model are not offered or saved before the ${missing} load`, { timeout: 20000 }, async t => {
+    const view = await mount(t, { automations: [make({ harnessId: "codex", modelId: "openai/gpt-6.2-sol" })], ...options })
+    const pickers = () => document.querySelectorAll('[aria-label^="Harness,"], [aria-label^="Model,"]').length
+    await view.click("Triage inbox")
+    await edit(view)
+    assert.equal(pickers(), 0)
+    assert.match(view.page(), /Saving keeps the current ones/)
+    await view.click("Save changes")
+    await view.until(() => view.page().includes("updated"))
+    await view.click("Automations")
+    await view.click("New automation")
+    await view.click("Weekly account brief")
+    assert.equal(pickers(), 0)
+    assert.match(view.page(), /uses the workspace defaults/)
+    await view.click("Create automation")
+    await view.until(() => view.route().automationId === "made")
+    for (const { body } of view.requests) assert.ok(!("harnessId" in body!) && !("modelId" in body!))
+    await view.settled()
+  })
+}
+
+test("harness and model appear once the models load", { timeout: 20000 }, async t => {
   const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" }, models: [] })
   await edit(view)
-  await choose(view, "Harness", "Codex")
-  await view.click("Save changes")
-  await view.until(() => view.page().includes("Models haven’t loaded"))
-  assert.equal(view.requests.length, 0)
   await view.setModels(models)
-  await view.until(() => !!document.querySelector('[aria-label="Model, openai/gpt-6.2-sol"]'))
+  await choose(view, "Harness", "Codex")
   await view.click("Save changes")
   await view.until(() => view.page().includes("updated"))
   assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["codex", "openai/gpt-6.2-sol"])
   await view.settled()
 })
 
-for (const [name, catalog] of [["loaded", models], ["still loading", []]] as const) {
-  test(`an untouched new automation follows the server's defaults before they load, models ${name}`, { timeout: 20000 }, async t => {
-    const view = await mount(t, { automations: [], models: [...catalog], defaults: null })
-    await view.click("New automation")
-    await view.click("Weekly account brief")
-    await view.click("Create automation")
-    await view.until(() => view.route().automationId === "made")
-    assert.equal(view.requests[0].body?.modelId, null)
-    assert.ok(!("harnessId" in view.requests[0].body!))
-    await view.settled()
-  })
-}
-
-test("a saved model is not carried to the workspace harness before the models load", { timeout: 20000 }, async t => {
-  const view = await mount(t, { automations: [make({ harnessId: "codex", modelId: "openai/gpt-6.2-sol" })], route: { automationId: "inbox" }, models: [] })
+test("a saved model that cannot run on the workspace harness gives way to the workspace default", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ harnessId: "codex", modelId: "openai/gpt-6.2-sol" })], route: { automationId: "inbox" } })
   await edit(view)
   await choose(view, "Harness", "Claude Code")
-  await view.click("Save changes")
-  await view.until(() => view.page().includes("Models haven’t loaded"))
-  await view.setModels(models)
-  await view.until(() => !!document.querySelector('[aria-label^="Model, Workspace default"]'))
   await view.click("Save changes")
   await view.until(() => view.page().includes("updated"))
   assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["claude-code", null])

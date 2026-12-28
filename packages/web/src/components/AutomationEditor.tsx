@@ -52,6 +52,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
   const [condition, setCondition] = React.useState(editing?.conditionScript ?? "")
   const [trigger, setTrigger] = React.useState<Trigger>(editing?.triggerType !== "webhook" ? "schedule" : editing.webhookProvider ?? "webhook")
   const [botId, setBotId] = React.useState(editing?.botId ?? "")
+  // Both lists decide which model fits a harness, so neither is offered, or saved, until both have loaded.
+  const choicesReady = !!defaults && models.length > 0
   // Undefined until picked, so an untouched form follows the saved or default harness.
   const [harnessChoice, setHarnessChoice] = React.useState<string>()
   const harnessId = harnessChoice ?? editing?.harnessId ?? defaults?.harnessId ?? ""
@@ -59,9 +61,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
   // What the owner asked for. Empty follows the workspace default model.
   const wantedModel = modelChoice?.modelId ?? editing?.modelId ?? ""
   // A model saved or picked with this harness stands. Any other harness gets one it can run, worked out on
-  // each render so it settles once the catalog loads and a passing harness never changes what was asked for.
-  // Only a picked harness counts: defaults that are still loading are not a change.
-  const refit = harnessChoice !== undefined && harnessId !== (modelChoice?.harnessId ?? editing?.harnessId ?? defaults?.harnessId)
+  // each render so a passing harness never changes what was asked for.
+  const refit = harnessId !== (modelChoice?.harnessId ?? editing?.harnessId ?? defaults?.harnessId)
   const modelId = refit ? modelForChangedHarness(models, harnessId, wantedModel, defaults) : wantedModel
   const [frequency, setFrequency] = React.useState<Frequency>(schedule.frequency)
   const [time, setTime] = React.useState(schedule.time)
@@ -111,9 +112,6 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
       setFormError("Enter the GitHub repository as owner/name."); return
     }
     if (trigger === "github" && !botId) { setFormError("GitHub events need a bot. Choose one under Run with."); return }
-    if (!botId && refit && !models.length && (wantedModel || harnessId !== defaults?.harnessId)) {
-      setFormError("Models haven’t loaded, so this harness has no model yet. Wait a moment or reload the page."); return
-    }
     setFormError("")
     saveMutation.mutate({
       name: name.trim(), prompt: prompt.trim(), conditionScript: condition.trim() || null, botId: botId || null,
@@ -125,7 +123,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
       // API-set filter on ordinary edits; the server clears it when the kind changes.
       ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
       // A bot brings its own harness and model, so leave the saved ones alone while one is chosen.
-      ...(botId ? {} : { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null }),
+      ...(botId || !choicesReady ? {} : { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null }),
       enabled: editing?.enabled ?? true,
     })
   }
@@ -191,7 +189,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
           ...(botId && !bots?.some(item => item.id === botId) ? [{ value: botId, label: "Unavailable bot" }] : []),
         ]} />
       </Field>
-      {botId ? <small>Runs use this bot’s harness, model and tools.</small> : <>
+      {botId ? <small>Runs use this bot’s harness, model and tools.</small>
+        : !choicesReady ? <small role="status">Harness and model choices haven’t loaded. {editing ? "Saving keeps the current ones." : "Saving now uses the workspace defaults."}</small> : <>
         <Field label="Harness">
           <SearchSelect label="Harness" value={harnessId} onChange={setHarnessChoice} options={[
             ...harnesses.map(({ id, name }) => ({ value: id, label: name, icon: <HarnessLogo harnessId={id} size={15} /> })),
