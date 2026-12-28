@@ -31,7 +31,7 @@ interface FakeSession {
 export async function fakeServer(options: { script?: Script; speed?: number; port?: number } = {}) {
   const sessions = new Map<string, FakeSession>()
   const calls: { method: string; path: string; body: Payload }[] = []
-  const state = { script: options.script ?? TURN, cookie: "moyai_session=ok" }
+  const state = { beforeSwitchReply: undefined as (() => Promise<void>) | undefined, script: options.script ?? TURN, cookie: "moyai_session=ok" }
   const speed = options.speed ?? 0
 
   const summary = ({ events: _events, listeners: _listeners, timers: _timers, runs: _runs, ...session }: FakeSession) => session
@@ -95,7 +95,12 @@ export async function fakeServer(options: { script?: Script; speed?: number; por
     if (match[2] === "/messages") return json(202, { run: turn(session, String(body.content)) })
     if (match[2] === "/switch-harness") {
       if (session.status === "running") return json(409, { error: "This session is busy. Check its progress or pending approvals in Moyai." })
-      // As the server does, the conversation carries on in a new session linked to this one.
+      if (body.inPlace) {
+        session.harnessId = String(body.harnessId)
+        session.modelId = String(body.modelId ?? session.modelId)
+        await state.beforeSwitchReply?.()
+        return json(200, { session: summary(session) })
+      }
       const linked: FakeSession = { ...session, id: `sess-${sessions.size + 1}`, harnessId: String(body.harnessId), modelId: String(body.modelId ?? session.modelId),
         events: session.events.map(event => ({ ...event })), listeners: new Set(), timers: [] }
       sessions.set(linked.id, linked)

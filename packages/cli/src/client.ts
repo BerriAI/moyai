@@ -127,7 +127,7 @@ export class Client {
   async harnesses() { return (await this.get<{ harnesses: { id: string; name: string }[] }>("/api/harnesses")).harnesses }
   /** Moves a session to another harness. The server may answer with a new session linked to the old one. */
   async switchHarness(id: string, input: { harnessId: string; modelId?: string }) {
-    return (await this.post<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}/switch-harness`, input)).session
+    return (await this.post<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}/switch-harness`, { ...input, inPlace: true })).session
   }
   create(input: { prompt: string; modelId?: string; harnessId?: string }) {
     return this.post<{ session: Session; run: Run | null }>("/api/sessions", input)

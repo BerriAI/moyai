@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { test, type TestContext } from "node:test"
+import { stripVTControlCharacters } from "node:util"
 import { fakeServer } from "../test/fake-server"
 
 const bin = resolve(import.meta.dirname, "../dist/main.cjs")
@@ -45,6 +46,50 @@ test("signs in through the browser and keeps the sign-in private", async t => {
   const signedOut = await run(["sessions"])
   assert.equal(signedOut.code, 1)
   assert.match(signedOut.stderr, /signed out/)
+})
+
+test("/harness keeps the transcript and stream when a message races the switch reply", { timeout: 10000 }, async t => {
+  const { directory, server, login } = await setup(t)
+  assert.equal((await login()).code, 0)
+  const switching = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  server.state.beforeSwitchReply = () => { switching.resolve(); return release.promise }
+  server.state.script = [{ kind: "assistant_message", payload: { text: "First reply" } }]
+  // Drive the interactive CLI over pipes without requiring a platform-specific PTY.
+  const child = spawn(process.execPath, ["-e", `
+    Object.assign(process.stdin, { isTTY: true, setRawMode() { return this } })
+    Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 40 })
+    require(${JSON.stringify(bin)})
+  `], { env: { ...process.env, MOYAI_CONFIG_DIR: directory, MOYAI_URL: "", NO_COLOR: "1" } })
+  t.after(() => { release.resolve(); child.kill() })
+  const chunks = child.stdout[Symbol.asyncIterator]()
+  let output = ""
+  async function until(pattern: RegExp) {
+    while (!pattern.test(output)) {
+      const next = await chunks.next()
+      assert.ok(!next.done, `CLI exited early: ${output}`)
+      output += stripVTControlCharacters(String(next.value))
+    }
+  }
+  await until(/No sessions yet/)
+  child.stdin.write("hello\r")
+  await until(/First reply/)
+  child.stdin.write("/harness codex\r")
+  await switching.promise
+  server.state.script = [{ kind: "assistant_message", payload: { text: "Second reply" } }]
+  child.stdin.write("follow up\r")
+  await until(/Second reply/)
+  release.resolve()
+  await until(/Switched to Codex|Pick it up with/)
+  child.stdin.write("/status\r")
+  await until(/Harness: \S+/)
+  assert.match(output, /Harness: codex/)
+  server.state.script = [{ kind: "assistant_message", payload: { text: "Third reply" } }]
+  child.stdin.write("after switch\r")
+  await until(/Third reply/)
+  assert.doesNotMatch(output, /Pick it up with/)
+  assert.equal(output.match(/First reply/g)?.length, 1)
+  assert.equal(server.sessions.size, 1)
+  assert.equal(server.calls.filter(call => call.path === "/api/sessions/sess-1/events").length, 1)
 })
 
 test("refuses an address that isn't Moyai", async t => {
