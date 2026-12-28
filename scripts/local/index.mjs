@@ -1,64 +1,83 @@
-import { randomBytes } from "node:crypto"
-import { createServer } from "node:http"
-import { existsSync, readFileSync } from "node:fs"
-import { complete } from "./gateway.mjs"
+import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
+import module from "node:module"
+import { homedir } from "node:os"
+import { delimiter, dirname, join, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { build } from "./build.mjs"
+import { startGateway } from "./gateway.mjs"
+import { LocalSandboxes } from "./sandboxes.mjs"
 
-const dir = "node_modules/.cache/moyai-local"
-const files = ["app.js", "app.css", "shell.js", "javascript.js"]
-if (files.some((file) => !existsSync(`${dir}/${file}`))) await import("./build.mjs")
-const assets = new Map(files.map((file) => [`/${file}`, readFileSync(`${dir}/${file}`)]))
-assets.set(
-  "/",
-  `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Moyai Local</title><link rel="stylesheet" href="/app.css"><div id="root"></div><script type="module" src="/app.js"></script></html>`,
-)
-const token = randomBytes(32).toString("hex")
-const model = process.env.MOYAI_LOCAL_MODEL || "gpt-5.4"
-const server = createServer(async (req, res) => {
-  const host = `127.0.0.1:${server.address().port}`
-  res.setHeader("Cache-Control", "no-store")
-  res.setHeader("Referrer-Policy", "no-referrer")
-  res.setHeader(
-    "Content-Security-Policy",
-    "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src data:; font-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
-  )
-  if (req.url === "/shell.js") {
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'",
-    )
-  }
-  const reject = (status) => res.writeHead(status).end()
-  if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== `http://${host}`)) return reject(403)
-  if (req.method === "GET" && assets.has(req.url)) {
-    const type = req.url === "/" ? "html" : req.url.endsWith(".css") ? "css" : "javascript"
-    return res.writeHead(200, { "Content-Type": `text/${type}; charset=utf-8` }).end(assets.get(req.url))
-  }
-  if (req.headers.authorization !== `Bearer ${token}`) return reject(403)
-  if (req.method === "GET" && req.url === "/api/local") {
-    return res
-      .writeHead(200, { "Content-Type": "application/json" })
-      .end(JSON.stringify({ model, configured: !!process.env.OPENAI_API_KEY }))
-  }
-  if (req.method !== "POST" || req.url !== "/api/chat") return reject(404)
-  const controller = new AbortController()
-  res.on("close", () => controller.abort())
-  try {
-    const chunks = []
-    let size = 0
-    for await (const chunk of req) {
-      size += chunk.length
-      if (size > 2 ** 20) return reject(413)
-      chunks.push(chunk)
-    }
-    const messages = JSON.parse(Buffer.concat(chunks).toString())
-    if (!Array.isArray(messages)) return reject(400)
-    const message = await complete(messages, model, controller.signal)
-    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(message))
-  } catch (error) {
-    reject(error instanceof SyntaxError ? 400 : 502)
-  }
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
+const gateway = await startGateway(process.env)
+if (!gateway) {
+  console.error("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or LITELLM_API_BASE and LITELLM_API_KEY, then run npm run moyai again.")
+  process.exit(1)
+}
+// With the built-in relay, provider keys stay here and never reach a sandbox.
+if (!process.env.LITELLM_API_BASE) {
+  for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"]) delete process.env[name]
+}
+
+const entries = await build(root)
+const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
+mkdirSync(home, { recursive: true })
+// Later launches reuse compiled server code and skip most of the parse time.
+module.enableCompileCache?.(join(home, "compile-cache"))
+process.env.NODE_COMPILE_CACHE = join(home, "compile-cache")
+
+// Harnesses come from this checkout's dependencies, then anything already installed.
+// The catalog still starts the Claude Code adapter under its earlier name.
+const bin = join(home, "bin")
+mkdirSync(bin, { recursive: true })
+rmSync(join(bin, "claude-code-acp"), { force: true })
+symlinkSync(join(root, "node_modules/.bin/claude-agent-acp"), join(bin, "claude-code-acp"))
+process.env.PATH = [bin, join(root, "node_modules/.bin"), process.env.PATH].join(delimiter)
+
+const port = Number(process.env.PORT || 8787)
+const origin = `http://127.0.0.1:${port}`
+Object.assign(process.env, {
+  HOST: "127.0.0.1",
+  PORT: String(port),
+  MOYAI_PUBLIC_URL: origin,
+  MOYAI_INTERNAL_URL: origin,
+  MOYAI_AUTH_MODE: "dev",
+  MOYAI_TEMPORAL_ENABLED: "false",
+  MOYAI_HTTP_DRAIN_SECONDS: "1",
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  MOYAI_LOCAL_CHECKPOINT_DIR: join(home, "checkpoints"),
+  LITELLM_API_BASE: gateway.base,
+  LITELLM_API_KEY: gateway.key,
 })
-server.listen(0, "127.0.0.1", () => {
-  console.log(`Open http://127.0.0.1:${server.address().port}/#${token}`)
+
+const sandboxes = new LocalSandboxes(entries.runner, home)
+const { createServer } = await import(pathToFileURL(entries.server).href)
+const server = await createServer({ sandboxes })
+// Sign-in is off, so only this machine's own pages may call the app: reject
+// other sites' requests and names that rebind to loopback.
+const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`])
+server.app.addHook("onRequest", async (request, reply) => {
+  const { host, origin: from } = request.headers
+  if (!hosts.has(host) || (from && !hosts.has(from.replace(/^http:\/\//, "")))) return reply.status(403).send({ error: "Forbidden" })
 })
+const { DEFAULT_HARNESSES } = await import(pathToFileURL(join(root, "packages/shared/dist/index.js")).href)
+const installed = command => process.env.PATH.split(delimiter).some(dir => existsSync(join(dir, command)))
+await server.store.putSetting("disabled_harnesses", {
+  disabledHarnessIds: DEFAULT_HARNESSES.filter(harness => !installed(harness.command)).map(harness => harness.id),
+})
+server.orchestrator.startIdleReaper()
+await server.scheduler.syncAll()
+await server.app.listen({ port, host: "127.0.0.1" })
+console.log(`Open ${origin}`)
+
+// Runners must never outlive this process, whichever way it ends.
+process.on("exit", () => void sandboxes.close())
+let stopping = false
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    if (stopping) process.exit(1)
+    stopping = true
+    await server.close().catch(() => {})
+    gateway.close()
+    process.exit(0)
+  })
+}

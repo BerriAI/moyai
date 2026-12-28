@@ -1,150 +1,108 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
-import { readFile } from "node:fs/promises"
-import { createServer } from "node:http"
+import { mkdtempSync, rmSync } from "node:fs"
+import { createServer, get } from "node:http"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { test } from "node:test"
-import { chromium } from "playwright-core"
 
-async function launch(t, env = {}) {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
-  t.after(() => browser.close())
-  const context = await browser.newContext()
-  const page = await context.newPage()
-  page.setDefaultTimeout(8000)
-  const start = performance.now()
-  const child = spawn(process.execPath, ["scripts/local/index.mjs"], {
-    env: { PATH: process.env.PATH, ...env },
-    stdio: ["ignore", "pipe", "inherit"],
-  })
-  t.after(() => child.kill())
-  const lines = createInterface({ input: child.stdout })
-  for await (const line of lines) {
-    if (!line.startsWith("Open ")) continue
-    const url = new URL(line.slice(5))
-    const listening = Math.round(performance.now() - start)
-    await page.goto(url.href)
-    await page.getByTitle("Ready").waitFor()
-    t.diagnostic(`Listening in ${listening} ms, browser sandbox ready in ${Math.round(performance.now() - start)} ms`)
-    assert.equal(page.url(), `${url.origin}/`)
-    async function send(text) {
-      const input = page.getByRole("textbox")
-      await input.fill(text)
-      await input.press("Enter")
+const launcher = "scripts/local/index.mjs"
+const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+
+/** A model provider that answers every request with the word "pong". */
+async function provider(t) {
+  const keys = new Set()
+  const server = createServer(async (req, res) => {
+    keys.add(req.headers["x-api-key"])
+    for await (const _ of req) { /* drain */ }
+    if (req.method === "GET") {
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-test" }] }))
     }
-    return { page, url, send, start }
-  }
-  assert.fail("Local launcher exited before listening")
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end([
+      event("message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "claude-test", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } }),
+      event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+      event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "pong" } }),
+      event("content_block_stop", { index: 0 }),
+      event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_stop", {}),
+    ].join(""))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(() => server.close())
+  return { url: `http://127.0.0.1:${server.address().port}`, keys }
 }
 
-test("a fresh local sandbox can run commands and exchange files without a key", async (t) => {
-  const { page, send, start, url } = await launch(t)
-  await send("$ pwd && echo hello > hello.txt && cat hello.txt")
-  await page.getByText(/\/workspace\s+hello\s+Exit 0/).waitFor()
-  t.diagnostic(`First command completed in ${Math.round(performance.now() - start)} ms`)
-  await page
-    .locator('input[type="file"]')
-    .setInputFiles({ name: "input.txt", mimeType: "text/plain", buffer: Buffer.from("world") })
-  await page.getByRole("button", { name: "input.txt" }).waitFor()
-  await send("$ cat hello.txt input.txt > result.txt")
-  const download = page.waitForEvent("download")
-  await page.getByRole("button", { name: "result.txt" }).click()
-  assert.equal(await readFile(await (await download).path(), "utf8"), "hello\nworld")
-  const other = await page.context().newPage()
-  await other.goto(url.href)
-  await other.getByTitle("Ready").waitFor()
-  await other.getByRole("textbox").fill("$ test ! -e /workspace/result.txt")
-  await other.getByRole("textbox").press("Enter")
-  await other.getByText(/Exit 0/).waitFor()
-  await page.reload()
-  await page.getByTitle("Ready").waitFor()
-  await send("$ test ! -e result.txt && test ! -e /workspace/package.json")
-  await page.getByText(/Exit 0/).waitFor()
-  await page.getByRole("textbox").fill("chat")
-  assert.ok(await page.getByRole("button", { name: "Send" }).isDisabled())
-})
+async function freePort() {
+  const probe = createServer().listen(0, "127.0.0.1")
+  await once(probe, "listening")
+  const { port } = probe.address()
+  probe.close()
+  return port
+}
 
-test("only an authorized local client can use the gateway, and tools run in the browser", async (t) => {
-  const calls = []
-  const provider = createServer(async (req, res) => {
-    let body = ""
-    for await (const chunk of req) body += chunk
-    calls.push({ auth: req.headers.authorization, url: req.url, ...JSON.parse(body) })
-    if (calls.length === 3) {
-      res.end(JSON.stringify({ choices: [{ message: { content: { invalid: true } } }] }))
-      return
+test("npm run moyai runs a real harness turn in a local sandbox", { timeout: 180_000 }, async (t) => {
+  const model = await provider(t)
+  const home = mkdtempSync(join(tmpdir(), "moyai-local-"))
+  const port = await freePort()
+  const start = performance.now()
+  const child = spawn(process.execPath, [launcher], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(port), ANTHROPIC_API_KEY: "provider-key", ANTHROPIC_BASE_URL: model.url },
+    stdio: ["ignore", "pipe", "inherit"],
+  })
+  t.after(async () => {
+    child.kill()
+    await once(child, "exit")
+    // A stopping runner may still be writing its compile cache.
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  })
+  const lines = createInterface({ input: child.stdout })
+  let origin
+  for await (const line of lines) {
+    if (line.startsWith("Open ")) {
+      origin = line.slice(5)
+      break
     }
-    const command = 'test -z "$OPENAI_API_KEY" && echo safe > proof.txt && cat proof.txt'
-    const message =
-      calls.length === 1
-        ? {
-            content: null,
-            tool_calls: [
-              { id: "example", type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } },
-            ],
-          }
-        : { content: "Created **proof.txt**" }
-    res.end(JSON.stringify({ choices: [{ message }] }))
+  }
+  assert.equal(origin, `http://127.0.0.1:${port}`)
+  t.diagnostic(`Listening in ${Math.round(performance.now() - start)} ms`)
+
+  const page = await fetch(origin)
+  assert.match(await page.text(), /<div id="root">/)
+  // Sign-in is off, so another site's page must not be able to start work on this machine.
+  // fetch refuses to send these headers, as a browser page would.
+  const status = async headers => (await once(get(`${origin}/api/sessions`, { headers }), "response"))[0].statusCode
+  assert.equal(await status({ origin: "https://example.com" }), 403)
+  assert.equal(await status({ host: "example.com" }), 403)
+  assert.equal(await status({ origin }), 200)
+
+  const { models } = await (await fetch(`${origin}/api/models`)).json()
+  assert.deepEqual(models.map(({ id }) => id), ["claude-test"])
+
+  const created = await fetch(`${origin}/api/sessions`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "ping", harnessId: "claude-code", modelId: "claude-test", operationKey: "op-e2e" }),
   })
-  provider.listen(0, "127.0.0.1")
-  await once(provider, "listening")
-  t.after(() => {
-    provider.close()
-    provider.closeAllConnections()
-  })
-  const { page, url, send } = await launch(t, {
-    MOYAI_LOCAL_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`,
-    MOYAI_LOCAL_MODEL: "test-model",
-    OPENAI_API_KEY: "server-only",
-  })
-  const endpoint = `${url.origin}/api/chat`
-  const headers = { Authorization: `Bearer ${url.hash.slice(1)}` }
-  assert.equal((await fetch(endpoint, { method: "POST" })).status, 403)
-  assert.equal(
-    (await fetch(endpoint, { method: "POST", headers: { ...headers, Origin: "https://example.org" } })).status,
-    403,
-  )
-  assert.deepEqual(await (await fetch(`${url.origin}/api/local`, { headers })).json(), {
-    model: "test-model",
-    configured: true,
-  })
-  assert.equal(calls.length, 0)
-  await send("Write a test file")
-  await page.getByText("Created proof.txt").waitFor()
-  assert.equal(calls.length, 2)
-  await send("Malformed response")
-  await page.getByText(/Model request failed/).waitFor()
-  await send("$ cat proof.txt")
-  await page.locator("article").filter({ hasText: /safe\s+Exit 0/ }).waitFor()
-  assert.equal(calls[0].url, "/v1/chat/completions")
-  assert.equal(calls[0].auth, "Bearer server-only")
-  assert.equal(calls[0].model, "test-model")
-  assert.equal(calls[0].tools[0].function.name, "shell")
-  assert.deepEqual(calls[1].messages.at(-1), { role: "tool", tool_call_id: "example", content: "safe\n\nExit 0" })
+  assert.equal(created.status, 201, await created.clone().text())
+  const { session } = await created.json()
+  let detail
+  for (;;) {
+    detail = await (await fetch(`${origin}/api/sessions/${session.id}`)).json()
+    if (["completed", "failed", "interrupted"].includes(detail.runs[0]?.status)) break
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  assert.equal(detail.runs[0].status, "completed", detail.runs[0].error)
+  assert.equal(detail.runs[0].harnessId, "claude-code")
+  assert.match(detail.events.findLast(({ kind }) => kind === "assistant_message").payload.text, /pong/)
+  // The harness only ever held the launcher's per-run token; the provider saw the real key.
+  assert.deepEqual([...model.keys], ["provider-key"])
 })
 
-test("load JavaScript on demand and limit access and runtime", async (t) => {
-  const { page, send } = await launch(t)
-  await page.getByRole("button", { name: "Try JavaScript" }).click()
-  await page.getByRole("button", { name: "Send" }).click()
-  await page.getByText(/Hello, Moyai\s+Exit 0/).waitFor()
-  await send(`$ js -e 'console.log(typeof fetch, typeof process, typeof document)'`)
-  await page.getByText(/undefined undefined undefined\s+Exit 0/).waitFor()
-  await send(`$ js -e 'while(true) {}'`)
-  await page.getByText(/Exit 1/).waitFor()
-  await send("$ cat hello.js")
-  await page
-    .getByText(/console.log.*\s+Exit 0/)
-    .last()
-    .waitFor()
-})
-
-test("stop interrupts an in-flight command and keeps the workspace usable", async (t) => {
-  const { page, send } = await launch(t)
-  await send("$ echo before > file && sleep 4 && echo after > file")
-  await page.getByRole("button", { name: "Stop" }).click()
-  await page.getByText("Stopped").waitFor({ timeout: 2000 })
-  await send("$ cat file")
-  await page.getByText(/before\s+Exit 0/).waitFor()
+test("npm run moyai explains which key to set", () => {
+  const result = spawnSync(process.execPath, [launcher], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: "utf8" })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /ANTHROPIC_API_KEY or OPENAI_API_KEY/)
 })

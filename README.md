@@ -17,20 +17,23 @@ Moyai runs coding harnesses (**Claude Code, Codex, Hermes, OpenCode, Pi, GitHub 
 
 ## Run locally
 
-For a single-user session, clone this repository and run these commands from the root with Node.js 22 or newer. No Docker, Kubernetes, accounts, or separate gateway deployment are required.
+Run the same web app, harnesses and sessions on your own machine with one command. No Docker, Kubernetes, database, sign-in or separate gateway. You need Node.js 22 or newer and a model key.
 
 ```bash
-npm ci --include=dev    # Once, to install and bundle the local app
+npm ci
+export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
 npm run moyai
 ```
 
-Open the private `127.0.0.1` link printed in the terminal. Try `$ echo 'console.log(6 * 7)' > answer.js && js answer.js` in the composer. Press Ctrl+C in the terminal to stop the server.
+Open the `127.0.0.1` link it prints. The first run builds the app, which takes about a minute. After that it starts in one to two seconds.
 
-For AI chat, set `OPENAI_API_KEY` in the terminal before starting. The built-in gateway uses `gpt-5.4` by default. Set `MOYAI_LOCAL_MODEL` and `MOYAI_LOCAL_BASE_URL` to use another Chat Completions endpoint with tool support. The key stays on the server. Chat sends prompts, file names and model tool results to that endpoint. Without a key you can still run commands starting with `$ `.
+- **Harnesses.** Claude Code and Codex come with the checkout. Other harnesses show up when their command is on your `PATH`.
+- **Models.** Your keys stay in the launcher. Harnesses get a per-run token for a loopback relay that forwards to Anthropic and OpenAI. To use a LiteLLM gateway instead, set `LITELLM_API_BASE` and `LITELLM_API_KEY`.
+- **Sandbox.** Each session runs in its own runner process and its own folder under `~/.moyai/sessions`. This is not an isolation boundary: the agent runs as you, with your files, credentials and network. Use the [Kubernetes deployment](docs/deploy.md) when you need isolation.
+- **What is left out.** Sign-in, teams, roles, Slack and Teams. You are the only user and the app only answers on `127.0.0.1`.
+- **Sessions.** Chats are kept in memory and end when you stop Moyai. Their files stay in `~/.moyai/sessions`. Set `DATABASE_URL` to a PostgreSQL database to keep chats across restarts.
 
-Each tab has its own in-memory `/workspace` with Bash utilities and QuickJS (`js file.js` or `js -e '...'`). Upload a file to work on it and download changes before reloading or closing the tab. The sandbox cannot access your disk, network, Git, Node.js or Python. For native tools, persistent sessions and team features, use the [Kubernetes deployment](docs/deploy.md).
-
-After editing the local web app, run `npm run prepare` and restart. To run the browser tests, set `CHROMIUM_PATH` to your Chromium executable and run `npm run test:e2e`.
+Set `PORT` to change the port (default 8787) and `MOYAI_HOME` to move `~/.moyai`. Run `npm run build` after pulling new code.
 
 ## Cloud architecture
 

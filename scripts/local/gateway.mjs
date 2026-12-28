@@ -1,49 +1,73 @@
-const shell = {
-  type: "function",
-  function: {
-    name: "shell",
-    description: "Run a command in the in-memory bash workspace.",
-    parameters: {
-      type: "object",
-      properties: { command: { type: "string" } },
-      required: ["command"],
-      additionalProperties: false,
-    },
-  },
-}
+import { randomBytes } from "node:crypto"
+import { createServer } from "node:http"
+import { Readable } from "node:stream"
 
-export async function complete(messages, model, signal) {
-  const key = process.env.OPENAI_API_KEY
-  if (!key) throw new Error("Missing OPENAI_API_KEY")
-  const base = new URL(process.env.MOYAI_LOCAL_BASE_URL || "https://api.openai.com/v1/")
-  if (base.protocol !== "https:" && !(base.protocol === "http:" && base.hostname === "127.0.0.1"))
-    throw new Error("Invalid gateway URL")
-  base.pathname = base.pathname.replace(/\/$/, "") + "/chat/completions"
-  const response = await fetch(base, {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      tools: [shell],
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are Moyai, a coding assistant. Use shell to work in /workspace. Files persist across calls. Each command starts in /workspace. Use just-bash utilities or run standalone JavaScript with js file.js or js -e, using console.log for output. No host files, network, git, Node or Python. Save deliverables under /workspace.",
-        },
-        ...messages,
-      ],
-    }),
-  })
-  if (!response.ok) {
-    await response.body?.cancel()
-    throw new Error("Gateway request failed")
+const hopHeaders = new Set(["host", "connection", "keep-alive", "content-length", "transfer-encoding", "expect", "authorization", "x-api-key", "accept-encoding"])
+
+/**
+ * The model service harnesses call. A LiteLLM gateway is used as is. Otherwise
+ * provider keys stay in this process: harnesses get a per-run token for a
+ * loopback relay that forwards Anthropic and OpenAI requests unchanged.
+ */
+export async function startGateway(env) {
+  if (env.LITELLM_API_BASE) return { base: env.LITELLM_API_BASE, key: env.LITELLM_API_KEY ?? "", close() {} }
+  const providers = {
+    anthropic: env.ANTHROPIC_API_KEY && {
+      root: (env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, ""),
+      headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
+    },
+    openai: env.OPENAI_API_KEY && {
+      root: (env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "").replace(/\/v1$/, ""),
+      headers: { authorization: `Bearer ${env.OPENAI_API_KEY}` },
+    },
   }
-  const { content, tool_calls } = (await response.json()).choices[0].message
-  if (content != null && typeof content !== "string") throw new Error("Invalid assistant content")
-  if (tool_calls != null && !Array.isArray(tool_calls)) throw new Error("Invalid tool calls")
-  if (!content && !tool_calls?.length) throw new Error("Empty model response")
-  return { role: "assistant", content, tool_calls }
+  if (!providers.anthropic && !providers.openai) return undefined
+  const token = randomBytes(32).toString("hex")
+
+  async function models() {
+    const lists = await Promise.all(Object.entries(providers).map(async ([owner, provider]) => {
+      if (!provider) return []
+      const response = await fetch(`${provider.root}/v1/models?limit=1000`, { headers: provider.headers, signal: AbortSignal.timeout(10_000) })
+      if (!response.ok) return []
+      const { data = [] } = await response.json()
+      return data
+        .filter(({ id }) => owner === "anthropic" || /^(gpt-|o\d|codex)/.test(id) && !/audio|realtime|image|tts|transcribe|instruct|search/.test(id))
+        .map(({ id }) => ({ id, object: "model", owned_by: owner }))
+    }))
+    return { object: "list", data: lists.flat() }
+  }
+
+  const server = createServer(async (req, res) => {
+    try {
+      const supplied = req.headers["x-api-key"] ?? req.headers.authorization?.replace(/^Bearer /, "")
+      if (supplied !== token) return res.writeHead(401).end()
+      const path = req.url.replace(/^\/v1(?=\/)/, "")
+      if (req.method === "GET" && path.split("?")[0] === "/models") {
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await models()))
+      }
+      // Only inference is relayed; gateway management lookups have no provider equivalent.
+      if (req.method !== "POST") return res.writeHead(404).end()
+      const provider = path.startsWith("/messages") ? providers.anthropic : providers.openai
+      if (!provider) {
+        const missing = path.startsWith("/messages") ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"
+        return res.writeHead(400, { "content-type": "application/json" })
+          .end(JSON.stringify({ error: { message: `Set ${missing} and restart Moyai to use this model.` } }))
+      }
+      const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !hopHeaders.has(name)))
+      const abort = new AbortController()
+      res.on("close", () => abort.abort())
+      const upstream = await fetch(`${provider.root}/v1${path}`, {
+        method: "POST", headers: { ...headers, ...provider.headers }, body: Readable.toWeb(req), duplex: "half", signal: abort.signal,
+      })
+      const reply = Object.fromEntries([...upstream.headers].filter(([name]) => !["content-encoding", "content-length", "transfer-encoding", "connection"].includes(name)))
+      res.writeHead(upstream.status, reply)
+      if (upstream.body) Readable.fromWeb(upstream.body).on("error", () => res.destroy()).pipe(res)
+      else res.end()
+    } catch {
+      if (res.headersSent) res.destroy()
+      else res.writeHead(502).end()
+    }
+  })
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+  return { base: `http://127.0.0.1:${server.address().port}/v1`, key: token, close: () => server.close() }
 }
