@@ -60,7 +60,6 @@ export type MoyaiApiDenial = {
 }
 const MAX_RUN_API_DENIALS = 128
 const MAX_RUN_MCP_COOLDOWNS = 128
-type RunWithMcpCooldowns = Run & { mcpCooldowns?: Record<string, number> }
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -269,7 +268,8 @@ export interface Store {
 
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
-  getRun(id: string, includeMcpCooldowns?: boolean): Promise<RunWithMcpCooldowns | null>
+  getRun(id: string): Promise<Run | null>
+  mcpCooldowns(runId: string): Promise<Record<string, number>>
   recordMcpCooldown(runId: string, key: string, until: number): Promise<void>
   githubPermissionDenials(runId: string): Promise<Record<string, string>>
   recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
@@ -1541,9 +1541,14 @@ export class PostgresStore implements Store {
     return r
   }
 
-  async getRun(id: string, includeMcpCooldowns = false): Promise<RunWithMcpCooldowns | null> {
+  async getRun(id: string): Promise<Run | null> {
     const [row] = await this.db.select().from(runsTable).where(eq(runsTable.id, id))
-    return row ? { ...mapRun(row), ...(includeMcpCooldowns && { mcpCooldowns: row.mcpCooldowns }) } : null
+    return row ? mapRun(row) : null
+  }
+
+  async mcpCooldowns(runId: string) {
+    const [row] = await this.db.select({ cooldowns: runsTable.mcpCooldowns }).from(runsTable).where(eq(runsTable.id, runId))
+    return row?.cooldowns ?? {}
   }
 
   async recordMcpCooldown(runId: string, key: string, until: number) {
@@ -3003,9 +3008,12 @@ export class MemoryStore implements Store {
     if (r.initiatorUserId) this.notifyUserSessions(r.initiatorUserId)
     return { ...r }
   }
-  async getRun(id: string, includeMcpCooldowns = false): Promise<RunWithMcpCooldowns | null> {
+  async getRun(id: string): Promise<Run | null> {
     const r = this.runs.get(id)
-    return r ? { ...r, ...(includeMcpCooldowns && { mcpCooldowns: this.runMcpCooldowns.get(id) }) } : null
+    return r ? { ...r } : null
+  }
+  async mcpCooldowns(runId: string) {
+    return this.runMcpCooldowns.get(runId) ?? {}
   }
   async recordMcpCooldown(runId: string, key: string, until: number) {
     const run = this.runs.get(runId)

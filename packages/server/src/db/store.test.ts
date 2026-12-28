@@ -96,13 +96,14 @@ for (const backend of ["memory", "postgres"]) {
       id, sessionId: randomUUID(), operationKey: randomUUID(), status: "running", prompt: "work",
       harnessId: "codex", modelId: "m", writerEpoch: 1, startedAt: new Date(now).toISOString(),
     }))
+    assert.deepEqual(await reader.mcpCooldowns(id), {})
     await store.recordMcpCooldown(id, "expired", now - 1)
     await Promise.all([
       store.recordMcpCooldown(id, "a", now + 30_000),
       reader.recordMcpCooldown(id, "a", now + 15_000),
       reader.recordMcpCooldown(id, "b", now + 60_000),
     ])
-    assert.deepEqual((await reader.getRun(id, true))?.mcpCooldowns, { a: now + 30_000, b: now + 60_000 })
+    assert.deepEqual(await reader.mcpCooldowns(id), { a: now + 30_000, b: now + 60_000 })
     assert.ok(!Object.hasOwn((await reader.getRun(id))!, "mcpCooldowns"))
   })
 

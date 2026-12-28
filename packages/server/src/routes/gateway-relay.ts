@@ -518,7 +518,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           console.warn(`[moyai-gateway] expired run credential refused run=${access.runId} path=${path}`)
           return reply.code(401).send({ error: "Run credential expired" })
         }
-        const run = await store.getRun(access.runId, mcp)
+        const run = await store.getRun(access.runId)
         const session = run && await store.getSession(run.sessionId)
         const closing = mcp && request.method === "DELETE"
         const refuseInactive = (reason: string) => {
@@ -1015,7 +1015,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             const revision = access.runRevision
               ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
             if (revision === null) throw new SignInRequired()
-            const remaining = cooldownKey ? (run.mcpCooldowns?.[cooldownKey] ?? 0) - Date.now() : 0
+            const cooldowns = cooldownKey ? await store.mcpCooldowns(run.id) : undefined
+            const remaining = cooldownKey ? (cooldowns?.[cooldownKey] ?? 0) - Date.now() : 0
             if (remaining > 0) {
               relaySpan.setAttribute("moyai.gateway.mcp_cooldown_hit", true)
               return mcpToolFailure("rate_limited", 429, undefined, remaining)
