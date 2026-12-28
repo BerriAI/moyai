@@ -671,6 +671,9 @@ test("each section groups an automation's repeated runs under its name", () => {
   const pullRequests = [{ repository: "o/r", prNumber: 1, branch: "b", status: "open" }]
   const newer = { ...run, pullRequests, lastUserMessage: { at: later, text: "sweep" } }
   assert.deepEqual(heading(render([newer, { ...first, pullRequests }, run2])), [])
+  // Runs on one pull request, from the same automation or another, each count towards their own automation.
+  const shared = [run, run2, triage, { ...triage, id: "triage-run-2" }].map(session => ({ ...session, pullRequests }))
+  assert.deepEqual(heading(render(shared)).sort(), ["false Nightly sweep 2", "false Triage 2"])
 })
 
 test("bots and their work stay off the personal list and open beside their bot instead", () => {

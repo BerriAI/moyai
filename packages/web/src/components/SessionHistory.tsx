@@ -456,7 +456,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
     const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
     // The most recent head leads: rows arrive newest first, whatever order the pull requests are listed in.
     const heads = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
-    const [headId, ...otherHeads] = heads.size ? recent.flatMap(head => heads.has(head.session.id) ? [head.session.id] : []) : []
+    // Automation runs only join someone's own session: with each other they stay separate, so each automation's group counts them all.
+    const [headId, ...otherHeads] = heads.size ? recent.flatMap(head =>
+      heads.has(head.session.id) && !(row.session.automationId && head.session.automationId) ? [head.session.id] : []) : []
     if (headId) {
       if (!children.has(headId)) children.set(headId, [])
       // A row linked to several clusters joins them: the other heads, with their rows, move under the first.
@@ -712,7 +714,9 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
     const runs = new Map<string, Row[]>()
     for (const row of items) {
       const id = automationOf(row)
-      if (id) runs.set(id, [...runs.get(id) ?? [], row])
+      if (!id) continue
+      if (!runs.has(id)) runs.set(id, [])
+      runs.get(id)!.push(row)
     }
     return items.map(row => {
       const id = automationOf(row)
