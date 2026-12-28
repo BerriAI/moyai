@@ -649,6 +649,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   // Families that need the user and live families lead so the list answers "what needs me?" before "what happened?".
   const asking: Row[] = []
   const working: Row[] = []
+  const automated: Row[] = []
   const rest: Row[] = []
   const archived: Row[] = []
   for (const row of recent) {
@@ -660,12 +661,18 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
     else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))
       && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
+    // Automation runs share one closed group. A run that leads someone's own session on the same pull request stays in Recent with it.
+    else if (family.length && row.session.automationId
+      && !family.some(member => related.has(member.session.id) && !member.session.automationId)) {
+      automated.push({ ...row, title: row.title.replace(/^\[Auto\] /, "") })
+    }
     else rest.push(row)
   }
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
     ...(asking.length ? [["Needs you", asking] as [string, Row[]]] : []),
     ...(working.length ? [["Working", working] as [string, Row[]]] : []),
+    ...(automated.length ? [["[Auto]", automated] as [string, Row[]]] : []),
     ...(rest.length ? [["Recent", rest] as [string, Row[]]] : []),
     ...(archived.length ? [["Archive", archived] as [string, Row[]]] : []),
   ]
@@ -678,9 +685,12 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     </React.Fragment>
   })
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
+  // The Archive and automation runs start closed: kept, not shown. Opening a run reveals its group.
+  const startsOpen = (label: string, items: Row[]) => label === "[Auto]"
+    ? items.some(row => [row, ...descendants(row.session.id)].some(member => member.session.id === rowProps.selected))
+    : label !== "Archive"
   return <>{groups.map(([label, items]) => (
-    // The Archive starts closed: long-inactive families are kept, not shown.
-    <details className="session-day" data-group={label} key={label} open={label !== "Archive" || undefined}>
+    <details className="session-day" data-group={label} key={label} open={startsOpen(label, items) || undefined}>
       <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
       {list(items)}
     </details>
