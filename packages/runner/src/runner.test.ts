@@ -74,6 +74,62 @@ describe("@moyai/runner", () => {
     assert.doesNotMatch(notice, /no-lock|undeclared|tracked|non-rust/)
   })
 
+  it("keeps disposable candidates containing tracked files or a nested checkout", async t => {
+    const source = await mkdtemp(join(tmpdir(), "moyai-disposable-nested-"))
+    const target = source + "-restored"
+    t.after(async () => {
+      await rm(source, { recursive: true, force: true })
+      await rm(target, { recursive: true, force: true })
+    })
+    const project = "repositories/team/app"
+    const entries = {
+      ".moyai/disposable-outputs.json": JSON.stringify({ uv: [project], cargo: [project] }),
+      [`${project}/uv.lock`]: "lock",
+      [`${project}/pyproject.toml`]: "[project]",
+      [`${project}/.venv/user-file`]: "tracked",
+      [`${project}/Cargo.lock`]: "lock",
+      [`${project}/Cargo.toml`]: "[package]",
+      [`${project}/target/checkout/user-file`]: "nested",
+    }
+    for (const [file, content] of Object.entries(entries)) {
+      await mkdir(dirname(join(source, file)), { recursive: true })
+      await writeFile(join(source, file), content)
+    }
+    execFileSync("git", ["init", "-q", join(source, project)])
+    execFileSync("git", ["-C", join(source, project), "add", ".venv/user-file"])
+    execFileSync("git", ["init", "-q", join(source, project, "target/checkout")])
+    await bundleAndExtract(source, target)
+    assert.equal(await readFile(join(target, project, ".venv/user-file"), "utf8"), "tracked")
+    assert.equal(await readFile(join(target, project, "target/checkout/user-file"), "utf8"), "nested")
+    assert.equal(await checkpointOmissionsNotice(target), undefined)
+  })
+
+  it("refreshes a restored omission notice when the eligible output set changes", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-disposable-repeat-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    const restored = join(root, "restored")
+    const target = join(root, "target")
+    for (const project of ["first", "second"]) {
+      await mkdir(join(source, project, ".venv"), { recursive: true })
+      await writeFile(join(source, project, "uv.lock"), "lock")
+      await writeFile(join(source, project, "pyproject.toml"), "[project]")
+      await writeFile(join(source, project, ".venv/generated"), "disposable")
+    }
+    const declaration = ".moyai/disposable-outputs.json"
+    await mkdir(join(source, ".moyai"))
+    await writeFile(join(source, declaration), JSON.stringify({ uv: ["first"] }))
+    await bundleAndExtract(source, restored)
+    await writeFile(join(restored, declaration), JSON.stringify({ uv: ["second", "first"] }))
+    await bundleAndExtract(restored, target)
+    for (const project of ["first", "second"]) {
+      await assert.rejects(access(join(target, project, ".venv")), { code: "ENOENT" })
+      assert.match(await checkpointOmissionsNotice(target) ?? "", new RegExp(`${project}/\\.venv`))
+    }
+    assert.doesNotMatch(await checkpointOmissionsNotice(restored) ?? "", /second/)
+    await access(join(restored, "second/.venv/generated"))
+  })
+
   it("identifies each runner boot and fences a checkpoint using a previous runner's scope", async t => {
     const first = createRunnerApp()
     const second = createRunnerApp()

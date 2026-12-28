@@ -4,7 +4,7 @@ import { promisify } from "node:util"
 import { constants, createReadStream, createWriteStream } from "node:fs"
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { dirname, join, relative } from "node:path"
+import { dirname, join, normalize, relative } from "node:path"
 import { createInterface } from "node:readline"
 import { Readable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
@@ -58,6 +58,7 @@ const agentHome = "/home/moyai-agent"
 const nativeStateEntry = ".moyai-private-native-state-v1"
 const disposableDeclaration = ".moyai/disposable-outputs.json"
 const omissionsEntry = ".moyai-checkpoint-omissions-v1"
+const disposableFileLimit = 16 * 1024
 const disposableTools = {
   uv: { directory: ".venv", lock: "uv.lock", manifest: "pyproject.toml", command: "uv sync --frozen" },
   cargo: { directory: "target", lock: "Cargo.lock", manifest: "Cargo.toml", command: "cargo build --locked" },
@@ -233,7 +234,7 @@ async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal,
   const find = () => findGitMarkers(workspaceDir, signal)
   const { markers, complete } = await (diagnostics ? diagnostics.measure("find", find) : find())
   diagnostics?.countPaths("find", markers)
-  const repositories = [...nullPaths(markers)].map(marker => dirname(marker))
+  const repositories = [...nullPaths(markers)].map(marker => normalize(dirname(marker)))
   for (const repository of repositories) {
     signal?.throwIfAborted()
     const cwd = join(root, repository)
@@ -272,10 +273,10 @@ async function plainFile(path: string): Promise<string | undefined> {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const info = await file.stat()
-      if (!info.isFile() || info.size > 16 * 1024) return
-      const buffer = Buffer.alloc(16 * 1024 + 1)
+      if (!info.isFile() || info.size > disposableFileLimit) return
+      const buffer = Buffer.alloc(disposableFileLimit + 1)
       const { bytesRead } = await file.read(buffer)
-      if (bytesRead <= 16 * 1024) return buffer.toString("utf8", 0, bytesRead)
+      if (bytesRead <= disposableFileLimit) return buffer.toString("utf8", 0, bytesRead)
     } finally {
       await file.close()
     }
@@ -353,9 +354,15 @@ function omissionsNotice(outputs: DisposableOutput[]) {
   ].join("\n")
 }
 
-export async function checkpointOmissionsNotice(workspaceDir: string) {
-  const outputs = disposableOutputs(await plainFile(join(workspaceDir, omissionsEntry)))
-  const missing = []
+function serializeOmissions(outputs: DisposableOutput[]) {
+  return JSON.stringify({
+    uv: outputs.filter(output => output.tool === "uv").map(output => output.project),
+    cargo: outputs.filter(output => output.tool === "cargo").map(output => output.project),
+  })
+}
+
+async function missingOmissions(workspaceDir: string, outputs: DisposableOutput[]) {
+  const missing: DisposableOutput[] = []
   for (const output of outputs) {
     try {
       await lstat(join(workspaceDir, outputPath(output)))
@@ -363,7 +370,30 @@ export async function checkpointOmissionsNotice(workspaceDir: string) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") missing.push(output)
     }
   }
+  return missing
+}
+
+export async function checkpointOmissionsNotice(workspaceDir: string) {
+  const outputs = disposableOutputs(await plainFile(join(workspaceDir, omissionsEntry)))
+  const missing = await missingOmissions(workspaceDir, outputs)
   if (missing.length) return omissionsNotice(missing)
+}
+
+async function checkpointOmissionPlan(workspaceDir: string, omissions: DisposableOutput[]) {
+  const path = join(workspaceDir, omissionsEntry)
+  const previous = await plainFile(path)
+  const prior = disposableOutputs(previous)
+  const managed = prior.length > 0 && previous === serializeOmissions(prior)
+  if (!managed && await lstat(path).then(() => true, error => error.code !== "ENOENT")) {
+    return { omit: [], replaceNotice: false }
+  }
+  const missing = managed ? await missingOmissions(workspaceDir, prior) : []
+  const next = [...missing, ...omissions]
+  const notice = next.length ? serializeOmissions(next) : undefined
+  if (notice && (Buffer.byteLength(notice) > disposableFileLimit || disposableOutputs(notice).length !== next.length)) {
+    return { omit: [], replaceNotice: false }
+  }
+  return { omit: omissions, replaceNotice: managed, notice }
 }
 
 // GNU tar exits with status 1 when a file is modified while being archived; the archive
@@ -527,15 +557,8 @@ export async function createWorkspaceBundle<T>(
     const { tracked, repositories, complete } = await (diagnostics ? diagnostics.measure("tracked_discovery", discover) : discover())
     diagnostics?.countPaths("tracked_discovery", tracked)
     const omissions = complete ? await checkpointOmissions(workspaceDir, repositories, archiveSignal) : []
-    const omissionFile = join(workspaceDir, omissionsEntry)
-    const previous = omissions.length ? await lstat(omissionFile).catch(() => undefined) : undefined
-    const notice = omissions.length ? JSON.stringify({
-      uv: omissions.filter(output => output.tool === "uv").map(output => output.project),
-      cargo: omissions.filter(output => output.tool === "cargo").map(output => output.project),
-    }) : undefined
-    const includeNotice = Boolean(notice && !previous)
-    const omit = includeNotice || (notice && notice === await plainFile(omissionFile)) ? omissions : []
-    if (includeNotice && notice) {
+    const { omit, replaceNotice, notice } = await checkpointOmissionPlan(workspaceDir, omissions)
+    if (notice) {
       await chmod(directory, 0o750)
       await writeFile(join(directory, omissionsEntry), notice, { mode: 0o640 })
     }
@@ -545,15 +568,16 @@ export async function createWorkspaceBundle<T>(
       ...archiveArgs(),
       agentIsolation ? "-" : outPath,
       ...(hasNativeState ? ["-C", directory, nativeStateEntry] : []),
-      ...(includeNotice ? ["-C", directory, omissionsEntry] : []),
+      ...(notice ? ["-C", directory, omissionsEntry] : []),
       ...excludeArgs,
       "--exclude=./" + nativeStateEntry,
       "--ignore-failed-read",
       "-C",
       workspaceDir,
-      ...(omit.length ? ["--anchored", ...omit.flatMap(output => [
-        "--exclude", `./${outputPath(output)}`, "--exclude", outputPath(output),
-      ]), "--no-anchored"] : []),
+      ...(omit.length || replaceNotice ? ["--anchored",
+        ...(replaceNotice ? ["--exclude", `./${omissionsEntry}`, "--exclude", omissionsEntry] : []),
+        ...omit.flatMap(output => ["--exclude", `./${outputPath(output)}`, "--exclude", outputPath(output)]),
+        "--no-anchored"] : []),
       // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
       "--no-recursion", "--null", "-T", agentIsolation ? "-" : manifest, "--recursion",
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
