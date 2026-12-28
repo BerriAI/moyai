@@ -11,13 +11,15 @@ it("isolates the matching plugin skill and rejects ambiguous or unsafe bundles",
     "wrapper/skills/other/SKILL.md": "Other",
     "wrapper/skills/review/SKILL.md": manifest,
     "wrapper/skills/review/scripts/check": "run",
+    "wrapper/skills/review/agents/editor.md": "Editor",
+    "wrapper/agents/unrelated.md": "Unrelated",
     "wrapper/.claude-plugin/plugin.json": "{}",
   }, new Set(["wrapper/skills/review/scripts/check"]))
   const zip = await pluginSkillArchive(plugin, "review")
   const preview = await readSkillArchive(zip, async (path, _content, executable) => {
     assert.equal(executable, path === "scripts/check")
   })
-  assert.deepEqual(preview, { instructions: manifest, files: ["SKILL.md", "scripts/check"] })
+  assert.deepEqual(preview, { instructions: manifest, files: ["SKILL.md", "scripts/check", "agents/editor.md"] })
   await assert.rejects(pluginSkillArchive(plugin, "unknown"))
   await assert.rejects(pluginSkillArchive(buildSkillArchive({ "skills/review/SKILL.md": manifest, "../unsafe": "" }), "review"))
   for (const path of ["SKILL.md", "skills/only/SKILL.md"]) {

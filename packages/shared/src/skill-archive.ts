@@ -106,7 +106,8 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile, pluginName
       if (entries.length && entries.every(({ name }) => name.startsWith(wrapper))
         && entries.some(({ name }) => name === wrapper + "SKILL.md")) prefix = wrapper
     }
-    if (pluginName && !entries.some(({ name }) => name === prefix + "SKILL.md")) {
+    const pluginRoot = pluginName && entries.some(({ name }) => name === prefix + "SKILL.md")
+    if (pluginName && !pluginRoot) {
       const candidates = entries.filter(({ name }) => /^(?:[^/]+\/)?skills\/[^/]+\/SKILL\.md$/.test(name))
       const matches = candidates.filter(({ name }) => name.endsWith(`skills/${pluginName}/SKILL.md`))
       const selected = matches.length ? matches : candidates
@@ -116,7 +117,7 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile, pluginName
     for (const { entry, name: full, executable } of entries) {
       if (!full.startsWith(prefix)) continue
       const name = full.slice(prefix.length)
-      if (pluginName && /^(?:\.claude-plugin|hooks|commands|agents|skills|\.mcp\.json|\.lsp\.json)(?:\/|$)/.test(name)) continue
+      if (pluginRoot && /^(?:\.claude-plugin|hooks|commands|agents|skills|\.mcp\.json|\.lsp\.json)(?:\/|$)/.test(name)) continue
       // Portable archives contain regular files relative to a root SKILL.md.
       if (files.has(name) || entry.uncompressedSize > (name === "SKILL.md" ? 1 : 10) * MiB) {
         throw new Error("Invalid skill archive.")
