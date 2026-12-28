@@ -237,7 +237,10 @@ export const AutomationSchema = z.object({
   // Runs in the session sandbox before the harness starts. Exit 0 continues
   // the run; any other exit skips it without an LLM call.
   conditionScript: z.string().max(8192).nullable().default(null),
+  // The harness and model apply to runs without a bot. A bot brings its own.
   harnessId: z.string().default("claude-code"),
+  /** Null follows the workspace default model, read when each run starts. */
+  modelId: z.string().trim().min(1).max(512).nullable().default(null),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),

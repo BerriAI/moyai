@@ -146,6 +146,7 @@ export const automationsTable = pgTable("automations", {
   prompt: text("prompt").notNull(),
   conditionScript: text("condition_script"),
   harnessId: text("harness_id").notNull().default("claude-code"),
+  modelId: text("model_id"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
@@ -648,6 +649,7 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS model_id TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

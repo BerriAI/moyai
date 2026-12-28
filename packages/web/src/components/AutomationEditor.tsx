@@ -1,9 +1,11 @@
 import React from "react"
-import type { Automation, Bot } from "@moyai/shared"
+import type { Automation, Bot, HarnessEntry } from "@moyai/shared"
 import { useMutation } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, type ModelItem, type SessionDefaults } from "../v2-api"
+import { modelAfterHarnessChange, suggestedModels } from "../modelSelection"
 import { automationScheduleLabel, DAYS } from "./automationState"
+import { HarnessLogo } from "./HarnessLogo"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 import "./automations.css"
@@ -25,8 +27,12 @@ function initialSchedule(auto?: Automation) {
 }
 
 /** Creates or edits one automation, run by Moyai or one of `bots`. Mount it to open it. */
-export function AutomationEditor({ bots, editing, onClose, onSaved }: {
+export function AutomationEditor({ bots, harnesses, models, defaults, editing, onClose, onSaved }: {
   bots?: Bot[]
+  harnesses: HarnessEntry[]
+  models: ModelItem[]
+  /** The workspace defaults, once loaded. */
+  defaults?: SessionDefaults
   editing?: Automation
   onClose: () => void
   onSaved: (automation: Automation, credential?: WebhookCredential) => void
@@ -37,6 +43,11 @@ export function AutomationEditor({ bots, editing, onClose, onSaved }: {
   const [condition, setCondition] = React.useState(editing?.conditionScript ?? "")
   const [trigger, setTrigger] = React.useState<Trigger>(editing?.triggerType !== "webhook" ? "schedule" : editing.webhookProvider ?? "webhook")
   const [botId, setBotId] = React.useState(editing?.botId ?? "")
+  // Undefined until picked, so an untouched form follows the saved or default harness.
+  const [harnessChoice, setHarnessChoice] = React.useState<string>()
+  const harnessId = harnessChoice ?? editing?.harnessId ?? defaults?.harnessId ?? ""
+  // Empty follows the workspace default model.
+  const [modelId, setModelId] = React.useState(editing?.modelId ?? "")
   const [frequency, setFrequency] = React.useState<Frequency>(schedule.frequency)
   const [time, setTime] = React.useState(schedule.time)
   const [day, setDay] = React.useState(schedule.day)
@@ -66,6 +77,21 @@ export function AutomationEditor({ bots, editing, onClose, onSaved }: {
     : time ? automationScheduleLabel({ triggerType: "cron", webhookProvider: null, cronExpression: scheduleExpression }) : "Choose a time for this schedule"
   const scheduleTimezone = editing?.triggerType === "cron" ? editing.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone
 
+  function chooseHarness(next: string) {
+    setHarnessChoice(next)
+    // The workspace model is paired with the workspace harness. Another harness needs a model it can run.
+    const current = modelId || defaults?.modelId || ""
+    const fitting = modelAfterHarnessChange(models, next, current)
+    if (fitting !== current) setModelId(fitting === defaults?.modelId ? "" : fitting)
+  }
+  const suggested = suggestedModels(models, harnessId)
+  const modelOptions = [
+    { value: "", label: defaults?.modelId ? `Workspace default (${defaults.modelId})` : "Workspace default" },
+    ...(modelId && !models.some(model => model.id === modelId) ? [{ value: modelId, label: modelId }] : []),
+    ...suggested.map(({ id }) => ({ value: id, label: id, group: "Suggested" })),
+    ...models.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: id, group: "All models" })),
+  ]
+
   function save(event: React.FormEvent) {
     event.preventDefault()
     if (saving) return
@@ -87,6 +113,8 @@ export function AutomationEditor({ bots, editing, onClose, onSaved }: {
       // Only GitHub triggers edit their filter here. Leaving it out keeps a webhook's
       // API-set filter on ordinary edits; the server clears it when the kind changes.
       ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
+      // A bot brings its own harness and model, so leave the saved ones alone while one is chosen.
+      ...(botId ? {} : { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null }),
       enabled: editing?.enabled ?? true,
     })
   }
@@ -152,6 +180,17 @@ export function AutomationEditor({ bots, editing, onClose, onSaved }: {
           ...(botId && !bots?.some(item => item.id === botId) ? [{ value: botId, label: "Unavailable bot" }] : []),
         ]} />
       </Field>
+      {botId ? <small>Runs use this bot’s harness, model and tools.</small> : <>
+        <Field label="Harness">
+          <SearchSelect label="Harness" value={harnessId} onChange={chooseHarness} options={[
+            ...harnesses.map(({ id, name }) => ({ value: id, label: name, icon: <HarnessLogo harnessId={id} size={15} /> })),
+            ...(harnessId && !harnesses.some(harness => harness.id === harnessId) ? [{ value: harnessId, label: harnessId }] : []),
+          ]} />
+        </Field>
+        <Field label="Model">
+          <SearchSelect label="Model" value={modelId} onChange={setModelId} options={modelOptions} />
+        </Field>
+      </>}
       <Field label="Only run when (optional)"><textarea rows={2} maxLength={8192} spellCheck={false}
         placeholder={"Bash script. Exit 0 runs the agent; any other exit skips the run.\ne.g. test $(curl -sf https://internal/queue-depth) -gt 100"}
         value={condition} onChange={event => setCondition(event.target.value)} /></Field>
