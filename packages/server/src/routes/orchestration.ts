@@ -13,6 +13,7 @@ import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { listGatewayAgents, sendAgentMessage } from "../gateway/agents.js"
 import { A2AGatewayError, sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -1109,9 +1110,18 @@ export function registerOrchestration(
       }
     })
 
+    const callerGateway = async () => {
+      if (!grant.revision || shared || caller.incognito || caller.unpersonalized || !await activeCredentialGrant(store, grant)) return
+      if (caller.botId) {
+        const policy = await BotPolicy.load(store, caller)
+        if (!policy?.canDelegateAcrossBots || !policy.isOwnedBy(principal) || policy.bot.incognito) return
+      } else if (restricted) return
+      return orchestrator.credentials.gateway.delegationRequest(principal, grant.revision)
+    }
+
     registerTool("list_bots", {
       title: "List available bots",
-      description: "List enabled bots that can accept delegated background tasks.",
+      description: "List enabled Moyai bots and accessible AI Gateway agents.",
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
@@ -1124,18 +1134,45 @@ export function registerOrchestration(
           modelId: bot.modelId,
           maxChildSessions: bot.maxChildSessions,
         }))
+      const request = await callerGateway()
+      if (request) {
+        try {
+          const agents = await listGatewayAgents(request)
+          const local = await a2aGateway?.registeredBots()
+          return textResult({ bots: [...bots, ...agents.filter(agent => !local?.has(agent.id)).map(agent => ({
+            ...agent, id: `gateway:${agent.id}`, source: "gateway",
+          }))] })
+        } catch {
+          return textResult({ bots, warning: "Gateway agents could not be loaded." })
+        }
+      }
       return textResult({ bots })
     })
 
     registerTool("delegate_to_bot", {
       title: "Delegate task to bot",
-      description: "Start a background child task on an enabled bot. Its result is reported back to this session.",
+      description: "Start a Moyai child task, or send the explicit prompt to a gateway: agent and return its response or task ID.",
       inputSchema: {
         botId: z.string().trim().min(1).describe("Target enabled bot id (from list_bots)."),
         prompt: z.string().trim().min(1).describe("Self-contained task brief for the bot."),
         operationKey: z.string().trim().min(1).max(200).optional().describe("Optional deduplication key."),
       },
     }, async ({ botId, prompt, operationKey }) => {
+      if (botId.startsWith("gateway:")) {
+        const request = await callerGateway()
+        if (!request) return textResult({ error: "No personal gateway access." }, "orchestration.not_found_or_inaccessible")
+        try {
+          const id = botId.slice("gateway:".length)
+          if ((await a2aGateway?.registeredBots())?.has(id)) {
+            return textResult({ error: "Use the Moyai bot ID from list_bots for this agent." }, "orchestration.operation_failed")
+          }
+          const result = await sendAgentMessage(request, id, prompt,
+            operationKey ? `${run.id}:${operationKey}` : undefined)
+          return textResult({ botId, via: "gateway", ...result })
+        } catch {
+          return textResult({ error: "Could not contact this gateway agent. Check your access and the agent status." }, "orchestration.operation_failed")
+        }
+      }
       const bot = await store.getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
         return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
@@ -1150,8 +1187,10 @@ export function registerOrchestration(
         // Fail closed: if the setting cannot be read, an in-process start
         // would skip the gateway policy the admin asked for.
         let gateway: Awaited<ReturnType<A2AGatewayOptions["current"]>>
+        let agentId: string | undefined
         try {
           gateway = await a2aGateway.current()
+          if (gateway) agentId = await a2aGateway.target(bot.id)
         } catch (error) {
           const reason = error instanceof A2AGatewayError
             ? error.message
@@ -1159,8 +1198,7 @@ export function registerOrchestration(
           return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
         }
         if (gateway) {
-          const request = grant.revision && !shared && await activeCredentialGrant(store, grant)
-            ? orchestrator.credentials.gateway.delegationRequest(principal, grant.revision) : undefined
+          const request = await callerGateway()
           if (!request) {
             return textResult({ error: "The delegation was not started. This turn has no personal gateway access." }, "orchestration.operation_failed")
           }
@@ -1176,7 +1214,7 @@ export function registerOrchestration(
             messageId: `${run.id}:${gatewayKey}`,
           })
           try {
-            const result = await sendGatewayDelegation(gateway, signed, prompt, request)
+            const result = await sendGatewayDelegation({ ...gateway, agentId }, signed, prompt, request)
             return textResult({ botId: bot.id, sessionId: result.taskId, status: result.state, via: "a2a-gateway" })
           } catch (error) {
             // The gateway may have forwarded the message before failing or

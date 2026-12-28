@@ -25,6 +25,7 @@ export function registerAppSettingsRoutes(
   config: AppConfig,
   gatewayOptions: GatewayAppOptions,
   a2aGateway?: A2AGatewayOptions,
+  syncAgents?: () => void,
 ): void {
   const gatewayPath = "/api/admin/settings/gateway-options"
 
@@ -63,13 +64,17 @@ export function registerAppSettingsRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     if (!can(user, "gateway.manage")) return reply.code(403).send({ error: "Your role does not include managing gateway options." })
-    return a2aGateway.save((request.body ?? {}) as A2AGatewayOptionsInput)
+    const saved = await a2aGateway.save((request.body ?? {}) as A2AGatewayOptionsInput)
+    syncAgents?.()
+    return saved
   })
 
   app.delete(a2aPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     if (!can(user, "gateway.manage")) return reply.code(403).send({ error: "Your role does not include managing gateway options." })
-    return a2aGateway.reset()
+    const reset = await a2aGateway.reset()
+    syncAgents?.()
+    return reset
   })
 }

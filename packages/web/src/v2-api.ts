@@ -19,6 +19,7 @@ import type {
   ComputerState,
   DesktopSignInRequest,
   CatalogConnector,
+  GatewayAgent,
   GatewayMcpServer,
   A2AGatewayOptionsInput,
   A2AGatewayOptionsView,
@@ -604,6 +605,7 @@ export const api = {
     req<{ ok: true; resuming: boolean }>("/api/integrations/slack/profile-link", {
       method: "POST", body: JSON.stringify({ token, allowTools }),
     }).then(slackChanged),
+  listGatewayAgents: () => req<{ agents: GatewayAgent[] }>("/api/integrations/agents"),
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
     req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),

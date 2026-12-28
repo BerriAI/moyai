@@ -70,8 +70,8 @@ function A2AGatewayForm({ options, saved, onEdit, onChange }: {
           Route bot-to-bot delegation through the AI Gateway
         </label>
         <p className="management-muted">
-          Uses the caller’s existing gateway credentials. If the caller has no personal gateway access,
-          delegation fails instead of using a shared key. When off, bots delegate directly.
+          When on, Moyai registers enabled bots except incognito bots if the gateway allows it.
+          Delegation requires the caller’s own gateway access. When off, bots delegate directly.
         </p>
         {enabled && <Field label="Agent name template ({botId} is replaced with the target bot id)">
           <input className="management-input" value={agentTemplate} placeholder="moyai-{botId}"

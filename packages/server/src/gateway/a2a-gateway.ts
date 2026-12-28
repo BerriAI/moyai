@@ -2,6 +2,8 @@ import { createHmac, timingSafeEqual } from "node:crypto"
 import { z } from "zod"
 import type { A2AGatewayOptionsInput, A2AGatewayOptionsView } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
+import { registeredBots } from "./agents.js"
+import type { GatewaySettings } from "./settings.js"
 import type { Store } from "../db/store.js"
 
 export const A2A_GATEWAY_OPTIONS_KEY = "a2a_gateway_options"
@@ -45,10 +47,24 @@ function storedOptions(value: Record<string, unknown> = {}) {
 }
 
 export class A2AGatewayOptions {
-  constructor(private readonly config: AppConfig, private readonly store: Store) {}
+  constructor(private readonly config: AppConfig, private readonly store: Store, private readonly settings?: GatewaySettings) {}
 
-  async current() {
-    const { enabled, agentTemplate } = await this.view()
+  registeredBots() {
+    return registeredBots(this.store, this.settings)
+  }
+
+  async target(botId: string) {
+    const connection = await this.settings?.agentRegistrationConnection()
+    if (!connection?.token || !this.config.a2aSecret) return undefined // manually configured routes
+    const registered = await this.registeredBots()
+    const id = [...registered].find(([, localId]) => localId === botId)?.[0]
+    // Never send a prompt to an unrelated agent that claimed the template name.
+    if (!id) throw new A2AGatewayError("This bot is not yet registered on the gateway.", 503)
+    return id
+  }
+
+  async current(store = this.store) {
+    const { enabled, agentTemplate } = storedOptions((await store.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value)
     if (!enabled) return null
     if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE, 503)
     return { agentTemplate }
@@ -157,12 +173,12 @@ export interface A2ADelegationResult {
 
 /** Send a delegation to the gateway as an A2A message/send and return the created task. */
 export async function sendGatewayDelegation(
-  gateway: { agentTemplate: string },
+  gateway: { agentTemplate: string; agentId?: string },
   signed: DelegationAssertion & { sig: string },
   prompt: string,
   request: (path: string, init: RequestInit) => Promise<Response>,
 ): Promise<A2ADelegationResult> {
-  const agent = gateway.agentTemplate.replaceAll("{botId}", signed.botId)
+  const agent = gateway.agentId ?? gateway.agentTemplate.replaceAll("{botId}", signed.botId)
   let response: Response
   try {
     response = await request(`/a2a/${encodeURIComponent(agent)}`, {

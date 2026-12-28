@@ -2292,6 +2292,35 @@ describe("platform tools catalog and conversational automations", () => {
     })
   }
 
+  it("lists and calls an external agent with the live turn grant, without creating a local child", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const session = (await app.inject({ method: "POST", url: "/api/sessions", payload: { title: "Agent test" } })).json().session
+    await activeRun(store, session.id, "run-agent")
+    const run = (await store.getRun("run-agent"))!
+    const { token } = internalMcpAccess(config, "orchestration", { sessionId: session.id, runId: run.id,
+      userId: session.userId, sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, revision: "caller-revision" })
+    const call = toolCaller(app, config, store)
+    let sends = 0
+    t.mock.method(orchestrator.credentials.gateway, "delegationRequest", (userId: string, revision: string) => {
+      assert.equal(userId, session.userId)
+      assert.equal(revision, "caller-revision")
+      return async (path: string) => {
+        if (path === "/v1/agents") return Response.json([{ agent_id: "external", agent_name: "Reviewer" }])
+        assert.equal(path, "/a2a/external")
+        sends++
+        return Response.json({ result: { parts: [{ text: "Done" }] } })
+      }
+    })
+    const listed = parseJson((await call(run.id, token, "list_bots")).result)
+    assert.equal(listed.bots[0].id, "gateway:external")
+    const args = { botId: "gateway:external", prompt: "Review this" }
+    assert.equal(parseJson((await call(run.id, token, "delegate_to_bot", args)).result).text, "Done")
+    assert.equal((await call(run.id, undefined, "delegate_to_bot", args)).result?.isError, true)
+    assert.equal(sends, 1)
+    assert.equal((await store.listSessions(session.userId)).length, 1)
+  })
+
   it("routes bot-to-bot delegation through a configured A2A gateway and reports the result back", async t => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
     t.after(close)

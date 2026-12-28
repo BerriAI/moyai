@@ -8,6 +8,7 @@ import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { TaskRequest } from "../runtime/tasks.js"
 import { registerA2ARoutes } from "./a2a.js"
+import { botCallbackKey } from "../gateway/agents.js"
 import { signDelegation } from "../gateway/a2a-gateway.js"
 
 const timestamp = "2026-12-17T00:00:00.000Z"
@@ -234,6 +235,18 @@ describe("gateway-routed delegation assertions", () => {
   function delegated(signed: object) {
     return sendMessage("Check the rollout", { metadata: { moyaiDelegation: signed } })
   }
+
+  it("accepts a provisioned callback key only for its own signed delegation", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    const server = app(store, { env })
+    const send = (id: string, payload: object) => server.inject({ method: "POST", url: "/a2a/bots/bot-1",
+      headers: { authorization: `Bearer ${botCallbackKey(env.MOYAI_A2A_SECRET, id)}` }, payload })
+    const payload = delegated(signDelegation(config.sessionSecret, assertion))
+    assert.equal((await send("bot-2", payload)).statusCode, 401)
+    assert.equal((await send("bot-1", sendMessage("unsigned"))).statusCode, 401)
+    assert.equal((await send("bot-1", payload)).json().result.kind, "task")
+  })
 
   it("supplies the owner identity and parent turn from a valid assertion", async () => {
     const store = new MemoryStore()

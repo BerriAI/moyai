@@ -2507,7 +2507,7 @@ export class SessionOrchestrator {
     const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
       ? internalMcpAccess(this.config, "orchestration", {
         sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
-        revision: session.botId && access.gatewayMcpToken ? access.gatewayRevision : undefined,
+        revision: access.gatewayMcpToken ? access.gatewayRevision : undefined,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined

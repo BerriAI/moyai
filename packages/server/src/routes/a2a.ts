@@ -7,8 +7,9 @@ import { createAuthenticator, type Authenticator } from "../auth/auth.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
 import { verifyDelegation, type DelegationAssertion } from "../gateway/a2a-gateway.js"
+import { botAgentCard, botCallbackKey } from "../gateway/agents.js"
 
-export const A2A_PROTOCOL_VERSION = "0.3.0"
+export { A2A_PROTOCOL_VERSION } from "../gateway/agents.js"
 
 // A2A-reserved JSON-RPC error codes (https://a2a-protocol.org/latest/specification/).
 const JSONRPC_INVALID_REQUEST = -32600
@@ -126,27 +127,15 @@ export function registerA2ARoutes(
     if (!authorize(config, request, reply)) return reply
     const bot = await enabledBot(store, request.params.botId, (await authenticate(request))?.id)
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
-    return {
-      protocolVersion: A2A_PROTOCOL_VERSION,
-      name: bot.name,
-      description: bot.description || `${bot.name} is a Moyai coding agent.`,
-      url: `${baseUrl}/a2a/bots/${bot.id}`,
-      preferredTransport: "JSONRPC",
-      version: "1.0.0",
-      capabilities: { streaming: false, pushNotifications: false },
-      defaultInputModes: ["text/plain"],
-      defaultOutputModes: ["text/plain"],
-      skills: [{
-        id: "coding-task",
-        name: `${bot.name} task`,
-        description: bot.description || "Run a background coding task and report the result.",
-        tags: ["coding"],
-      }],
-    }
+    return botAgentCard(bot, baseUrl)
   })
 
   app.post<{ Params: { botId: string } }>("/a2a/bots/:botId", async (request, reply) => {
-    if (!authorize(config, request, reply)) return reply
+    // A provisioned agent has a bot-scoped callback key, never the deployment secret.
+    // It is valid only for a signed delegation, not for general A2A access.
+    const callback = config.a2aSecret && equalSecret(request.headers.authorization ?? "",
+      `Bearer ${botCallbackKey(config.a2aSecret, request.params.botId)}`)
+    if (!callback && !authorize(config, request, reply)) return reply
     const envelope = JsonRpcEnvelope.safeParse(request.body)
     if (!envelope.success) {
       return reply.status(400).send(jsonRpcError(null, JSONRPC_INVALID_REQUEST, "Expected a JSON-RPC 2.0 request."))
@@ -168,6 +157,7 @@ export function registerA2ARoutes(
       }
     }
 
+    if (callback && !delegation) return reply.status(401).send({ error: "A signed delegation is required." })
     const bot = await enabledBot(store, request.params.botId, delegation?.ownerId ?? (await authenticate(request))?.id)
     if (!bot) return reply.status(404).send(jsonRpcError(id, A2A_TASK_NOT_FOUND, "Bot not found"))
 

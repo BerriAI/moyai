@@ -652,6 +652,9 @@ describe("accounts, roles and settings", () => {
     let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      if (String(url).endsWith("/v1/agents")) return Response.json([{
+        agent_id: "reviewer", agent_name: "Reviewer", litellm_params: { api_key: "private" },
+      }])
       lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
@@ -716,6 +719,10 @@ describe("accounts, roles and settings", () => {
     const delegate = credentials.delegationRequest(user.id, access.gatewayRevision)!
     last = ""
     await delegate("/a2a/moyai-worker", { method: "POST" })
+    assert.equal(last, "Bearer " + first)
+    last = ""
+    const catalog = await call("GET", "/api/integrations/agents", member)
+    assert.deepEqual(catalog.json(), { agents: [{ id: "reviewer", name: "Reviewer", description: "", skills: [] }] })
     assert.equal(last, "Bearer " + first)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))

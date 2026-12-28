@@ -30,6 +30,7 @@ import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
@@ -126,7 +127,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
-  const a2aGateway = new A2AGatewayOptions(config, store)
   const postHogFeedback = new PostHogFeedback(config, store)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
@@ -353,7 +353,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerPageUsageRoutes(app, config, store, telemetryAvailable ? mainPool : undefined)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
-  registerAppSettingsRoutes(app, config, gatewayOptions, a2aGateway)
+  const botSettings = gatewaySettings ?? new GatewaySettings(config, store)
+  const a2aGateway = new A2AGatewayOptions(config, store, botSettings)
+  const syncAgents = () => {
+    if (gatewayLogin) void syncBotAgents(config, store, botSettings, a2aGateway)
+      .catch(() => app.log.warn("Bot A2A registration failed. Will retry."))
+  }
+  registerAppSettingsRoutes(app, config, gatewayOptions, a2aGateway, syncAgents)
   registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
@@ -367,9 +373,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
-    gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
+    gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
   }
   const syncBots = () => {
+    syncAgents()
     void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
   }
   if (gateway.botKnowledge) {
@@ -393,7 +400,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow, a2aGateway)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {

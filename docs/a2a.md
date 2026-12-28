@@ -32,11 +32,23 @@ Tasks run as the bot's owner and count against the bot's background task limit, 
 
 By default `delegate_to_bot` between an owner's bots starts the task in-process. An admin can instead route bot-to-bot delegation through a LiteLLM gateway as A2A traffic, so gateway policy — virtual keys, budgets, guardrails and logging — applies to every bot-to-bot task.
 
-Enable **Route bot-to-bot delegation through the AI Gateway** under **Settings → AI Gateway** (or `PUT /api/admin/settings/a2a-gateway` with `{ "enabled": true, "agentTemplate": "moyai-{botId}" }`, guarded by `gateway.manage`). Register each target bot on the existing gateway under its matching agent name. The template defaults to `moyai-{botId}`.
+Enable **Route bot-to-bot delegation through the AI Gateway** under **Settings → AI Gateway** (or `PUT /api/admin/settings/a2a-gateway` with `{ "enabled": true, "agentTemplate": "moyai-{botId}" }`, guarded by `gateway.manage`). The template defaults to `moyai-{botId}`.
+
+### Automatic registration
+
+With routing enabled, `MOYAI_A2A_SECRET` set and the deployment's existing gateway credential authorized to manage `/v1/agents`, Moyai publishes an A2A card for each enabled, non-incognito bot. Set `MOYAI_A2A_ADVERTISED_BASE_URL` if LiteLLM cannot reach the public URL. For personal-key deployments the management key must be configured for the same gateway URL. Registration never grants users access. Grant access in LiteLLM as usual.
+
+Moyai syncs on bot changes, when routing settings change, at startup and every five minutes. It updates renamed bots and removes its own registrations when disabled, deleted, made incognito or routing is turned off. It never takes over an existing agent with the same name. Memory-only agent records are independent. If management access is unavailable, register routes manually as above.
+
+### Gateway agents in Moyai
+
+**Customizations → Agents** lists the agents LiteLLM returns to the signed-in caller. Refresh to see new grants. Search by name, description or skill and open a card to copy the agent ID or a chat prompt. External agents are not copied into the local bot database. Eligible turns can use `list_bots` and `delegate_to_bot` with a `gateway:<agent_id>` target. Moyai checks the caller's list again before sending just the prompt, without a local delegation assertion. The tool returns the agent's reply or task ID; external tasks do not automatically report back to a Moyai session.
+
+### Delegation credentials
 
 Moyai uses the calling turn's existing personal virtual key or signed-in identity. There is no separate destination or key. Turns without personal gateway access cannot delegate through the gateway. Moyai does not fall back to a service key or direct delegation.
 
-When configured, a delegation from a bot session is sent as `message/send` to `POST /a2a/<agent>`. The message carries a short-lived assertion signed with a key derived from the Moyai deployment's session secret, naming the owner, the target bot, the delegating turn and the message id. The gateway cannot mint or alter the assertion; it authenticates the caller and forwards the request to Moyai's A2A endpoint with the shared A2A secret. Moyai verifies the assertion in place of a request identity, runs the same cross-bot admission checks as in-process delegation (same owner, live originating turn, bot concurrency caps), and reports the task result back to the delegating session.
+When configured, a delegation from a bot session is sent as `message/send` to `POST /a2a/<agent>`. The message carries a short-lived assertion signed with a key derived from the Moyai deployment's session secret, naming the owner, the target bot, the delegating turn and the message id. The gateway cannot mint or alter the assertion; it authenticates the caller and forwards the request to Moyai's A2A endpoint with a bot-specific callback key for automatic registrations, or the shared A2A secret for manual ones. The callback key alone cannot start tasks. Moyai verifies the assertion in place of a request identity, runs the same cross-bot admission checks as in-process delegation (same owner, live originating turn, bot concurrency caps), and reports the task result back to the delegating session.
 
 The gateway route requires `MOYAI_SESSION_SECRET` to be set to a random string of at least 32 characters: the assertion is signed with it, so Moyai refuses to save or use a gateway, and rejects incoming assertions, while the deployment runs on the default secret. If the gateway settings or caller credentials cannot be read, the delegation fails with an error rather than starting in-process or calling the gateway without authentication. If the gateway call itself fails or times out, the task may already have started, so the error returns the `operationKey` it used: retrying in the same turn with that key reaches the same task instead of starting a second one.
 
