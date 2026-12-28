@@ -37,28 +37,31 @@ async function send(request: Request, path: string, method = "GET", input?: obje
   return data
 }
 
-export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string, incognito = false) {
+export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string,
+  incognito = false, excludeTeam = false) {
   const login = gateway.login
   if (!login?.connectorRequest) throw forbidden()
   const account = await login.account(userId, revision, revision ? "task" : undefined)
   const user: Request = (path, init) => login.connectorRequest!(userId, path, init, account.revision)
-  if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined, incognito)
+  if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined, incognito, excludeTeam)
   const bot = await store.getBot(botId)
   if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
   const agent = await gateway.botKnowledge.forBot(bot.id)
-  return new Knowledge(user, { ...agent, name: bot.name })
+  return new Knowledge(user, { ...agent, name: bot.name }, undefined, false, excludeTeam)
 }
 
 export class Knowledge {
   constructor(private user: Request, private bot?: { id: string; name: string; request: Request }, private team?: string,
     /** An incognito chat never saves to a shared space unless asked. */
-    readonly personalOnly = false) {}
+    readonly personalOnly = false,
+    /** This person opted out of team knowledge, so team entries need an explicit scope. */
+    readonly excludeTeam = false) {}
 
   get defaultScope(): "agent" | "personal" { return this.bot ? "agent" : "personal" }
 
   /** A bot shares with its users. A person shares with their own team when the gateway lists it, else keeps it personal. */
   async saveDestination(): Promise<{ scope: Scope; scope_id?: string }> {
-    if (this.bot || !this.team || this.personalOnly) return { scope: this.defaultScope }
+    if (this.bot || !this.team || this.personalOnly || this.excludeTeam) return { scope: this.defaultScope }
     const teams = await this.search({ scope: "team", page_size: 1 })
     return "spaces" in teams && teams.spaces.some(s => s.scope_id === this.team)
       ? { scope: "team", scope_id: this.team } : { scope: "personal" }
@@ -76,7 +79,7 @@ export class Knowledge {
   async search(filters: Filters): Promise<KnowledgeResult> {
     const { scope, scope_id, query = "", page = 1, page_size = 50 } = filters
     if (scope_id && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
-    if (this.bot && !scope) return this.searchSpaces(filters)
+    if ((this.bot || this.excludeTeam) && !scope) return this.searchSpaces(filters)
     const target = scope ? this.target(scope, scope_id) : { request: this.user, scope_id }
     const params = new URLSearchParams({ query, page: String(page), page_size: String(page_size) })
     if (scope) params.set("scope", scope)
@@ -102,7 +105,7 @@ export class Knowledge {
 
   private async searchSpaces(filters: Filters): Promise<KnowledgeResult> {
     const { page = 1, page_size = 50 } = filters
-    const scopes = [this.defaultScope, "team", "org"] as const
+    const scopes: Scope[] = [this.defaultScope, ...(this.excludeTeam ? [] : ["team" as const]), "org"]
     const pages: KnowledgePage[] = []
     const results = await Promise.all(scopes.map(part => this.search({ ...filters, scope: part, page: 1 })))
     for (const result of results) {

@@ -10,6 +10,7 @@ import { Knowledge } from "../gateway/knowledge.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
+import { writeTeamKnowledgeExcluded } from "../response-preferences.js"
 import { SecretBox } from "../workspace/messages.js"
 import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, registerKnowledge } from "./knowledge.js"
 
@@ -314,6 +315,73 @@ it("writes the sender's readable memories as files that rotate with every turn",
   assert.equal(knowledgeFilesPrompt(none), undefined)
   login.connectorRequest = async () => { throw new Error("down") }
   assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
+})
+
+it("keeps team knowledge out of the turns of a person who turned it off", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const store = new MemoryStore()
+  const org = { ...team, scope: "org", scope_id: "org" }
+  const facts = [
+    { ...fact, ...team, value: "Team fact." }, { ...fact, ...org, value: "Org fact." }, { ...fact, ...personal, value: "Own fact." },
+  ]
+  const saved: { scope: string }[] = []
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (_id: string, path: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        saved.push(JSON.parse(String(init.body)))
+        return Response.json(fact)
+      }
+      const scope = new URL(path, "https://example.test").searchParams.get("scope")
+      return page([personal, team, org], facts.filter(m => !scope || m.scope === scope))
+    },
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: async () => page([agent], [{ ...fact, ...agent, value: "Bot fact." }]),
+  }) } as unknown as BotKnowledge
+  await store.upsertBot(bot)
+  registerKnowledge(app, config, gateway, store)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", title: "", userId: "owner", teamId: team.scope_id, sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    id: "run", initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "test", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  const access = await knowledgeAccess(config, store, gateway, session, run)
+  assert.ok(access)
+  const tool = async (name: string, args: object) => JSON.parse((await app.inject({
+    method: "POST", url: new URL(access.url).pathname,
+    headers: { authorization: "Bearer " + access.token, accept: "application/json, text/event-stream" },
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+  })).json().result.content[0].text)
+  const scopes = async (args = {}) => (await tool("search_knowledge", args)).memories.map((m: { scope: string }) => m.scope).sort()
+  const files = async (sender: string, target = session) => Object.values((await knowledgeFiles(store, gateway, target, sender)).files).join("")
+
+  assert.deepEqual(await scopes(), ["org", "personal", "team"])
+  assert.match(await files("owner"), /Team fact/)
+
+  await writeTeamKnowledgeExcluded(store, "owner", true)
+  assert.deepEqual(await scopes(), ["org", "personal"])
+  assert.deepEqual(await scopes({ scope: "team" }), ["team"])
+  const own = await files("owner")
+  assert.match(own, /Own fact/)
+  assert.match(own, /Org fact/)
+  assert.doesNotMatch(own, /Team fact/)
+  const withBot = await files("owner", { ...session, botId: bot.id })
+  assert.match(withBot, /Bot fact/)
+  assert.doesNotMatch(withBot, /Team fact/)
+  assert.match(await files("peer"), /Team fact/)
+
+  await tool("save_knowledge", { content: "Default" })
+  await tool("save_knowledge", { content: "Asked", scope: "team", scope_id: team.scope_id })
+  assert.deepEqual(saved.map(s => s.scope), ["personal", "team"])
+
+  await writeTeamKnowledgeExcluded(store, "owner", false)
+  assert.match(await files("owner"), /Team fact/)
 })
 
 it("blanks memory files when a later page fails and caps them below the turn body limit", async () => {

@@ -19,6 +19,27 @@ export interface KnowledgePanelProps {
   isAdmin?: boolean
   onOpenGatewaySettings?: () => void
   scopedBot?: { id: string; name: string }
+  teamKnowledgeExcluded?: boolean
+  onExcludeTeamKnowledge?: (excluded: boolean) => Promise<void>
+}
+
+function TeamKnowledgeSwitch({ excluded, onChange }: { excluded: boolean; onChange: (excluded: boolean) => Promise<void> }) {
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  async function change(next: boolean) {
+    setBusy(true); setError("")
+    try { await onChange(next) } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
+  }
+  return <div className="knowledge-team-switch">
+    <label className="management-check">
+      <input type="checkbox" checked={!excluded} disabled={busy} onChange={event => void change(!event.target.checked)} />
+      Use team knowledge in my sessions
+    </label>
+    <p className="management-muted">{excluded
+      ? "Your sessions skip entries from all your teams, and new knowledge saves as personal. Your teammates’ sessions don’t change."
+      : "Turn this off to skip entries from all your teams. Your teammates’ sessions don’t change."}</p>
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+  </div>
 }
 
 function Setup({ enabledVersion, isAdmin, onOpenGatewaySettings, retry, embedded }: {
@@ -192,6 +213,8 @@ export function KnowledgePanel({
   isAdmin = false,
   onOpenGatewaySettings,
   scopedBot,
+  teamKnowledgeExcluded = false,
+  onExcludeTeamKnowledge,
 }: KnowledgePanelProps) {
   const [tab, setTab] = React.useState<Tab>(scopedBot ? "agent" : "all")
   const [id, setId] = React.useState(scopedBot?.id ?? "")
@@ -298,10 +321,13 @@ export function KnowledgePanel({
       </div>}
       <p className="knowledge-info">
         {viewAudience(effectiveTab, current, scopedBot)}
+        {effectiveTab === "all" && teamKnowledgeExcluded && " Your sessions skip team entries."}
         {botId && <> <button onClick={() => { setShared(!shared); setPage(1); setResult(undefined) }}>
           {shared ? "Hide inherited knowledge" : "Show what this bot inherits"}
         </button></>}
       </p>
+      {effectiveTab === "team" && onExcludeTeamKnowledge &&
+        <TeamKnowledgeSwitch excluded={teamKnowledgeExcluded} onChange={onExcludeTeamKnowledge} />}
       {error ? <ErrorNotice>{error} <Button variant="link" onClick={refresh}>Check again</Button></ErrorNotice>
         : loading ? <p role="status" className="management-muted">Loading knowledge…</p>
         : data?.memories.length ? (

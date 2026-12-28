@@ -12,6 +12,7 @@ import type { Store } from "../db/store.js"
 import { Knowledge, KnowledgeRejected, knowledgeFor } from "../gateway/knowledge.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { readTeamKnowledgeExcluded } from "../response-preferences.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { internalMcpAccess, internalMcpGrant } from "../runtime/delegation-access.js"
 
@@ -50,7 +51,8 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
   if (session.botId && !await BotPolicy.load(store, session)) return
   const account = await gateway.login.account(principal, revision, "task")
   if (account.user.teamId !== session.teamId) return
-  const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision, session.incognito)
+  const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision, session.incognito,
+    await readTeamKnowledgeExcluded(store, principal))
   return { knowledge, revision: account.revision }
 }
 
@@ -92,7 +94,8 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
   let total = 0
   if (senderId) {
     try {
-      const knowledge = await knowledgeFor(store, gateway, senderId, session.botId ?? undefined, revision)
+      const knowledge = await knowledgeFor(store, gateway, senderId, session.botId ?? undefined, revision, false,
+        await readTeamKnowledgeExcluded(store, senderId))
       for (let page = 1; page <= knowledgePageLimit; page++) {
         const result = await knowledge.search({ page, page_size: knowledgePageSize })
         if ("setup" in result) break
@@ -128,7 +131,7 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
 function tools(knowledge: Knowledge) {
   const server = new McpServer({ name: "knowledge", version: "1.0.0" })
   const defaultsTo = knowledge.defaultScope === "agent" ? "this bot, shared with its users"
-    : knowledge.personalOnly ? "personal" : "your team, or personal without one"
+    : knowledge.personalOnly || knowledge.excludeTeam ? "personal" : "your team, or personal without one"
   const result = async (operation: Promise<unknown>) => {
     try {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
@@ -138,7 +141,8 @@ function tools(knowledge: Knowledge) {
     }
   }
   server.registerTool("search_knowledge", {
-    description: "Find saved facts and their IDs. Omit query to list recent facts and available spaces.",
+    description: "Find saved facts and their IDs. Omit query to list recent facts and available spaces." +
+      (knowledge.excludeTeam ? " This person turned team knowledge off. Set scope to team only when they ask for it." : ""),
     inputSchema: { query, ...destination },
   }, args => result(knowledge.search({ ...args, page_size: 10 })))
   server.registerTool("save_knowledge", {

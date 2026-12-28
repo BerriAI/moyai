@@ -223,6 +223,8 @@ export const api = {
   team: () => req<TeamView>("/api/settings/team"),
   saveResponsePreference: (accountId: string, text: string | null) =>
     req<{ responsePreference: string | null }>("/api/me/response-preference", { method: "PUT", body: JSON.stringify({ accountId, text }) }),
+  saveTeamKnowledge: (accountId: string, excluded: boolean) =>
+    req<{ teamKnowledgeExcluded: boolean }>("/api/me/team-knowledge", { method: "PUT", body: JSON.stringify({ accountId, excluded }) }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),

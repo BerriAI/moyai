@@ -1148,6 +1148,8 @@ function App({ account, onAccountChange }: {
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })}
               isAdmin={account.role === "admin"}
+              teamKnowledgeExcluded={account.teamKnowledgeExcluded}
+              onExcludeTeamKnowledge={async excluded => onAccountChange(await api.saveTeamKnowledge(account.directoryId ?? account.subject ?? account.id, excluded))}
               onOpenGatewaySettings={() => openSettings("gateway")} />}
             {route.section === "skills" && (account?.skillsEnabled
               ? <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}

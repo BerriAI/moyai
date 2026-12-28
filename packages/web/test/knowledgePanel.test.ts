@@ -190,3 +190,36 @@ test("paginated inherited bot view scopes empty-group copy to the current page",
   assert.deepEqual(readGroups(), ["Saved for Release Bot", "Inherited from team and organization"])
   assert.match(container.textContent ?? "", /No inherited team or organization entries on this page\./)
 })
+
+test("a member can turn team knowledge off from the Teams tab", async t => {
+  const choices: boolean[] = []
+  let fail = true
+  const props = {
+    teamKnowledgeExcluded: false,
+    onExcludeTeamKnowledge: async (excluded: boolean) => {
+      if (fail) throw new Error("Couldn’t save.")
+      choices.push(excluded)
+    },
+  }
+  const { container, render } = await mountKnowledge(t, async () => json({
+    spaces: [{ scope: "personal", scope_id: "u1", name: "Personal" }, { scope: "team", scope_id: "t1", name: "Platform" }],
+    memories: [], total: 0,
+  }), props)
+  const checkbox = () => container.querySelector<HTMLInputElement>("input[type=checkbox]")
+  assert.equal(checkbox(), null)
+  const teams = [...container.querySelectorAll("button")].find(b => b.textContent === "Teams")
+  assert.ok(teams)
+  await act(async () => teams.click())
+  assert.equal(checkbox()?.checked, true)
+
+  await act(async () => checkbox()!.click())
+  assert.match(container.textContent ?? "", /Couldn’t save/)
+  assert.equal(checkbox()?.checked, true)
+
+  fail = false
+  await act(async () => checkbox()!.click())
+  assert.deepEqual(choices, [true])
+  await render({ ...props, teamKnowledgeExcluded: true })
+  assert.equal(checkbox()?.checked, false)
+  assert.match(container.textContent ?? "", /Your sessions skip entries from all your teams/)
+})
