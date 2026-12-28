@@ -6,7 +6,7 @@ Start a chat with **Codex** or **Claude Code** using the Moyai image for the san
 
 Open **Computer** in a trusted personal workspace. Once the desktop starts, choose **Claude via Claude Code** or **ChatGPT via Codex**. Sign in with your plan in the CLI and enter prompts in its terminal. The CLI works in the session workspace. Regular Moyai chat continues to use the configured gateway.
 
-The CLI can read and change the workspace files, so only use it with code and processes you trust. In the Moyai image it runs under its own operating system account, so it cannot read the runner's or the agent's private files and the agent cannot read your sign-in. Like the agent, it can read the files the runner shares with the agent, including the agent's desktop. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
+The CLI can read and change the workspace files, so only use it with code and processes you trust. In the Moyai image it runs under its own operating system account, so it cannot read the runner's or the agent's private files and the agent cannot read your sign-in. Like the agent, it can read the files the runner shares with the agent, but it cannot open the agent's desktop. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
 
 ## Record a demo
 

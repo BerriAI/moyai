@@ -69,18 +69,14 @@ export class Display {
       if (agentIsolation && !subscription) {
         display.accessDir = await mkdtemp(join(tmpdir(), "moyai-display-access-"))
         await chmod(display.accessDir, 0o710)
-        env.XAUTHORITY = join(display.accessDir, "Xauthority")
       }
       const auth = spawn("xauth", ["-q"], { env, stdio: ["pipe", "ignore", "ignore"] })
       auth.stdin.end(`add ${env.DISPLAY} . ${randomBytes(16).toString("hex")}\n`)
       if ((await once(auth, "exit"))[0] !== 0) throw new Error("Could not authorize the display")
-      if (agentIsolation && !subscription) {
-        await chmod(env.XAUTHORITY, 0o640)
-      }
       await removeStaleDisplayLock(env.DISPLAY)
       const xvfb = await display.launch("Xvfb", [
-        // xhost exits at once. Keep its grant until the terminal connects.
-        env.DISPLAY, ...(subscription && agentIsolation ? ["-noreset"] : []), "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
+        // xhost exits at once. Keep its grant until the next client connects.
+        env.DISPLAY, ...(agentIsolation ? ["-noreset"] : []), "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
       ])
       await display.launch("dbus-daemon", ["--session", "--nofork", `--address=${env.DBUS_SESSION_BUS_ADDRESS}`])
       if (agentIsolation && !subscription) {
@@ -94,6 +90,9 @@ export class Display {
       }
       await display.waitForXvfb(xvfb)
       await display.launch("openbox", ["--sm-disable"])
+      // Name the one account allowed on each desktop. A shared cookie would let
+      // the subscription CLI drive the agent's desktop and its runner-owned browser.
+      if (agentIsolation && !subscription) await display.run("xhost", "+si:localuser:moyai-agent")
       if (subscription && agentIsolation) {
         // The CLI runs model-driven commands. Give it its own UID and home so it
         // cannot read the runner, and the agent cannot read its sign-in.

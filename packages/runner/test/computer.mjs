@@ -107,6 +107,24 @@ it("never starts a program from desktop input to the window manager", async () =
   }
 })
 
+it("keeps the subscription account off the agent desktop", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async () => {
+  const { control } = await import("../dist/agent-isolation.js")
+  const display = await Display.start()
+  try {
+    // Offer every cookie the runner left where the workspace group can look.
+    const shared = (await readdir(tmpdir())).filter(name => name.startsWith("moyai-display-access-"))
+    const cookie = `XAUTHORITY=${join(tmpdir(), shared[0] ?? "none", "Xauthority")}`
+    const open = (...account) => promisify(execFile)(control,
+      [...account, "exec", "/usr/bin/env", cookie, "/usr/bin/xdpyinfo", "-display", ":99"], { env: {} })
+    assert.match((await open()).stdout, /name of display:\s+:99/)
+    // Its browser runs as the runner and can open the runner's private files.
+    await assert.rejects(open("subscription"), /unable to open display/)
+  } finally {
+    await display.close()
+    await promisify(execFile)(control, ["subscription", "reset"], { env: {} })
+  }
+})
+
 it("clears stale display files before launching Xvfb and closes it cleanly", async t => {
   const lock = "/tmp/.X99-lock"
   const socket = "/tmp/.X11-unix/X99"
