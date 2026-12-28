@@ -161,13 +161,18 @@ export class Knowledge {
       // The gateway keeps a fact in the space it was saved in, so a move saves
       // a copy in the new space first and then removes the original.
       const copy = await this.save(content, scope, scopeId)
+      const moved = { ok: true as const, memory_id: copy.memory_id }
       try {
         await send(request, path, "DELETE")
       } catch (error) {
-        await this.change(copy.memory_id).catch(() => undefined)
-        throw error
+        // A lost response can hide a delete that went through, so look before
+        // undoing: the copy goes only while the original is known to remain.
+        const original = await send(request, path).then(() => "present", e => e instanceof AccountError && e.statusCode === 403 ? "gone" : "unknown")
+        if (original === "gone") return moved
+        if (original === "present" && await this.change(copy.memory_id).then(() => true, () => false)) throw error
+        throw new AccountError("This entry may now be saved in both spaces. Check both and delete the one you don’t want.", 502)
       }
-      return { ok: true, memory_id: copy.memory_id }
+      return moved
     }
     await send(request, path, content === undefined ? "DELETE" : "PUT", content === undefined ? undefined : { content })
     return { ok: true }

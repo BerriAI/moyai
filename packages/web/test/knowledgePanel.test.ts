@@ -286,3 +286,26 @@ test("an editable personal entry can be moved to a team from the Personal tab", 
   await settle(() => writes.length > 0)
   assert.deepEqual(writes, [["PUT", "/api/knowledge/" + own, { content: "Mine.", scope: "team", scope_id: "t1" }]])
 })
+
+test("the editor says when it cannot list other spaces and lets you retry", async t => {
+  const personal = { scope: "personal", scope_id: "u1", name: "Personal" }
+  const team = { scope: "team", scope_id: "t1", name: "Platform" }
+  const memories = [{ memory_id: "11111111-1111-4111-8111-111111111111", scope: "personal", scope_id: "u1", value: "Mine.", updated_at: new Date().toISOString(), can_edit: true }]
+  let down = false
+  await mountKnowledge(t, async () => down
+    ? new Response(JSON.stringify({ error: "Couldn’t reach LiteLLM memory." }), { status: 502, headers: { "content-type": "application/json" } })
+    : json({ spaces: [personal, team], memories, total: 1 }))
+  const press = (label: string) => act(async () => {
+    [...document.querySelectorAll("button")].find(b => b.textContent === label || b.getAttribute("aria-label") === label)!.click()
+  })
+  down = true
+  await press("Edit entry")
+  await settle(() => (document.body.textContent ?? "").includes("Couldn’t load the other spaces"))
+  assert.match(document.body.textContent ?? "", /Couldn’t load the other spaces this entry can move to\./)
+  assert.equal(document.querySelectorAll("select option").length, 1)
+  down = false
+  await press("Try again")
+  await settle(() => document.querySelectorAll("select option").length === 2)
+  assert.equal(document.querySelectorAll("select option").length, 2)
+  assert.doesNotMatch(document.body.textContent ?? "", /Couldn’t load the other spaces/)
+})

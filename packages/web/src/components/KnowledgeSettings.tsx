@@ -120,17 +120,20 @@ function Editor({ draft, spaces, botId, close, done }: {
   // A saved entry can move to any space its editor can save in. A bot keeps its own knowledge.
   const movable = Boolean(entry?.can_edit && !botId && draft.space.scope !== "agent")
   const [choices, setChoices] = React.useState(entry ? [draft.space] : spaces)
+  const [unlisted, setUnlisted] = React.useState(false)
+  const [listing, list] = React.useReducer(n => n + 1, 0)
   React.useEffect(() => {
     if (!movable) return
     const controller = new AbortController()
+    setUnlisted(false)
     // The open tab lists only its own spaces, so ask for all of them.
     api.knowledge(new URLSearchParams(), controller.signal).then(all => {
       if ("setup" in all) return
       const others = all.spaces.filter(s => s.scope !== "agent" && !same(s, draft.space))
       setChoices([draft.space, ...others])
-    }).catch(() => undefined)
+    }).catch(() => { if (!controller.signal.aborted) setUnlisted(true) })
     return () => controller.abort()
-  }, [movable, draft.space])
+  }, [movable, draft.space, listing])
   const moved = Boolean(entry) && !same(space, draft.space)
   async function save() {
     setBusy(true)
@@ -162,6 +165,7 @@ function Editor({ draft, spaces, botId, close, done }: {
       </Field>}
       <p className="management-muted">{audience(space)}</p>
       {moved && <p className="management-muted">Saving moves this entry out of {draft.space.name}.</p>}
+      {unlisted && <p className="management-muted">Couldn’t load the other spaces this entry can move to. <Button variant="link" onClick={list}>Try again</Button></p>}
       {!writable && <p className="management-muted">Read-only — you can view this entry, but you don’t have permission to edit or delete it.</p>}
     </>}
     {writable && !confirm ? <Field label={promptLabel}>
