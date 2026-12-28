@@ -79,6 +79,7 @@ import {
 import {
   CheckpointArchiveDeadlineExceeded,
   CheckpointObjectMissing,
+  checkpointOmissionsNotice,
   clearWorkspace,
   createWorkspaceBundle,
   downloadBundle,
@@ -1239,7 +1240,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
-          if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          const omissionsNotice = await checkpointOmissionsNotice(wsRoot)
+          const notices = [omissionsNotice, preparationNotice].filter(Boolean)
+          if (notices.length) parsed.prompt = `${notices.join("\n\n")}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
           const conditionOutcome = await runAutomationCondition(parsed, wsRoot, controller.signal, options.preparationTimeoutMs)
           if (conditionOutcome?.notMet) {
