@@ -500,7 +500,7 @@ export function registerSessionRoutes(
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
-      // Only the owner can decide an approval. On their computer it can show private text, so their agents do not see it either.
+      // Commands and edits stay in the conversation. Only the owner sees the pending local approvals, which can contain additional private input.
       events, approvals: shared || (session.computerId && actingUser(request)) ? [] : approvals, runs,
       ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }

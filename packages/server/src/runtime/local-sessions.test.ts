@@ -454,12 +454,19 @@ it("lets other sessions read a session on a computer, and only its owner work in
   const owner = { id: userId, teamId, email: "", name: "", role: "admin" as const }
   const acting = (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, payload?: object) =>
     injectAsUser(owner, headers => server.app.inject({ method, url, headers, payload }))
-  await store.createApproval({ id: "ap-private", sessionId: id, runId: (await store.listRuns(id))[0].id, toolName: "Bash", summary: "", input: { text: "private" },
+  const localRunId = (await store.listRuns(id))[0].id
+  const input = { command: "git status" }
+  await store.appendEvent(id, localRunId, "approval_request", { approvalId: "ap-private", toolName: "Bash", input })
+  await store.createApproval({ id: "ap-private", sessionId: id, runId: localRunId, toolName: "Bash", summary: "", input,
     status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
   for (const url of [`/api/sessions/${id}`, "/api/approvals"]) {
     const response = await acting("GET", url)
     assert.equal(response.statusCode, 200)
     assert.deepEqual(response.json().approvals, [], url)
+    if (url === `/api/sessions/${id}`) {
+      const events: SessionEvent[] = response.json().events
+      assert.deepEqual(events.find(event => event.payload.approvalId === "ap-private")?.payload.input, input)
+    }
     assert.equal((await api("GET", url)).body.approvals.length, 1, url)
   }
   await store.changeApproval((await store.getApproval("ap-private"))!, session, { status: "denied", decidedBy: userId, decidedAt: new Date().toISOString() })
