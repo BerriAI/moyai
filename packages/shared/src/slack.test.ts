@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { test } from "node:test"
 import {
   SLACK_COMMAND_KEYWORDS, SLACK_COMMANDS_SUMMARY, reviewSlackManifest, slackCredentialFormState,
-  slackMessageUrl, slackVisibleText,
+  slackMessageUrl, slackThreadUrl, slackVisibleText,
   slackInstallScopes, slackManagerScopes, slackBotEvents, slackManagedBotScopes, slackManagedBotEvents,
 } from "./slack.js"
 
@@ -126,6 +126,10 @@ test("Slack permalinks identify the thread only for replies with a known root", 
   assert.equal(slackMessageUrl("C1", "10.1"), "https://slack.com/archives/C1/p101")
   assert.equal(slackMessageUrl("C1", "10.1", "10.1"), slackMessageUrl("C1", "10.1"))
   assert.equal(slackMessageUrl("C1", "10.2", "10.1"), "https://slack.com/archives/C1/p102?thread_ts=10.1&cid=C1")
+})
+
+test("A Slack thread link opens the thread from its first message", () => {
+  assert.equal(slackThreadUrl("C1", "10.1"), "https://slack.com/archives/C1/p101?thread_ts=10.1&cid=C1")
 })
 
 test("unfinished Slack markup cannot absorb the next link or channel", () => {

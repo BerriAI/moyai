@@ -129,6 +129,8 @@
     .session-heading > :not(h1) { order: 1; font-size: 13px; line-height: 18px; }
     .session-heading > .crumb-separator { display: none; }
     .parent-crumb, .session-channel { max-width: 60%; margin: 0; }
+    /* A 44px touch target that does not make the row taller. */
+    .session-heading > .session-channel { padding: 16px 0 10px; margin: -16px 0 -10px; }
     .session-heading > .bot-owner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .header-controls { flex: none; flex-wrap: nowrap; }
     .bot-chat-controls { flex-wrap: nowrap; gap: 0; }

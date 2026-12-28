@@ -1,4 +1,4 @@
-import { slackMessageUrl } from "@moyai/shared"
+import { slackMessageUrl, slackThreadUrl } from "@moyai/shared"
 import React from "react"
 import { Slack } from "lucide-react"
 import { Attachment } from "./Attachment"
@@ -88,7 +88,9 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   [current?.page])
   const destination = current?.page?.webMessages && current.page.channel.startsWith("D")
     ? "your Slack DM" : undefined
-  return { project, changed, channelName: current?.page?.channelName, failed: current?.failed, retry, destination, repliesShared: !!current?.page?.webAnswers }
+  const { channelName, channel, threadTs } = current?.page ?? {}
+  const threadUrl = channel && threadTs ? slackThreadUrl(channel, threadTs) : undefined
+  return { project, changed, channelName, threadUrl, failed: current?.failed, retry, destination, repliesShared: !!current?.page?.webAnswers }
 }
 
 // Slack hosts the picture. Fall back to its mark when there is none or it no longer loads.
