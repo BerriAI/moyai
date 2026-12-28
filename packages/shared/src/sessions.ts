@@ -125,7 +125,7 @@ export const SessionSchema = z.object({
     lastActiveAt: z.string(),
     failures: z.number().int().min(1),
     retryAt: z.string(),
-    reason: z.enum(["workspace_too_large"]).optional(),
+    reason: z.enum(["workspace_too_large", "archive_deadline_exceeded"]).optional(),
   }).nullable().optional(),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint

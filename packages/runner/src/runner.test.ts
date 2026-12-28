@@ -1584,6 +1584,7 @@ createInterface({ input: process.stdin }).on("line", line => {
           })
           assert.equal(result.statusCode, 500)
           assert.match(result.json().error, /timeout|timed out/i)
+          assert.equal(result.json().code, "archive_deadline_exceeded")
         } else {
           const address = await app.listen({ port: 0, host: "127.0.0.1" })
           const controller = new AbortController()
@@ -1613,6 +1614,44 @@ createInterface({ input: process.stdin }).on("line", line => {
       })
     })
   }
+
+  it("records checkpoint stage timings and counts without recording filenames", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await provider.shutdown(); trace.disable() })
+    const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-diagnostics-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    execFileSync("git", ["init", "--quiet", workspaceDir])
+    const filename = ".env.example"
+    await writeFile(join(workspaceDir, filename), "sample")
+    await writeFile(join(workspaceDir, "private\nmarker"), "sample")
+    execFileSync("git", ["-C", workspaceDir, "add", filename])
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const result = await app.inject({
+      method: "POST", url: "/checkpoint", payload: {
+        sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(root, "checkpoint")).href,
+      },
+    })
+    assert.equal(result.statusCode, 200, result.body)
+    const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.checkpoint")
+    assert.ok(span)
+    const attrs = span.attributes
+    for (const stage of ["native_state", "find", "git_ls_files", "git_diff", "tracked_discovery", "tar", "upload"]) {
+      assert.equal(typeof attrs[`moyai.checkpoint.${stage}.duration_ms`], "number", stage)
+    }
+    assert.equal(attrs["moyai.checkpoint.find.entries"], 1)
+    assert.equal(attrs["moyai.checkpoint.git_ls_files.entries"], 1)
+    assert.equal(attrs["moyai.checkpoint.git_diff.entries"], 0)
+    assert.equal(attrs["moyai.checkpoint.tracked_discovery.entries"], 1)
+    assert.ok(Number(attrs["moyai.checkpoint.tar.entries"]) > 3)
+    assert.equal(attrs["moyai.checkpoint.tar.bytes"], result.json().bytes)
+    assert.ok(!JSON.stringify(attrs).includes(filename))
+    assert.ok(!JSON.stringify(attrs).includes("marker"))
+  })
 
   it("reports a retryable busy admission while a checkpoint is in flight and keeps scope fencing", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-busy-"))

@@ -32,6 +32,7 @@ import {
   automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
+  CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   toolFirstProgressMessage,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
@@ -76,6 +77,7 @@ import {
   withRunnerSpan,
 } from "./telemetry.js"
 import {
+  CheckpointArchiveDeadlineExceeded,
   CheckpointObjectMissing,
   clearWorkspace,
   createWorkspaceBundle,
@@ -327,6 +329,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof CheckpointArchiveDeadlineExceeded) {
+      return reply.status(500).send({ error: err.message, code: CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED })
+    }
     if (err instanceof StaleWriterError) {
       return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
@@ -855,13 +860,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         async (span) => {
           return createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths, async bundle => {
             span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
-            await withRunnerSpan(
-              "moyai.runner.bundle_upload",
-              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
-            )
+            const startedAt = performance.now()
+            try {
+              await withRunnerSpan(
+                "moyai.runner.bundle_upload",
+                { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+                () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
+              )
+            } finally {
+              span.setAttribute("moyai.checkpoint.upload.duration_ms", performance.now() - startedAt)
+            }
             return bundle.bytes
-          }, archiveDeadline, nativeStateKey, controller.signal)
+          }, archiveDeadline, nativeStateKey, controller.signal, span)
         },
       )
       return reply.send({ ok: true, bytes })
