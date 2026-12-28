@@ -228,14 +228,12 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       if (session.harnessId === chosen.id) return say(`This session already runs on ${chosen.name}.`)
       const source = session.id, move = moves, sent = sends
       const switched = await client.switchHarness(source, { harnessId: chosen.id, modelId })
-      // The switch can take a while. Whatever the person moved on to in the meantime stays the current session,
-      // including a session that was still loading when the switch began.
-      const overtaken = () => session?.id !== source || move !== moves || sent !== sends
-      if (switched.id === source && !overtaken()) {
-        // Keep the current event stream and transcript intact.
-        session = switched
+      const moved = session?.id !== source || move !== moves
+      if (switched.id === source && !moved) {
+        // A later send still belongs to this session. Preserve its stream, transcript and any rename.
+        session = { ...session, harnessId: switched.harnessId, modelId: switched.modelId }
         refresh()
-      } else if (overtaken() || !await resume(switched.id)) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
+      } else if (moved || sent !== sends || !await resume(switched.id)) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
       return say(`Switched to ${chosen.name}.`)
     }
     say(`Unknown command ${name}. Try /help.`)
