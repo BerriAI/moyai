@@ -549,6 +549,8 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
       if (failure) return failure
     }
   }
+  // The tool's own error text. Buffered stderr, stdout and earlier output are added below for classification only.
+  const errorSignal = signals.find(signal => !!signal)
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   const nonemptySignals = signals.filter((signal): signal is string => !!signal)
   const boundedSignals = nonemptySignals.map(signal =>
@@ -653,7 +655,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     return failure("network error", "upstream_connection_error")
   }
   if (!mcpCall) return failure("tool call failed", "tool_failed")
-  const detail = nonemptySignals.map(mcpErrorDetail).find(value => value !== undefined) ?? MCP_ERROR_DETAIL_UNAVAILABLE
+  const detail = mcpErrorDetail(errorSignal) ?? MCP_ERROR_DETAIL_UNAVAILABLE
   return { ...failure("tool call failed", "tool_failed"), detail }
 }
 

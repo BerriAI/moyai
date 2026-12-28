@@ -779,6 +779,7 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: textError("Search timed out\n404: result identifier"), code: "upstream_timeout", retryable: true, detail: "Search timed out" },
     { body: textError("requires authorization"), code: "upstream_auth", retryable: false },
     { body: textError("too many requests"), code: "rate_limited", retryable: true },
+    { body: textError("cursor expired"), code: "tool_failed", retryable: false, bom: true },
     { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
     { body: { result: { isError: true, content: [
       { type: "text", text: "Search failed" }, { type: "text", text: "HTTP 503 Service Unavailable" },
@@ -797,9 +798,9 @@ it("returns safe connector failure causes and retryability in tool results and r
     if (url === issuer + "/model/info") return Response.json({ data: [] })
     assert.equal(url, issuer + "/mcp")
     const { id } = JSON.parse(String(init?.body))
-    const { http, sse } = cases[id]
+    const { http, sse, bom } = cases[id]
     if (http) return new Response(null, { status: http })
-    return new Response(sse ? event(id) : wire(id), {
+    return new Response(sse ? event(id) : (bom ? "\uFEFF" : "") + wire(id), {
       headers: { "content-type": sse ? "text/event-stream" : "application/json" },
     })
   })

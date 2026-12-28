@@ -156,7 +156,7 @@ async function inspectMcpToolReply(source: Readable, id: string | number) {
     for (;;) {
       const { done, value } = await iterator.next()
       if (done) {
-        const failure = mcpToolError(parseMcpJson(Buffer.concat(chunks).toString("utf8")), id)
+        const failure = mcpToolError(parseMcpJson(Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "")), id)
         if (failure) {
           source.destroy()
           return { failure }
