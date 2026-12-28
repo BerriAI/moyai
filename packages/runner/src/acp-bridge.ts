@@ -406,7 +406,11 @@ function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
     if (fence) body = fence[1].trim()
     if (!body.startsWith("{")) continue
     let parsed: unknown
-    try { parsed = JSON.parse(body) } catch { continue }
+    try { parsed = JSON.parse(body) } catch {
+      // Claude Code appends a tool's input schema to a failed call made
+      // before that schema was loaded, after the error's own line.
+      try { parsed = JSON.parse(body.split(/\r?\n/, 1)[0]) } catch { continue }
+    }
     const failure = structuredMcpError(parsed)
     if (failure) return failure
   }

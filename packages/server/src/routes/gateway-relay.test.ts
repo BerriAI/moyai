@@ -832,6 +832,18 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: textError("quota limit exceeded"), code: "rate_limited", retryable: true },
     { body: textError("result rows limit exceeded"), code: "tool_failed", retryable: false },
     { body: textError("cursor expired"), code: "tool_failed", retryable: false, bom: true },
+    { body: textError("failed to search issues: filter_json failed validation: Invalid attribute for issue property number — rebuild via build_filter"),
+      code: "invalid_arguments", retryable: false,
+      detail: "filter_json failed validation. Invalid attribute for issue property number — rebuild via build_filter" },
+    { body: textError('validating "arguments": validating root: unexpected additional properties ["issue"]'),
+      code: "invalid_arguments", retryable: false, sse: true,
+      detail: 'validating "arguments". validating root. unexpected additional properties issue' },
+    { body: textError('invalid input: {"query": "' + secret + '"}'), code: "invalid_arguments", retryable: false,
+      detail: "Invalid connector arguments" },
+    { body: textError("MCPError: Rate limit exceeded for tool get_issue_messages. Please retry after 1 seconds."),
+      code: "rate_limited", retryable: true, retryAfter: 1,
+      detail: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." },
+    { body: textError("Too many requests, try again in 2 minutes"), code: "rate_limited", retryable: true, retryAfter: 120 },
     { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
     { body: { result: { isError: true, content: [
       { type: "text", text: "Search failed" }, { type: "text", text: "HTTP 503 Service Unavailable" },
@@ -861,7 +873,7 @@ it("returns safe connector failure causes and retryability in tool results and r
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   provider.register()
   t.after(async () => { await provider.shutdown(); trace.disable() })
-  for (const [id, { code, retryable, sse, http, status, detail }] of cases.entries()) await t.test(String(id), async () => {
+  for (const [id, { code, retryable, sse, http, status, detail, retryAfter }] of cases.entries()) await t.test(String(id), async () => {
     exporter.reset()
     const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pylon-search_issues" } })
     assert.equal(response.statusCode, 200)
@@ -878,6 +890,8 @@ it("returns safe connector failure causes and retryability in tool results and r
     const { error } = JSON.parse(payload.result.content[0].text)
     assert.equal(error.code, code)
     assert.equal(error.retryable, retryable)
+    assert.equal(error.retry_after_seconds, retryAfter)
+    if (code === "rate_limited") assert.match(error.message, /(?:Wait|wait at least) \d+ seconds? before retrying/)
     assert.equal(error.status, http ?? status)
     assert.ok(error.message.length > 0 && error.message.length <= 200)
     if (detail) assert.equal(error.message, detail)
@@ -1335,6 +1349,99 @@ it("fails an MCP initialize fast with a typed retryable error when the retry als
   assert.equal(seen.calls, 2, "the handshake is retried exactly once")
   assert.ok(Date.now() - started < 2000, "both failures are bounded by the handshake deadline")
   assert.deepEqual(seen.closed, ["session-1", "session-2", "session-1", "session-2"])
+})
+
+it("retries a rate-limited read-only connector call after the connector's retry time", { timeout: 20_000 }, async t => {
+  const limited = "MCPError: Rate limit exceeded for tool get_issue_messages. Please retry after 1 seconds."
+  const failure = (text: string) => ({ isError: true, content: [{ type: "text", text }] })
+  const messages = { content: [{ type: "text", text: "two messages" }], structuredContent: { messages: [1, 2] } }
+  // What the connector answers each tool on its successive attempts.
+  const plans: Record<string, Array<object | number>> = {
+    "pylon-get_issue_messages": [failure(limited), messages],
+    "pylon-get_issue": [failure(limited), messages],
+    "pylon-search_issues": [429, 429, 429],
+    "pylon-get_issue_slas": [failure("Rate limit exceeded. Please retry after 60 seconds.")],
+    "pylon-update_issue": [failure(limited), messages],
+    "pylon-unlisted_read": [failure(limited), messages],
+    "pylon-relisted_write": [failure(limited), messages],
+  }
+  const attempts: Record<string, number[]> = {}
+  const listed = (name: string, readOnlyHint: boolean) => ({ name, inputSchema: { type: "object" }, annotations: { readOnlyHint } })
+  let relisted = true
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    if (url !== issuer + "/mcp") return new Response(null, { status: 404 })
+    const { id, method, params } = JSON.parse(String(init?.body))
+    if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id, result: { tools: [
+      listed("pylon-get_issue_messages", true), listed("pylon-get_issue", true), listed("pylon-search_issues", true),
+      listed("pylon-get_issue_slas", true), listed("pylon-update_issue", false), listed("pylon-relisted_write", relisted),
+    ] } })
+    const seen = attempts[params.name] ??= []
+    const answer = plans[params.name][seen.push(Date.now()) - 1]
+    if (typeof answer === "number") return new Response(null, { status: answer, headers: { "retry-after": "1" } })
+    const message = JSON.stringify({ jsonrpc: "2.0", id, result: answer })
+    return params.name === "pylon-get_issue"
+      ? new Response(": ping\n\nevent: message\ndata: " + message + "\n\n", { headers: { "content-type": "text/event-stream" } })
+      : new Response(message, { headers: { "content-type": "application/json" } })
+  })
+  const { send } = await mcpRelay(t)
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+  const call = async (name: string, id: number) => {
+    exporter.reset()
+    const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } })
+    assert.equal(response.statusCode, 200)
+    const data = response.body.split(/\r?\n/).find(line => line.startsWith("data: "))
+    const { result } = data ? JSON.parse(data.slice(6)) : response.json()
+    const span = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_request")
+    assert.ok(span)
+    return { result, error: result.isError ? JSON.parse(result.content[0].text).error : undefined, span }
+  }
+  // Two listings that disagree leave the tool a write, whichever came last.
+  // A cursor keeps each listing out of the discovery cache.
+  for (relisted of [true, false, true]) {
+    assert.equal((await send({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { cursor: String(relisted) } })).statusCode, 200)
+  }
+
+  for (const [id, name] of ["pylon-get_issue_messages", "pylon-get_issue"].entries()) {
+    const { result, span } = await call(name, id + 10)
+    assert.deepEqual(result, messages, name + " succeeds on the retry")
+    const [first, second] = attempts[name]
+    assert.equal(attempts[name].length, 2)
+    assert.ok(second - first >= 1000, "the retry waits out the connector's retry time")
+    assert.equal(span.status.code, SpanStatusCode.OK)
+    assert.equal(span.attributes["moyai.gateway.mcp_rate_limit_retries"], 1)
+    assert.equal(span.attributes["moyai.tool.error.type"], undefined)
+  }
+
+  // A limit that outlasts the bounded retries stays a failure and says how long to wait.
+  const exhausted = await call("pylon-search_issues", 20)
+  assert.equal(attempts["pylon-search_issues"].length, 3)
+  assert.deepEqual(exhausted.error, {
+    code: "rate_limited", status: 429, retryable: true, retry_after_seconds: 1,
+    message: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time.",
+  })
+  assert.equal(exhausted.span.status.code, SpanStatusCode.ERROR)
+  assert.equal(exhausted.span.attributes["moyai.tool.error.type"], "mcp.rate_limited")
+  assert.equal(exhausted.span.attributes["moyai.gateway.mcp_rate_limit_retries"], 2)
+
+  // A wait longer than the relay will hold a call is handed to the model.
+  const long = await call("pylon-get_issue_slas", 30)
+  assert.equal(attempts["pylon-get_issue_slas"].length, 1)
+  assert.equal(long.error.retry_after_seconds, 60)
+  assert.match(long.error.message, /Wait 60 seconds before retrying/)
+
+  // Writes, tools never listed and tools listed both ways are not repeated.
+  for (const [id, name] of ["pylon-update_issue", "pylon-unlisted_read", "pylon-relisted_write"].entries()) {
+    const { error, span } = await call(name, id + 40)
+    assert.equal(attempts[name].length, 1, name + " is not retried")
+    assert.equal(error.code, "rate_limited")
+    assert.equal(error.retry_after_seconds, 1)
+    assert.equal(span.attributes["moyai.gateway.mcp_rate_limit_retries"], undefined)
+  }
 })
 
 it("never retries an MCP tool call or a session-bound request", async t => {
