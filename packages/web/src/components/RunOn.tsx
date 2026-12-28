@@ -17,7 +17,7 @@ export const localHarnesses = (harnesses: HarnessEntry[]) => harnesses.filter(ha
 export const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
 
 function useComputers(enabled: boolean, refetchInterval?: number) {
-  return useQuery({ queryKey: ["computers"], queryFn: ({ signal }) => api.computers(signal), enabled, refetchInterval, refetchOnWindowFocus: true })
+  return useQuery({ queryKey: ["computers"], queryFn: ({ signal }) => api.computers(signal), enabled, retry: 2, refetchInterval, refetchOnWindowFocus: true })
 }
 
 /** Where a new session runs. Only the desktop app shows it, once an admin has turned local sessions on. */
