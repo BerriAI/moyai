@@ -92,6 +92,9 @@ function pushRequestErrorCode(error: unknown) {
   }
 }
 
+// Attached files outlive the sandbox and a parent session can read them, so this is how unpushed work gets back.
+const attachPatch = "write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work."
+
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
   // Held check waits end when this replica starts draining, before the drain cuts their connections.
   const draining = new AbortController()
@@ -148,7 +151,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     if (grant.repositories !== undefined && !grant.handoffOnly) {
       server.registerTool("export_local_handoff", {
-        description: "Save a private, session-scoped patch for committed local-only changes when explicitly requested by the session owner. Exports one base-to-HEAD binary-capable patch per turn; does not push or create a pull request. The download remains available to the owner after pause. Include the returned link, exact base, branch and full HEAD SHA in your final response.",
+        description: "Save a private, session-scoped patch for committed local-only changes when explicitly requested by the session owner. Exports one base-to-HEAD binary-capable patch per turn; does not push or create a pull request. The download remains available to the owner after pause. Include the returned link, exact base, branch and full HEAD SHA in your final response. read_attached_file does not return this export, so to hand commits to a parent session, attach_file a git format-patch file instead.",
         inputSchema: LocalHandoffInput.shape,
       }, async input => {
         try {
@@ -168,8 +171,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       description: grant.handoffOnly
         ? "This turn is handoff-only for GitHub pull requests. To request approval from the original requester, pass asOriginalRequester: true and an explicit baseBranch."
         : Array.isArray(grant.repositories) && grant.repositories.length === 0
-          ? "No GitHub repositories are granted on this turn, so open_pull_request calls will be rejected."
-          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
+          ? "No GitHub repositories are granted on this turn, so open_pull_request calls will be rejected. If you cannot push your commits, " + attachPatch
+          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, " + attachPatch,
       inputSchema: {
         ...openPullRequestInputSchema,
         baseBranch: openPullRequestInputSchema.baseBranch.describe(grant.handoffOnly

@@ -306,7 +306,7 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   assert.match(legacyPr.inputSchema.properties.baseBranch.description, /Required when asOriginalRequester is true/)
   const emptyGrantPr = (await call(current.token, true)).tools.find((tool: { name: string }) => tool.name === "open_pull_request")
   assert.ok(emptyGrantPr)
-  assert.match(emptyGrantPr.description, /No GitHub repositories are granted on this turn.*will be rejected/)
+  assert.match(emptyGrantPr.description, /No GitHub repositories are granted on this turn.*will be rejected.*git format-patch.*attach_file/)
   assert.ok((await call(current.token, true)).tools.some((tool: { name: string }) => tool.name === "export_local_handoff"))
   assert.match((await call(current.token)).content[0].text, /outside the run's GitHub grant/)
   const requestOnly = internalMcpAccess(config, "delegation", { ...binding, handoffOnly: true })
@@ -322,7 +322,10 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
     content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_handoff_only_turn\nGitHub operation failed: handoff_only_turn. This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch." }],
   })
   const localOnly = internalMcpAccess(config, "delegation", { ...binding, localHandoffOnly: true })
-  assert.deepEqual((await call(localOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["export_local_handoff"])
+  const localOnlyTools = (await call(localOnly.token, true)).tools
+  assert.deepEqual(localOnlyTools.map((tool: { name: string }) => tool.name), ["export_local_handoff"])
+  // A child without GitHub access gets only this tool, so it must point to the patch its parent can read.
+  assert.match(localOnlyTools[0].description, /to a parent session, attach_file a git format-patch file/)
   const rejectedHandoff = await call(legacy, false, { ...prInput, handoffId: "f".repeat(64) })
   assert.equal(rejectedHandoff.isError, true)
   assert.match(rejectedHandoff.content[0].text,
