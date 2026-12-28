@@ -222,23 +222,35 @@ test("a harness tried on the way does not pin a model, even when the default is 
 })
 
 for (const [missing, options] of [["models", { models: [] as ModelItem[] }], ["workspace defaults", { defaults: null }]] as const) {
-  test(`harness and model are not offered or saved before the ${missing} load`, { timeout: 20000 }, async t => {
+  test(`without the ${missing}, a save leaves the harness and model alone`, { timeout: 20000 }, async t => {
     const view = await mount(t, { automations: [make({ harnessId: "codex", modelId: "openai/gpt-6.2-sol" })], ...options })
-    const pickers = () => document.querySelectorAll('[aria-label^="Harness,"], [aria-label^="Model,"]').length
     await view.click("Triage inbox")
     await edit(view)
-    assert.equal(pickers(), 0)
-    assert.match(view.page(), /Saving keeps the current ones/)
+    assert.equal(document.querySelector('[aria-label^="Harness,"]'), null)
+    assert.match(view.page(), /Saving keeps the current harness/)
     await view.click("Save changes")
     await view.until(() => view.page().includes("updated"))
     await view.click("Automations")
     await view.click("New automation")
     await view.click("Weekly account brief")
-    assert.equal(pickers(), 0)
+    assert.equal(document.querySelector('[aria-label^="Harness,"], [aria-label^="Model,"]'), null)
     assert.match(view.page(), /uses the workspace defaults/)
     await view.click("Create automation")
     await view.until(() => view.route().automationId === "made")
     for (const { body } of view.requests) assert.ok(!("harnessId" in body!) && !("modelId" in body!))
+    await view.settled()
+  })
+
+  test(`without the ${missing}, a saved model can still go back to the workspace default`, { timeout: 20000 }, async t => {
+    const view = await mount(t, { automations: [make({ modelId: "gone/model" })], route: { automationId: "inbox" }, ...options })
+    await edit(view)
+    await choose(view, "Model", "Workspace default")
+    await choose(view, "Model", "gone/model")
+    await choose(view, "Model", "Workspace default")
+    await view.click("Save changes")
+    await view.until(() => view.page().includes("updated"))
+    assert.equal(view.requests.at(-1)?.body?.modelId, null)
+    assert.ok(!("harnessId" in view.requests.at(-1)!.body!))
     await view.settled()
   })
 }
