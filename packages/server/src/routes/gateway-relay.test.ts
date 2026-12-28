@@ -1735,6 +1735,22 @@ describe("gateway-relay tracing", () => {
       assert.equal(span.attributes["moyai.gateway.thinking_effort_source"], source)
       assert.ok(!JSON.stringify(span.attributes).includes(invalidEffort))
     }
+    // An effort picked for the run is reported as the run's, not as a model default.
+    const pinned = await store.createRun({
+      ...run, id: "pinned-effort-run", operationKey: "pinned-effort-op", reasoningEffort: "max",
+    })
+    const pinnedAccess = await gateway.runnerAccess(user.id, pinned.id, "pinned-effort-trace")
+    exporter.reset()
+    const res = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/responses",
+      headers: { authorization: `Bearer ${pinnedAccess.gatewayApiKey}` },
+      payload: { reasoning: { effort: "low" } },
+    })
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(forwarded.reasoning, { effort: "max" })
+    const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+    assert.equal(span?.attributes["moyai.gateway.thinking_effort"], "max")
+    assert.equal(span?.attributes["moyai.gateway.thinking_effort_source"], "run")
   })
 
   it("relays model requests while a tool approval is pending but refuses a finished run", async t => {

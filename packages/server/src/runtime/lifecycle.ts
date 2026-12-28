@@ -2795,11 +2795,14 @@ export class SessionOrchestrator {
       "moyai.release": getServiceVersion(),
       "moyai.user_id": actor.userId,
       "moyai.run.stream_mode": "fresh",
+      // Lets a latency panel separate turns a person is watching from unattended ones.
+      ...(run.initiatorSource ? { "moyai.run.initiator_source": run.initiatorSource } : {}),
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
     }, withHandoff(async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
+      let firstDeltaTtfr: Extract<RunnerStreamEvent, { type: "delta" }>["ttfr"]
       const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
@@ -3293,7 +3296,15 @@ export class SessionOrchestrator {
               )) {
                 firstRunnerOutput = true
                 const elapsed = Math.max(0, Date.now() - Date.parse(run.startedAt))
-                const attributes = { "moyai.run.runner_first_output_ms": elapsed, "moyai.runner.output.kind": event.type }
+                const attributes = {
+                  "moyai.run.runner_first_output_ms": elapsed, "moyai.runner.output.kind": event.type,
+                  // Same clock and same turns as first_token_ms, so the two compare directly:
+                  // the first thing a person can see (thinking, a tool call, a plan, a wait
+                  // notice or text) against the first reply text.
+                  ...(!run.operationKey.startsWith(wakePrefix) && {
+                    "moyai.run.first_activity_ms": Math.max(0, Date.now() - startedAt),
+                  }),
+                }
                 span.setAttributes(attributes).addEvent("runner_first_output", attributes)
                 turnSpan.setAttributes(attributes).addEvent("runner_first_output", attributes)
                 getMoyaiMetrics().timeToRunnerFirstOutputMs.record(elapsed, {
@@ -3349,9 +3360,12 @@ export class SessionOrchestrator {
               }
               if (event.type === "delta") {
                 currentSegment += event.text
+                // The runner times its first delta, which may be blank.
+                firstDeltaTtfr ??= event.ttfr
                 // A wake is told to stay silent unless it has news, so its first
                 // text is the closing report, not a reply someone is waiting on.
-                if (!firstTokenRecorded && !run.operationKey.startsWith(wakePrefix)) {
+                // A turn that only streams blank text answered nobody either.
+                if (!firstTokenRecorded && hasVisibleText(currentSegment) && !run.operationKey.startsWith(wakePrefix)) {
                   firstTokenRecorded = true
                   const elapsedMs = Date.now() - startedAt
                   if (!resumedStream) {
@@ -3365,26 +3379,26 @@ export class SessionOrchestrator {
                       remaining -= attributed
                       return attributed
                     }
-                    const preparationMs = take(event.ttfr?.preparationMs)
-                    const setupMs = take(event.ttfr?.setupMs)
-                    const promptMs = take(event.ttfr?.promptMs)
-                    const observedModelMs = event.ttfr?.modelMs
+                    const preparationMs = take(firstDeltaTtfr?.preparationMs)
+                    const setupMs = take(firstDeltaTtfr?.setupMs)
+                    const promptMs = take(firstDeltaTtfr?.promptMs)
+                    const observedModelMs = firstDeltaTtfr?.modelMs
                     const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
                       ? Math.min(promptMs, observedModelMs) : undefined
                     const attributes = {
                       "moyai.run.first_token_ms": elapsedMs,
                       "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
                       "moyai.run.ttfr.admission_ms": admissionMs,
-                      "moyai.run.ttfr.runner_transport_ms": event.ttfr ? remaining : 0,
+                      "moyai.run.ttfr.runner_transport_ms": firstDeltaTtfr ? remaining : 0,
                       "moyai.run.ttfr.runner_preparation_ms": preparationMs,
                       "moyai.run.ttfr.harness_setup_ms": setupMs,
-                      ...(event.ttfr && modelMs === undefined ? {
+                      ...(firstDeltaTtfr && modelMs === undefined ? {
                         "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs,
                       } : {
                         "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
                         "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
                       }),
-                      "moyai.run.ttfr.runner_unresolved_ms": event.ttfr ? 0 : runnerMs,
+                      "moyai.run.ttfr.runner_unresolved_ms": firstDeltaTtfr ? 0 : runnerMs,
                     }
                     for (const target of [span, turnSpan]) {
                       target.setAttributes(attributes)
