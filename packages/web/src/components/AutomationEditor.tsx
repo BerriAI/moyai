@@ -26,6 +26,15 @@ function initialSchedule(auto?: Automation) {
   return { frequency: auto?.cronExpression ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
 
+/** The model for a harness the wanted one was not picked with. Empty follows the workspace default. */
+function modelForChangedHarness(models: ModelItem[], harnessId: string, wanted: string, defaults?: SessionDefaults) {
+  const current = wanted || defaults?.modelId || ""
+  // The workspace pair already works together, so its own harness needs no pinned replacement.
+  if (harnessId === defaults?.harnessId) return wanted && modelAfterHarnessChange(models, harnessId, wanted) === wanted ? wanted : ""
+  const fitting = modelAfterHarnessChange(models, harnessId, current)
+  return fitting === current ? wanted : fitting
+}
+
 /** Creates or edits one automation, run by Moyai or one of `bots`. Mount it to open it. */
 export function AutomationEditor({ bots, harnesses, models, defaults, editing, onClose, onSaved }: {
   bots?: Bot[]
@@ -46,8 +55,13 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
   // Undefined until picked, so an untouched form follows the saved or default harness.
   const [harnessChoice, setHarnessChoice] = React.useState<string>()
   const harnessId = harnessChoice ?? editing?.harnessId ?? defaults?.harnessId ?? ""
-  // Empty follows the workspace default model.
-  const [modelId, setModelId] = React.useState(editing?.modelId ?? "")
+  const [modelChoice, setModelChoice] = React.useState<{ modelId: string; harnessId: string }>()
+  // What the owner asked for. Empty follows the workspace default model.
+  const wantedModel = modelChoice?.modelId ?? editing?.modelId ?? ""
+  // A model saved or picked with this harness stands. Any other harness gets one it can run, worked out on
+  // each render so it settles once the catalog loads and a passing harness never changes what was asked for.
+  const refit = harnessId !== (modelChoice?.harnessId ?? editing?.harnessId ?? defaults?.harnessId)
+  const modelId = refit ? modelForChangedHarness(models, harnessId, wantedModel, defaults) : wantedModel
   const [frequency, setFrequency] = React.useState<Frequency>(schedule.frequency)
   const [time, setTime] = React.useState(schedule.time)
   const [day, setDay] = React.useState(schedule.day)
@@ -77,13 +91,6 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
     : time ? automationScheduleLabel({ triggerType: "cron", webhookProvider: null, cronExpression: scheduleExpression }) : "Choose a time for this schedule"
   const scheduleTimezone = editing?.triggerType === "cron" ? editing.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone
 
-  function chooseHarness(next: string) {
-    setHarnessChoice(next)
-    // The workspace model is paired with the workspace harness. Another harness needs a model it can run.
-    const current = modelId || defaults?.modelId || ""
-    const fitting = modelAfterHarnessChange(models, next, current)
-    if (fitting !== current) setModelId(fitting === defaults?.modelId ? "" : fitting)
-  }
   const suggested = suggestedModels(models, harnessId)
   const modelOptions = [
     { value: "", label: defaults?.modelId ? `Workspace default (${defaults.modelId})` : "Workspace default" },
@@ -103,6 +110,9 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
       setFormError("Enter the GitHub repository as owner/name."); return
     }
     if (trigger === "github" && !botId) { setFormError("GitHub events need a bot. Choose one under Run with."); return }
+    if (!botId && refit && !models.length && harnessId !== defaults?.harnessId) {
+      setFormError("Models haven’t loaded, so this harness has no model yet. Wait a moment or reload the page."); return
+    }
     setFormError("")
     saveMutation.mutate({
       name: name.trim(), prompt: prompt.trim(), conditionScript: condition.trim() || null, botId: botId || null,
@@ -182,13 +192,13 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
       </Field>
       {botId ? <small>Runs use this bot’s harness, model and tools.</small> : <>
         <Field label="Harness">
-          <SearchSelect label="Harness" value={harnessId} onChange={chooseHarness} options={[
+          <SearchSelect label="Harness" value={harnessId} onChange={setHarnessChoice} options={[
             ...harnesses.map(({ id, name }) => ({ value: id, label: name, icon: <HarnessLogo harnessId={id} size={15} /> })),
             ...(harnessId && !harnesses.some(harness => harness.id === harnessId) ? [{ value: harnessId, label: harnessId }] : []),
           ]} />
         </Field>
         <Field label="Model">
-          <SearchSelect label="Model" value={modelId} onChange={setModelId} options={modelOptions} />
+          <SearchSelect label="Model" value={modelId} onChange={id => setModelChoice({ modelId: id, harnessId })} options={modelOptions} />
         </Field>
       </>}
       <Field label="Only run when (optional)"><textarea rows={2} maxLength={8192} spellCheck={false}

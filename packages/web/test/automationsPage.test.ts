@@ -24,7 +24,7 @@ const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", na
 const models = [{ id: "anthropic/claude-fable-5" }, { id: "bedrock/us.anthropic.claude-opus-5-6" }, { id: "openai/gpt-6.2-sol" }] as ModelItem[]
 const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
-async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[] }) {
+async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; models?: ModelItem[]; defaults?: typeof defaults }) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/automations", pretendToBeVisual: true })
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
@@ -33,6 +33,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
   let automations = options.automations
   let failures = 0
   let setSessions!: (sessions: Session[]) => void
+  let setModels!: (models: ModelItem[]) => void
   const requests: { method: string; path: string; body?: Record<string, unknown> }[] = []
   const fetchStub = async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET"
@@ -78,8 +79,10 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     const [current, setCurrent] = React.useState(route)
     const [sessions, updateSessions] = React.useState(options.sessions ?? [run])
     route = current
+    const [catalog, updateCatalog] = React.useState(options.models ?? models)
     setSessions = updateSessions
-    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, harnesses, models, defaults, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
+    setModels = updateCatalog
+    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, harnesses, models: catalog, defaults: options.defaults ?? defaults, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
   }
   await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Host))))
   const page = () => document.body.textContent ?? ""
@@ -99,7 +102,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     await until(() => client.isFetching() === 0)
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   }
-  return { page, click, until, settled, requests, opened, route: () => route, failures: () => failures, setSessions: (sessions: Session[]) => act(async () => setSessions(sessions)) }
+  return { page, click, until, settled, requests, opened, route: () => route, failures: () => failures, setSessions: (sessions: Session[]) => act(async () => setSessions(sessions)), setModels: (models: ModelItem[]) => act(async () => setModels(models)) }
 }
 
 const nightly = make({ id: "nightly", name: "Check the build", botId: "bot-1", lastRunAt: stamp, lastRunStatus: "failed", lastRunSessionId: "sess-1", lastRunError: "Could not clone" })
@@ -202,6 +205,34 @@ test("another harness gets a model it can run, and going back returns to the wor
   await view.until(() => view.page().includes("updated"))
   const body = view.requests.at(-1)?.body
   assert.deepEqual([body?.harnessId, body?.modelId], ["codex", "openai/gpt-6.2-sol"])
+  await view.settled()
+})
+
+test("a harness tried on the way does not pin a model, even when the default is not the first match", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" }, defaults: { harnessId: "claude-code", modelId: "bedrock/us.anthropic.claude-opus-5-6" } })
+  await edit(view)
+  await choose(view, "Harness", "Codex")
+  await view.until(() => !!document.querySelector('[aria-label="Model, openai/gpt-6.2-sol"]'))
+  await choose(view, "Harness", "Claude Code")
+  await view.until(() => !!document.querySelector('[aria-label^="Model, Workspace default"]'))
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.equal(view.requests.at(-1)?.body?.modelId, null)
+  await view.settled()
+})
+
+test("a harness picked before the models load waits for one it can run", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" }, models: [] })
+  await edit(view)
+  await choose(view, "Harness", "Codex")
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("Models haven’t loaded"))
+  assert.equal(view.requests.length, 0)
+  await view.setModels(models)
+  await view.until(() => !!document.querySelector('[aria-label="Model, openai/gpt-6.2-sol"]'))
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["codex", "openai/gpt-6.2-sol"])
   await view.settled()
 })
 
