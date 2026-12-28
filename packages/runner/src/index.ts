@@ -32,6 +32,7 @@ import {
   automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
+  CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   toolFirstProgressMessage,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
@@ -76,7 +77,9 @@ import {
   withRunnerSpan,
 } from "./telemetry.js"
 import {
+  CheckpointArchiveDeadlineExceeded,
   CheckpointObjectMissing,
+  checkpointOmissionsNotice,
   clearWorkspace,
   createWorkspaceBundle,
   downloadBundle,
@@ -327,6 +330,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof CheckpointArchiveDeadlineExceeded) {
+      return reply.status(500).send({ error: err.message, code: CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED })
+    }
     if (err instanceof StaleWriterError) {
       return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
@@ -855,13 +861,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         async (span) => {
           return createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths, async bundle => {
             span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
-            await withRunnerSpan(
-              "moyai.runner.bundle_upload",
-              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
-            )
+            const startedAt = performance.now()
+            try {
+              await withRunnerSpan(
+                "moyai.runner.bundle_upload",
+                { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+                () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
+              )
+            } finally {
+              span.setAttribute("moyai.checkpoint.upload.duration_ms", performance.now() - startedAt)
+            }
             return bundle.bytes
-          }, archiveDeadline, nativeStateKey, controller.signal)
+          }, archiveDeadline, nativeStateKey, controller.signal, span)
         },
       )
       return reply.send({ ok: true, bytes })
@@ -1229,7 +1240,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
-          if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          const omissionsNotice = await checkpointOmissionsNotice(wsRoot)
+          const notices = [omissionsNotice, preparationNotice].filter(Boolean)
+          if (notices.length) parsed.prompt = `${notices.join("\n\n")}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
           const conditionOutcome = await runAutomationCondition(parsed, wsRoot, controller.signal, options.preparationTimeoutMs)
           if (conditionOutcome?.notMet) {

@@ -9,6 +9,7 @@ import { CredentialBroker } from "../credentials/broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
+  CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -268,6 +269,7 @@ function isUnusableSandbox(error: unknown): boolean {
 
 /** Checkpoint storage rejected the workspace archive as larger than it accepts. */
 class CheckpointTooLarge extends Error {}
+class CheckpointArchiveDeadlineExceeded extends Error {}
 
 /** A checkpoint that did not start for an expected reason, named for the span. */
 class CheckpointSkipped extends Error {
@@ -298,13 +300,14 @@ function nextIdleCheckpointRetry(session: Session, error: unknown): Session["idl
   const previous = idleCheckpointBackoff(session)
   if (previous && Date.now() < Date.parse(previous.retryAt)) return undefined
   const failures = (previous?.failures ?? 0) + 1
-  const tooLarge = error instanceof CheckpointTooLarge
-  const delayMs = tooLarge
+  const reason = error instanceof CheckpointTooLarge ? "workspace_too_large"
+    : error instanceof CheckpointArchiveDeadlineExceeded ? CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED : undefined
+  const delayMs = reason
     ? IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS
     : Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), IDLE_CHECKPOINT_RETRY_MAX_MS)
   return {
     sandboxId: session.sandboxId, lastActiveAt: session.lastActiveAt, failures,
-    retryAt: new Date(Date.now() + delayMs).toISOString(), ...(tooLarge && { reason: "workspace_too_large" as const }),
+    retryAt: new Date(Date.now() + delayMs).toISOString(), ...(reason && { reason }),
   }
 }
 
@@ -3953,8 +3956,17 @@ export class SessionOrchestrator {
           throw err
         })
         if (!res.ok) {
-          const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
+          const body = await res.text().catch(() => "")
+          const detail = `Checkpoint failed (${res.status}): ${redactTokens(body, uploadUrl)}`
           const message = fork ? `Could not switch harnesses: ${detail}` : detail
+          let code: unknown
+          if (res.status === 500) {
+            try { code = JSON.parse(body)?.code } catch { /* The response may not be JSON. */ }
+          }
+          if (code === CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED) {
+            span.setAttribute("moyai.checkpoint.archive_deadline_exceeded", true)
+            throw new CheckpointArchiveDeadlineExceeded(message)
+          }
           // The runner reports a rejected upload as its own 500 and quotes the storage status.
           if (res.status === 413 || detail.includes("Checkpoint upload failed (413)")) {
             span.setAttribute("moyai.checkpoint.too_large", true)

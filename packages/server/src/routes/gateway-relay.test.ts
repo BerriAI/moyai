@@ -107,6 +107,7 @@ for (const serviceAccount of [true, false]) {
       type: "text", text: JSON.stringify({ error: {
         code: "upstream_auth", status: 401,
         message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+        retryable: false,
       } }),
     }] } })
     for (const id of [2, 3]) {
@@ -757,6 +758,155 @@ it("preserves the status and safe cause of an MCP initialize failure", async t =
   })
   assert.equal(response.headers["mcp-session-id"], undefined)
   assert.deepEqual(closed, ["failed-1", "failed-2"], "a session opened by a failed handshake is closed")
+})
+
+it("returns safe connector failure causes and retryability in tool results and relay spans", async t => {
+  const secret = "sk-" + randomUUID()
+  const textError = (text: string) => ({ result: { isError: true, content: [{ type: "text", text }] } })
+  const cases = [
+    { body: textError("failed to search issues: failed to parse filter_json: Client error: Invalid filter JSON"),
+      code: "invalid_arguments", retryable: false },
+    { body: textError("failed to search issues: cursor expired"), code: "tool_failed", retryable: false, sse: true },
+    { body: textError("cursor expired. Authorization: Bearer " + secret + "\n" + secret),
+      code: "tool_failed", retryable: false },
+    { body: textError("cursor expired. " + "try another cursor ".repeat(25)), code: "tool_failed", retryable: false },
+    { body: textError("failed to parse response_body: unexpected end of input"),
+      code: "tool_failed", retryable: false },
+    { body: { error: { code: -32000, message: "issue not found", data: { secret } } },
+      code: "not_found", retryable: false, sse: true },
+    { body: textError("request timed out"), code: "upstream_timeout", retryable: true },
+    { body: textError("Search failed\nrequest timed out"), code: "upstream_timeout", retryable: true, detail: "Search failed" },
+    { body: textError("Search timed out\n404: result identifier"), code: "upstream_timeout", retryable: true, detail: "Search timed out" },
+    { body: textError("requires authorization"), code: "upstream_auth", retryable: false },
+    { body: textError("too many requests"), code: "rate_limited", retryable: true },
+    { body: textError("timeout must be positive"), code: "tool_failed", retryable: false },
+    { body: textError("page size limit exceeded"), code: "tool_failed", retryable: false },
+    { body: textError("Request timeout"), code: "upstream_timeout", retryable: true },
+    { body: textError("Rate limit is exceeded"), code: "rate_limited", retryable: true },
+    { body: textError("Headers Timeout Error"), code: "upstream_timeout", retryable: true },
+    { body: textError("dial tcp: i/o timeout"), code: "upstream_timeout", retryable: true },
+    { body: textError("MCP error -32001: Timeout"), code: "upstream_timeout", retryable: true },
+    { body: textError("The operation was aborted due to timeout"), code: "upstream_timeout", retryable: true },
+    { body: textError("timeout was reached"), code: "upstream_timeout", retryable: true },
+    { body: textError("upstream timeout is 30s and elapsed"), code: "upstream_timeout", retryable: true },
+    { body: textError("timeout is too large"), code: "tool_failed", retryable: false },
+    { body: textError("invalid timeout"), code: "tool_failed", retryable: false },
+    { body: textError("daily limit exceeded"), code: "rate_limited", retryable: true },
+    { body: textError("quota limit exceeded"), code: "rate_limited", retryable: true },
+    { body: textError("result rows limit exceeded"), code: "tool_failed", retryable: false },
+    { body: textError("cursor expired"), code: "tool_failed", retryable: false, bom: true },
+    { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
+    { body: { result: { isError: true, content: [
+      { type: "text", text: "Search failed" }, { type: "text", text: "HTTP 503 Service Unavailable" },
+    ] } }, code: "upstream_error", retryable: true, status: 503 },
+    { http: 502, code: "upstream_error", retryable: true },
+    { http: 503, code: "upstream_error", retryable: true },
+    { http: 403, code: "upstream_auth", retryable: false },
+    { http: 422, code: "invalid_arguments", retryable: false },
+    { body: { result: { content: [{ type: "text", text: "cursor expired" }] } }, sse: false },
+    { body: { result: { content: [{ type: "text", text: "cursor expired" }] } }, sse: true },
+  ]
+  const wire = (id: number) => '{"jsonrpc":"2.0", "id":' + id + ', ' + JSON.stringify(cases[id].body).slice(1)
+  const event = (id: number) => ': ping\r\n\r\nevent: message\r\ndata: ' + wire(id) + '\r\n\r\n'
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    assert.equal(url, issuer + "/mcp")
+    const { id } = JSON.parse(String(init?.body))
+    const { http, sse, bom } = cases[id]
+    if (http) return new Response(null, { status: http })
+    return new Response(sse ? event(id) : (bom ? "\uFEFF" : "") + wire(id), {
+      headers: { "content-type": sse ? "text/event-stream" : "application/json" },
+    })
+  })
+  const { send } = await mcpRelay(t)
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+  for (const [id, { code, retryable, sse, http, status, detail }] of cases.entries()) await t.test(String(id), async () => {
+    exporter.reset()
+    const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pylon-search_issues" } })
+    assert.equal(response.statusCode, 200)
+    if (!code) {
+      assert.equal(response.body, sse ? event(id) : wire(id))
+      return
+    }
+    assert.ok(!response.body.includes(secret))
+    const payload = sse
+      ? JSON.parse(response.body.split(/\r?\n/).find(line => line.startsWith("data: "))!.slice(6))
+      : response.json()
+    assert.equal(payload.id, id)
+    assert.equal(payload.result.isError, true)
+    const { error } = JSON.parse(payload.result.content[0].text)
+    assert.equal(error.code, code)
+    assert.equal(error.retryable, retryable)
+    assert.equal(error.status, http ?? status)
+    assert.ok(error.message.length > 0 && error.message.length <= 200)
+    if (detail) assert.equal(error.message, detail)
+    if (id === 0) assert.match(error.message, /filter_json/i)
+    if (id === 1 || id === 2) assert.match(error.message, /cursor expired/i)
+    const span = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_request")
+    assert.ok(span)
+    assert.equal(span.status.code, SpanStatusCode.ERROR)
+    assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code)
+    assert.equal(span.attributes["moyai.tool.error.detail"], error.message)
+    assert.ok(!JSON.stringify([span.status, span.attributes, span.events]).includes(secret))
+  })
+})
+
+it("forwards SSE keepalives and progress before the matching connector error", { timeout: 10_000 }, async t => {
+  const fetchActual = globalThis.fetch
+  const encoder = new TextEncoder()
+  const keepalive = ": ping\r\n\r\n"
+  const progress = 'event: message\r\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n'
+  let upstream!: ReadableStreamDefaultController<Uint8Array>
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(input) === issuer + "/token") return Response.json(token)
+    if (String(input) === issuer + "/model/info") return Response.json({ data: [] })
+    if (String(input) !== issuer + "/mcp") return fetchActual(input, init)
+    return new Response(new ReadableStream({ start(controller) {
+      upstream = controller
+      controller.enqueue(encoder.encode(keepalive))
+    } }), { headers: { "content-type": "text/event-stream" } })
+  })
+  const { app, authorize } = await mcpRelay(t)
+  const access = await authorize("pylon-sse-run")
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 })
+  const response = await fetchActual(origin + "/api/internal/gateway/mcp", {
+    method: "POST",
+    headers: { authorization: "Bearer " + access.gatewayMcpToken, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "pylon-search_issues" } }),
+    signal: AbortSignal.timeout(3000),
+  })
+  assert.equal(response.status, 200)
+  const reader = response.body!.getReader()
+  let body = ""
+  async function readPrefix(prefix: string) {
+    while (body.length < prefix.length) {
+      const { done, value } = await reader.read()
+      assert.ok(!done)
+      body += Buffer.from(value).toString()
+    }
+    assert.equal(body, prefix)
+  }
+  await readPrefix(keepalive)
+  upstream.enqueue(encoder.encode(progress))
+  await readPrefix(keepalive + progress)
+  upstream.enqueue(encoder.encode('event: message\r\ndata: {"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"cursor expired"}]}}\r\n\r\n'))
+  upstream.close()
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    body += Buffer.from(value).toString()
+  }
+  const last = body.split(/\r?\n/).filter(line => line.startsWith("data: ")).at(-1)!
+  const payload = JSON.parse(last.slice(6))
+  assert.equal(payload.id, 1)
+  assert.equal(payload.result.isError, true)
+  assert.deepEqual(JSON.parse(payload.result.content[0].text), {
+    error: { code: "tool_failed", message: "cursor expired", retryable: false },
+  })
 })
 
 it("classifies relayed Notion MCP failures with the upstream status on runner tool spans", { timeout: 10_000 }, async t => {

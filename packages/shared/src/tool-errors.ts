@@ -1,4 +1,20 @@
+import { safeManagementErrorDetail } from "./management.js"
+
 export const TOOL_ERROR_CLASS_PREFIX = "Moyai tool error: "
+
+export function isMcpArgumentParseFailure(line: string) {
+  return /\bfailed to parse [a-z][\w.-]{0,63}: Client error: /i.test(line.trimStart().split(/\r?\n/, 1)[0])
+}
+
+export function safeMcpErrorDetail(value: unknown): string | undefined {
+  if (typeof value !== "string") return
+  const line = value.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]
+    .split(/\b(?:authorization|cookie|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|password)\s*[:=]|\b(?:bearer|basic)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i, 1)[0]
+    .replace(/^failed to [a-z ]{1,60}:\s*/i, "")
+    .trimEnd()
+  const detail = safeManagementErrorDetail(line)
+  return detail && (detail.length > 200 ? detail.slice(0, 199) + "…" : detail)
+}
 
 export function isArtifactTool(name: unknown) {
   return typeof name === "string" && /^(?:(?:artifacts|litellm_artifacts)[-/])?litellm_(?:publish_artifact|publish_files|share_artifact)$/.test(name)
