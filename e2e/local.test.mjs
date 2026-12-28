@@ -47,6 +47,10 @@ test("a fresh local sandbox can run commands and exchange files without a key", 
     .locator('input[type="file"]')
     .setInputFiles({ name: "input.txt", mimeType: "text/plain", buffer: Buffer.from("world") })
   await page.getByRole("button", { name: "input.txt" }).waitFor()
+  await page
+    .locator('input[type="file"]')
+    .setInputFiles({ name: "large.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(20 * 1024 * 1024) })
+  await page.getByText("Choose a file up to 4 MB.").waitFor()
   await send("$ cat hello.txt input.txt > result.txt")
   const download = page.waitForEvent("download")
   await page.getByRole("button", { name: "result.txt" }).click()
@@ -84,7 +88,7 @@ test("only an authorized local client can use the gateway, and tools run in the 
               { id: "example", type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } },
             ],
           }
-        : { content: "Created **proof.txt**" }
+        : { content: "Created **proof.txt** as [proof.txt](proof.txt)" }
     res.end(JSON.stringify({ choices: [{ message }] }))
   })
   provider.listen(0, "127.0.0.1")
@@ -113,8 +117,18 @@ test("only an authorized local client can use the gateway, and tools run in the 
   await send("Write a test file")
   await page.getByText("Created proof.txt").waitFor()
   assert.equal(calls.length, 2)
+  const download = page.waitForEvent("download")
+  await page.getByRole("link", { name: "proof.txt" }).click()
+  assert.equal(await readFile(await (await download).path(), "utf8"), "safe\n")
+  assert.equal(page.url(), `${url.origin}/`)
   await send("Malformed response")
   await page.getByText(/Model request failed/).waitFor()
+  await send("Continue")
+  await page.getByText("Created proof.txt").nth(1).waitFor()
+  assert.deepEqual(
+    calls[3].messages.filter(({ role }) => role === "user").map(({ content }) => content.split("\n")[1]),
+    ["Write a test file", "Malformed response", "Continue"],
+  )
   await send("$ cat proof.txt")
   await page.locator("article").filter({ hasText: /safe\s+Exit 0/ }).waitFor()
   assert.equal(calls[0].url, "/v1/chat/completions")
@@ -131,8 +145,12 @@ test("load JavaScript on demand and limit access and runtime", async (t) => {
   await page.getByText(/Hello, Moyai\s+Exit 0/).waitFor()
   await send(`$ js -e 'console.log(typeof fetch, typeof process, typeof document)'`)
   await page.getByText(/undefined undefined undefined\s+Exit 0/).waitFor()
+  await send(`$ js -e 'Promise.resolve().then(() => console.log("later"))'`)
+  await page.getByText(/later\s+Exit 0/).waitFor()
   await send(`$ js -e 'while(true) {}'`)
   await page.getByText(/Exit 1/).waitFor()
+  await send(`$ js -e '(async () => { while (true) await 0 })()'`)
+  await page.getByText(/Exit 1/).nth(1).waitFor()
   await send("$ cat hello.js")
   await page
     .getByText(/console.log.*\s+Exit 0/)

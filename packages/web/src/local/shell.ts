@@ -35,7 +35,9 @@ self.onmessage = async ({ data }) => {
     if (data.file) {
       const file: File = data.file
       if (file.name.includes("/") || file.size > 4 * 1024 * 1024) throw new Error("Choose a file up to 4 MB.")
-      await bash.fs.writeFile(`/workspace/${file.name}`, new Uint8Array(await file.arrayBuffer()))
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      active.signal.throwIfAborted()
+      await bash.fs.writeFile(`/workspace/${file.name}`, bytes)
     }
     const result = data.command ? await bash.exec(data.command, { signal: active.signal }) : undefined
     const files = []

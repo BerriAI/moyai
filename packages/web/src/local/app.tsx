@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { type MouseEvent, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { ArrowUp, Download, Paperclip, Square, Terminal } from "lucide-react"
 import { initializeAppearance } from "../appearance"
@@ -157,26 +157,45 @@ function App() {
       ...messages.current,
       { role: "user", content: `Workspace files: ${JSON.stringify(files)}\n${text}` },
     ]
-    for (let step = 0; step < 16; step++) {
-      const response = await fetch("/api/chat", { method: "POST", headers, body: JSON.stringify(turn), signal })
-      if (response.status === 413) throw new Error("Conversation too large. Download your files before reloading.")
-      if (!response.ok) throw new Error("Model request failed. Check your key, model and endpoint.")
-      const message: Message = await response.json()
-      turn.push(message)
-      if (message.content) append({ kind: "assistant", text: message.content })
-      if (!message.tool_calls?.length) {
-        messages.current = turn
-        return
+    try {
+      for (let step = 0; step < 16; step++) {
+        const response = await fetch("/api/chat", { method: "POST", headers, body: JSON.stringify(turn), signal })
+        if (response.status === 413) throw new Error("Conversation too large. Download your files before reloading.")
+        if (!response.ok) throw new Error("Model request failed. Check your key, model and endpoint.")
+        const message: Message = await response.json()
+        turn.push(message)
+        if (message.content) append({ kind: "assistant", text: message.content })
+        if (!message.tool_calls?.length) return
+        for (const call of message.tool_calls) {
+          signal.throwIfAborted()
+          const { command } = JSON.parse(call.function.arguments)
+          if (call.function.name !== "shell" || typeof command !== "string" || !command.trim())
+            throw new Error("Invalid shell request")
+          turn.push({ role: "tool", tool_call_id: call.id, content: await execute(command, signal, call.id) })
+        }
       }
-      for (const call of message.tool_calls) {
-        signal.throwIfAborted()
-        const { command } = JSON.parse(call.function.arguments)
-        if (call.function.name !== "shell" || typeof command !== "string" || !command.trim())
-          throw new Error("Invalid shell request")
-        turn.push({ role: "tool", tool_call_id: call.id, content: await execute(command, signal, call.id) })
+      throw new Error("Reached the 16 request limit for this turn.")
+    } finally {
+      // Remember a turn that ended early. Every tool call needs a result for
+      // the next request to be valid.
+      const answered = new Set(turn.map((message) => message.tool_call_id))
+      for (const call of turn.flatMap((message) => message.tool_calls ?? [])) {
+        if (!answered.has(call.id))
+          turn.push({ role: "tool", tool_call_id: call.id, content: "Interrupted before a result was recorded." })
       }
+      messages.current = turn
     }
-    throw new Error("Reached the 16 request limit for this turn.")
+  }
+
+  // Assistant replies link to workspace files by relative path. Following one
+  // would leave the page and lose the workspace.
+  function open(event: MouseEvent) {
+    const link = (event.target as Element).closest("a")
+    if (!link || link.target === "_blank") return
+    event.preventDefault()
+    const { pathname } = new URL(link.getAttribute("href") ?? "", "file:///workspace/")
+    const path = files.find((file) => encodeURI(file) === pathname || file === pathname)
+    if (path) void run((signal) => download(path, signal))
   }
 
   async function download(path: string, signal: AbortSignal) {
@@ -234,7 +253,11 @@ function App() {
               onChange={(event) => {
                 const file = event.target.files?.[0]
                 event.target.value = ""
-                if (file) void run(async () => setFiles((await request<{ files: string[] }>({ file })).files))
+                if (!file) return
+                void run(async (signal) => {
+                  setFiles((await request<{ files: string[] }>({ file }, signal)).files)
+                  signal.throwIfAborted()
+                })
               }}
             />
             <button
@@ -298,7 +321,7 @@ function App() {
       ) : (
         <main className="chat">
           <div className="transcript">
-            <div className="transcript-body">
+            <div className="transcript-body" onClick={open}>
               {lines.map((line, i) => (
                 <TranscriptLine line={line} key={i} />
               ))}

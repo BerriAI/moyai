@@ -103,6 +103,8 @@ jobs:
             sleep 1
           done
           npm test
+      - name: Run local browser tests
+        run: CHROMIUM_PATH="$(command -v google-chrome)" npm run test:e2e
       - uses: azure/setup-helm@v4
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
