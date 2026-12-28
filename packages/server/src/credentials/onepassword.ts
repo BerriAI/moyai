@@ -48,19 +48,36 @@ function page(entries: Named[], request: z.infer<typeof OnePasswordList>) {
   }
 }
 
+// A miss names the level that did not resolve and the titles the agent can pick
+// from. These are the same titles a listing returns, never a field value.
+function miss(missing: "vault" | "item" | "field", entries: Named[], name?: string) {
+  const wanted = name?.toLowerCase()
+  const close = wanted ? entries.filter(entry => {
+    const title = entry.title.toLowerCase()
+    return title.includes(wanted) || (title && wanted.includes(title))
+  }) : []
+  const choices = close.length ? close : entries
+  return {
+    missing,
+    entries: choices.slice(0, 20).map(({ id, title }) => ({ id, title })),
+    more: choices.length > 20 ? true : undefined,
+  }
+}
+
 async function lookup(client: Reader, request: Lookup) {
   const vaults = await client.vaults.list({ decryptDetails: true })
-  if (!request.vault) return request.item ? undefined : page(vaults, request)
+  if (!request.vault) return request.item ? miss("vault", vaults) : page(vaults, request)
   const vault = select(vaults, request.vault)
-  if (!vault) return
+  if (!vault) return miss("vault", vaults, request.vault)
   const items = (await client.items.list(vault.id)).filter(item => item.state === "active")
   if (!request.item) return page(items, request)
   const item = select(items, request.item)
-  if (!item) return
+  if (!item) return miss("item", items, request.item)
   const { fields } = await client.items.get(vault.id, item.id)
   if (!("field" in request)) return page(fields, request)
   const field = select(fields, request.field)
   if (field?.value) return { value: field.value }
+  return miss("field", fields.filter(entry => entry.value), request.field)
 }
 
 export class OnePasswordSecrets {
@@ -133,6 +150,6 @@ export class OnePasswordSecrets {
     }
     const result = await lookup(await this.client.reader, request)
     // The run can end or the admin can replace the connection during an SDK request.
-    if (await this.authorized(grant)) return result ?? { missing: true }
+    if (await this.authorized(grant)) return result
   }
 }
