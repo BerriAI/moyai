@@ -75,6 +75,13 @@
   position: absolute; left: calc(-1 * var(--speaker-gutter)); top: 0; display: grid; place-items: center; flex: none;
   width: 28px; height: 28px; border-radius: 50%; object-fit: cover; color: var(--ui-muted); background: var(--ui-secondary);
 }
+/* Bot chats: every message from the bot carries its portrait, name and time, and days are labeled. */
+.bot-transcript { --speaker-gutter: 40px; padding-left: var(--speaker-gutter); }
+.message-heading { position: relative; display: flex; align-items: center; gap: 8px; min-height: 28px; margin-bottom: -14px; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.message-heading .bot-avatar { position: absolute; left: calc(-1 * var(--speaker-gutter)); width: 28px; height: 28px; }
+.message-heading strong { min-width: 0; font-size: 14px; font-weight: 550; color: var(--ui-foreground); }
+.message-heading > span:last-child { flex: none; }
+.message-day { align-self: center; margin-block: 6px -4px; font-size: 12px; font-weight: 500; line-height: 16px; color: var(--ui-muted); }
 .moyai-byline .speaker-avatar { border-radius: 8px; }
 .moyai-byline strong, .slack-message:not(.user-message) > a strong { font-size: 14px; font-weight: 550; color: var(--ui-foreground); }
 .moyai-byline, .slack-message:not(.user-message) > a { display: flex; align-items: center; position: relative; min-height: 28px; }
@@ -123,6 +130,8 @@ button.task-notice:hover { color: var(--ui-foreground); }
 @media (hover: hover) {
   .response-actions { transition: opacity 120ms ease; }
   .assistant-message:has(~ .assistant-message > .response-actions):not(:hover, :focus-within) > .response-actions { opacity: 0; }
+  /* That space already parts the message from the next heading. */
+  .assistant-message:has(~ .assistant-message > .response-actions) + :is(.message-heading, .message-day) { margin-top: -10px; }
 }
 .response-reasoning { font-size: 12px; color: var(--ui-muted); }
 .session-activity, .working { min-width: 0; color: var(--ui-muted); font-size: 13px; line-height: 1.55; }

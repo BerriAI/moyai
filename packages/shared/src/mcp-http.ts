@@ -15,6 +15,11 @@ function toolCalls(body: unknown) {
   return calls
 }
 
+function availableToolNames(server: McpServer) {
+  const { _registeredTools } = server as unknown as { _registeredTools?: Record<string, { enabled: boolean }> }
+  return Object.entries(_registeredTools ?? {}).filter(([, tool]) => tool.enabled).map(([name]) => name)
+}
+
 // A stateless MCP transport handles exactly one request, including concurrent calls on the same turn.
 export async function serveMcp(
   server: McpServer, request: FastifyRequest, reply: FastifyReply, onCloseError?: (error: unknown) => void,
@@ -32,7 +37,8 @@ export async function serveMcp(
     const result = "result" in message ? message.result as { isError?: boolean; content?: Array<{ text?: unknown }> } : undefined
     const text = "error" in message ? message.error.message : result?.isError ? result.content?.[0]?.text : undefined
     return send(name !== undefined && text === `MCP error -32602: Tool ${name} not found`
-      ? { jsonrpc: "2.0", id: message.id, result: toolUnavailableResult(name) } : message, options)
+      ? { jsonrpc: "2.0", id: message.id, result: toolUnavailableResult(name, { availableTools: availableToolNames(server) }) }
+      : message, options)
   }
   try {
     await server.connect(transport)

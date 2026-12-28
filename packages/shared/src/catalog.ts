@@ -98,6 +98,7 @@ export type Blueprint = z.infer<typeof BlueprintSchema>
 // Edit harnesses.json to change a harness's default permission mode or launch env. Current env defaults:
 // - claude-code MCP_TOOL_TIMEOUT=900000: a user sign-in can outlive the one-minute default tool timeout.
 // - claude-code CLAUDE_CODE_EFFORT_LEVEL=medium.
+// - claude-code CLAUDE_CODE_DISABLE_AUTO_MEMORY=1: use Moyai Knowledge instead of harness-local memory.
 // - codex CODEX_CONFIG enables network in workspace-write; OpenSandbox still constrains egress.
 export const DEFAULT_HARNESSES: HarnessEntry[] = z.array(HarnessEntrySchema).parse(rawHarnesses)
 

@@ -99,7 +99,9 @@ export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
 // Team and organization shares are chat-only. Public also lets members edit general settings.
 export const BotVisibility = z.enum(["private", "team", "organization", "public"])
-export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string } | { removeEveryone: true }
+/** Someone a bot can be shared with. */
+export interface WorkspacePerson { name: string; email: string }
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -156,6 +158,8 @@ export const BotSchema = z.object({
   // Who GitHub sees when this bot's automation runs call GitHub tools: the
   // bot owner's linked account, or the Moyai GitHub App.
   githubIdentity: BotGitHubIdentity.optional(),
+  // Holds back recurring runs until the owner resumes them. Chats, events and one-time timers still work.
+  schedulePaused: z.boolean().optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),

@@ -24,7 +24,7 @@ export type ArtifactRoute = { tab: "artifacts"; artifactId: string | null; q: st
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
   | { tab: "board"; scope: BoardScope; q: string; harnessId: string | null }
-  | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
+  | { tab: "bots"; outcomeId: string | null }
   | AutomationRoute
   | ArtifactRoute
   | CustomizationRoute
@@ -36,7 +36,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, q: "", harnessId: null }
-    case "bots": return { tab, q: "", outcomeId: null, archived: false }
+    case "bots": return { tab, outcomeId: null }
     case "automations": return { tab, automationId: null, q: "" }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "customizations": return { tab, section: "knowledge", q: "" }
@@ -94,7 +94,7 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
     case "settings": {
       const segmentValue = decodeSegment(segment)
       if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
-      if (segmentValue === "automation-triggers") return defaultRoute("bots")
+      if (segmentValue === "automation-triggers") return defaultRoute("automations")
       if (isOnePasswordLocator(segmentValue) || (
         segmentValue !== null && ["security-privacy", "secrets", "personal-credentials", "cloud-access", "telemetry"].includes(segmentValue) &&
         (hasOnePasswordHash(hash) || [...params.keys()].some(isOnePasswordLocator) ||
@@ -127,8 +127,8 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       const owner = params.get("owner")
       return { tab: page, artifactId: decodeSegment(segment), q: owner ? `from:${owner} ${q}`.trim() : q }
     }
-    // Outcomes used to have their own page; old links open them on the bots page.
-    case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
+    // Outcomes used to have their own page; old links open the one they name.
+    case "outcomes": return { tab: "bots", outcomeId: decodeSegment(segment) }
     case "skills": return skillRoute(segment, q)
   }
   if (!segment) switch (page) {
@@ -141,14 +141,14 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       const harnessId = (params.get("harness") ?? params.get("agent")) || null
       return { tab: page, scope, q, harnessId }
     }
-    case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
+    case "bots": return { tab: page, outcomeId: params.get("outcome") || null }
     case "knowledge": return { tab: "customizations", section: "knowledge", q }
     case "connections": {
       const provider = connectionProviders.find(value => value === params.get("provider"))
       return connectionsRoute(provider, params.get("view") === "workspace")
     }
     case "connectors": return { tab: "customizations", section: "mcp", q }
-    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("bots")
+    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("automations")
       : params.has("q") || params.get("tab") === "connectors" ? { tab: "customizations", section: "mcp", q } : connectionsRoute()
   }
   return defaultRoute("sessions")
@@ -186,7 +186,6 @@ export function appRouteUrl(
       if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId)
       break
     case "bots":
-      if (route.archived) params.set("view", "archived")
       if (route.outcomeId) params.set("outcome", route.outcomeId)
       break
     case "customizations":
