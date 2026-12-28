@@ -88,7 +88,7 @@ test("only an authorized local client can use the gateway, and tools run in the 
               { id: "example", type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } },
             ],
           }
-        : { content: "Created **proof.txt** as [proof.txt](proof.txt)" }
+        : { content: "Created **proof.txt** as [proof.txt](proof.txt) and [unsafe](javascript:0)" }
     res.end(JSON.stringify({ choices: [{ message }] }))
   })
   provider.listen(0, "127.0.0.1")
@@ -118,6 +118,7 @@ test("only an authorized local client can use the gateway, and tools run in the 
   await page.getByText("Created proof.txt").waitFor()
   assert.equal(calls.length, 2)
   const download = page.waitForEvent("download")
+  await page.getByText("unsafe").click()
   await page.getByRole("link", { name: "proof.txt" }).click()
   assert.equal(await readFile(await (await download).path(), "utf8"), "safe\n")
   assert.equal(page.url(), `${url.origin}/`)

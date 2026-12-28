@@ -193,8 +193,9 @@ function App() {
   // would leave the page and lose the workspace. Other schemes keep the page.
   function open(event: MouseEvent) {
     const link = (event.target as Element).closest("a")
-    const href = link?.getAttribute("href")
-    if (!href || link!.target === "_blank" || /^[a-z][a-z\d+.-]*:/i.test(href)) return
+    // Unsafe links render with an empty address, which would reload the page.
+    const href = link?.getAttribute("href") ?? ""
+    if (!link || link.target === "_blank" || /^[a-z][a-z\d+.-]*:/i.test(href)) return
     event.preventDefault()
     // The address stays clean: a reload reads the access token from the hash.
     if (href.startsWith("#")) return document.getElementById(href.slice(1))?.scrollIntoView()
