@@ -13,7 +13,7 @@ import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
-import { AgentNotAccessible, listGatewayAgents, sendAgentMessage } from "../gateway/agents.js"
+import { AgentDiscoveryFailed, AgentNotAccessible, listGatewayAgents, sendAgentMessage } from "../gateway/agents.js"
 import { A2AGatewayError, sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -1210,9 +1210,13 @@ export function registerOrchestration(
         const key = operationKey ?? randomUUID()
         try {
           const id = botId.slice("gateway:".length)
-          const result = await sendAgentMessage(request, id, prompt, `${run.id}:${key}`, await a2aGateway?.localAgents())
+          const local = await a2aGateway?.localAgents().catch(() => { throw new AgentDiscoveryFailed() })
+          const result = await sendAgentMessage(request, id, prompt, `${run.id}:${key}`, local)
           return textResult({ botId, via: "gateway", ...result })
         } catch (error) {
+          if (error instanceof AgentDiscoveryFailed) {
+            return textResult({ error: "Could not check gateway agents. No task was sent. Try again." }, "orchestration.operation_failed")
+          }
           if (error instanceof AgentNotAccessible) {
             return textResult({ error: "Agent unavailable. Use an ID from list_bots." }, "orchestration.not_found_or_inaccessible")
           }

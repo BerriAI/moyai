@@ -92,7 +92,10 @@ test("manual mode uses the routing name even with a deployment token and rejects
   await syncBotAgents(manual, store, settings, options)
   assert.equal(fetch.mock.callCount(), 0)
   assert.equal(await options.target(bot.id), undefined)
+  await options.save({ agentTemplate: "new-{botId}" })
+  await options.reset()
   const local = await options.localAgents()
+  assert.equal(local("new-id", "new-bot-1"), bot.id)
   const request = async (path: string) => {
     assert.equal(path, "/v1/agents")
     return Response.json([{ agent_id: "manual", agent_name: "team-bot-1", agent_card_params: { name: "Reviewer" } }])
@@ -123,12 +126,15 @@ test("a lost create reply recovers only the marked registration and never posts 
   })
   const sync = () => syncBotAgents(config, store, settings, options)
   await assert.rejects(sync())
+  assert.deepEqual(await store.listGatewayGrants("a2a-registration:"), [])
+  assert.equal((await store.listGatewayGrants("a2a-pending:")).length, 1)
   conflict = true
   await assert.rejects(sync())
   assert.equal((await options.registeredBots()).size, 0)
   conflict = false
   await sync()
   assert.equal(await options.target(bot.id), id)
+  assert.deepEqual(await store.listGatewayGrants("a2a-pending:"), [])
   await options.reset()
   await sync()
   assert.deepEqual(writes, ["POST /v1/agents", `DELETE /v1/agents/${id}`])

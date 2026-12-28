@@ -46,6 +46,17 @@ function storedOptions(value: Record<string, unknown> = {}) {
   return { enabled, agentTemplate }
 }
 
+// Manual gateway routes can outlive a template change or settings reset.
+const previousTemplatesKey = "a2a_previous_templates"
+async function previousTemplates(store: Store) {
+  return z.array(AgentTemplateSchema).parse((await store.getSetting(previousTemplatesKey))?.value.templates ?? [])
+}
+
+async function rememberTemplate(tx: Store, template: string) {
+  const templates = await previousTemplates(tx)
+  if (!templates.includes(template)) await tx.putSetting(previousTemplatesKey, { templates: [...templates, template] })
+}
+
 export class A2AGatewayOptions {
   constructor(private readonly config: AppConfig, private readonly store: Store, private readonly settings?: GatewaySettings) {}
 
@@ -57,7 +68,11 @@ export class A2AGatewayOptions {
     const { agentTemplate } = await this.view()
     const [ids, bots] = await Promise.all([this.registeredBots(), this.store.listBots()])
     // Match the gateway routing name, not the editable display name on its card.
-    const names = new Map(bots.map(bot => [agentTemplate.replaceAll("{botId}", bot.id), bot.id]))
+    const templates = new Set([agentTemplate, DEFAULT_AGENT_TEMPLATE, ...await previousTemplates(this.store)])
+    const names = new Map<string, string>()
+    for (const template of templates) {
+      for (const bot of bots) names.set(template.replaceAll("{botId}", bot.id), bot.id)
+    }
     return (id: string, name: string) => ids.get(id) ?? names.get(name)
   }
 
@@ -93,6 +108,7 @@ export class A2AGatewayOptions {
       const previous = storedOptions((await tx.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value)
       const next = storedOptions({ ...previous, ...parsed.data })
       if (next.enabled && !delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE)
+      if (previous.agentTemplate !== next.agentTemplate) await rememberTemplate(tx, previous.agentTemplate)
       await tx.putSetting(A2A_GATEWAY_OPTIONS_KEY, next)
     })
     return this.view()
@@ -100,6 +116,8 @@ export class A2AGatewayOptions {
 
   async reset(): Promise<A2AGatewayOptionsView> {
     await this.store.withDirectoryLock(async tx => {
+      const previous = storedOptions((await tx.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value)
+      await rememberTemplate(tx, previous.agentTemplate)
       await tx.putSetting(A2A_GATEWAY_OPTIONS_KEY, null)
     })
     return this.view()

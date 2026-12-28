@@ -36,7 +36,6 @@ export function botCallbackKey(secret: string, botId: string) {
 
 const registration = z.object({ id: z.string().uuid(), digest: z.string() })
 const pending = z.object({ marker: z.string().uuid(), name: z.string(), url: z.string() })
-const record = z.union([registration, pending])
 const remote = z.object({
   agent_id: z.string(), agent_name: z.string(),
   agent_card_params: z.object({ url: z.string().nullish(), skills: z.array(z.object({
@@ -53,8 +52,8 @@ export async function registeredBots(store: Store, settings?: GatewaySettings) {
   const rows = await store.listGatewayGrants(prefix)
   const ids = new Map<string, string>()
   for (const row of rows) {
-    const entry = record.parse(JSON.parse(row.encrypted))
-    if ("id" in entry) ids.set(entry.id, row.key.slice(prefix.length))
+    const entry = registration.parse(JSON.parse(row.encrypted))
+    ids.set(entry.id, row.key.slice(prefix.length))
   }
   return ids
 }
@@ -65,10 +64,14 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
   const connection = await settings.agentRegistrationConnection()
   if (!connection?.token || isDirectProvider(connection.url)) return
   const prefix = registrationPrefix(connection.url)
+  // Older replicas parse every a2a-registration row as a completed registration.
+  const intents = `a2a-pending:${hash(connection.url)}:`
   const previous = await store.listGatewayGrants(prefix)
+  const unfinished = await store.listGatewayGrants(intents)
   const policy = await options.current()
-  if (!policy && !previous.length) return
+  if (!policy && !previous.length && !unfinished.length) return
   const ids = new Set(previous.map(row => row.key.slice(prefix.length)))
+  for (const row of unfinished) ids.add(row.key.slice(intents.length))
   if (policy) for (const bot of await store.listBots()) if (bot.enabled && !bot.incognito) ids.add(bot.id)
   const base = stripTrailingSlashes(config.a2aAdvertisedBaseUrl ?? config.publicUrl)
   const send = (method: string, path: string, body?: object) => settings.request(connection, path, {
@@ -79,6 +82,7 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
   for (const id of ids) {
     try {
       const key = prefix + id
+      const intentKey = intents + id
       // Commit the creation identity before the network write. On a lost reply or
       // rollback, only recover an exact match for our nonce, name and callback.
       await store.updateGatewayGrant(key, async (saved, tx) => {
@@ -86,13 +90,17 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
         const bot = await tx.getBot(id)
         const current = await options.current(tx)
         if (!current || !bot?.enabled || bot.incognito || !config.a2aSecret) return null
-        return JSON.stringify({ marker: randomUUID(), name: current.agentTemplate.replaceAll("{botId}", id), url: botAgentCard(bot, base).url })
+        await tx.updateGatewayGrant(intentKey, async existing => existing ?? JSON.stringify({
+          marker: randomUUID(), name: current.agentTemplate.replaceAll("{botId}", id), url: botAgentCard(bot, base).url,
+        }))
+        return null
       })
       await store.updateGatewayGrant(key, async (saved, tx) => {
-        if (!saved) return null
-        const entry = record.parse(JSON.parse(saved))
-        let prior = "id" in entry ? entry : undefined
-        if ("marker" in entry) {
+        const intent = (await tx.listGatewayGrants(intentKey)).find(row => row.key === intentKey)
+        if (!saved && !intent) return null
+        const entry = intent && pending.parse(JSON.parse(intent.encrypted))
+        let prior = saved ? registration.parse(JSON.parse(saved)) : undefined
+        if (entry && !prior) {
           const response = await send("GET", "/v1/agents")
           if (!response.ok) throw new Error("Agent recovery failed")
           const matches = z.array(remote).parse(await response.json()).filter(row => row.agent_name === entry.name)
@@ -105,6 +113,9 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
             prior = registration.parse({ id: matches[0].agent_id, digest: "" })
           }
         }
+        const clearIntent = async () => {
+          if (intent) await tx.updateGatewayGrant(intentKey, async () => null)
+        }
         const bot = await tx.getBot(id)
         const current = await options.current(tx)
         if (!current || !bot?.enabled || bot.incognito || !config.a2aSecret) {
@@ -112,6 +123,7 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
             const removed = await send("DELETE", `/v1/agents/${prior.id}`)
             if (!removed.ok && removed.status !== 404) throw new Error("Agent removal failed")
           }
+          await clearIntent()
           return null
         }
         const payload = {
@@ -121,7 +133,10 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
         }
         const digest = hash(JSON.stringify(payload))
         // Commit recovered ownership before a PATCH could remove its marker.
-        if (prior && "marker" in entry) return JSON.stringify(prior)
+        if (prior && entry) {
+          await clearIntent()
+          return JSON.stringify(prior)
+        }
         if (prior && prior.digest === digest) return saved
         if (prior) {
           const updated = await send("PATCH", `/v1/agents/${prior.id}`, payload)
@@ -129,12 +144,16 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
           if (updated.status !== 404) throw new Error("Agent update failed")
           return null // The next sync will persist a new intent before creating.
         }
-        if (!("marker" in entry)) throw new Error("Missing registration intent")
-        if (entry.name !== payload.agent_name || entry.url !== payload.agent_card_params.url) return null
+        if (!entry) throw new Error("Missing registration intent")
+        if (entry.name !== payload.agent_name || entry.url !== payload.agent_card_params.url) {
+          await clearIntent()
+          return null
+        }
         payload.agent_card_params.skills[0].tags.push(`moyai-registration:${entry.marker}`)
         const created = await send("POST", "/v1/agents", payload)
         if (!created.ok) throw new Error("Agent registration failed")
         const result = z.object({ agent_id: z.string().uuid() }).parse(await created.json())
+        await clearIntent()
         return JSON.stringify({ id: result.agent_id, digest })
       })
     } catch { failed = true }
@@ -175,10 +194,11 @@ const result = z.object({
 })
 
 export class AgentNotAccessible extends Error {}
+export class AgentDiscoveryFailed extends Error {}
 
 /** External agents get only the explicit prompt, never a Moyai identity assertion or tool grant. */
 export async function sendAgentMessage(request: Request, id: string, prompt: string, messageId: string = randomUUID(), local?: LocalAgent) {
-  const agents = await listGatewayAgents(request, local)
+  const agents = await listGatewayAgents(request, local).catch(() => { throw new AgentDiscoveryFailed() })
   if (!agents.some(item => item.id === id && !item.botId)) throw new AgentNotAccessible("Agent is not accessible")
   const response = await request(`/a2a/${encodeURIComponent(id)}`, {
     method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(30_000),
