@@ -35,6 +35,14 @@ export function botCallbackKey(secret: string, botId: string) {
 }
 
 const registration = z.object({ id: z.string().uuid(), digest: z.string() })
+const pending = z.object({ marker: z.string().uuid(), name: z.string(), url: z.string() })
+const record = z.union([registration, pending])
+const remote = z.object({
+  agent_id: z.string(), agent_name: z.string(),
+  agent_card_params: z.object({ url: z.string().nullish(), skills: z.array(z.object({
+    tags: z.array(z.string()).nullish(),
+  })).nullish() }).nullish(),
+})
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const registrationPrefix = (url: string) => `a2a-registration:${hash(url)}:`
 
@@ -43,11 +51,17 @@ export async function registeredBots(store: Store, settings?: GatewaySettings) {
   if (!connection) return new Map<string, string>()
   const prefix = registrationPrefix(connection.url)
   const rows = await store.listGatewayGrants(prefix)
-  return new Map(rows.map(row => [registration.parse(JSON.parse(row.encrypted)).id, row.key.slice(prefix.length)]))
+  const ids = new Map<string, string>()
+  for (const row of rows) {
+    const entry = record.parse(JSON.parse(row.encrypted))
+    if ("id" in entry) ids.set(entry.id, row.key.slice(prefix.length))
+  }
+  return ids
 }
 
 /** Provisioning uses the deployment's management connection. It grants no user access. */
 export async function syncBotAgents(config: AppConfig, store: Store, settings: GatewaySettings, options: A2AGatewayOptions) {
+  if (config.a2aRegistration === "manual") return
   const connection = await settings.agentRegistrationConnection()
   if (!connection?.token || isDirectProvider(connection.url)) return
   const prefix = registrationPrefix(connection.url)
@@ -64,8 +78,33 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
   let failed = false
   for (const id of ids) {
     try {
-      await store.updateGatewayGrant(prefix + id, async (saved, tx) => {
-        const prior = saved ? registration.parse(JSON.parse(saved)) : undefined
+      const key = prefix + id
+      // Commit the creation identity before the network write. On a lost reply or
+      // rollback, only recover an exact match for our nonce, name and callback.
+      await store.updateGatewayGrant(key, async (saved, tx) => {
+        if (saved) return saved
+        const bot = await tx.getBot(id)
+        const current = await options.current(tx)
+        if (!current || !bot?.enabled || bot.incognito || !config.a2aSecret) return null
+        return JSON.stringify({ marker: randomUUID(), name: current.agentTemplate.replaceAll("{botId}", id), url: botAgentCard(bot, base).url })
+      })
+      await store.updateGatewayGrant(key, async (saved, tx) => {
+        if (!saved) return null
+        const entry = record.parse(JSON.parse(saved))
+        let prior = "id" in entry ? entry : undefined
+        if ("marker" in entry) {
+          const response = await send("GET", "/v1/agents")
+          if (!response.ok) throw new Error("Agent recovery failed")
+          const matches = z.array(remote).parse(await response.json()).filter(row => row.agent_name === entry.name)
+          if (matches.length) {
+            const card = matches[0].agent_card_params
+            if (matches.length !== 1 || card?.url !== entry.url ||
+              !card.skills?.some(skill => skill.tags?.includes(`moyai-registration:${entry.marker}`))) {
+              throw new Error("Agent registration conflict")
+            }
+            prior = registration.parse({ id: matches[0].agent_id, digest: "" })
+          }
+        }
         const bot = await tx.getBot(id)
         const current = await options.current(tx)
         if (!current || !bot?.enabled || bot.incognito || !config.a2aSecret) {
@@ -81,12 +120,18 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
           litellm_params: { api_key: botCallbackKey(config.a2aSecret, id) },
         }
         const digest = hash(JSON.stringify(payload))
+        // Commit recovered ownership before a PATCH could remove its marker.
+        if (prior && "marker" in entry) return JSON.stringify(prior)
         if (prior && prior.digest === digest) return saved
         if (prior) {
           const updated = await send("PATCH", `/v1/agents/${prior.id}`, payload)
           if (updated.ok) return JSON.stringify({ id: prior.id, digest })
           if (updated.status !== 404) throw new Error("Agent update failed")
+          return null // The next sync will persist a new intent before creating.
         }
+        if (!("marker" in entry)) throw new Error("Missing registration intent")
+        if (entry.name !== payload.agent_name || entry.url !== payload.agent_card_params.url) return null
+        payload.agent_card_params.skills[0].tags.push(`moyai-registration:${entry.marker}`)
         const created = await send("POST", "/v1/agents", payload)
         if (!created.ok) throw new Error("Agent registration failed")
         const result = z.object({ agent_id: z.string().uuid() }).parse(await created.json())
@@ -107,7 +152,8 @@ const agent = z.object({
 })
 
 /** LiteLLM filters this list using the caller's grants. Never return credentials, headers or upstream URLs. */
-export async function listGatewayAgents(request: Request): Promise<GatewayAgent[]> {
+type LocalAgent = (id: string, name: string) => string | undefined
+export async function listGatewayAgents(request: Request, local?: LocalAgent): Promise<GatewayAgent[]> {
   const response = await request("/v1/agents", { signal: AbortSignal.timeout(8000) })
   if (!response.ok) throw new Error("Gateway agent listing failed")
   return z.array(z.unknown()).parse(await response.json()).flatMap(row => {
@@ -116,7 +162,8 @@ export async function listGatewayAgents(request: Request): Promise<GatewayAgent[
     const { agent_id, agent_name, agent_card_params: card } = parsed.data
     // Legacy memory records have no callable card.
     if (!card && / \(Moyai bot-[^)]+\)$/.test(agent_name)) return []
-    return [{ id: agent_id, name: card?.name || agent_name, description: card?.description ?? "",
+    const botId = local?.(agent_id, agent_name)
+    return [{ id: agent_id, ...(botId && { botId }), name: card?.name || agent_name, description: card?.description ?? "",
       skills: card?.skills?.map(skill => skill.name) ?? [] }]
   })
 }
@@ -127,10 +174,12 @@ const result = z.object({
   artifacts: z.array(z.object({ parts })).optional(),
 })
 
+export class AgentNotAccessible extends Error {}
+
 /** External agents get only the explicit prompt, never a Moyai identity assertion or tool grant. */
-export async function sendAgentMessage(request: Request, id: string, prompt: string, messageId: string = randomUUID()) {
-  const agents = await listGatewayAgents(request)
-  if (!agents.some(item => item.id === id)) throw new Error("Agent is not accessible")
+export async function sendAgentMessage(request: Request, id: string, prompt: string, messageId: string = randomUUID(), local?: LocalAgent) {
+  const agents = await listGatewayAgents(request, local)
+  if (!agents.some(item => item.id === id && !item.botId)) throw new AgentNotAccessible("Agent is not accessible")
   const response = await request(`/a2a/${encodeURIComponent(id)}`, {
     method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(30_000),
     body: JSON.stringify({ jsonrpc: "2.0", id: messageId, method: "message/send", params: {

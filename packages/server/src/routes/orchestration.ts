@@ -13,7 +13,7 @@ import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
-import { listGatewayAgents, sendAgentMessage } from "../gateway/agents.js"
+import { AgentNotAccessible, listGatewayAgents, sendAgentMessage } from "../gateway/agents.js"
 import { A2AGatewayError, sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -1184,9 +1184,8 @@ export function registerOrchestration(
       const request = await callerGateway()
       if (request) {
         try {
-          const agents = await listGatewayAgents(request)
-          const local = await a2aGateway?.registeredBots()
-          return textResult({ bots: [...bots, ...agents.filter(agent => !local?.has(agent.id)).map(agent => ({
+          const agents = await listGatewayAgents(request, await a2aGateway?.localAgents())
+          return textResult({ bots: [...bots, ...agents.filter(agent => !agent.botId).map(agent => ({
             ...agent, id: `gateway:${agent.id}`, source: "gateway",
           }))] })
         } catch {
@@ -1208,16 +1207,19 @@ export function registerOrchestration(
       if (botId.startsWith("gateway:")) {
         const request = await callerGateway()
         if (!request) return textResult({ error: "No personal gateway access." }, "orchestration.not_found_or_inaccessible")
+        const key = operationKey ?? randomUUID()
         try {
           const id = botId.slice("gateway:".length)
-          if ((await a2aGateway?.registeredBots())?.has(id)) {
-            return textResult({ error: "Use the Moyai bot ID from list_bots for this agent." }, "orchestration.operation_failed")
-          }
-          const result = await sendAgentMessage(request, id, prompt,
-            operationKey ? `${run.id}:${operationKey}` : undefined)
+          const result = await sendAgentMessage(request, id, prompt, `${run.id}:${key}`, await a2aGateway?.localAgents())
           return textResult({ botId, via: "gateway", ...result })
-        } catch {
-          return textResult({ error: "Could not contact this gateway agent. Check your access and the agent status." }, "orchestration.operation_failed")
+        } catch (error) {
+          if (error instanceof AgentNotAccessible) {
+            return textResult({ error: "Agent unavailable. Use an ID from list_bots." }, "orchestration.not_found_or_inaccessible")
+          }
+          return textResult({
+            error: "The gateway task may already have started. Check access and status before retrying. Reuse this operationKey in this turn if the agent supports deduplication.",
+            operationKey: key,
+          }, "orchestration.operation_failed")
         }
       }
       const bot = await store.getBot(botId)

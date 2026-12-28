@@ -53,7 +53,16 @@ export class A2AGatewayOptions {
     return registeredBots(this.store, this.settings)
   }
 
+  async localAgents() {
+    const { agentTemplate } = await this.view()
+    const [ids, bots] = await Promise.all([this.registeredBots(), this.store.listBots()])
+    // Match the gateway routing name, not the editable display name on its card.
+    const names = new Map(bots.map(bot => [agentTemplate.replaceAll("{botId}", bot.id), bot.id]))
+    return (id: string, name: string) => ids.get(id) ?? names.get(name)
+  }
+
   async target(botId: string) {
+    if (this.config.a2aRegistration === "manual") return undefined
     const connection = await this.settings?.agentRegistrationConnection()
     if (!connection?.token || !this.config.a2aSecret) return undefined // manually configured routes
     const registered = await this.registeredBots()
