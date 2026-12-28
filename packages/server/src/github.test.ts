@@ -830,6 +830,7 @@ describe("organization GitHub App access", () => {
   it("gives authorized repository turns the pull request delivery workflow and its limits", async () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
     assert.match(promptPrefix, /Questions and reviews are read-only/)
+    assert.match(promptPrefix, /git clone --filter=blob:none.*catalog HTTPS URL/)
     assert.match(promptPrefix, /current requester asks.*open or update a PR by default using their linked GitHub account/)
     assert.match(promptPrefix, /use open_pull_request on the moyai MCP server/)
     assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)

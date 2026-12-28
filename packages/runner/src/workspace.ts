@@ -56,6 +56,13 @@ class CheckpointDiagnostics {
 }
 const agentHome = "/home/moyai-agent"
 const nativeStateEntry = ".moyai-private-native-state-v1"
+const disposableDeclaration = ".moyai/disposable-outputs.json"
+const omissionsEntry = ".moyai-checkpoint-omissions-v1"
+const disposableTools = {
+  uv: { directory: ".venv", lock: "uv.lock", manifest: "pyproject.toml", command: "uv sync --frozen" },
+  cargo: { directory: "target", lock: "Cargo.lock", manifest: "Cargo.toml", command: "cargo build --locked" },
+} as const
+type DisposableOutput = { tool: keyof typeof disposableTools; project: string }
 const nativeHomePaths: Record<string, string[]> = {
   ".claude": [".claude/projects"],
   ".codex": [".codex/sessions", ".codex/archived_sessions"],
@@ -139,7 +146,7 @@ function exited(child: ChildProcess) {
   })
 }
 
-async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
+async function findGitMarkers(workspaceDir: string, signal?: AbortSignal) {
   try {
     const { stdout } = await execFileAsync("find", [
       ".", "-ignore_readdir_race",
@@ -147,23 +154,24 @@ async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promi
       "-path", "*/.codex/.tmp", "-prune", "-o",
       "-name", ".git", "-prune", "(", "-type", "d", "-o", "-type", "f", "-o", "-type", "l", ")", "-print0",
     ], { ...pathOutput, cwd: workspaceDir, signal })
-    return stdout
+    return { markers: stdout, complete: true }
   } catch (error) {
     signal?.throwIfAborted()
     const { stdout } = error as { stdout?: Buffer }
-    if (exitedNonzero(error) && Buffer.isBuffer(stdout)) return stdout
+    if (exitedNonzero(error) && Buffer.isBuffer(stdout)) return { markers: stdout, complete: false }
     throw error
   }
 }
 
-async function indexedPaths(dir: Buffer, signal?: AbortSignal, diagnostics?: CheckpointDiagnostics): Promise<string[]> {
+async function workspaceGit<T>(dir: Buffer, signal: AbortSignal | undefined,
+  run: (git: (args: string[]) => Promise<{ stdout: Buffer }>) => Promise<T>): Promise<T> {
   const cwd = dir.toString("utf8")
   // execFile only accepts a UTF-8 cwd; use an open directory descriptor for raw names.
   const handle = dir.equals(Buffer.from(cwd)) ? undefined : await open(dir)
   const options = {
     ...pathOutput,
     cwd: handle ? `/proc/${process.pid}/fd/${handle.fd}` : cwd,
-    env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+    env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" },
   }
   const config = [...(agentIsolation ? ["workspace-git"] : []), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
   const git = async (args: string[]) => {
@@ -180,46 +188,55 @@ async function indexedPaths(dir: Buffer, signal?: AbortSignal, diagnostics?: Che
       signal?.throwIfAborted()
     }
   }
-  const indexed = async (stage: "git_ls_files" | "git_diff", args: string[]) => {
-    if (!diagnostics) return git(args)
-    const result = await diagnostics.measure(stage, () => git(args))
-    diagnostics.countPaths(stage, result.stdout)
-    return result
-  }
   try {
-    let files: Buffer
-    try {
-      ({ stdout: files } = await indexed("git_ls_files", ["ls-files", "-z", "--cached", "--", ...gitPaths]))
-    } catch (error) {
-      signal?.throwIfAborted()
-      if (exitedNonzero(error)) return []
-      throw error
-    }
-    if (!files.length) return []
-    const { stdout: unstagedAdds } = await indexed("git_diff", [
-      "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
-      "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...gitPaths,
-    ])
-    const intentToAdd = new Set(nullPaths(unstagedAdds))
-    return [...nullPaths(files)].filter(file => !intentToAdd.has(file))
-  } catch (error) {
-    signal?.throwIfAborted()
-    throw error
+    return await run(git)
   } finally {
     await handle?.close()
   }
 }
 
-async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal, diagnostics?: CheckpointDiagnostics): Promise<Buffer> {
+async function indexedPaths(dir: Buffer, signal?: AbortSignal, diagnostics?: CheckpointDiagnostics): Promise<string[]> {
+  return workspaceGit(dir, signal, async git => {
+    const indexed = async (stage: "git_ls_files" | "git_diff", args: string[]) => {
+      if (!diagnostics) return git(args)
+      const result = await diagnostics.measure(stage, () => git(args))
+      diagnostics.countPaths(stage, result.stdout)
+      return result
+    }
+    try {
+      let files: Buffer
+      try {
+        ({ stdout: files } = await indexed("git_ls_files", ["ls-files", "-z", "--cached", "--", ...gitPaths]))
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (exitedNonzero(error)) return []
+        throw error
+      }
+      if (!files.length) return []
+      const { stdout: unstagedAdds } = await indexed("git_diff", [
+        "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
+        "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...gitPaths,
+      ])
+      const intentToAdd = new Set(nullPaths(unstagedAdds))
+      return [...nullPaths(files)].filter(file => !intentToAdd.has(file))
+    } catch (error) {
+      signal?.throwIfAborted()
+      throw error
+    }
+  })
+}
+
+async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal, diagnostics?: CheckpointDiagnostics) {
   signal?.throwIfAborted()
   const root = (await realpath(workspaceDir, { encoding: "buffer" })).toString("latin1")
   const tracked = new Set<string>()
   const find = () => findGitMarkers(workspaceDir, signal)
-  const markers = await (diagnostics ? diagnostics.measure("find", find) : find())
+  const { markers, complete } = await (diagnostics ? diagnostics.measure("find", find) : find())
   diagnostics?.countPaths("find", markers)
-  for (const marker of nullPaths(markers)) {
+  const repositories = [...nullPaths(markers)].map(marker => dirname(marker))
+  for (const repository of repositories) {
     signal?.throwIfAborted()
-    const cwd = join(root, dirname(marker))
+    const cwd = join(root, repository)
     let files: string[]
     try {
       files = await indexedPaths(Buffer.from(cwd, "latin1"), signal, diagnostics)
@@ -247,7 +264,106 @@ async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal,
       }
     }
   }
-  return Buffer.from([...tracked].map(path => `${path}\0`).join(""), "latin1")
+  return { tracked: Buffer.from([...tracked].map(path => `${path}\0`).join(""), "latin1"), repositories, complete }
+}
+
+async function plainFile(path: string): Promise<string | undefined> {
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = await file.stat()
+      if (!info.isFile() || info.size > 16 * 1024) return
+      const buffer = Buffer.alloc(16 * 1024 + 1)
+      const { bytesRead } = await file.read(buffer)
+      if (bytesRead <= 16 * 1024) return buffer.toString("utf8", 0, bytesRead)
+    } finally {
+      await file.close()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function disposableOutputs(content: string | undefined): DisposableOutput[] {
+  if (!content) return []
+  try {
+    const value: unknown = JSON.parse(content)
+    if (!value || typeof value !== "object" || Array.isArray(value)) return []
+    const declaration = value as Record<string, unknown>
+    if (Object.keys(declaration).some(key => !Object.hasOwn(disposableTools, key))) return []
+    return (Object.keys(disposableTools) as DisposableOutput["tool"][]).flatMap(tool => {
+      const projects = declaration[tool]
+      if (!Array.isArray(projects) || projects.length > 64) return []
+      return [...new Set(projects)].flatMap(project => typeof project === "string" &&
+        (project === "." || project.split("/").every(part => /^(?!\.{1,2}$)[a-z\d_.-]+$/i.test(part) && part !== ".git"))
+        ? [{ tool, project }] : [])
+    })
+  } catch {
+    return []
+  }
+}
+
+const outputPath = ({ tool, project }: DisposableOutput) => join(project, disposableTools[tool].directory)
+
+async function isRegularFile(path: string) {
+  return (await lstat(path).catch(() => undefined))?.isFile() ?? false
+}
+
+async function checkpointOmissions(workspaceDir: string, repositories: string[], signal?: AbortSignal) {
+  const catalog = join(workspaceDir, ".moyai")
+  if (!(await lstat(catalog).catch(() => undefined))?.isDirectory()) return []
+  const outputs = disposableOutputs(await plainFile(join(workspaceDir, disposableDeclaration)))
+  if (!outputs.length) return []
+  const root = await realpath(workspaceDir)
+  const omitted: DisposableOutput[] = []
+  for (const output of outputs) {
+    signal?.throwIfAborted()
+    const directory = join(root, output.project)
+    const path = outputPath(output)
+    const target = join(root, path)
+    if (await realpath(directory).catch(() => undefined) !== directory ||
+      !(await lstat(target).catch(() => undefined))?.isDirectory()) continue
+    const tool = disposableTools[output.tool]
+    if (!await isRegularFile(join(directory, tool.lock)) || !await isRegularFile(join(directory, tool.manifest))) continue
+    if (repositories.some(repo => repo === path || repo.startsWith(path + "/"))) continue
+    let preserve = false
+    for (const repo of repositories) {
+      if (repo !== "." && !path.startsWith(repo + "/")) continue
+      try {
+        const cwd = Buffer.concat([Buffer.from(root + "/"), Buffer.from(repo, "latin1")])
+        const spec = `:(top,literal)${relative(repo, path)}`
+        const { stdout } = await workspaceGit(cwd, signal, git => git(["ls-files", "--cached", "-z", "--", spec]))
+        if (stdout.length) { preserve = true; break }
+      } catch {
+        signal?.throwIfAborted()
+        preserve = true
+        break
+      }
+    }
+    if (!preserve) omitted.push(output)
+  }
+  return omitted
+}
+
+function omissionsNotice(outputs: DisposableOutput[]) {
+  return [
+    "Workspace checkpoint omitted these declared regenerable outputs:",
+    ...outputs.map(output => `- ${outputPath(output)}: run \`${disposableTools[output.tool].command}\` in \`${output.project}\`.`),
+    `After restoring what you need, you can remove the checkpoint notice file \`${omissionsEntry}\`.`,
+  ].join("\n")
+}
+
+export async function checkpointOmissionsNotice(workspaceDir: string) {
+  const outputs = disposableOutputs(await plainFile(join(workspaceDir, omissionsEntry)))
+  const missing = []
+  for (const output of outputs) {
+    try {
+      await lstat(join(workspaceDir, outputPath(output)))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") missing.push(output)
+    }
+  }
+  if (missing.length) return omissionsNotice(missing)
 }
 
 // GNU tar exits with status 1 when a file is modified while being archived; the archive
@@ -408,19 +524,36 @@ export async function createWorkspaceBundle<T>(
       ? sealNativeState(directory, extraPaths, nativeStateKey, archiveSignal, diagnostics) : false
     const hasNativeState = await (diagnostics ? diagnostics.measure("native_state", nativeState) : nativeState())
     const discover = () => trackedWorkspacePaths(workspaceDir, archiveSignal, diagnostics)
-    const tracked = await (diagnostics ? diagnostics.measure("tracked_discovery", discover) : discover())
+    const { tracked, repositories, complete } = await (diagnostics ? diagnostics.measure("tracked_discovery", discover) : discover())
     diagnostics?.countPaths("tracked_discovery", tracked)
+    const omissions = complete ? await checkpointOmissions(workspaceDir, repositories, archiveSignal) : []
+    const omissionFile = join(workspaceDir, omissionsEntry)
+    const previous = omissions.length ? await lstat(omissionFile).catch(() => undefined) : undefined
+    const notice = omissions.length ? JSON.stringify({
+      uv: omissions.filter(output => output.tool === "uv").map(output => output.project),
+      cargo: omissions.filter(output => output.tool === "cargo").map(output => output.project),
+    }) : undefined
+    const includeNotice = Boolean(notice && !previous)
+    const omit = includeNotice || (notice && notice === await plainFile(omissionFile)) ? omissions : []
+    if (includeNotice && notice) {
+      await chmod(directory, 0o750)
+      await writeFile(join(directory, omissionsEntry), notice, { mode: 0o640 })
+    }
     const manifest = join(directory, "tracked")
     if (!agentIsolation) await writeFile(manifest, tracked)
     const tarArgs = [
       ...archiveArgs(),
       agentIsolation ? "-" : outPath,
       ...(hasNativeState ? ["-C", directory, nativeStateEntry] : []),
+      ...(includeNotice ? ["-C", directory, omissionsEntry] : []),
       ...excludeArgs,
       "--exclude=./" + nativeStateEntry,
       "--ignore-failed-read",
       "-C",
       workspaceDir,
+      ...(omit.length ? ["--anchored", ...omit.flatMap(output => [
+        "--exclude", `./${outputPath(output)}`, "--exclude", outputPath(output),
+      ]), "--no-anchored"] : []),
       // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
       "--no-recursion", "--null", "-T", agentIsolation ? "-" : manifest, "--recursion",
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),

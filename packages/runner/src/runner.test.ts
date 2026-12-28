@@ -20,13 +20,60 @@ import {
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOmissionsNotice, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("omits only declared, lockfile-backed disposable outputs and records regeneration", async t => {
+    const source = await mkdtemp(join(tmpdir(), "moyai-disposable-"))
+    const target = source + "-restored"
+    t.after(async () => {
+      await rm(source, { recursive: true, force: true })
+      await rm(target, { recursive: true, force: true })
+    })
+    const entries = {
+      ".moyai/disposable-outputs.json": JSON.stringify({ uv: ["python", "no-lock", "tracked"], cargo: ["rust", "non-rust"] }),
+      "python/uv.lock": "lock",
+      "python/pyproject.toml": "[project]",
+      "python/.venv/generated": "disposable",
+      "no-lock/pyproject.toml": "[project]",
+      "no-lock/.venv/user-file": "keep",
+      "undeclared/uv.lock": "lock",
+      "undeclared/pyproject.toml": "[project]",
+      "undeclared/.venv/user-file": "keep",
+      "tracked/uv.lock": "lock",
+      "tracked/pyproject.toml": "[project]",
+      "tracked/.venv/user-file": "keep",
+      "rust/Cargo.lock": "lock",
+      "rust/Cargo.toml": "[package]",
+      "rust/target/generated": "disposable",
+      "non-rust/Cargo.toml": "[package]",
+      "non-rust/target/user-file": "keep",
+    }
+    for (const [file, content] of Object.entries(entries)) {
+      await mkdir(dirname(join(source, file)), { recursive: true })
+      await writeFile(join(source, file), content)
+    }
+    execFileSync("git", ["init", "-q", source])
+    execFileSync("git", ["-C", source, "add", "tracked/.venv/user-file"])
+    await bundleAndExtract(source, target)
+    for (const file of ["python/.venv", "rust/target"]) {
+      await assert.rejects(access(join(target, file)), { code: "ENOENT" })
+      await access(join(source, file))
+    }
+    for (const file of ["no-lock/.venv/user-file", "undeclared/.venv/user-file", "tracked/.venv/user-file", "non-rust/target/user-file"]) {
+      assert.equal(await readFile(join(target, file), "utf8"), "keep")
+    }
+    const notice = await checkpointOmissionsNotice(target)
+    assert.ok(notice)
+    assert.match(notice, /python\/\.venv.*uv sync --frozen/)
+    assert.match(notice, /rust\/target.*cargo build --locked/)
+    assert.doesNotMatch(notice, /no-lock|undeclared|tracked|non-rust/)
+  })
+
   it("identifies each runner boot and fences a checkpoint using a previous runner's scope", async t => {
     const first = createRunnerApp()
     const second = createRunnerApp()

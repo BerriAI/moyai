@@ -1221,7 +1221,8 @@ export class GitHubAccess {
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
-        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
+        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. For new GitHub checkouts, use git clone --filter=blob:none with the catalog HTTPS URL into repositories/<owner>/<name> and keep origin on that URL. Uncached history needs the relay.",
+        'Only declare outputs you generated and verified contain no user work. At the workspace root, .moyai/disposable-outputs.json can contain {"uv":["workspace/relative/project"],"cargo":["workspace/relative/crate"]} (use "." for the root). These opt in the default .venv from uv sync --frozen or target from cargo build --locked, respectively, next to their lockfile and project manifest. Do not declare custom environments, custom build outputs, or paths containing work that cannot be regenerated.',
         "Questions and reviews are read-only. When the current requester asks for code or docs changes, open or update a PR by default using their linked GitHub account.",
         "Use a task branch off the requested base or the default branch. Before publishing an existing branch, fetch it and bring any remote commits into your local branch without force-pushing. Commit locally, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, current HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
