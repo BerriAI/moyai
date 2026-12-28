@@ -695,7 +695,7 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
 // Shared setup for the MCP relay tests below: an authorized user, a running
 // run, and a sender bound to its MCP credential. The global fetch mock must be
 // installed before calling this, because the sign-in exchanges a token.
-it("requires a live Admin MCP opt-in and a new personal grant, isolated from connector sessions", async t => {
+it("enables Admin MCP by default and enforces live opt-out and personal grants", async t => {
   const paths: string[] = []
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === issuer + "/token") return Response.json(token)
@@ -711,9 +711,11 @@ it("requires a live Admin MCP opt-in and a new personal grant, isolated from con
     method: "POST", url: `/api/internal/gateway/${path}`, headers: { authorization: `Bearer ${grant}`, ...headers },
     payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
   })
+  assert.equal((await options.view()).adminMcpEnabled, true)
+  await options.save({ adminMcpEnabled: false })
   const old = await authorize("admin-off")
   assert.equal((await call(old.gatewayMcpToken)).statusCode, 403)
-  assert.equal((await options.save({ adminMcpEnabled: true })).adminMcpEnabled, true)
+  assert.equal((await options.reset()).adminMcpEnabled, true)
   assert.equal((await call(old.gatewayMcpToken)).statusCode, 403)
   assert.equal((await call((await authorize("connector-only", "docs")).gatewayMcpToken)).statusCode, 403)
   const active = await authorize("admin-on")
@@ -723,7 +725,7 @@ it("requires a live Admin MCP opt-in and a new personal grant, isolated from con
   const sessionId = String(response.headers["mcp-session-id"])
   assert.notEqual(sessionId, "native-admin")
   assert.equal((await call(active.gatewayMcpToken, "mcp", { "mcp-session-id": sessionId })).statusCode, 404)
-  assert.equal((await options.reset()).adminMcpEnabled, false)
+  assert.equal((await options.save({ adminMcpEnabled: false })).adminMcpEnabled, false)
   assert.equal((await call(active.gatewayMcpToken)).statusCode, 403)
   assert.deepEqual(paths, [issuer + "/admin/mcp"])
 })

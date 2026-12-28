@@ -167,7 +167,7 @@ export class GatewayAppOptions {
       ? undefined
       : (this.openRegistration(stored) ?? this.config.gatewayLoginRegistration)
     return {
-      adminMcpEnabled: stored.adminMcpEnabled ?? false,
+      adminMcpEnabled: stored.adminMcpEnabled ?? true,
       gatewayRequestTagsEnabled: stored.requestTagsEnabled ?? this.config.gatewayRequestTagsEnabled,
       gatewayExtraRequestTags: stored.extraRequestTags ?? this.config.gatewayExtraRequestTags,
       ...(reg ? { gatewayLoginRegistration: reg } : {}),
