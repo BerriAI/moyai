@@ -20,13 +20,116 @@ import {
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOmissionsNotice, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("omits only declared, lockfile-backed disposable outputs and records regeneration", async t => {
+    const source = await mkdtemp(join(tmpdir(), "moyai-disposable-"))
+    const target = source + "-restored"
+    t.after(async () => {
+      await rm(source, { recursive: true, force: true })
+      await rm(target, { recursive: true, force: true })
+    })
+    const entries = {
+      ".moyai/disposable-outputs.json": JSON.stringify({ uv: ["python", "no-lock", "tracked"], cargo: ["rust", "non-rust"] }),
+      "python/uv.lock": "lock",
+      "python/pyproject.toml": "[project]",
+      "python/.venv/generated": "disposable",
+      "no-lock/pyproject.toml": "[project]",
+      "no-lock/.venv/user-file": "keep",
+      "undeclared/uv.lock": "lock",
+      "undeclared/pyproject.toml": "[project]",
+      "undeclared/.venv/user-file": "keep",
+      "tracked/uv.lock": "lock",
+      "tracked/pyproject.toml": "[project]",
+      "tracked/.venv/user-file": "keep",
+      "rust/Cargo.lock": "lock",
+      "rust/Cargo.toml": "[package]",
+      "rust/target/generated": "disposable",
+      "non-rust/Cargo.toml": "[package]",
+      "non-rust/target/user-file": "keep",
+    }
+    for (const [file, content] of Object.entries(entries)) {
+      await mkdir(dirname(join(source, file)), { recursive: true })
+      await writeFile(join(source, file), content)
+    }
+    execFileSync("git", ["init", "-q", source])
+    execFileSync("git", ["-C", source, "add", "tracked/.venv/user-file"])
+    await bundleAndExtract(source, target)
+    for (const file of ["python/.venv", "rust/target"]) {
+      await assert.rejects(access(join(target, file)), { code: "ENOENT" })
+      await access(join(source, file))
+    }
+    for (const file of ["no-lock/.venv/user-file", "undeclared/.venv/user-file", "tracked/.venv/user-file", "non-rust/target/user-file"]) {
+      assert.equal(await readFile(join(target, file), "utf8"), "keep")
+    }
+    const notice = await checkpointOmissionsNotice(target)
+    assert.ok(notice)
+    assert.match(notice, /python\/\.venv.*uv sync --frozen/)
+    assert.match(notice, /rust\/target.*cargo build --locked/)
+    assert.doesNotMatch(notice, /no-lock|undeclared|tracked|non-rust/)
+  })
+
+  it("keeps disposable candidates containing tracked files or a nested checkout", async t => {
+    const source = await mkdtemp(join(tmpdir(), "moyai-disposable-nested-"))
+    const target = source + "-restored"
+    t.after(async () => {
+      await rm(source, { recursive: true, force: true })
+      await rm(target, { recursive: true, force: true })
+    })
+    const project = "repositories/team/app"
+    const entries = {
+      ".moyai/disposable-outputs.json": JSON.stringify({ uv: [project], cargo: [project] }),
+      [`${project}/uv.lock`]: "lock",
+      [`${project}/pyproject.toml`]: "[project]",
+      [`${project}/.venv/user-file`]: "tracked",
+      [`${project}/Cargo.lock`]: "lock",
+      [`${project}/Cargo.toml`]: "[package]",
+      [`${project}/target/checkout/user-file`]: "nested",
+    }
+    for (const [file, content] of Object.entries(entries)) {
+      await mkdir(dirname(join(source, file)), { recursive: true })
+      await writeFile(join(source, file), content)
+    }
+    execFileSync("git", ["init", "-q", join(source, project)])
+    execFileSync("git", ["-C", join(source, project), "add", ".venv/user-file"])
+    execFileSync("git", ["init", "-q", join(source, project, "target/checkout")])
+    await bundleAndExtract(source, target)
+    assert.equal(await readFile(join(target, project, ".venv/user-file"), "utf8"), "tracked")
+    assert.equal(await readFile(join(target, project, "target/checkout/user-file"), "utf8"), "nested")
+    assert.equal(await checkpointOmissionsNotice(target), undefined)
+  })
+
+  it("refreshes a restored omission notice when the eligible output set changes", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-disposable-repeat-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    const restored = join(root, "restored")
+    const target = join(root, "target")
+    for (const project of ["first", "second"]) {
+      await mkdir(join(source, project, ".venv"), { recursive: true })
+      await writeFile(join(source, project, "uv.lock"), "lock")
+      await writeFile(join(source, project, "pyproject.toml"), "[project]")
+      await writeFile(join(source, project, ".venv/generated"), "disposable")
+    }
+    const declaration = ".moyai/disposable-outputs.json"
+    await mkdir(join(source, ".moyai"))
+    await writeFile(join(source, declaration), JSON.stringify({ uv: ["first"] }))
+    await bundleAndExtract(source, restored)
+    await writeFile(join(restored, declaration), JSON.stringify({ uv: ["second", "first"] }))
+    await bundleAndExtract(restored, target)
+    for (const project of ["first", "second"]) {
+      await assert.rejects(access(join(target, project, ".venv")), { code: "ENOENT" })
+      assert.match(await checkpointOmissionsNotice(target) ?? "", new RegExp(`${project}/\\.venv`))
+    }
+    assert.doesNotMatch(await checkpointOmissionsNotice(restored) ?? "", /second/)
+    await access(join(restored, "second/.venv/generated"))
+  })
+
   it("identifies each runner boot and fences a checkpoint using a previous runner's scope", async t => {
     const first = createRunnerApp()
     const second = createRunnerApp()
@@ -292,6 +395,7 @@ describe("@moyai/runner", () => {
         const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1, 3), bytes.subarray(3)])
         const result = await extractWorkspaceStream(workspace, input, key)
         assert.equal(result.bytes, bundle.bytes)
+        assert.equal(result.codec, "zstd")
         assert.equal(result.nativeRestored, false)
         assert.equal(await restoreNativeState(bundle, key), false)
         assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
@@ -307,6 +411,7 @@ describe("@moyai/runner", () => {
       const bytes = await readFile(path)
       const result = await extractWorkspaceStream(workspace, Readable.from([bytes.subarray(0, 2), bytes.subarray(2)]))
       assert.equal(result.bytes, bytes.length)
+      assert.equal(result.codec, "gzip")
       assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
       await clearWorkspace(workspace)
       await extractWorkspaceBundle(workspace, { path, bytes: bytes.length })
@@ -345,6 +450,84 @@ describe("@moyai/runner", () => {
       assert.equal(await restoreNativeState({ path, bytes }, randomBytes(32).toString("base64url")), false)
     })
 
+    for (const [codec, args] of [["gzip", ["-z"]], ["zstd", ["-I", "zstd -1"]]] as const) {
+      it(`restores padded ${codec} checkpoints and rejects ones cut off mid-archive`, { timeout: 30_000 }, async t => {
+        if (codec === "zstd") try {
+          execFileSync("zstd", ["--version"], { stdio: "ignore" })
+        } catch {
+          return t.skip("zstd is unavailable")
+        }
+        const { source, workspace, path } = await fixture(t)
+        const large = randomBytes(3 * 1024 * 1024)
+        await writeFile(join(source, "large.bin"), large)
+        // A 4 MiB record leaves padding behind the end-of-archive marker for tar to drain.
+        execFileSync("tar", [...args, "-b", "8192", "-cf", path, "-C", source, "large.bin", "work.txt"])
+        const checkpoint = await readFile(path)
+        const result = await extractWorkspaceStream(workspace, Readable.from([checkpoint]))
+        assert.equal(result.codec, codec)
+        assert.ok((await readFile(join(workspace, "large.bin"))).equals(large))
+        await clearWorkspace(workspace)
+        await assert.rejects(extractWorkspaceStream(workspace, Readable.from([checkpoint.subarray(0, checkpoint.length / 2)])))
+
+        await clearWorkspace(workspace)
+        const controller = new AbortController()
+        const stalled = new Readable({ read() {} })
+        stalled.push(checkpoint.subarray(0, checkpoint.length / 2))
+        const aborted = assert.rejects(extractWorkspaceStream(workspace, stalled, undefined, controller.signal), { name: "AbortError" })
+        try {
+          while (!(await readdir(workspace)).includes("large.bin")) await delay(5, undefined, { signal: t.signal })
+        } finally {
+          controller.abort()
+        }
+        await aborted
+      })
+    }
+
+    for (const [phase, script, ended] of [
+      ["mid-archive", ': > "$0.ready"; exec sleep 60', false],
+      ["after the last byte", 'cat >/dev/null; : > "$0.ready"; exec sleep 60', true],
+    ] as const) {
+      it(`stops the whole extraction pipeline when aborted ${phase}`, { timeout: 10_000 }, async t => {
+        const { workspace } = await fixture(t)
+        const bin = await mkdtemp(join(tmpdir(), "moyai-stuck-gzip-"))
+        const path = process.env.PATH
+        process.env.PATH = `${bin}:${path}`
+        t.after(async () => {
+          process.env.PATH = path
+          await rm(bin, { recursive: true, force: true })
+        })
+        await writeFile(join(bin, "gzip"), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+
+        const controller = new AbortController()
+        const input = new Readable({ read() {} })
+        input.push(Buffer.from([0x1f, 0x8b, 0x08, 0x00]))
+        if (ended) input.push(null)
+        const aborted = assert.rejects(extractWorkspaceStream(workspace, input, undefined, controller.signal), { name: "AbortError" })
+        try {
+          while (!(await readdir(bin)).includes("gzip.ready")) await delay(5, undefined, { signal: t.signal })
+        } finally {
+          controller.abort()
+        }
+        await aborted
+      })
+    }
+
+    it("rejects instead of hanging when tar dies before the decompressor finishes", { timeout: 10_000 }, async t => {
+      const { source, workspace, path } = await fixture(t)
+      await writeFile(join(source, "large.bin"), randomBytes(3 * 1024 * 1024))
+      execFileSync("tar", ["-z", "-cf", path, "-C", source, "large.bin"])
+      const bin = await mkdtemp(join(tmpdir(), "moyai-broken-tar-"))
+      const searchPath = process.env.PATH
+      process.env.PATH = `${bin}:${searchPath}`
+      t.after(async () => {
+        process.env.PATH = searchPath
+        await rm(bin, { recursive: true, force: true })
+      })
+      await writeFile(join(bin, "tar"), "#!/bin/sh\necho broken-tar >&2\nexit 2\n", { mode: 0o755 })
+
+      await assert.rejects(extractWorkspaceStream(workspace, Readable.from([await readFile(path)])), /broken-tar|EPIPE/)
+    })
+
     it("rejects an empty or truncated checkpoint stream", async t => {
       const { workspace } = await fixture(t)
       await assert.rejects(extractWorkspaceStream(workspace, Readable.from([])))
@@ -373,16 +556,44 @@ describe("@moyai/runner", () => {
       t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
       const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
       const signal = AbortSignal.timeout(5_000)
-      const restored = await streamBundle(origin, checkpointOrigins([origin]), body => {
+      const restored = await streamBundle(origin, checkpointOrigins([origin]), (body, timing) => {
         sendBody()
-        return extractWorkspaceStream(workspace, body, undefined, signal)
+        return extractWorkspaceStream(workspace, body, undefined, signal, timing)
       }, signal)
       assert.equal(restored.bytes, checkpoint.length)
+      assert.equal(restored.codec, "gzip")
       assert.equal(restored.nativeRestored, false)
       assert.ok(restored.extractMs >= 0)
       assert.equal(restored.nativeMs, 0)
+      assert.ok(restored.responseHeadersMs > 0)
+      assert.ok(restored.firstByteMs >= restored.responseHeadersMs)
+      assert.ok(restored.streamReadWaitMs > 0)
+      assert.ok(restored.tarWriteWaitMs >= 0)
+      assert.ok(restored.tarFinalizeMs >= 0)
       assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
       assert.deepEqual(await readdir(workspace), ["work.txt"])
+    })
+
+    it("closes an unread HTTP restore stream when the download is aborted", { timeout: 5_000 }, async t => {
+      const server = createServer((_req, res) => {
+        res.writeHead(200).write("checkpoint")
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }))
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const controller = new AbortController()
+      await assert.rejects(streamBundle(origin, checkpointOrigins([origin]), async (body, timing) => {
+        assert.ok(timing)
+        while (timing.firstByteMs === 0) await delay(1, undefined, { signal: t.signal })
+        const closed = new Promise<void>(resolve => body.once("close", resolve))
+        controller.abort()
+        await closed
+        assert.equal(body.readableDidRead, false)
+        assert.equal(body.errored?.name, "AbortError")
+      }, controller.signal), { name: "AbortError" })
     })
 
     it("rejects an HTTP restore aborted during workspace cleanup", { timeout: 5_000 }, async t => {
@@ -1476,6 +1687,7 @@ createInterface({ input: process.stdin }).on("line", line => {
           })
           assert.equal(result.statusCode, 500)
           assert.match(result.json().error, /timeout|timed out/i)
+          assert.equal(result.json().code, "archive_deadline_exceeded")
         } else {
           const address = await app.listen({ port: 0, host: "127.0.0.1" })
           const controller = new AbortController()
@@ -1505,6 +1717,44 @@ createInterface({ input: process.stdin }).on("line", line => {
       })
     })
   }
+
+  it("records checkpoint stage timings and counts without recording filenames", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await provider.shutdown(); trace.disable() })
+    const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-diagnostics-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    execFileSync("git", ["init", "--quiet", workspaceDir])
+    const filename = ".env.example"
+    await writeFile(join(workspaceDir, filename), "sample")
+    await writeFile(join(workspaceDir, "private\nmarker"), "sample")
+    execFileSync("git", ["-C", workspaceDir, "add", filename])
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const result = await app.inject({
+      method: "POST", url: "/checkpoint", payload: {
+        sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(root, "checkpoint")).href,
+      },
+    })
+    assert.equal(result.statusCode, 200, result.body)
+    const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.checkpoint")
+    assert.ok(span)
+    const attrs = span.attributes
+    for (const stage of ["native_state", "find", "git_ls_files", "git_diff", "tracked_discovery", "tar", "upload"]) {
+      assert.equal(typeof attrs[`moyai.checkpoint.${stage}.duration_ms`], "number", stage)
+    }
+    assert.equal(attrs["moyai.checkpoint.find.entries"], 1)
+    assert.equal(attrs["moyai.checkpoint.git_ls_files.entries"], 1)
+    assert.equal(attrs["moyai.checkpoint.git_diff.entries"], 0)
+    assert.equal(attrs["moyai.checkpoint.tracked_discovery.entries"], 1)
+    assert.ok(Number(attrs["moyai.checkpoint.tar.entries"]) > 3)
+    assert.equal(attrs["moyai.checkpoint.tar.bytes"], result.json().bytes)
+    assert.ok(!JSON.stringify(attrs).includes(filename))
+    assert.ok(!JSON.stringify(attrs).includes("marker"))
+  })
 
   it("reports a retryable busy admission while a checkpoint is in flight and keeps scope fencing", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-busy-"))

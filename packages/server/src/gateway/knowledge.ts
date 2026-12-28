@@ -9,6 +9,11 @@ type Request = (path: string, init: RequestInit) => Promise<Response>
 type Scope = KnowledgeSpace["scope"]
 type Filters = { scope?: Scope; scope_id?: string; query?: string; page?: number; page_size?: number }
 const forbidden = () => new AccountError("This knowledge is unavailable or read-only.", 403)
+// The memory store refused these arguments. The web routes answer as they do
+// for an outage; the tools tell the agent to change the request.
+export class KnowledgeRejected extends AccountError {
+  constructor() { super("Couldn’t reach LiteLLM memory. Try again.", 502) }
+}
 const legacy = z.object({ memories: z.array(z.unknown()), spaces: z.never().optional() })
 const problem = z.object({ detail: z.string().optional(), error: z.object({ message: z.string() }).optional() })
 const setup = z.object({ setup: z.enum(["upgrade", "enable"]) })
@@ -27,6 +32,7 @@ async function send(request: Request, path: string, method = "GET", input?: obje
     )) return { setup: "enable" }
   }
   if ([401, 403, 404].includes(response.status)) throw forbidden()
+  if (response.status === 400 || response.status === 422) throw new KnowledgeRejected()
   if (!response.ok) throw new AccountError("Couldn’t reach LiteLLM memory. Try again.", 502)
   return data
 }

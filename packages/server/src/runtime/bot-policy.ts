@@ -124,7 +124,7 @@ export class BotPolicy {
   /**
    * Slack tools scoped to the bot's own managed Slack app, for its automation's
    * admitted task turn only. Posts are authored by that app and limited to the
-   * channels its owner allowed, never the workspace app or the owner's
+   * channels it is in, never the workspace app or the owner's
    * identity. The caller must still verify the admitted task turn
    * (automationCreator) and the managed app's installation and channel access
    * on every use.
