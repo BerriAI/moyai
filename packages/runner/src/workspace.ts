@@ -5,17 +5,55 @@ import { constants, createReadStream, createWriteStream } from "node:fs"
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
+import { createInterface } from "node:readline"
 import { Readable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import { pipeline } from "node:stream/promises"
 import { fileURLToPath } from "node:url"
 import { Agent } from "undici"
+import type { Span } from "@opentelemetry/api"
 import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
 import { agentIsolation, isolatedHarness, signalIsolatedHarness, workspaceGitExecutable } from "./agent-isolation.js"
 
 const execFileAsync = promisify(execFile)
+export class CheckpointArchiveDeadlineExceeded extends Error {
+  constructor() {
+    super("Workspace archive timed out")
+    this.name = "TimeoutError"
+  }
+}
+
+type ArchiveStage = "native_state" | "find" | "git_ls_files" | "git_diff" | "tracked_discovery" | "tar"
+
+class CheckpointDiagnostics {
+  private readonly attributes: Record<string, number> = {}
+
+  constructor(private readonly span: Span) {}
+
+  add(stage: ArchiveStage, metric: "duration_ms" | "bytes" | "entries", value: number) {
+    const key = `moyai.checkpoint.${stage}.${metric}`
+    this.attributes[key] = (this.attributes[key] ?? 0) + value
+  }
+
+  async measure<T>(stage: ArchiveStage, run: () => Promise<T>): Promise<T> {
+    const start = performance.now()
+    try { return await run() }
+    finally { this.add(stage, "duration_ms", performance.now() - start) }
+  }
+
+  countPaths(stage: ArchiveStage, paths: Buffer) {
+    let entries = 0
+    for (const byte of paths) if (byte === 0) entries++
+    this.add(stage, "entries", entries)
+    this.add(stage, "bytes", paths.length)
+  }
+
+  finish() {
+    this.span.setAttributes(this.attributes)
+  }
+}
 const agentHome = "/home/moyai-agent"
 const nativeStateEntry = ".moyai-private-native-state-v1"
 const nativeHomePaths: Record<string, string[]> = {
@@ -118,7 +156,7 @@ async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promi
   }
 }
 
-async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]> {
+async function indexedPaths(dir: Buffer, signal?: AbortSignal, diagnostics?: CheckpointDiagnostics): Promise<string[]> {
   const cwd = dir.toString("utf8")
   // execFile only accepts a UTF-8 cwd; use an open directory descriptor for raw names.
   const handle = dir.equals(Buffer.from(cwd)) ? undefined : await open(dir)
@@ -142,17 +180,23 @@ async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]
       signal?.throwIfAborted()
     }
   }
+  const indexed = async (stage: "git_ls_files" | "git_diff", args: string[]) => {
+    if (!diagnostics) return git(args)
+    const result = await diagnostics.measure(stage, () => git(args))
+    diagnostics.countPaths(stage, result.stdout)
+    return result
+  }
   try {
     let files: Buffer
     try {
-      ({ stdout: files } = await git(["ls-files", "-z", "--cached", "--", ...gitPaths]))
+      ({ stdout: files } = await indexed("git_ls_files", ["ls-files", "-z", "--cached", "--", ...gitPaths]))
     } catch (error) {
       signal?.throwIfAborted()
       if (exitedNonzero(error)) return []
       throw error
     }
     if (!files.length) return []
-    const { stdout: unstagedAdds } = await git([
+    const { stdout: unstagedAdds } = await indexed("git_diff", [
       "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
       "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...gitPaths,
     ])
@@ -166,16 +210,19 @@ async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]
   }
 }
 
-async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
+async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal, diagnostics?: CheckpointDiagnostics): Promise<Buffer> {
   signal?.throwIfAborted()
   const root = (await realpath(workspaceDir, { encoding: "buffer" })).toString("latin1")
   const tracked = new Set<string>()
-  for (const marker of nullPaths(await findGitMarkers(workspaceDir, signal))) {
+  const find = () => findGitMarkers(workspaceDir, signal)
+  const markers = await (diagnostics ? diagnostics.measure("find", find) : find())
+  diagnostics?.countPaths("find", markers)
+  for (const marker of nullPaths(markers)) {
     signal?.throwIfAborted()
     const cwd = join(root, dirname(marker))
     let files: string[]
     try {
-      files = await indexedPaths(Buffer.from(cwd, "latin1"), signal)
+      files = await indexedPaths(Buffer.from(cwd, "latin1"), signal, diagnostics)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === "EACCES" && (error as NodeJS.ErrnoException).syscall === "open") continue
@@ -211,26 +258,36 @@ const TAR_FILE_CHANGED_MESSAGE = ": file changed as we read it"
 const BUNDLE_TAR_ATTEMPTS = 3
 const BUNDLE_TAR_RETRY_DELAY_MS = 150
 
-async function archiveAsAgent(args: string[], manifest: Buffer, path: string, signal?: AbortSignal) {
+async function archiveToFile(args: string[], manifest: Buffer, path: string, signal?: AbortSignal, countEntries?: (count: number) => void) {
   signal?.throwIfAborted()
-  const tar = isolatedHarness("tar", args)
+  const tar = isolatedHarness("tar", countEntries ? [...args, "--verbose", "--quoting-style=c"] : args)
   const child = spawn(tar.executable, tar.args, {
     detached: true,
     env: { PATH: process.env.PATH, LC_ALL: "C" },
     stdio: ["pipe", "pipe", "pipe"],
   })
   let stderr = ""
-  child.stderr.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-64 * 1024) })
+  let entries = 0
+  const appendError = (text: string) => { stderr = (stderr + text).slice(-64 * 1024) }
+  if (countEntries) {
+    const listing = createInterface({ input: agentIsolation ? child.stderr : child.stdout })
+    listing.on("line", line => {
+      if (line.startsWith('"')) entries++
+      else if (agentIsolation) appendError(line + "\n")
+    })
+  }
+  if (!countEntries || !agentIsolation) child.stderr.setEncoding("utf8").on("data", appendError)
   child.stdin.on("error", () => {})
   child.stdin.end(manifest)
   const exit = new Promise<void>((resolve, reject) => {
     child.once("error", reject)
-    child.once("close", code => code === 0 ? resolve() : reject(Object.assign(new Error("Could not archive the workspace"), { code, stderr })))
+    child.once("close", code => code === 0 ? resolve()
+      : reject(Object.assign(new Error(agentIsolation ? "Could not archive the workspace" : stderr.trim()), { code, stderr })))
   })
-  const stop = () => stopIsolatedProcess(child.pid)
+  const stop = () => agentIsolation ? stopIsolatedProcess(child.pid) : stopProcessGroup(child.pid)
   signal?.addEventListener("abort", stop, { once: true })
   try {
-    await Promise.all([exit, pipeline(child.stdout, createWriteStream(path, { mode: 0o600 }), { signal })])
+    await Promise.all([exit, agentIsolation ? pipeline(child.stdout, createWriteStream(path, { mode: 0o600 }), { signal }) : undefined])
   } catch (error) {
     if (!signal?.aborted) stop()
     await exit.catch(() => {})
@@ -238,6 +295,7 @@ async function archiveAsAgent(args: string[], manifest: Buffer, path: string, si
     throw error
   } finally {
     signal?.removeEventListener("abort", stop)
+    countEntries?.(entries)
   }
 }
 
@@ -289,25 +347,31 @@ async function fileExtractArgs(path: string, toStdout = false) {
   }
 }
 
-async function sealNativeState(scratch: string, extraPaths: string[], key: string, signal?: AbortSignal) {
+async function sealNativeState(scratch: string, extraPaths: string[], key: string, signal?: AbortSignal, diagnostics?: CheckpointDiagnostics) {
   const targets = [...new Set(extraPaths.flatMap(path => nativeHomePaths[path] ?? []))]
   if (!targets.length) return false
   const nonce = randomBytes(12)
   const cipher = createCipheriv("aes-256-gcm", Buffer.from(key, "base64url"), nonce)
   const archive = join(scratch, "native.tar")
-  await archiveAsAgent([
+  await archiveToFile([
     ...archiveArgs(), "-", "--ignore-failed-read",
     ...hardExcludes.concat(ambiguousNames, ".env.*", "auth.json", "*.lock").flatMap(p => ["--exclude", p]),
     "-C", agentHome, ...targets,
-  ], Buffer.alloc(0), archive, signal)
+  ], Buffer.alloc(0), archive, signal, diagnostics && (entries => diagnostics.add("native_state", "entries", entries)))
   const sealed = join(scratch, nativeStateEntry)
   await writeFile(sealed, nonce, { mode: 0o640 })
-  await pipeline(createReadStream(archive), cipher, createWriteStream(sealed, { flags: "a" }), { signal })
+  try {
+    await pipeline(createReadStream(archive), cipher, createWriteStream(sealed, { flags: "a" }), { signal })
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw error
+  }
   const file = await open(sealed, "a")
   try { await file.write(cipher.getAuthTag()) }
   finally { await file.close() }
   await chmod(scratch, 0o750)
   await chmod(sealed, 0o640)
+  if (diagnostics) diagnostics.add("native_state", "bytes", (await stat(sealed)).size)
   return true
 }
 
@@ -318,30 +382,40 @@ export async function createWorkspaceBundle<T>(
   archiveDeadline?: number,
   nativeStateKey?: string,
   signal?: AbortSignal,
+  span?: Span,
 ): Promise<T> {
   let archiveSignal = signal
+  let timer: NodeJS.Timeout | undefined
   if (archiveDeadline !== undefined) {
     const remainingMs = Math.ceil(archiveDeadline - performance.now())
-    if (remainingMs <= 0) throw new DOMException("Workspace archive timed out", "TimeoutError")
-    const timeout = AbortSignal.timeout(Math.min(remainingMs, 2 ** 31 - 1))
-    archiveSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    signal?.throwIfAborted()
+    if (remainingMs <= 0) throw new CheckpointArchiveDeadlineExceeded()
+    const deadline = new AbortController()
+    timer = setTimeout(() => deadline.abort(new CheckpointArchiveDeadlineExceeded()), Math.min(remainingMs, 2 ** 31 - 1)).unref()
+    archiveSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal
   }
-  archiveSignal?.throwIfAborted()
-  await mkdir(workspaceDir, { recursive: true })
-  const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
-  const outPath = join(scratch, "workspace.tar.gz")
-  // Codex refreshes its plugin cache in the background, even between turns.
-  const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
-  const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
+  let scratch: string | undefined
+  const diagnostics = span?.isRecording() ? new CheckpointDiagnostics(span) : undefined
   try {
-    const hasNativeState = agentIsolation && nativeStateKey && await sealNativeState(scratch, extraPaths, nativeStateKey, archiveSignal)
-    const tracked = await trackedWorkspacePaths(workspaceDir, archiveSignal)
-    const manifest = join(scratch, "tracked")
+    archiveSignal?.throwIfAborted()
+    await mkdir(workspaceDir, { recursive: true })
+    const directory = scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
+    const outPath = join(directory, "workspace.tar.gz")
+    // Codex refreshes its plugin cache in the background, even between turns.
+    const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
+    const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
+    const nativeState = async () => agentIsolation && nativeStateKey
+      ? sealNativeState(directory, extraPaths, nativeStateKey, archiveSignal, diagnostics) : false
+    const hasNativeState = await (diagnostics ? diagnostics.measure("native_state", nativeState) : nativeState())
+    const discover = () => trackedWorkspacePaths(workspaceDir, archiveSignal, diagnostics)
+    const tracked = await (diagnostics ? diagnostics.measure("tracked_discovery", discover) : discover())
+    diagnostics?.countPaths("tracked_discovery", tracked)
+    const manifest = join(directory, "tracked")
     if (!agentIsolation) await writeFile(manifest, tracked)
     const tarArgs = [
       ...archiveArgs(),
       agentIsolation ? "-" : outPath,
-      ...(hasNativeState ? ["-C", scratch, nativeStateEntry] : []),
+      ...(hasNativeState ? ["-C", directory, nativeStateEntry] : []),
       ...excludeArgs,
       "--exclude=./" + nativeStateEntry,
       "--ignore-failed-read",
@@ -356,8 +430,17 @@ export async function createWorkspaceBundle<T>(
       const startedAt = performance.now()
       try {
         archiveSignal?.throwIfAborted()
-        if (agentIsolation) await archiveAsAgent(tarArgs, tracked, outPath, archiveSignal)
-        else await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" }, signal: archiveSignal })
+        if (diagnostics) {
+          try {
+            await diagnostics.measure("tar", () => archiveToFile(tarArgs, tracked, outPath, archiveSignal,
+              entries => diagnostics.add("tar", "entries", entries)))
+          } finally {
+            const info = await stat(outPath).catch(() => undefined)
+            if (info) diagnostics.add("tar", "bytes", info.size)
+          }
+        } else if (agentIsolation) {
+          await archiveToFile(tarArgs, tracked, outPath, archiveSignal)
+        } else await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" }, signal: archiveSignal })
         break
       } catch (error) {
         archiveSignal?.throwIfAborted()
@@ -376,9 +459,12 @@ export async function createWorkspaceBundle<T>(
     }
     const { size: bytes } = await stat(outPath)
     archiveSignal?.throwIfAborted()
+    clearTimeout(timer)
     return await use({ path: outPath, bytes })
   } finally {
-    await rm(scratch, { recursive: true, force: true })
+    clearTimeout(timer)
+    diagnostics?.finish()
+    if (scratch) await rm(scratch, { recursive: true, force: true })
   }
 }
 
