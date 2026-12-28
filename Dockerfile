@@ -116,6 +116,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
       xdotool xclip mousepad xterm xfonts-base xdg-utils
+# The window manager runs as the runner. The agent and the subscription CLI can
+# send input to its desktop, so it must never start a program for them.
+RUN printf '%s\n' '<openbox_menu xmlns="http://openbox.org/"><menu id="root-menu" label="Moyai"/></openbox_menu>' \
+      > /etc/xdg/openbox/menu.xml && \
+    perl -0pi -e 's{<keybind key="[^"]*">\s*<action name="Execute">.*?</keybind>}{}gs' /etc/xdg/openbox/rc.xml && \
+    ! grep -q Execute /etc/xdg/openbox/rc.xml /etc/xdg/openbox/menu.xml
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \

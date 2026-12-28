@@ -83,6 +83,30 @@ it("finishes closing the display when the subscription account cannot be cleared
   await assert.rejects(readdir(display.dir), { code: "ENOENT" })
 })
 
+it("never starts a program from desktop input to the window manager", async () => {
+  // The agent and the subscription CLI can send input to a desktop whose window manager runs as the runner.
+  const display = await Display.start()
+  try {
+    const programs = async () => (await promisify(execFile)("ps", ["-eo", "pid=,ppid=,comm="])).stdout.split("\n")
+      .map(line => line.trim().split(/\s+/)).filter(([, , name]) => name && name !== "ps" && name !== "xdotool")
+    const before = await programs()
+    // The desktop's own browser keeps starting helper processes.
+    const browser = new Set(before.filter(([, , name]) => name === "chromium").map(([pid]) => pid))
+    // Uncover the desktop, then open the window manager's own menu.
+    await display.run("xdotool", "search", "--onlyvisible", "--class", "chromium", "windowunmap", "%@")
+    await delay(500)
+    await display.run("xdotool", "mousemove", "400", "300", "click", "3")
+    await delay(500)
+    await display.run("xdotool", "key", "Down", "Return")
+    await display.run("xdotool", "key", "super+e", "Print", "alt+Print")
+    await delay(1_500)
+    const known = new Set(before.map(([pid]) => pid))
+    assert.deepEqual((await programs()).filter(([pid, parent]) => !known.has(pid) && !browser.has(parent)), [])
+  } finally {
+    await display.close()
+  }
+})
+
 it("clears stale display files before launching Xvfb and closes it cleanly", async t => {
   const lock = "/tmp/.X99-lock"
   const socket = "/tmp/.X11-unix/X99"
