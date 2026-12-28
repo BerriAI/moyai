@@ -234,7 +234,7 @@ test("uses the apps on the computer when an admin allows it, and asks first if r
     await settled(refused)
     assert.doesNotMatch(await answer(refused), /^Used: /)
 
-    await allow({ requireApproval: true })
+    await allow({ requireApproval: true, computerUse: true })
     const click = await start('USE press_key {"app":"Moyai test","key":"a"}')
     let approval: { id: string } | undefined
     for (let i = 0; !approval; i++) {

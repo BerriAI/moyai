@@ -40,8 +40,12 @@ export function registerLocalSessionRoutes(
       // Otherwise an admin's cloud session could give itself more room on people's computers.
       if (actingUser(request)) return reply.code(403).send({ error: "An admin has to change this in Settings." })
       const settings = LocalSessionSettingsSchema.parse(request.body)
-      await store.putSetting(LOCAL_SESSIONS_KEY, settings)
-      return readLocalSessionSettings(store)
+      return store.withSettingLock(LOCAL_SESSIONS_KEY, async tx => {
+        // Older settings pages omit computerUse. Preserve the admin's choice instead of applying the initial default.
+        if (!Object.hasOwn(request.body as object, "computerUse")) settings.computerUse = (await readLocalSessionSettings(tx)).computerUse
+        await tx.putSetting(LOCAL_SESSIONS_KEY, settings)
+        return readLocalSessionSettings(tx)
+      })
     },
   })
 }

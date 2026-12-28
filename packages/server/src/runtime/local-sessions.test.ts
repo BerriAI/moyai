@@ -199,6 +199,16 @@ it("stays off until an admin turns it on, and turning it off disconnects compute
   assert.equal((await start("hi")).status, 403)
 })
 
+it("preserves disabled app access when an older settings page saves", async t => {
+  const { enable, api } = await setup(t)
+  assert.equal((await enable({ enabled: true, computerUse: false })).status, 200)
+  const saved = await enable({ enabled: true, requireApproval: true })
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.body, { enabled: true, requireApproval: true, computerUse: false })
+  assert.deepEqual((await api("GET", "/api/admin/settings/local-sessions")).body, saved.body)
+  assert.equal((await enable({ enabled: true, computerUse: true })).body.computerUse, true)
+})
+
 it("keeps valid output and the terminal event around a malformed journal entry", async () => {
   const upstream = Readable.from([Buffer.from('{"type":"delta"}\nbad\n{"type":"complete"}\n')]) as IncomingMessage
   let output = "", seen = 0
