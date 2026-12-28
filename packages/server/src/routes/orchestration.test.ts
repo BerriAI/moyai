@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from "node:util"
 import Fastify from "fastify"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { ALWAYS_LOAD_TOOL_META, type Run, type RunnerTurnRequest } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, AutomationSchema, BotSchema, type Bot, type Run, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { githubPrincipal } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
@@ -1908,6 +1908,11 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(updated.automation.enabled, false)
     assert.equal(updated.automation.timezone, "UTC")
 
+    const picked = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id, harnessId: "codex", modelId: "openai/gpt-test",
+    })).result)
+    assert.deepEqual([picked.automation.harnessId, picked.automation.modelId], ["codex", "openai/gpt-test"])
+
     // Background caller can list, but mutation tools are not registered.
     const listedBg = parseJson((await call("run-bg", undefined, "list_automations")).result)
     assert.equal(listedBg.automations.length, 1)
@@ -1970,6 +1975,28 @@ describe("platform tools catalog and conversational automations", () => {
     const deleted = parseJson((await call("run-alice", undefined, "delete_automation", { id: created.automation.id })).result)
     assert.equal(deleted.deleted, true)
     assert.equal(parseJson((await call("run-alice", undefined, "list_automations")).result).automations.length, 0)
+  })
+
+  it("starts an automation's run on its own harness and model, the workspace default model, or its bot's pair", async (t) => {
+    const { config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const now = new Date().toISOString()
+    const start = async (id: string, patch: object, bot?: Bot) => {
+      const automation = AutomationSchema.parse({
+        id, name: id, ownerId: "alice", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Go", createdAt: now, updatedAt: now, ...patch,
+      })
+      await store.upsertAutomation(automation)
+      const task = await orchestrator.startTask({ automation, bot, userId: "alice", prompt: "Go" })
+      assert.ok(task)
+      return [task.session.harnessId, task.session.modelId, task.run.harnessId, task.run.modelId]
+    }
+    const pick = { harnessId: "codex", modelId: "openai/gpt-test" }
+    assert.deepEqual(await start("own", pick), ["codex", "openai/gpt-test", "codex", "openai/gpt-test"])
+    assert.deepEqual(await start("default", { harnessId: "claude-code" }), ["claude-code", config.defaultModel, "claude-code", config.defaultModel])
+    const bot = await store.upsertBot(BotSchema.parse({
+      id: "bot-pair", name: "Pair", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
+    }))
+    assert.deepEqual(await start("with-bot", { ...pick, botId: bot.id }, bot), ["claude-code", "bot-model", "claude-code", "bot-model"])
   })
 
   it("classifies moyai_api calls that throw before any HTTP response with a failed terminal", async (t) => {

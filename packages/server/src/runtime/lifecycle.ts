@@ -1229,7 +1229,8 @@ export class SessionOrchestrator {
           // Standalone work follows the bot's setting now, not the chat its result goes to.
           ...(!input.parentSessionId && bot && { incognito: bot.incognito ?? false }),
           harnessId: bot?.harnessId ?? automation?.harnessId,
-          blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
+          blueprintId: bot?.blueprintId ?? automation?.blueprintId,
+          modelId: bot ? bot.modelId : automation?.modelId ?? undefined,
           ...input.child,
         }, store)),
         taskKey: key, automationId: automation?.id ?? null,

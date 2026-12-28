@@ -447,6 +447,8 @@ export function registerOrchestration(
             repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional().describe("GitHub owner/name repository. Required for GitHub triggers."),
           }).nullable().optional().describe("Optional filter to scope Slack, webhook or GitHub events instead of matching all events."),
           botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
+          harnessId: z.string().trim().min(1).optional().describe("Harness for each run, e.g. 'claude-code' or 'codex' (default: this session's harness). Ignored with botId, since a bot brings its own."),
+          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run (default: the workspace default model). Ignored with botId, since a bot brings its own."),
           maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
         },
@@ -466,7 +468,7 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, or pause/resume it.",
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
@@ -483,6 +485,8 @@ export function registerOrchestration(
             repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
           }).nullable().optional(),
           botId: z.string().trim().min(1).nullable().optional(),
+          harnessId: z.string().trim().min(1).optional().describe("Harness for each run. Ignored while a bot is set."),
+          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
           maxConcurrency: z.number().int().min(1).optional(),
           enabled: z.boolean().optional(),
         },

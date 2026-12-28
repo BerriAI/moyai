@@ -1136,7 +1136,8 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
-        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions} ownerName={account?.name}
+        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions}
+          harnesses={harnesses} models={models} defaults={defaults} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
             void refreshSessions().catch(() => {})
