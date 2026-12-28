@@ -4181,6 +4181,7 @@ describe("ACP process reuse", () => {
     const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
     assert.ok(span)
     assert.equal(span.attributes["moyai.tool.error.type"], "computer.desktop_acquire_failed", JSON.stringify(span.status))
+    assert.equal(span.status.code, SpanStatusCode.ERROR)
     assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status }), /private display startup details|Could not prepare/)
   })
 
@@ -4201,6 +4202,13 @@ describe("ACP process reuse", () => {
       span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"],
     ]), [["outcome-0", "computer.cancelled"], ["outcome-1", undefined]])
     assert.equal(spans[0].attributes["moyai.tool.name"], "Computer · request_handoff")
+    // A cancel is neither a tool failure nor a success: unset status, named outcome, no exception event.
+    assert.deepEqual(spans[0].status, { code: SpanStatusCode.UNSET })
+    assert.equal(spans[0].attributes["moyai.tool.outcome"], "cancelled")
+    assert.deepEqual(spans[0].events, [])
+    // The same text from a tool that does not own the class stays a failure.
+    assert.equal(spans[1].status.code, SpanStatusCode.ERROR)
+    assert.equal(spans[1].attributes["moyai.tool.outcome"], undefined)
   })
 
   it("records allowlisted MCP and builtin tool failure classes on ACP spans", async t => {

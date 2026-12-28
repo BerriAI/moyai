@@ -13,6 +13,7 @@ import { agentIsolation, isolatedHarness, signalIsolatedHarness } from "../agent
 
 const exec = promisify(execFile)
 export const screen = { width: 1280, height: 800 }
+const PAGE_PROBE_MS = 2000
 export const resolution = `${screen.width}x${screen.height}`
 
 async function removeStaleDisplayLock() {
@@ -185,12 +186,21 @@ export class Display {
       context.once("close", () => { if (this.browser === context) this.browser = undefined })
     }
     const pages = this.browser.pages()
+    let stalled: Page | undefined
     for (const page of pages) {
       signal?.throwIfAborted()
-      if (await page.evaluate("document.visibilityState === 'visible'").catch(() => false)) return page
+      // A page that cannot run script never answers. Bound the probe so the call can still reach that page.
+      const probe = new AbortController()
+      const visible = await Promise.race([
+        page.evaluate("document.visibilityState === 'visible'").catch(() => false),
+        sleep(PAGE_PROBE_MS, undefined, { signal: probe.signal }).catch(() => undefined),
+      ])
+      probe.abort()
+      if (visible) return page
+      if (visible === undefined) stalled ??= page
     }
     signal?.throwIfAborted()
-    return pages.at(-1) ?? this.browser.newPage()
+    return stalled ?? pages.at(-1) ?? this.browser.newPage()
   }
 
   async native(name: string, args: Record<string, unknown>) {

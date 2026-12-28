@@ -30,7 +30,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -2560,8 +2560,13 @@ export class AcpBridge {
                     "moyai.tool.error.reason": browser.cause,
                   })
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
-                  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
-                  tool.span.recordException({ message: reason })
+                  if (isCancelledToolClass(type)) {
+                    // Not a tool failure, and not a success either: leave the status unset and name the outcome.
+                    tool.span.setAttribute("moyai.tool.outcome", "cancelled")
+                  } else {
+                    tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+                    tool.span.recordException({ message: reason })
+                  }
                   if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
                     deferSpanEnd = true
                     if (pendingDenialSpans.size === MAX_ACTIVE_TOOLS) endDenialSpan(pendingDenialSpans.keys().next().value!)
