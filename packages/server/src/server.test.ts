@@ -2807,6 +2807,25 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
+  it("keeps reply authors when forking after switching in place", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, index) => index === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { server, createSource, send } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const id = await createSource("First reply")
+        const url = `/api/sessions/${id}/switch-harness`
+        const switched = await server.app.inject({ method: "POST", url, payload: { harnessId: "codex", inPlace: true } })
+        assert.equal(switched.statusCode, 200, switched.body)
+        await send(id, "Second reply")
+        const fork = await server.app.inject({ method: "POST", url, payload: { harnessId: "claude-code" } })
+        assert.equal(fork.statusCode, 201, fork.body)
+        const events = await server.store.listEvents(fork.json().session.id)
+        const replies = events.filter(event => event.kind === "assistant_message")
+        assert.deepEqual(replies.map(event => event.payload.harnessId), ["claude-code", "codex"])
+        assert.deepEqual(replies.map(event => event.payload.harnessName), ["claude-code", "Codex"])
+      })
+    }
+  })
+
   it("keeps copied run identity and image access across queued prompts and subsequent switches", async t => {
     for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
