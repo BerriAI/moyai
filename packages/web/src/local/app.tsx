@@ -160,7 +160,11 @@ function App() {
     try {
       for (let step = 0; step < 16; step++) {
         const response = await fetch("/api/chat", { method: "POST", headers, body: JSON.stringify(turn), signal })
-        if (response.status === 413) throw new Error("Conversation too large. Download your files before reloading.")
+        if (response.status === 413) {
+          // Forget a turn that can never be sent so a shorter message still works.
+          turn.splice(messages.current.length)
+          throw new Error("Conversation too large. Download your files before reloading.")
+        }
         if (!response.ok) throw new Error("Model request failed. Check your key, model and endpoint.")
         const message: Message = await response.json()
         turn.push(message)
@@ -178,22 +182,23 @@ function App() {
     } finally {
       // Remember a turn that ended early. Every tool call needs a result for
       // the next request to be valid.
-      const answered = new Set(turn.map((message) => message.tool_call_id))
-      for (const call of turn.flatMap((message) => message.tool_calls ?? [])) {
-        if (!answered.has(call.id))
-          turn.push({ role: "tool", tool_call_id: call.id, content: "Interrupted before a result was recorded." })
-      }
+      const last = turn.map((message) => !!message.tool_calls).lastIndexOf(true)
+      for (const call of turn[last]?.tool_calls?.slice(turn.length - 1 - last) ?? [])
+        turn.push({ role: "tool", tool_call_id: call.id, content: "Interrupted before a result was recorded." })
       messages.current = turn
     }
   }
 
   // Assistant replies link to workspace files by relative path. Following one
-  // would leave the page and lose the workspace.
+  // would leave the page and lose the workspace. Other schemes keep the page.
   function open(event: MouseEvent) {
     const link = (event.target as Element).closest("a")
-    if (!link || link.target === "_blank") return
+    const href = link?.getAttribute("href")
+    if (!href || link!.target === "_blank" || /^[a-z][a-z\d+.-]*:/i.test(href)) return
     event.preventDefault()
-    const { pathname } = new URL(link.getAttribute("href") ?? "", "file:///workspace/")
+    // The address stays clean: a reload reads the access token from the hash.
+    if (href.startsWith("#")) return document.getElementById(href.slice(1))?.scrollIntoView()
+    const { pathname } = new URL(href, "file:///workspace/")
     const path = files.find((file) => encodeURI(file) === pathname || file === pathname)
     if (path) void run((signal) => download(path, signal))
   }

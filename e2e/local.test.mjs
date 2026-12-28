@@ -151,6 +151,8 @@ test("load JavaScript on demand and limit access and runtime", async (t) => {
   await page.getByText(/Exit 1/).waitFor()
   await send(`$ js -e '(async () => { while (true) await 0 })()'`)
   await page.getByText(/Exit 1/).nth(1).waitFor()
+  await send(`$ js -e '(async () => { await 0; throw new Error("late") })()'`)
+  await page.getByText(/js: late\s+Exit 1/).waitFor()
   await send("$ cat hello.js")
   await page
     .getByText(/console.log.*\s+Exit 0/)
