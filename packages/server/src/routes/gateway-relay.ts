@@ -98,6 +98,11 @@ function mcpSignalStatus(signal: string) {
     .exec(signal)?.slice(1).find(Boolean)) || undefined
 }
 
+// A bare "timeout" is a transient failure unless the text is about a timeout argument ("timeout must be positive",
+// "invalid timeout"). "limit exceeded" is a rate or quota limit unless it names a size ("page size limit exceeded").
+const mcpTimeoutSignal = /\b(?:timed out|deadline exceeded|ETIMEDOUT|TimeoutError)\b|(?<!\b(?:invalid|unsupported|unknown|bad|negative|missing)\s)\btimeout\b(?!\s(?:must|should|cannot|can't|is|was|value|parameter|argument|option|field|setting)\b)/i
+const mcpRateLimitSignal = /\b(?:rate[ -]limit(?:ed|ing)?|quota exceeded|too many requests)\b|(?<!\b(?:size|length|depth|page|rows?|results?|characters?|tokens?|lines?|bytes?|files?|memory|recursion)\s)\blimit (?:is )?exceeded\b/i
+
 function classifyMcpToolError(error: unknown, blocks: string[] = []) {
   const fields = mcpErrorFields(error)
   const candidates = [fields?.detail, fields?.message, typeof error === "string" ? error : undefined, ...blocks]
@@ -117,11 +122,11 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
     : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i) ? "permission_denied"
-    : fields?.code === -32001 || matches(/\b(?:timed out|(?:request|gateway|connection|read|socket|operation) timeout|deadline exceeded|ETIMEDOUT|TimeoutError)\b/i) ? "upstream_timeout"
+    : fields?.code === -32001 || matches(mcpTimeoutSignal) ? "upstream_timeout"
     : matches(/\b(?:aborted|cancelled|canceled|AbortError)\b/i) ? "cancelled"
     : matches(/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i) ? "credential_handoff_required"
     : matches(/\b(?:not found|missing upload|upload (?:is )?missing)\b/i) ? "not_found"
-    : matches(/\b(?:rate[ -]limit(?:ed|ing)?|quota exceeded|too many requests)\b/i) ? "rate_limited"
+    : matches(mcpRateLimitSignal) ? "rate_limited"
     : matches(/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN)\b/i) ? "upstream_connection_error"
     : "tool_failed"
   const detail = code === "invalid_arguments" && parseError && /\bfailed to parse filter_json:/i.test(parseError)
