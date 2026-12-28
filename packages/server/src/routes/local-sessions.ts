@@ -41,7 +41,7 @@ export function registerLocalSessionRoutes(
       if (actingUser(request)) return reply.code(403).send({ error: "An admin has to change this in Settings." })
       const settings = LocalSessionSettingsSchema.parse(request.body)
       await store.putSetting(LOCAL_SESSIONS_KEY, settings)
-      return settings
+      return readLocalSessionSettings(store)
     },
   })
 }

@@ -185,6 +185,7 @@ test("picks this computer in the composer", { skip: skip || skipPage, timeout: 1
   await delay(500)
   assert.equal(await runOn.count(), 0, "hidden until an admin turns local sessions on")
   await api("PUT", "/api/admin/settings/local-sessions", { enabled: true })
+  await page.route("**/api/computers", route => route.fulfill({ status: 503, json: { error: "Temporarily unavailable" } }), { times: 1 })
   await page.reload()
   await runOn.click()
   // Sending while the app still connects must not start the task in the cloud.

@@ -1,4 +1,4 @@
-import { OWNER_ONLY, readLocalSessionSettings, sessionYoloAllowed } from "../runtime/local-sessions.js"
+import { OWNER_ONLY, sessionYoloAllowed } from "../runtime/local-sessions.js"
 import { randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
@@ -435,10 +435,6 @@ export function registerSessionRoutes(
     const backlog = input.boardStage === "backlog"
     if (input.computer) {
       if (input.botId || input.parentSessionId || backlog || actingUser(request)) return reply.code(400).send({ error: "Only a new chat of your own can run on your computer." })
-      if (!(await readLocalSessionSettings(store)).enabled) return reply.code(403).send({ error: "An admin has not turned on local sessions." })
-      const [computer] = await store.listComputers({ id: input.computer.id })
-      if (computer?.userId !== user.id) return reply.code(404).send({ error: "Computer not found" })
-      if (!computer.online) return reply.code(409).send({ error: `${computer.name} is offline. Open the Moyai app there and try again.` })
     }
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
