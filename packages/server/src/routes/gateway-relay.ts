@@ -92,27 +92,27 @@ function mcpErrorFields(value: unknown) {
   return value as { code?: unknown; status?: unknown; detail?: unknown; message?: unknown }
 }
 
-function mcpSignalStatus(line: string) {
-  return Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/i
-    .exec(line)?.slice(1).find(Boolean)) || undefined
+function mcpSignalStatus(signal: string) {
+  return Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/im
+    .exec(signal)?.slice(1).find(Boolean)) || undefined
 }
 
 function classifyMcpToolError(error: unknown, blocks: string[] = []) {
   const fields = mcpErrorFields(error)
   const candidates = [fields?.detail, fields?.message, typeof error === "string" ? error : undefined, ...blocks]
   const signals = candidates.filter((candidate): candidate is string => typeof candidate === "string")
-    .map(candidate => candidate.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0])
+    .map(candidate => candidate.trimStart())
   const statuses = signals.map(mcpSignalStatus)
   const status = typeof fields?.status === "number" && Number.isInteger(fields.status) && fields.status >= 400 && fields.status <= 599
     ? fields.status : statuses.find(Boolean)
-  const matches = (pattern: RegExp) => signals.some(line => pattern.test(line))
-  const parseError = signals.find(isMcpArgumentParseFailure)
+  const matches = (pattern: RegExp) => signals.some(signal => pattern.test(signal))
+  const parseError = signals.map(signal => signal.split(/[\r\n\u2028\u2029]/, 1)[0]).find(isMcpArgumentParseFailure)
   const code = typeof fields?.code === "string" && Object.hasOwn(mcpToolCauses, fields.code) ? fields.code as McpToolCode
     : fields?.code === -32601 ? "tool_unavailable"
     : status !== undefined ? mcpToolHttpErrorCode(status)
     : fields?.code === -32602 && matches(/\bTool [\w.-]{1,128} not found\b/i) ? "tool_unavailable"
     : fields?.code === -32602 || parseError ||
-      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i) ? "invalid_arguments"
+      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/im) ? "invalid_arguments"
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
     : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i) ? "permission_denied"

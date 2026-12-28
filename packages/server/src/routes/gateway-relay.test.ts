@@ -775,6 +775,7 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: { error: { code: -32000, message: "issue not found", data: { secret } } },
       code: "not_found", retryable: false, sse: true },
     { body: textError("request timed out"), code: "upstream_timeout", retryable: true },
+    { body: textError("Search failed\nrequest timed out"), code: "upstream_timeout", retryable: true, detail: "Search failed" },
     { body: textError("requires authorization"), code: "upstream_auth", retryable: false },
     { body: textError("too many requests"), code: "rate_limited", retryable: true },
     { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
@@ -806,7 +807,7 @@ it("returns safe connector failure causes and retryability in tool results and r
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   provider.register()
   t.after(async () => { await provider.shutdown(); trace.disable() })
-  for (const [id, { code, retryable, sse, http, status }] of cases.entries()) await t.test(String(id), async () => {
+  for (const [id, { code, retryable, sse, http, status, detail }] of cases.entries()) await t.test(String(id), async () => {
     exporter.reset()
     const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pylon-search_issues" } })
     assert.equal(response.statusCode, 200)
@@ -825,6 +826,7 @@ it("returns safe connector failure causes and retryability in tool results and r
     assert.equal(error.retryable, retryable)
     assert.equal(error.status, http ?? status)
     assert.ok(error.message.length > 0 && error.message.length <= 200)
+    if (detail) assert.equal(error.message, detail)
     if (id === 0) assert.match(error.message, /filter_json/i)
     if (id === 1 || id === 2) assert.match(error.message, /cursor expired/i)
     const span = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_request")
