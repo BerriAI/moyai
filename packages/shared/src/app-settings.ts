@@ -6,6 +6,7 @@ export interface GatewayLoginRegistrationSummary {
 }
 
 export interface GatewayOptionsInput {
+  adminMcpEnabled?: boolean
   requestTagsEnabled?: boolean | null
   extraRequestTags?: string[] | null
   /** JSON string of a static LiteLLM OAuth registration, null to clear, undefined to keep existing. */
@@ -13,6 +14,7 @@ export interface GatewayOptionsInput {
 }
 
 export interface GatewayOptionsView {
+  adminMcpEnabled: boolean
   requestTagsEnabled: boolean
   extraRequestTags: string[]
   hasLoginRegistration: boolean

@@ -20,6 +20,7 @@ import { AccountLogin } from "../auth/account-login.js"
 import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { GatewayAppOptions } from "../gateway/app-options.js"
 import { GatewayLogin, RenewalUnavailable, SignInRequired } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
@@ -694,13 +695,47 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
 // Shared setup for the MCP relay tests below: an authorized user, a running
 // run, and a sender bound to its MCP credential. The global fetch mock must be
 // installed before calling this, because the sign-in exchanges a token.
+it("requires a live Admin MCP opt-in and a new personal grant, isolated from connector sessions", async t => {
+  const paths: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    paths.push(url)
+    const headers = new Headers(init?.headers)
+    assert.equal(headers.get("x-mcp-servers"), null)
+    assert.equal(headers.get("authorization"), `DPoP ${token.access_token}`)
+    return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } }, { headers: { "mcp-session-id": "native-admin" } })
+  })
+  const { app, authorize, options } = await mcpRelay(t)
+  const call = (grant: string | undefined, path = "admin/mcp", headers: Record<string, string> = {}) => app.inject({
+    method: "POST", url: `/api/internal/gateway/${path}`, headers: { authorization: `Bearer ${grant}`, ...headers },
+    payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+  })
+  const old = await authorize("admin-off")
+  assert.equal((await call(old.gatewayMcpToken)).statusCode, 403)
+  assert.equal((await options.save({ adminMcpEnabled: true })).adminMcpEnabled, true)
+  assert.equal((await call(old.gatewayMcpToken)).statusCode, 403)
+  assert.equal((await call((await authorize("connector-only", "docs")).gatewayMcpToken)).statusCode, 403)
+  const active = await authorize("admin-on")
+  assert.equal((await call(active.gatewayApiKey)).statusCode, 401)
+  const response = await call(active.gatewayMcpToken)
+  assert.equal(response.statusCode, 200, response.body)
+  const sessionId = String(response.headers["mcp-session-id"])
+  assert.notEqual(sessionId, "native-admin")
+  assert.equal((await call(active.gatewayMcpToken, "mcp", { "mcp-session-id": sessionId })).statusCode, 404)
+  assert.equal((await options.reset()).adminMcpEnabled, false)
+  assert.equal((await call(active.gatewayMcpToken)).statusCode, 403)
+  assert.deepEqual(paths, [issuer + "/admin/mcp"])
+})
+
 async function mcpRelay(t: TestContext) {
   const server = await createServer({ config })
   t.after(() => server.close())
   const { store } = server
   const login = new GatewayLogin(config, store)
   const relayLogin = delegated(login, store)
-  const gateway = new LiteLLMGateway(config, relayLogin)
+  const options = new GatewayAppOptions(config, store)
+  const gateway = new LiteLLMGateway(config, relayLogin, undefined, options)
   const app = Fastify()
   t.after(() => app.close())
   registerGatewayRelay(app, relayLogin, store, gateway)
@@ -727,7 +762,7 @@ async function mcpRelay(t: TestContext) {
     })
   }
   const runId = "mcp-shared-run"
-  return { send: await caller(runId), runId, caller, login, relayLogin, store, user, app, authorize }
+  return { options, send: await caller(runId), runId, caller, login, relayLogin, store, user, app, authorize }
 }
 
 it("preserves the status and safe cause of an MCP initialize failure", async t => {

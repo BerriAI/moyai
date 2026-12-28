@@ -826,7 +826,7 @@ export function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): U
 }
 
 export function gatewayMcpServers(
-  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl">,
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -841,12 +841,9 @@ export function gatewayMcpServers(
       headers.push({ name, value })
     }
   }
-  return [{
-    type: "http",
-    name: "litellm",
-    url: new URL("mcp", base).href,
-    headers,
-  }]
+  const servers: McpServer[] = [{ type: "http", name: "litellm", url: new URL("mcp", base).href, headers }]
+  if (req.adminMcp) servers.push({ type: "http", name: "litellm_admin", url: new URL("admin/mcp", base).href, headers })
+  return servers
 }
 
 // Only the runner can supply these endpoints, after parsing the wire request.
@@ -1159,7 +1156,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -1519,6 +1516,7 @@ export class AcpBridge {
     writerEpoch: number
     gatewayBaseUrl: string
     gatewayMcpToken?: string
+    adminMcp?: boolean
     slack?: { url: string; token: string }
     slackFiles?: { url: string; token: string }
   }): Promise<{ attached: boolean; servers: string[] }> {

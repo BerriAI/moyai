@@ -701,6 +701,11 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.deepEqual(gatewayMcpServers(request), [])
     assert.deepEqual(gatewayMcpServers(request, { mcpCapabilities: { sse: true } }), [])
     assert.deepEqual(gatewayMcpServers({ ...request, gatewayBaseUrl: "https://gateway.example.test/v1" }, http), [])
+    assert.deepEqual(gatewayMcpServers({ ...request, adminMcp: true }, http).map(server => server.name), ["litellm", "litellm_admin"])
+    assert.deepEqual(gatewayMcpServers({ ...request, adminMcp: true }, http)[1], {
+      type: "http", name: "litellm_admin", url: "https://moyai.example.test/prefix/api/internal/gateway/admin/mcp",
+      headers: [{ name: "Authorization", value: "Bearer mcp-credential" }],
+    })
     assert.deepEqual(gatewayMcpServers(request, http), [{
       type: "http", name: "litellm", url: "https://moyai.example.test/prefix/api/internal/gateway/mcp",
       headers: [{ name: "Authorization", value: "Bearer mcp-credential" }],

@@ -4,6 +4,11 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
 import { automationCreator, humanRunPrincipal } from "./grants.js"
 
+export function adminMcpSession(run: Run, session: Session) {
+  return !session.botId && !session.unpersonalized && session.userId === run.initiatorUserId &&
+    (run.initiatorSource === "web" || run.initiatorSource === "slack" || run.initiatorSource === "teams")
+}
+
 export class GatewayCredentials {
   constructor(private readonly store: Store, private readonly gateway: LiteLLMGateway) {}
 

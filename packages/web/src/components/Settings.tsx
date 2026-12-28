@@ -225,8 +225,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
-                    ? "Configure LiteLLM request tags and static OAuth login registration for this deployment."
-                    : "Configure LiteLLM request tags for this deployment."} />
+                    ? "Configure LiteLLM Admin MCP, request tags and static OAuth login registration for this deployment."
+                    : "Configure LiteLLM Admin MCP and request tags for this deployment."} />
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
               </section>
         )}
