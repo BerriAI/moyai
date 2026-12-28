@@ -805,48 +805,61 @@ createInterface({ input: process.stdin }).on("line", line => {
     await assert.rejects(access(join(restored, "corrupt", "stored-credentials")), { code: "ENOENT" })
   })
 
-  it("applies hard exclusions to tracked files and their parent directories", async t => {
+  it("restores a clean checkout when tracked files match secret patterns", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tracked-secrets-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, "repositories", "org", "app")
+    const restored = join(root, "restored")
+    const restoredRepo = join(restored, "repositories", "org", "app")
+    const tracked = [
+      ".env", ".env.local", ".env.test/fixture.txt", ".netrc", ".npmrc", "certs/ca.pem", "certs/server.key",
+      "certs/client.p12", "credentials/loader.py", "src/credentials.json", "src/secrets.json",
+      "config/.hidden.key/fixture.txt", "node_modules/vendored/index.js", ".cache/pip/fixture.txt", "index.ts",
+    ]
+    const untracked = [
+      "local.pem", ".env.production", "nested/.npmrc", "credentials/token", "certs/.netrc", "node_modules/installed/index.js",
+    ]
+    const write = async (name: string, content: string) => {
+      await mkdir(dirname(join(repo, name)), { recursive: true })
+      await writeFile(join(repo, name), content)
+    }
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    for (const name of tracked) await write(name, "committed\n")
+    await symlink("ca.pem", join(repo, "certs", "latest.pem"))
+    execFileSync("git", ["-C", repo, "add", "-f", "--all"])
+    execFileSync("git", ["-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "fixture"])
+    for (const name of untracked) await write(name, "local-only\n")
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(execFileSync("git", ["-C", restoredRepo, "status", "--porcelain", "--untracked-files=no"], { encoding: "utf8" }), "")
+    for (const name of untracked) {
+      await assert.rejects(access(join(restoredRepo, name)), { code: "ENOENT" }, name)
+    }
+  })
+
+  it("keeps tracked files but not runtime state or files in excluded checkouts", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-tracked-excludes-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
+    const cached = join(src, ".cache", "uv", "checkout")
     const restored = join(root, "restored")
     execFileSync("git", ["init", "--quiet", src])
-    const bin = join(root, "bin")
-    await mkdir(bin)
-    await writeFile(join(bin, "tar"), [
-      "#!/bin/sh",
-      "for arg do",
-      '  if [ "${previous:-}" = "-T" ]; then cp "$arg" "$(dirname "$0")/manifest" || exit; fi',
-      "  previous=$arg",
-      "done",
-      'PATH=${PATH#*:} exec tar "$@"',
-    ].join("\n"), { mode: 0o700 })
-    const excluded = [
-      "credentials/x.ts",
-      "node_modules/foo/secret.js",
-      "config/.env.local",
-      "config/.env.test/secret.ts",
-      "config/.hidden.key/secret.ts",
-      ".codex/.tmp/secret.ts",
-    ]
-    for (const name of ["github-credentials.ts", ...excluded]) {
+    execFileSync("git", ["init", "--quiet", cached])
+    const excluded = [".codex/.tmp/secret.ts", ".moyai/memories/team.md"]
+    for (const name of ["credentials/x.ts", ...excluded, ".cache/uv/checkout/ca.pem"]) {
       await mkdir(dirname(join(src, name)), { recursive: true })
       await writeFile(join(src, name), "fixture\n")
     }
-    execFileSync("git", ["-C", src, "add", "-f", "--", "github-credentials.ts", ...excluded])
+    execFileSync("git", ["-C", src, "add", "-f", "--", "credentials/x.ts", ...excluded])
+    execFileSync("git", ["-C", cached, "add", "--", "ca.pem"])
 
-    const path = process.env.PATH
-    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
-    try {
-      await bundleAndExtract(src, restored)
-    } finally {
-      if (path === undefined) delete process.env.PATH
-      else process.env.PATH = path
-    }
+    await bundleAndExtract(src, restored)
 
-    assert.deepEqual((await readFile(join(bin, "manifest"), "latin1")).split("\0").filter(Boolean), ["./github-credentials.ts"])
-    assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "fixture\n")
-    for (const name of excluded) {
+    assert.equal(await readFile(join(restored, "credentials/x.ts"), "utf8"), "fixture\n")
+    for (const name of [...excluded, ".cache/uv/checkout/ca.pem"]) {
       await assert.rejects(access(join(restored, name)), { code: "ENOENT" }, name)
     }
   })
@@ -860,13 +873,15 @@ createInterface({ input: process.stdin }).on("line", line => {
     await mkdir(repo, { recursive: true })
     execFileSync("git", ["init", "--quiet", repo])
     await writeFile(join(repo, "github-credentials.ts"), "tracked")
-    await writeFile(join(repo, ".env.test"), "excluded")
+    await writeFile(join(repo, ".env.test"), "tracked")
+    await writeFile(join(repo, ".env.production"), "excluded")
     execFileSync("git", ["-C", repo, "add", "-f", "--", "github-credentials.ts", ".env.test"])
 
     await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(join(restored, ".env.local", "repo", "github-credentials.ts"), "utf8"), "tracked")
-    await assert.rejects(access(join(restored, ".env.local", "repo", ".env.test")), { code: "ENOENT" })
+    assert.equal(await readFile(join(restored, ".env.local", "repo", ".env.test"), "utf8"), "tracked")
+    await assert.rejects(access(join(restored, ".env.local", "repo", ".env.production")), { code: "ENOENT" })
   })
 
   it("keeps the Git markers found before an unreadable directory", { skip: process.getuid?.() === 0 }, async t => {
@@ -1582,7 +1597,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.match(JSON.stringify(events.at(-1)), /\[REDACTED\]/)
   })
 
-  it("restores tracked env examples from nested repositories without restoring local env files", async t => {
+  it("restores tracked env files from nested repositories without restoring local env files", async t => {
     const source = await mkdtemp(join(tmpdir(), "moyai-env-src-"))
     const restored = await mkdtemp(join(tmpdir(), "moyai-env-dst-"))
     t.after(async () => {
@@ -1595,7 +1610,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     await mkdir(join(checkout, "subproject"), { recursive: true })
     execFileSync("git", ["init", "--quiet"], { cwd: checkout })
     await writeFile(join(checkout, template), "DEMO_VALUE=default\n")
-    await writeFile(join(checkout, ".env.production"), "LOCAL_VALUE=not-for-checkpoints\n")
+    await writeFile(join(checkout, ".env.production"), "DEMO_VALUE=production\n")
     execFileSync("git", ["add", "--", template, ".env.production"], { cwd: checkout })
     await writeFile(join(checkout, template), "DEMO_VALUE=edited\n")
     await writeFile(join(checkout, ".env.example"), "UNTRACKED_VALUE=not-for-checkpoints\n")
@@ -1604,7 +1619,8 @@ createInterface({ input: process.stdin }).on("line", line => {
     await bundleAndExtract(source, restored)
 
     assert.equal(await readFile(join(restored, repository, template), "utf8"), "DEMO_VALUE=edited\n")
-    for (const file of [".env.example", ".env.local", ".env.production"]) {
+    assert.equal(await readFile(join(restored, repository, ".env.production"), "utf8"), "DEMO_VALUE=production\n")
+    for (const file of [".env.example", ".env.local"]) {
       await assert.rejects(() => access(join(restored, repository, file)), { code: "ENOENT" })
     }
   })
