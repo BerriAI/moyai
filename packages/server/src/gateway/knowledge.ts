@@ -167,7 +167,9 @@ export class Knowledge {
       } catch (error) {
         // A lost response can hide a delete that went through, so look before
         // undoing: the copy goes only while the original is known to remain.
-        const original = await send(request, path).then(() => "present", e => e instanceof AccountError && e.statusCode === 403 ? "gone" : "unknown")
+        // Only a 404 says it is gone: a denied or failed read leaves the outcome unknown.
+        const original = await request(path, { method: "GET", signal: AbortSignal.timeout(10000) })
+          .then(r => r.ok ? "present" : r.status === 404 ? "gone" : "unknown", () => "unknown")
         if (original === "gone") return moved
         if (original === "present" && await this.change(copy.memory_id).then(() => true, () => false)) throw error
         throw new AccountError("This entry may now be saved in both spaces. Check both and delete the one you don’t want.", 502)

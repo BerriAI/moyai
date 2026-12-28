@@ -103,6 +103,7 @@ it("backfills once, preserves the agent through renames, and updates only the de
   let registered: object[] = []
   let identity = ""
   let deleted = false
+  let denied = false
   settings.request = async (connection, path, init) => {
     const body = init.body && JSON.parse(String(init.body))
     if (path === "/memory/settings") return Response.json({ enabled: true })
@@ -473,6 +474,7 @@ it("moves a fact to another space by saving a copy there and removing the origin
   let failDelete = false
   let failCleanup = false
   let deleted = false
+  let denied = false
   const knowledge = new Knowledge(async (path, init) => {
     const method = init.method ?? "GET"
     calls.push([method, path, init.body ? JSON.parse(String(init.body)) : undefined])
@@ -480,6 +482,7 @@ it("moves a fact to another space by saving a copy there and removing the origin
     if (method === "DELETE") return (path.endsWith(copy) ? failCleanup : failDelete) ? Response.json({}, { status: 500 }) : Response.json({})
     if (path.endsWith(copy)) return Response.json({ ...fact, ...team, memory_id: copy })
     // The original is gone once a delete went through, even when its response was lost.
+    if (denied && calls.some(([m]) => m === "DELETE")) return Response.json({}, { status: 403 })
     if (deleted && calls.some(([m, p]) => m === "DELETE" && p.endsWith(fact.memory_id))) return Response.json({}, { status: 404 })
     return Response.json({ ...fact, ...personal })
   })
@@ -509,6 +512,11 @@ it("moves a fact to another space by saving a copy there and removing the origin
   failCleanup = false
   deleted = true
   assert.deepEqual(await knowledge.change(fact.memory_id, "new", "team", team.scope_id), { ok: true, memory_id: copy })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
+  // A denied read does not prove the original is gone, so the move is not reported as done.
+  calls = []
+  denied = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502, message: /both spaces/ })
   assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
   await assert.rejects(() => knowledge.change(fact.memory_id, "new", undefined, team.scope_id), { statusCode: 400 })
 })
