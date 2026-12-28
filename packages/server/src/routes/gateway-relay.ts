@@ -117,11 +117,11 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
     : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i) ? "permission_denied"
-    : fields?.code === -32001 || matches(/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i) ? "upstream_timeout"
+    : fields?.code === -32001 || matches(/\b(?:timed out|(?:request|gateway|connection|read|socket|operation) timeout|deadline exceeded|ETIMEDOUT|TimeoutError)\b/i) ? "upstream_timeout"
     : matches(/\b(?:aborted|cancelled|canceled|AbortError)\b/i) ? "cancelled"
     : matches(/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i) ? "credential_handoff_required"
     : matches(/\b(?:not found|missing upload|upload (?:is )?missing)\b/i) ? "not_found"
-    : matches(/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|quota exceeded|too many requests)\b/i) ? "rate_limited"
+    : matches(/\b(?:rate[ -]limit(?:ed|ing)?|quota exceeded|too many requests)\b/i) ? "rate_limited"
     : matches(/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN)\b/i) ? "upstream_connection_error"
     : "tool_failed"
   const detail = code === "invalid_arguments" && parseError && /\bfailed to parse filter_json:/i.test(parseError)

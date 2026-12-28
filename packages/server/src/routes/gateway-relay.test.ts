@@ -779,6 +779,10 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: textError("Search timed out\n404: result identifier"), code: "upstream_timeout", retryable: true, detail: "Search timed out" },
     { body: textError("requires authorization"), code: "upstream_auth", retryable: false },
     { body: textError("too many requests"), code: "rate_limited", retryable: true },
+    { body: textError("timeout must be positive"), code: "tool_failed", retryable: false },
+    { body: textError("page size limit exceeded"), code: "tool_failed", retryable: false },
+    { body: textError("Request timeout"), code: "upstream_timeout", retryable: true },
+    { body: textError("Rate limit is exceeded"), code: "rate_limited", retryable: true },
     { body: textError("cursor expired"), code: "tool_failed", retryable: false, bom: true },
     { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
     { body: { result: { isError: true, content: [
