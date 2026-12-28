@@ -778,6 +778,9 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: textError("requires authorization"), code: "upstream_auth", retryable: false },
     { body: textError("too many requests"), code: "rate_limited", retryable: true },
     { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
+    { body: { result: { isError: true, content: [
+      { type: "text", text: "Search failed" }, { type: "text", text: "HTTP 503 Service Unavailable" },
+    ] } }, code: "upstream_error", retryable: true, status: 503 },
     { http: 502, code: "upstream_error", retryable: true },
     { http: 503, code: "upstream_error", retryable: true },
     { http: 403, code: "upstream_auth", retryable: false },
@@ -803,7 +806,7 @@ it("returns safe connector failure causes and retryability in tool results and r
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   provider.register()
   t.after(async () => { await provider.shutdown(); trace.disable() })
-  for (const [id, { code, retryable, sse, http }] of cases.entries()) await t.test(String(id), async () => {
+  for (const [id, { code, retryable, sse, http, status }] of cases.entries()) await t.test(String(id), async () => {
     exporter.reset()
     const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pylon-search_issues" } })
     assert.equal(response.statusCode, 200)
@@ -812,13 +815,15 @@ it("returns safe connector failure causes and retryability in tool results and r
       return
     }
     assert.ok(!response.body.includes(secret))
-    const payload = response.json()
+    const payload = sse
+      ? JSON.parse(response.body.split(/\r?\n/).find(line => line.startsWith("data: "))!.slice(6))
+      : response.json()
     assert.equal(payload.id, id)
     assert.equal(payload.result.isError, true)
     const { error } = JSON.parse(payload.result.content[0].text)
     assert.equal(error.code, code)
     assert.equal(error.retryable, retryable)
-    assert.equal(error.status, http)
+    assert.equal(error.status, http ?? status)
     assert.ok(error.message.length > 0 && error.message.length <= 200)
     if (id === 0) assert.match(error.message, /filter_json/i)
     if (id === 1 || id === 2) assert.match(error.message, /cursor expired/i)
@@ -828,6 +833,60 @@ it("returns safe connector failure causes and retryability in tool results and r
     assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code)
     assert.equal(span.attributes["moyai.tool.error.detail"], error.message)
     assert.ok(!JSON.stringify([span.status, span.attributes, span.events]).includes(secret))
+  })
+})
+
+it("forwards SSE keepalives and progress before the matching connector error", { timeout: 10_000 }, async t => {
+  const fetchActual = globalThis.fetch
+  const encoder = new TextEncoder()
+  const keepalive = ": ping\r\n\r\n"
+  const progress = 'event: message\r\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n'
+  let upstream!: ReadableStreamDefaultController<Uint8Array>
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(input) === issuer + "/token") return Response.json(token)
+    if (String(input) === issuer + "/model/info") return Response.json({ data: [] })
+    if (String(input) !== issuer + "/mcp") return fetchActual(input, init)
+    return new Response(new ReadableStream({ start(controller) {
+      upstream = controller
+      controller.enqueue(encoder.encode(keepalive))
+    } }), { headers: { "content-type": "text/event-stream" } })
+  })
+  const { app, authorize } = await mcpRelay(t)
+  const access = await authorize("pylon-sse-run")
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 })
+  const response = await fetchActual(origin + "/api/internal/gateway/mcp", {
+    method: "POST",
+    headers: { authorization: "Bearer " + access.gatewayMcpToken, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "pylon-search_issues" } }),
+    signal: AbortSignal.timeout(3000),
+  })
+  assert.equal(response.status, 200)
+  const reader = response.body!.getReader()
+  let body = ""
+  async function readPrefix(prefix: string) {
+    while (body.length < prefix.length) {
+      const { done, value } = await reader.read()
+      assert.ok(!done)
+      body += Buffer.from(value).toString()
+    }
+    assert.equal(body, prefix)
+  }
+  await readPrefix(keepalive)
+  upstream.enqueue(encoder.encode(progress))
+  await readPrefix(keepalive + progress)
+  upstream.enqueue(encoder.encode('event: message\r\ndata: {"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"cursor expired"}]}}\r\n\r\n'))
+  upstream.close()
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    body += Buffer.from(value).toString()
+  }
+  const last = body.split(/\r?\n/).filter(line => line.startsWith("data: ")).at(-1)!
+  const payload = JSON.parse(last.slice(6))
+  assert.equal(payload.id, 1)
+  assert.equal(payload.result.isError, true)
+  assert.deepEqual(JSON.parse(payload.result.content[0].text), {
+    error: { code: "tool_failed", message: "cursor expired", retryable: false },
   })
 })
 

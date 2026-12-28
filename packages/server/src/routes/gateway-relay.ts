@@ -92,35 +92,42 @@ function mcpErrorFields(value: unknown) {
   return value as { code?: unknown; status?: unknown; detail?: unknown; message?: unknown }
 }
 
-function classifyMcpToolError(error: unknown, text: unknown) {
+function mcpSignalStatus(line: string) {
+  return Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/i
+    .exec(line)?.slice(1).find(Boolean)) || undefined
+}
+
+function classifyMcpToolError(error: unknown, blocks: string[] = []) {
   const fields = mcpErrorFields(error)
-  const candidates = [fields?.detail, fields?.message, typeof error === "string" ? error : undefined, text]
+  const candidates = [fields?.detail, fields?.message, typeof error === "string" ? error : undefined, ...blocks]
   const signals = candidates.filter((candidate): candidate is string => typeof candidate === "string")
-    .map(candidate => candidate.trimStart())
-  const head = signals[0] ?? ""
+    .map(candidate => candidate.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0])
+  const statuses = signals.map(mcpSignalStatus)
   const status = typeof fields?.status === "number" && Number.isInteger(fields.status) && fields.status >= 400 && fields.status <= 599
-    ? fields.status
-    : Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/i
-      .exec(head.split(/\r?\n/, 1)[0])?.slice(1).find(Boolean)) || undefined
+    ? fields.status : statuses.find(Boolean)
+  const matches = (pattern: RegExp) => signals.some(line => pattern.test(line))
+  const parseError = signals.find(isMcpArgumentParseFailure)
   const code = typeof fields?.code === "string" && Object.hasOwn(mcpToolCauses, fields.code) ? fields.code as McpToolCode
     : fields?.code === -32601 ? "tool_unavailable"
     : status !== undefined ? mcpToolHttpErrorCode(status)
-    : fields?.code === -32602 && /\bTool [\w.-]{1,128} not found\b/i.test(head) ? "tool_unavailable"
-    : fields?.code === -32602 || isMcpArgumentParseFailure(head) ||
-      /^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(head) ? "invalid_arguments"
-    : /\bresponse(?: body)? exceeds (?:the )?maximum size\b/i.test(head) ? "response_too_large"
-    : /\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i.test(head) ? "upstream_auth"
-    : /\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(head) ? "permission_denied"
-    : fields?.code === -32001 || /\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(head) ? "upstream_timeout"
-    : /\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(head) ? "cancelled"
-    : /\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(head) ? "credential_handoff_required"
-    : /\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(head) ? "not_found"
-    : /\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|quota exceeded|too many requests)\b/i.test(head) ? "rate_limited"
-    : /\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN)\b/i.test(head) ? "upstream_connection_error"
+    : fields?.code === -32602 && matches(/\bTool [\w.-]{1,128} not found\b/i) ? "tool_unavailable"
+    : fields?.code === -32602 || parseError ||
+      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i) ? "invalid_arguments"
+    : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
+    : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
+    : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i) ? "permission_denied"
+    : fields?.code === -32001 || matches(/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i) ? "upstream_timeout"
+    : matches(/\b(?:aborted|cancelled|canceled|AbortError)\b/i) ? "cancelled"
+    : matches(/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i) ? "credential_handoff_required"
+    : matches(/\b(?:not found|missing upload|upload (?:is )?missing)\b/i) ? "not_found"
+    : matches(/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|quota exceeded|too many requests)\b/i) ? "rate_limited"
+    : matches(/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN)\b/i) ? "upstream_connection_error"
     : "tool_failed"
-  const detail = code === "invalid_arguments" && isMcpArgumentParseFailure(head) && /\bfailed to parse filter_json:/i.test(head)
+  const detail = code === "invalid_arguments" && parseError && /\bfailed to parse filter_json:/i.test(parseError)
     ? "Invalid filter JSON in filter_json."
-    : code === "upstream_auth" ? undefined : signals.map(safeMcpErrorDetail).find(Boolean)
+    : code === "upstream_auth" ? undefined : safeMcpErrorDetail(fields?.detail) ??
+      safeMcpErrorDetail(status === undefined ? undefined : signals[statuses.indexOf(status)]) ??
+      signals.map(safeMcpErrorDetail).find(Boolean)
   return { code, status, detail }
 }
 
@@ -130,47 +137,39 @@ function mcpToolError(message: unknown, id: string | number) {
     isError?: unknown; content?: unknown; structuredContent?: { error?: unknown }
   } }
   if (envelope.jsonrpc !== "2.0" || envelope.id !== id) return
-  if (envelope.error !== undefined) return { failure: classifyMcpToolError(envelope.error, undefined) }
-  if (envelope.result?.isError !== true) return { failure: undefined }
+  if (envelope.error !== undefined) return classifyMcpToolError(envelope.error)
+  if (envelope.result?.isError !== true) return
   const content = envelope.result.content
-  const text = Array.isArray(content) ? content.find(block => block?.type === "text" && typeof block.text === "string")?.text : undefined
-  const parsed = typeof text === "string" ? parseMcpJson(text) as { error?: unknown } | undefined : undefined
-  return { failure: classifyMcpToolError(envelope.result.structuredContent?.error ?? parsed?.error, text) }
+  const blocks: string[] = Array.isArray(content) ? content.slice(0, 64)
+    .flatMap(block => block?.type === "text" && typeof block.text === "string" ? [block.text] : []) : []
+  const error = envelope.result.structuredContent?.error ?? blocks
+    .map(text => (parseMcpJson(text) as { error?: unknown } | undefined)?.error).find(value => value != null)
+  return classifyMcpToolError(error, blocks)
 }
 
-async function inspectMcpToolReply(source: Readable, id: string | number, sse: boolean) {
+async function inspectMcpToolReply(source: Readable, id: string | number) {
   const chunks: Buffer[] = []
   let bytes = 0
-  let matched: ReturnType<typeof mcpToolError>
-  const decoder = new TextDecoder()
-  const parser = sse ? createParser({
-    maxBufferSize: GATEWAY_REQUEST_BYTES,
-    onEvent: event => { matched ??= mcpToolError(parseMcpJson(event.data), id) },
-  }) : undefined
   const iterator = source[Symbol.asyncIterator]()
   try {
     for (;;) {
       const { done, value } = await iterator.next()
       if (done) {
-        if (!parser && bytes <= GATEWAY_REQUEST_BYTES) matched = mcpToolError(parseMcpJson(Buffer.concat(chunks).toString("utf8")), id)
+        const failure = mcpToolError(parseMcpJson(Buffer.concat(chunks).toString("utf8")), id)
+        if (failure) {
+          source.destroy()
+          return { failure }
+        }
         break
       }
       const chunk = value as Buffer
       chunks.push(chunk)
       bytes += chunk.length
       if (bytes > GATEWAY_REQUEST_BYTES) break
-      if (parser) {
-        parser.feed(decoder.decode(chunk, { stream: true }))
-        if (matched) break
-      }
     }
   } catch (error) {
     source.destroy()
     throw error
-  }
-  if (matched?.failure) {
-    source.destroy()
-    return { failure: matched.failure }
   }
   // Replay the untouched prefix, then resume the original stream.
   return { source: Readable.from((async function* () {
@@ -185,6 +184,75 @@ async function inspectMcpToolReply(source: Readable, id: string | number, sse: b
       source.destroy()
     }
   })(), { objectMode: false }) }
+}
+
+function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: ReturnType<typeof classifyMcpToolError>) => object) {
+  async function* events() {
+    let pending = ""
+    let record: string[] = []
+    let recordSize = 0
+    let failure: ReturnType<typeof mcpToolError>
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+    const parser = createParser({ onEvent: event => { failure = mcpToolError(parseMcpJson(event.data), id) } })
+    const linePattern = /([^\r\n]*)(\r\n|\n|\r(?!$))/y
+    const finalLinePattern = /([^\r\n]*)(\r\n|\n|\r)/y
+    const dataField = /^(?:\uFEFF)?data(?=[:\r\n])/
+    const iterator = source[Symbol.asyncIterator]()
+    try {
+      for (;;) {
+        const chunk = await iterator.next()
+        pending += chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true })
+        const lines = chunk.done ? finalLinePattern : linePattern
+        lines.lastIndex = 0
+        let offset = 0
+        for (let match = lines.exec(pending); match; match = lines.exec(pending)) {
+          const [raw, line, ending] = match
+          offset = lines.lastIndex
+          if (!record.length && !dataField.test(raw)) {
+            yield raw
+            continue
+          }
+          record.push(raw)
+          recordSize += raw.length
+          if (recordSize > GATEWAY_REQUEST_BYTES) break
+          if (line) continue
+          failure = undefined
+          parser.feed(record.join("").replace(/\r\n?/g, "\n"))
+          if (failure) {
+            const payload = "data: " + JSON.stringify(rewrite(failure)) + ending
+            const data = record.findIndex(field => dataField.test(field))
+            for (const [index, field] of record.entries()) {
+              if (index === data) yield payload
+              else if (!dataField.test(field)) yield field
+            }
+          } else yield record.join("")
+          record = []
+          recordSize = 0
+        }
+        pending = pending.slice(offset)
+        if (recordSize + pending.length > GATEWAY_REQUEST_BYTES || chunk.done) {
+          yield* record
+          if (pending) yield pending
+          if (chunk.done) break
+          for (;;) {
+            const next = await iterator.next()
+            if (next.done) {
+              const tail = decoder.decode()
+              if (tail) yield tail
+              break
+            }
+            yield decoder.decode(next.value, { stream: true })
+          }
+          break
+        }
+      }
+    } finally {
+      source.destroy()
+    }
+  }
+  const stream = Readable.from(events(), { objectMode: false })
+  stream.once("close", () => source.destroy())
+  return stream
 }
 
 function mcpConnectionErrorCode(error: unknown) {
@@ -691,21 +759,23 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
           .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
         const mcpToolCallId = rpc?.method === "tools/call" && !isArtifactTool(rpc.params?.name) ? rpc.id : undefined
-        const mcpToolFailure = (code: McpToolCode, status?: number, detail = mcpToolCauses[code]) => {
+        const mcpToolFailurePayload = (code: McpToolCode, status?: number, detail = mcpToolCauses[code]) => {
           relaySpan.setAttributes({
             "moyai.tool.error.type": "mcp." + code,
             "moyai.tool.error.detail": detail,
           })
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: "mcp." + code })
           endSpan()
-          return reply.code(200).header("cache-control", "no-store").send({
+          return {
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
               type: "text", text: JSON.stringify({ error: {
                 code, status, message: detail, retryable: mcpToolRetryable(code, status),
               } }),
             }] },
-          })
+          }
         }
+        const mcpToolFailure = (code: McpToolCode, status?: number, detail?: string) =>
+          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(code, status, detail))
         const mcpFailure = (status: number, code: string | undefined, cause: string, retryable: boolean) => {
           relaySpan.setAttribute("http.response.status_code", status)
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
@@ -1131,12 +1201,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           let source = Readable.fromWeb(response.body)
           if (mcpToolCallId !== undefined && response.status === 200) {
-            const inspected = await inspectMcpToolReply(source, mcpToolCallId, isEventStream)
-            if (inspected.failure) {
-              const { code, status, detail } = inspected.failure
-              return mcpToolFailure(code, status, detail)
+            if (isEventStream) {
+              source = rewriteMcpToolEvents(source, mcpToolCallId, ({ code, status, detail }) => mcpToolFailurePayload(code, status, detail))
+            } else {
+              const inspected = await inspectMcpToolReply(source, mcpToolCallId)
+              if (inspected.failure) {
+                const { code, status, detail } = inspected.failure
+                return mcpToolFailure(code, status, detail)
+              }
+              source = inspected.source
             }
-            source = inspected.source
           }
           if (streamingModel) {
             const upstream = source
