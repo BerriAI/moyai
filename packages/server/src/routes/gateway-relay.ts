@@ -93,7 +93,8 @@ function mcpErrorFields(value: unknown) {
 }
 
 function mcpSignalStatus(signal: string) {
-  return Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/im
+  // No multiline flag: a bare `NNN:` prefix is a status only at the start of the text, never on a later line.
+  return Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/i
     .exec(signal)?.slice(1).find(Boolean)) || undefined
 }
 
