@@ -45,9 +45,12 @@ test("a hidden Computer panel never restarts a subscription session", async t =>
   const container = document.querySelector("#root")!
   const root = createRoot(container)
   cleanup.push(() => act(async () => root.unmount()))
+  let release = (_: boolean) => {}
+  const released = new Promise<boolean>(resolve => { release = resolve })
   const computer = {
     state: { subscriptions: true, available: true, running: true, controlled: false, recording: false, request: null, media: [] },
-    supported: true, open: true, show() {}, expanded: false, setExpanded() {}, sync: async () => true, error: "", busy: false,
+    supported: true, open: true, show() {}, expanded: false, setExpanded() {}, error: "", busy: false,
+    sync: async (action?: { action: string }) => action?.action === "release" ? released : true,
   }
   const render = (mode: "visible" | "hidden") => act(async () => {
     const props = { computer, session: { id: "session", writerEpoch: 1 } } as unknown as Parameters<typeof ComputerPanel>[0]
@@ -80,4 +83,17 @@ test("a hidden Computer panel never restarts a subscription session", async t =>
   assert.deepEqual(modes(), ["view", "claude", "view"])
   assert.equal(container.querySelector("[role=status]")!.textContent, "View only")
   assert.ok(button("Claude via Claude Code"))
+
+  // A release still in flight must finish before a new session can start.
+  await act(async () => button("Claude via Claude Code")!.click())
+  await connected(4)
+  await act(async () => streams[3]!.connect!())
+  await act(async () => button("End session")!.click())
+  await render("hidden")
+  await render("visible")
+  assert.equal(button("Claude via Claude Code")!.disabled, true)
+  assert.equal(button("Take control")!.disabled, true)
+  await act(async () => release(true))
+  assert.equal(button("Claude via Claude Code")!.disabled, false)
+  assert.equal(container.querySelector("[role=status]")!.textContent, "View only")
 })

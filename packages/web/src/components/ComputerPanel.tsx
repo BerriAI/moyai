@@ -16,6 +16,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
   const control = mode !== "view"
   const [subscription, setSubscription] = React.useState<"claude" | "codex">()
   const [launchFailed, setLaunchFailed] = React.useState(false)
+  const [ending, setEnding] = React.useState(false)
   const release = React.useRef<{ disconnected: boolean } | null>(null)
   const connecting = mode === "connecting"
   const [fullscreen, setFullscreen] = React.useState(false)
@@ -62,10 +63,13 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
     if (release.current) return
     const pending = { disconnected: false }
     release.current = pending
+    // A late release must never end a session started after it. Wait for it first.
+    setEnding(true)
     const done = action === "release"
       ? await sync({ action, clientId })
       : request && await sync({ action, clientId, requestId: request.id })
     release.current = null
+    setEnding(false)
     if (done || pending.disconnected) {
       setSubscription(undefined)
       setMode("view")
@@ -77,7 +81,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
     <aside className="computer-panel" ref={panel} aria-label="Computer">
       <div className="computer-toolbar">
         <span role="status">{taken ? "In use in another tab" : connecting ? "Connecting…" : control ? "You have control" : "View only"}</span>
-        <Button size="sm" variant={control ? "outline" : "default"} title={control ? "Release control (Ctrl+Shift+Esc)" : undefined} disabled={busy || taken || connecting || !state?.running}
+        <Button size="sm" variant={control ? "outline" : "default"} title={control ? "Release control (Ctrl+Shift+Esc)" : undefined} disabled={busy || ending || taken || connecting || !state?.running}
           onClick={() => control ? void finish("release") : start()}>
           <MousePointer2 /> {subscription ? "End session" : control ? "Release control" : "Take control"}
         </Button>
@@ -100,7 +104,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
           <p>Sign in inside the CLI to work in this sandbox. Only use trusted workspaces. Disconnecting closes the CLI and clears its profile. Chat still uses the gateway.</p>
           <div>
             {(["claude", "codex"] as const).map(provider => (
-              <Button key={provider} size="sm" variant="outline" disabled={busy} onClick={() => start(provider)}>
+              <Button key={provider} size="sm" variant="outline" disabled={busy || ending} onClick={() => start(provider)}>
                 {provider === "claude" ? "Claude via Claude Code" : "ChatGPT via Codex"}
               </Button>
             ))}

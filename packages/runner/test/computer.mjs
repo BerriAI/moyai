@@ -71,6 +71,18 @@ it("reaps a detached sign-in browser before deleting the terminal home", async t
   if (isolated) assert.equal((await home()).stdout, "/home/moyai-subscription/tmp\n")
 })
 
+it("finishes closing the display when the subscription account cannot be cleared", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async t => {
+  const display = await Display.start({ command: "codex", workspace: "/workspace" })
+  const reset = Display.prototype.resetTerminal
+  t.mock.method(Display.prototype, "resetTerminal", async () => { throw new Error("Could not clear the subscription UID and home.") })
+  const closed = display.close()
+  const result = await Promise.race([closed.then(() => "closed", error => error.message), delay(8_000, "hung")])
+  // The next session clears whatever the failed reset left behind.
+  await reset.call(display)
+  assert.equal(result, "Could not clear the subscription UID and home.")
+  await assert.rejects(readdir(display.dir), { code: "ENOENT" })
+})
+
 it("clears stale display files before launching Xvfb and closes it cleanly", async t => {
   const lock = "/tmp/.X99-lock"
   const socket = "/tmp/.X11-unix/X99"

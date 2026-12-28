@@ -97,7 +97,7 @@ export class Display {
       if (subscription && agentIsolation) {
         // The CLI runs model-driven commands. Give it its own UID and home so it
         // cannot read the runner, and the agent cannot read its sign-in.
-        await resetSubscription()
+        await display.resetTerminal()
         await display.run("xhost", "+si:localuser:moyai-subscription")
         display.isolatedTerminal = true
         env.BROWSER = "/usr/bin/chromium"
@@ -149,6 +149,10 @@ export class Display {
     } finally {
       child.off("exit", onExit)
     }
+  }
+
+  private async resetTerminal() {
+    await resetSubscription()
   }
 
   private async launch(name: string, args: string[], cwd = this.dir) {
@@ -247,8 +251,15 @@ export class Display {
       // The runner cannot signal another UID. The helper stops every process and clears the home.
       const running = this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode
       const stopped = running ? once(this.terminal!, "close") : undefined
-      await resetSubscription().catch(error => { failure = error })
-      if (!failure) await stopped
+      try {
+        await this.resetTerminal()
+        await stopped
+      } catch (error) {
+        failure = error
+        // The runner cannot signal this UID, so never wait on the terminal
+        // below. The next session resets the account again.
+        if (this.terminal) this.children.delete(this.terminal)
+      }
     } else if (this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode) {
       const stopped = once(this.terminal, "close")
       this.terminal.kill("SIGTERM")
