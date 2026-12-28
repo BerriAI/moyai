@@ -34,6 +34,7 @@ it("reads upstream error classes only for the matching MCP tool", () => {
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.unknown.route_not_found.404"],
     ["orchestration: moyai_api", `orchestration.moyai_api.delete.${"a".repeat(64)}.parent_session_not_found.404`],
     ["orchestration: read_feed", "orchestration.not_found_or_inaccessible"],
+    ["mcp__orchestration__count_metric", "orchestration.invalid_input"],
     ["mcp__slack_files__send_file", "slack.file_invalid_metadata"],
     ["slack_files: send_file", "slack.file_invalid_destination"],
     ["mcp__slack_files__send_file", "slack.file_invalid_framing"],
@@ -74,6 +75,19 @@ it("reads skills error classes for load_skill and search_skills in every tool na
       assert.equal(readToolErrorClass(`other: ${tool}`, text), undefined)
     }
     assert.equal(readToolErrorClass(`mcp__skills__${tool}`, toolErrorContent("skills.management_network_error", "").text), undefined)
+  }
+})
+
+it("reads knowledge error classes for every knowledge tool in every tool name form", () => {
+  for (const tool of ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge"]) {
+    for (const errorClass of ["knowledge.unavailable", "knowledge.access_denied", "knowledge.invalid_arguments"]) {
+      const { text } = toolErrorContent(errorClass, "safe guidance")
+      assert.equal(readToolErrorClass(`mcp__knowledge__${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`knowledge: ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`knowledge · ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`other: ${tool}`, text), undefined)
+    }
+    assert.equal(readToolErrorClass(`mcp__knowledge__${tool}`, toolErrorContent("skills.not_found", "").text), undefined)
   }
 })
 

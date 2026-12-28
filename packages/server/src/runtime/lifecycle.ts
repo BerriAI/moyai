@@ -6,9 +6,10 @@ import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } fro
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, delegatedAutomationCreator, runPrincipal } from "../credentials/grants.js"
+import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
+  CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -56,6 +57,7 @@ import {
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
+  currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
@@ -139,9 +141,13 @@ interface TurnInput {
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean; automationId?: string }
+  /** Started by a schedule its owner set, never by a webhook or event (githubPrincipal). */
+  ownerSchedule?: boolean
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null; ownerTurn?: boolean }
   followup?: boolean
+  /** A timer started this turn, so the chat can say so. */
+  scheduled?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
@@ -266,6 +272,7 @@ function isUnusableSandbox(error: unknown): boolean {
 
 /** Checkpoint storage rejected the workspace archive as larger than it accepts. */
 class CheckpointTooLarge extends Error {}
+class CheckpointArchiveDeadlineExceeded extends Error {}
 
 /** A checkpoint that did not start for an expected reason, named for the span. */
 class CheckpointSkipped extends Error {
@@ -296,13 +303,14 @@ function nextIdleCheckpointRetry(session: Session, error: unknown): Session["idl
   const previous = idleCheckpointBackoff(session)
   if (previous && Date.now() < Date.parse(previous.retryAt)) return undefined
   const failures = (previous?.failures ?? 0) + 1
-  const tooLarge = error instanceof CheckpointTooLarge
-  const delayMs = tooLarge
+  const reason = error instanceof CheckpointTooLarge ? "workspace_too_large"
+    : error instanceof CheckpointArchiveDeadlineExceeded ? CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED : undefined
+  const delayMs = reason
     ? IDLE_CHECKPOINT_TOO_LARGE_RETRY_MS
     : Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), IDLE_CHECKPOINT_RETRY_MAX_MS)
   return {
     sandboxId: session.sandboxId, lastActiveAt: session.lastActiveAt, failures,
-    retryAt: new Date(Date.now() + delayMs).toISOString(), ...(tooLarge && { reason: "workspace_too_large" as const }),
+    retryAt: new Date(Date.now() + delayMs).toISOString(), ...(reason && { reason }),
   }
 }
 
@@ -411,6 +419,13 @@ export function formatInlineHandoffTranscript(
   const budget = Math.max(0, charLimit - omission.length)
   const body = full.length <= budget ? full : handoffTail(entries, budget).text
   return `${omission}${body}`.trim()
+}
+
+const checkoutMismatchGuidance: Record<RunnerGitCheckoutMismatch, string> = {
+  checkout_path: "The requested path is not a directory in the workspace. Pass the workspace-relative directory that contains .git and try again.",
+  checkout_origin: "The checkout at the requested path belongs to a different repository than the one requested. Pass that checkout's own repository, or the path of the right checkout.",
+  checkout_branch: "The checkout is on a different branch than the one requested. Run `git branch --show-current` in it and pass that branch, or switch to the branch you want to publish.",
+  checkout_head: "The requested commit is not the checkout's HEAD. Run `git rev-parse HEAD` in it and pass that commit.",
 }
 
 export class SessionBusy extends Error {
@@ -1250,6 +1265,7 @@ export class SessionOrchestrator {
         reasoningEffort: input.prepared ? input.reasoningEffort : undefined,
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
+        ownerSchedule: automation?.triggerType === "cron",
         mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
@@ -1370,12 +1386,14 @@ export class SessionOrchestrator {
       const event = await store.appendEvent(session.id, run.id, "user_message", {
         ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
         ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
+        ...(params.scheduled && { scheduled: true }),
         ...((params.background || params.followup) && { background: true }),
         ...(params.userAuthored && { userAuthored: true }),
         // Restart recovery rebuilds the actor from this event, so an interactive
         // wake must record the grant it was admitted with.
         ...(params.followup && interactive && { interactive: true }),
         ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
+        ...(params.ownerSchedule && { ownerSchedule: true }),
         ...(params.reportToParent && { reportToParent: params.reportToParent }),
         ...(params.mentions && { mentions: params.mentions }),
         ...(uploads && { uploads }),
@@ -1514,7 +1532,7 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       if (await this.observeCheckpoint(tx, session)) return "checkpointing" as const
-      const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
+      const state = await tx.claimTurn(run.id, workerId, Date.now() + RUN_CREDENTIAL_TTL_MS)
       if (!state) return
       if (!state.submitted) {
         if (await tx.hasDeliveredInterrupt(run.id)) {
@@ -1812,6 +1830,10 @@ export class SessionOrchestrator {
       if (reason.success) {
         const mismatch = reason.data === "checkout_changed" ? RunnerGitCheckoutMismatch.safeParse(body?.checkoutMismatch) : undefined
         onPushConflict(reason.data, mismatch?.success ? mismatch.data : undefined)
+        // Say which part of the request did not match, so the caller can correct it instead of repeating the call.
+        if (path === "/git/push" && mismatch?.success) {
+          throw new GitHubToolGuidanceError(checkoutMismatchGuidance[mismatch.data], 409, reason.data)
+        }
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
@@ -2048,9 +2070,9 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
     }
-    if (!run.initiatorUserId || run.initiatorSource === "delegation" || (run.initiatorSource === "automation" && !await runPrincipal(this.store, run))) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
+    if (!run.initiatorUserId || run.initiatorSource === "delegation" || (run.initiatorSource === "automation" && !await githubPrincipal(this.store, run))) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
-      writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
+      writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS, renews: true as const }
     const assertActive = async () => {
       if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
     }
@@ -2236,6 +2258,22 @@ export class SessionOrchestrator {
     void this.sandboxes.release(sandboxId, sandboxEndpoint ?? undefined, session.id).catch(error => {
       if (!isDeletedSandbox(error)) console.warn(`Could not release stale sandbox ${sandboxId}.`)
     })
+  }
+
+  /** What a bot's turn is told about its outcome. Only its owner is asked to help choose one. */
+  private async botOutcomePrompt(session: Session, run: Run, ownerChat: boolean) {
+    const bot = session.botId ? await this.store.getBot(session.botId) : null
+    if (!bot?.enabled) return
+    const outcomes = (await this.store.listOutcomes(bot.ownerId)).filter(outcome => outcome.botId === bot.id)
+    const outcome = currentOutcome(outcomes)
+    if (outcome) {
+      const metric = primaryMetric(await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] })
+      return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
+    }
+    // A paused or finished outcome was the owner's choice, so don't ask again.
+    return !outcomes.length && ownerChat && session.isBotChat
+      && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
+      ? missingOutcomePrompt : undefined
   }
 
   private prepareGitHubContext(session: Session, run: Run) {
@@ -2470,9 +2508,12 @@ export class SessionOrchestrator {
         return []
       })
       : undefined
-    const delegation = delegationPayload ?? (appGitHub?.length ? internalMcpAccess(this.config, "delegation", {
+    // A bot's schedule has no principal here, but may use its owner's GitHub.
+    const scheduleGitHub = !userId && automation && session.sandboxId && repositories.repositories?.length
+      && await githubPrincipal(this.store, run) ? repositories.repositories : undefined
+    const delegation = delegationPayload ?? (scheduleGitHub || appGitHub?.length ? internalMcpAccess(this.config, "delegation", {
       sessionId, runId: run.id, userId: run.initiatorUserId ?? null, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
-      repositories: appGitHub, githubApp: true,
+      ...(scheduleGitHub ? { repositories: scheduleGitHub } : { repositories: appGitHub!, githubApp: true }),
     }) : undefined)
     if (delegation) secrets.push(delegation.token)
     const sessionLookup = allowTools && !session.unpersonalized && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
@@ -2545,8 +2586,9 @@ export class SessionOrchestrator {
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.
         session.isBotChat && policy?.isPrivateChat && userId === session.userId
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
-          ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
+          ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them. Include a one-line description of the job whenever it changes. When they ask for something on a schedule, use create_automation, not schedule_task, so it shows on their Automations page."
           : undefined,
+        await this.botOutcomePrompt(session, run, policy?.isPrivateChat === true && userId === session.userId),
         cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
@@ -3928,8 +3970,17 @@ export class SessionOrchestrator {
           throw err
         })
         if (!res.ok) {
-          const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
+          const body = await res.text().catch(() => "")
+          const detail = `Checkpoint failed (${res.status}): ${redactTokens(body, uploadUrl)}`
           const message = fork ? `Could not switch harnesses: ${detail}` : detail
+          let code: unknown
+          if (res.status === 500) {
+            try { code = JSON.parse(body)?.code } catch { /* The response may not be JSON. */ }
+          }
+          if (code === CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED) {
+            span.setAttribute("moyai.checkpoint.archive_deadline_exceeded", true)
+            throw new CheckpointArchiveDeadlineExceeded(message)
+          }
           // The runner reports a rejected upload as its own 500 and quotes the storage status.
           if (res.status === 413 || detail.includes("Checkpoint upload failed (413)")) {
             span.setAttribute("moyai.checkpoint.too_large", true)
@@ -4032,7 +4083,7 @@ export class SessionOrchestrator {
     ].filter(Boolean).join("\n\n")
     if (continuation) continuation.message.text = interactive ? continuation.ownerText : prompt
     const queued = await this.enqueueTurn(tx, session, {
-      sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive,
+      sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive, scheduled: !wake.watch && !wake.goalId,
       initiator: interactive ? { source: wake.slack ? "slack" : "web", userId: wake.userId } : undefined,
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
@@ -4045,7 +4096,7 @@ export class SessionOrchestrator {
   }
 
   /** The owner's own session: not a task, automation run or child, and not another person's bot chat. */
-  private async keepsOwnerAccess(store: Store, session: Session) {
+  async keepsOwnerAccess(store: Store, session: Session) {
     return !session.taskKey && !session.automationId && !session.parentSessionId
       && (session.botId ? (await BotPolicy.load(store, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
   }

@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { KnowledgeScope, type KnowledgeEntry, type Run, type Session } from "@moyai/shared"
+import { KnowledgeScope, toolErrorContent, type KnowledgeEntry, type KnowledgeToolErrorClass, type Run, type Session } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
@@ -9,7 +9,7 @@ import type { AppConfig } from "../config.js"
 import { automationCreator } from "../credentials/grants.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
-import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
+import { Knowledge, KnowledgeRejected, knowledgeFor } from "../gateway/knowledge.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
@@ -27,6 +27,17 @@ function failure(error: unknown) {
   if (error instanceof AccountError) return error
   if (error instanceof SignInRequired) return new AccountError("Sign in to your gateway again.", 403)
   return new AccountError("Couldn’t reach LiteLLM memory. Check the gateway and try again.", 502)
+}
+
+// What a failed tool call tells the agent, by cause.
+function toolFailure(error: unknown): { errorClass: KnowledgeToolErrorClass; message: string } {
+  if (error instanceof KnowledgeRejected) {
+    return { errorClass: "knowledge.invalid_arguments", message: "LiteLLM memory rejected this request. Change the arguments before retrying." }
+  }
+  const { statusCode, message } = failure(error)
+  if (statusCode === 400 || statusCode === 422) return { errorClass: "knowledge.invalid_arguments", message }
+  if (statusCode >= 400 && statusCode < 500) return { errorClass: "knowledge.access_denied", message }
+  return { errorClass: "knowledge.unavailable", message }
 }
 
 async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string) {
@@ -122,7 +133,8 @@ function tools(knowledge: Knowledge) {
     try {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
     } catch (error) {
-      return { isError: true, content: [{ type: "text" as const, text: failure(error).message }] }
+      const { errorClass, message } = toolFailure(error)
+      return { isError: true, content: [toolErrorContent(errorClass, message)] }
     }
   }
   server.registerTool("search_knowledge", {

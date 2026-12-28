@@ -4,7 +4,7 @@ import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import Fastify from "fastify"
+import Fastify, { type FastifyReply } from "fastify"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -892,7 +892,7 @@ function fakeCounter(t: TestContext, name: "checkpointsAbandoned" | "acpSetupTim
   return counter.add
 }
 
-async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string, releaseTaskSandboxesAfterTurn?: string) {
+async function harnessSwitchFixture(t: TestContext, onCheckpoint?: (reply: FastifyReply) => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string, releaseTaskSandboxesAfterTurn?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
   const runners = ["source", "target"].map(name => {
@@ -930,7 +930,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   })
   for (const runner of runners) {
     runner.app.addHook("preHandler", async (request, reply) => {
-      if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
+      if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.(reply)
       if (request.method !== "POST" || request.url !== "/turns") return
       const turn = request.body as RunnerTurnRequest
       runnerRequests.set(turn.prompt, turn)
@@ -1481,6 +1481,67 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(await server.orchestrator.reapIdleSessions(), 0)
       assert.equal(attempts, 2)
       t.mock.timers.reset()
+    })
+  }
+
+  for (const failure of ["archive deadline", "disconnect", "upload timeout", "transport timeout", "generic 500"] as const) {
+    it(`uses the appropriate idle checkpoint backoff after ${failure}`, async t => {
+      let attempts = 0
+      const { server, createSource } = await harnessSwitchFixture(t, async reply => {
+        attempts++
+        switch (failure) {
+          case "archive deadline":
+            reply.code(500).send({ error: "Workspace archive timed out", code: "archive_deadline_exceeded" })
+            return
+          case "disconnect":
+            reply.hijack()
+            reply.raw.destroy()
+            return
+          case "upload timeout":
+            throw new Error("Checkpoint upload failed (408): Checkpoint upload timed out.")
+          case "transport timeout":
+            return new Promise<void>(() => {})
+          default:
+            throw new Error("Workspace archive timed out")
+        }
+      })
+      const sessionId = await createSource("Start work")
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+      t.mock.method(console, "warn", () => {})
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+      if (failure === "transport timeout") {
+        t.mock.method(AbortSignal, "timeout", (ms: number) => {
+          const controller = new AbortController()
+          const time = ms === 90_000 ? 20 : ms
+          setTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), time).unref()
+          return controller.signal
+        })
+      }
+
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      assert.equal(attempts, 1)
+      if (failure === "archive deadline") {
+        for (let minute = 0; minute < 15; minute++) {
+          t.mock.timers.tick(60_000)
+          assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+        }
+        assert.equal(attempts, 1, "an unchanged workspace must not retry within 15 minutes")
+        const retry = (await server.store.getSession(sessionId))!.idleCheckpointRetry!
+        assert.equal(retry.reason, "archive_deadline_exceeded")
+        assert.equal(Date.parse(retry.retryAt) - Date.now(), (6 * 60 - 15) * 60_000)
+        await server.store.updateSession(sessionId, { lastActiveAt: new Date(1).toISOString() })
+        assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+        assert.equal(attempts, 2)
+      } else {
+        for (const minutes of [1, 2, 4, 8, 15]) {
+          const retry = (await server.store.getSession(sessionId))!.idleCheckpointRetry!
+          assert.equal(retry.reason, undefined)
+          assert.equal(Date.parse(retry.retryAt) - Date.now(), minutes * 60_000)
+          t.mock.timers.tick(minutes * 60_000)
+          assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+        }
+        assert.equal(attempts, 6)
+      }
     })
   }
 

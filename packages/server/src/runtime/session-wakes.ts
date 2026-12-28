@@ -8,7 +8,11 @@ import { ownerFollowupKey } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
-  constructor(readonly errorClass: OrchestrationToolErrorClass, message: string) { super(message) }
+  constructor(
+    readonly errorClass: OrchestrationToolErrorClass,
+    message: string,
+    readonly details?: { field?: string; retryable?: boolean },
+  ) { super(message) }
 }
 export type Watch = {
   repository: string
@@ -45,17 +49,23 @@ export type SessionWake = {
 }
 export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
+function invalidSchedule(field: string, message: string) {
+  return new SessionWakeError("orchestration.invalid_schedule", message, { field, retryable: false })
+}
+
 function nextTime(expression: string, timezone: string, now: Date) {
-  if (expression.split(/\s+/).length !== 5) throw new SessionWakeError("orchestration.invalid_schedule", "Use a five-field cron expression.")
+  if (expression.split(/\s+/).length !== 5) throw invalidSchedule("cron", "Use a five-field cron expression.")
   try {
     new Intl.DateTimeFormat("en", { timeZone: timezone })
+  } catch { throw invalidSchedule("timezone", "Use a valid IANA timezone, for example America/Los_Angeles.") }
+  try {
     const job = new Cron(expression, { timezone, paused: true })
     try {
       const next = job.nextRun(now)
       if (next) return next.toISOString()
     } finally { job.stop() }
-  } catch { throw new SessionWakeError("orchestration.invalid_schedule", "Check the cron expression and IANA timezone.") }
-  throw new SessionWakeError("orchestration.invalid_schedule", "This schedule has no future occurrences.")
+  } catch { throw invalidSchedule("cron", "Check the cron expression.") }
+  throw invalidSchedule("cron", "This schedule has no future occurrences.")
 }
 
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
@@ -169,20 +179,23 @@ export class SessionWakes {
 
   schedule(session: Session, run: Run, prompt: string, schedule: Schedule, now = new Date()) {
     const { at, delaySeconds, cron, timezone = "UTC" } = schedule
-    if ([at, delaySeconds, cron].filter(v => v !== undefined).length !== 1 || (!cron && schedule.timezone)) {
-      throw new SessionWakeError("orchestration.invalid_schedule", "Choose exactly one of at, delaySeconds or cron. Only cron uses timezone.")
+    if ([at, delaySeconds, cron].filter(v => v !== undefined).length !== 1) {
+      throw invalidSchedule("schedule", "Choose exactly one of at, delaySeconds or cron.")
     }
-    if (cron) return this.save(session, run, prompt, { cron, timezone, dueAt: nextTime(cron, timezone, now) })
-    const when = at ? Date.parse(at) : now.getTime() + delaySeconds! * 1000
+    if (cron === undefined && schedule.timezone !== undefined) {
+      throw invalidSchedule("timezone", "Only cron schedules accept timezone.")
+    }
+    if (cron !== undefined) return this.save(session, run, prompt, { cron, timezone, dueAt: nextTime(cron, timezone, now) })
+    const when = at !== undefined ? Date.parse(at) : now.getTime() + delaySeconds! * 1000
     if (!Number.isFinite(new Date(when).getTime()) || when <= now.getTime()) {
-      throw new SessionWakeError("orchestration.invalid_schedule", "Choose a future time.")
+      throw invalidSchedule(at !== undefined ? "at" : "delaySeconds", "Choose a valid future time.")
     }
     return this.save(session, run, prompt, { dueAt: new Date(when).toISOString(), delaySeconds })
   }
 
   async watch(session: Session, run: Run, prompt: string, watch: Watch) {
     if (watch.checkName && watch.event !== "ci_completed") {
-      throw new SessionWakeError("orchestration.invalid_schedule", "Only CI watches accept checkName.")
+      throw invalidSchedule("checkName", "Only CI watches accept checkName.")
     }
     const repository = watch.repository.toLowerCase()
     const pr = await this.github.sessionPullRequestDetails(session.userId, repository, watch.prNumber)
@@ -324,7 +337,10 @@ export class SessionWakes {
   private async deliver(row: SessionWake, now: Date) {
     try {
       const session = await this.store.getSession(row.sessionId)
-      if (!session || await this.store.hasUnfinishedRun(session.id) || this.stopping) return
+      if (!session) return
+      // A paused schedule skips its occurrence even while the chat is busy, so it can't run late after a resume.
+      const paused = row.cron && session.botId && (await this.store.getBot(session.botId))?.schedulePaused
+      if ((!paused && await this.store.hasUnfinishedRun(session.id)) || this.stopping) return
       // Never hold a database lock during a GitHub request. Recheck local
       // eligibility under the lock even if GitHub is unreachable.
       const pr = row.watch && await this.github.sessionPullRequestDetails(row.userId, row.watch.repository, row.watch.prNumber)
@@ -334,10 +350,13 @@ export class SessionWakes {
       const dispatch = await this.store.withSession(session.id, async (tx, current) => {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
         if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
+        const bot = current.botId ? await tx.getBot(current.botId) : null
         if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
-          (pr && pr.state !== "open") || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
+          (pr && pr.state !== "open") || (current.botId && !bot?.enabled)) {
           return tx.removeWake(current.id, wake.id)
         }
+        // Skip this occurrence rather than let missed ones pile up for when the owner resumes.
+        if (wake.cron && bot?.schedulePaused) return tx.saveWake({ ...wake, dueAt: nextTime(wake.cron, wake.timezone!, now) })
         if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
         if (pr === null) {
           await tx.saveWake({ ...wake, dueAt: new Date(now.getTime() + 60_000).toISOString() })
