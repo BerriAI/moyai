@@ -139,7 +139,9 @@ export class Knowledge {
     return z.object({ memory_id: z.string().uuid() }).parse(row)
   }
 
-  async change(id: string, content?: string) {
+  /** Replaces or deletes a fact. Naming another space moves it there under a new memory_id. */
+  async change(id: string, content?: string, scope?: Scope, scopeId?: string): Promise<{ ok: true; memory_id?: string }> {
+    if (scopeId && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
     const path = memory + "/fact/" + id
     // Look up the authoritative scope before modifying by ID. A bot credential
     // can see other registered agents, and a user can also see personal notes.
@@ -155,6 +157,18 @@ export class Knowledge {
     }
     entry ??= KnowledgeEntry.parse(await send(request, path))
     if (!entry.can_edit || this.target(entry.scope, entry.scope_id).request !== request) throw forbidden()
+    if (content !== undefined && scope && (scope !== entry.scope || (scopeId && scopeId !== entry.scope_id))) {
+      // The gateway keeps a fact in the space it was saved in, so a move saves
+      // a copy in the new space first and then removes the original.
+      const copy = await this.save(content, scope, scopeId)
+      try {
+        await send(request, path, "DELETE")
+      } catch (error) {
+        await this.change(copy.memory_id).catch(() => undefined)
+        throw error
+      }
+      return { ok: true, memory_id: copy.memory_id }
+    }
     await send(request, path, content === undefined ? "DELETE" : "PUT", content === undefined ? undefined : { content })
     return { ok: true }
   }

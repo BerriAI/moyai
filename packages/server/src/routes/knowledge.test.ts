@@ -466,3 +466,35 @@ it("blanks memory files when a later page fails and caps them below the turn bod
   assert.equal(big.count + big.omitted, 1000)
   assert.match(knowledgeFilesPrompt(big) ?? "", new RegExp(`${big.omitted} facts did not fit\\.$`))
 })
+
+it("moves a fact to another space by saving a copy there and removing the original", async () => {
+  const copy = randomUUID()
+  let calls: [string, string, unknown][] = []
+  let failDelete = false
+  const knowledge = new Knowledge(async (path, init) => {
+    const method = init.method ?? "GET"
+    calls.push([method, path, init.body ? JSON.parse(String(init.body)) : undefined])
+    if (method === "POST") return Response.json({ memory_id: copy })
+    if (method === "DELETE") return failDelete && path.endsWith(fact.memory_id) ? Response.json({}, { status: 500 }) : Response.json({})
+    if (path.endsWith(copy)) return Response.json({ ...fact, ...team, memory_id: copy })
+    return Response.json({ ...fact, ...personal })
+  })
+  const written = () => calls.filter(([method]) => method !== "GET")
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "team", team.scope_id), { ok: true, memory_id: copy })
+  assert.deepEqual(written(), [
+    ["POST", "/v1/memory", { content: "new", scope: "team", scope_id: team.scope_id }],
+    ["DELETE", "/v1/memory/fact/" + fact.memory_id, undefined],
+  ])
+  // Naming the space it is already in is a plain edit.
+  calls = []
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "personal", personal.scope_id), { ok: true })
+  assert.deepEqual(written(), [["PUT", "/v1/memory/fact/" + fact.memory_id, { content: "new" }]])
+  // When the original cannot be removed, the copy goes too so the fact is never in both spaces.
+  calls = []
+  failDelete = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502 })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [
+    ["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id], ["DELETE", "/v1/memory/fact/" + copy],
+  ])
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", undefined, team.scope_id), { statusCode: 400 })
+})

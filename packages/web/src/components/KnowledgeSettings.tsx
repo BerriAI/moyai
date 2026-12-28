@@ -105,6 +105,8 @@ function viewAudience(tab: Tab, current?: KnowledgeSpace, scopedBot?: { id: stri
   }
 }
 
+const same = (a: KnowledgeSpace, b: KnowledgeSpace) => a.scope === b.scope && a.scope_id === b.scope_id
+
 function Editor({ draft, spaces, botId, close, done }: {
   draft: Draft; spaces: KnowledgeSpace[]; botId?: string; close: () => void; done: () => void
 }) {
@@ -115,12 +117,28 @@ function Editor({ draft, spaces, botId, close, done }: {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const writable = !entry || entry.can_edit
+  // A saved entry can move to any space its editor can save in. A bot keeps its own knowledge.
+  const movable = Boolean(entry?.can_edit && !botId && draft.space.scope !== "agent")
+  const [choices, setChoices] = React.useState(entry ? [draft.space] : spaces)
+  React.useEffect(() => {
+    if (!movable) return
+    const controller = new AbortController()
+    // The open tab lists only its own spaces, so ask for all of them.
+    api.knowledge(new URLSearchParams(), controller.signal).then(all => {
+      if ("setup" in all) return
+      const others = all.spaces.filter(s => s.scope !== "agent" && !same(s, draft.space))
+      setChoices([draft.space, ...others])
+    }).catch(() => undefined)
+    return () => controller.abort()
+  }, [movable, draft.space])
+  const moved = Boolean(entry) && !same(space, draft.space)
   async function save() {
     setBusy(true)
     setError("")
     const content = value.trim()
     try {
-      if (entry) await api.saveKnowledge(confirm ? "DELETE" : "PUT", entry.memory_id, confirm ? undefined : { content }, botId)
+      if (entry) await api.saveKnowledge(confirm ? "DELETE" : "PUT", entry.memory_id,
+        confirm ? undefined : moved ? { content, scope: space.scope, scope_id: space.scope_id } : { content }, botId)
       else await api.saveKnowledge("POST", undefined, { content, scope: space.scope, scope_id: space.scope_id }, botId)
       done()
     } catch (err) { setError(errorMessage(err)); setBusy(false) }
@@ -128,7 +146,7 @@ function Editor({ draft, spaces, botId, close, done }: {
   const promptLabel = space.scope === "agent" ? "What should this bot remember?" : "What should harnesses remember?"
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }}
     title={confirm ? "Delete knowledge?" : !entry ? "Add knowledge" : writable ? "Edit knowledge" : "Saved knowledge"}
-    description={confirm ? "This removes the entry from " + space.name + " for everyone with access." : undefined}
+    description={confirm ? "This removes the entry from " + draft.space.name + " for everyone with access." : undefined}
     footer={<>
       {entry && writable && !confirm && <Button className="mr-auto" variant="ghost" disabled={busy} onClick={() => setConfirm(true)}><Trash2 />Delete</Button>}
       <Button variant="outline" disabled={busy} onClick={() => confirm ? setConfirm(false) : close()}>{writable ? "Cancel" : "Done"}</Button>
@@ -137,12 +155,13 @@ function Editor({ draft, spaces, botId, close, done }: {
       </Button>}
     </>}>
     {!confirm && <>
-      {entry ? <strong>{space.name}</strong> : <Field label="Save in">
-        <select value={spaces.indexOf(space)} onChange={e => setSpace(spaces[Number(e.target.value)])} disabled={busy}>
-          {spaces.map((s, i) => <option key={i} value={i}>{s.name} · {labels[s.scope]}</option>)}
+      {entry && !movable ? <strong>{space.name}</strong> : <Field label={entry ? "Saved in" : "Save in"}>
+        <select value={choices.findIndex(s => same(s, space))} onChange={e => setSpace(choices[Number(e.target.value)])} disabled={busy}>
+          {choices.map((s, i) => <option key={i} value={i}>{s.name} · {labels[s.scope]}</option>)}
         </select>
       </Field>}
       <p className="management-muted">{audience(space)}</p>
+      {moved && <p className="management-muted">Saving moves this entry out of {draft.space.name}.</p>}
       {!writable && <p className="management-muted">Read-only — you can view this entry, but you don’t have permission to edit or delete it.</p>}
     </>}
     {writable && !confirm ? <Field label={promptLabel}>
