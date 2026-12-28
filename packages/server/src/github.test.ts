@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto"
 import Fastify from "fastify"
-import { GitHubAccess } from "./github.js"
+import { GitHubAccess, githubRejectedFields } from "./github.js"
 import { loadConfig } from "./config.js"
 import { registerGitHubRoutes } from "./routes/github.js"
 import { MemoryStore, PostgresStore } from "./db/store.js"
@@ -830,6 +830,10 @@ describe("organization GitHub App access", () => {
   it("gives authorized repository turns the pull request delivery workflow and its limits", async () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
     assert.match(promptPrefix, /Questions and reviews are read-only/)
+    assert.match(promptPrefix, /git clone --filter=blob:none.*catalog HTTPS URL/)
+    assert.match(promptPrefix, /After installing dependencies or building, you may declare .*\.moyai\/disposable-outputs\.json: \{"uv":\[.*\],"cargo":\[.*\]\}/)
+    assert.match(promptPrefix, /Checkpoints omit the declared default \.venv or target.*lockfile and manifest/)
+    assert.match(promptPrefix, /After restore, use the notice.*uv sync --frozen or cargo build --locked/)
     assert.match(promptPrefix, /current requester asks.*open or update a PR by default using their linked GitHub account/)
     assert.match(promptPrefix, /use open_pull_request on the moyai MCP server/)
     assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)
@@ -1535,5 +1539,22 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /Keep PR descriptions brief and high-signal/)
     assert.match(promptPrefix, /share captured screenshots or recordings in the conversation alongside the PR link/)
     assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
+  })
+})
+
+describe("GitHub validation error reporting", () => {
+  it("keeps only identifier-like rejected fields from a validation body", () => {
+    assert.equal(githubRejectedFields({
+      message: "Validation Failed",
+      errors: [
+        { resource: "PullRequest", field: "base", code: "invalid" },
+        { resource: "Issue", code: "missing_field", field: "title" },
+        { resource: "bad resource!", field: "se cret", code: "al so" },
+        { message: "free text that could carry user data" },
+      ],
+    }), "PullRequest.base: invalid; Issue.title: missing_field")
+    assert.equal(githubRejectedFields({ message: "Not Found" }), undefined)
+    assert.equal(githubRejectedFields({ errors: "nope" }), undefined)
+    assert.equal(githubRejectedFields(undefined), undefined)
   })
 })

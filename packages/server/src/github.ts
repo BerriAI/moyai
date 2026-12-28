@@ -8,16 +8,38 @@ import { usesDirectory, type AuthUser } from "./auth/auth.js"
 import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
-import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
+import { turnGrantExpiry, unexpiredGrant } from "./credentials/grants.js"
 import { RepositoryPageCache } from "./repository-page-cache.js"
 import { cachedGitHubPermission, githubPermissionDenialsActive, saveGitHubPermissionDenial, verifyGitHubPermission, type AppPermissionScope, type GitHubPermissionDenial } from "./github-permission-denials.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
 export class GitHubApiError extends GitHubAccessError {
+  /** Identifier-like resource.field: code entries from GitHub's validation errors; safe to show the agent. */
+  rejectedFields?: string
   constructor(message: string, statusCode: number, readonly failureStatus: number, upstreamStatus: number) {
     super(message, statusCode, undefined, { errorClass: "http", statusCode: upstreamStatus })
   }
+}
+
+// GitHub validation errors carry a structured errors array. Resource, field
+// and code are identifier-like, unlike the free-text message, so only they are
+// surfaced to the agent as the rejected fields.
+export function githubRejectedFields(body: unknown): string | undefined {
+  if (!body || typeof body !== "object") return
+  const errors = (body as { errors?: unknown }).errors
+  if (!Array.isArray(errors)) return
+  const identifier = /^[A-Za-z_][\w.-]{0,63}$/
+  const entries: string[] = []
+  for (const entry of errors.slice(0, 3)) {
+    if (!entry || typeof entry !== "object") continue
+    const { resource, field, code } = entry as { resource?: unknown; field?: unknown; code?: unknown }
+    const parts = [resource, field].filter((part): part is string => typeof part === "string" && identifier.test(part))
+    const safeCode = typeof code === "string" && identifier.test(code) ? code : undefined
+    if (!parts.length && !safeCode) continue
+    entries.push(`${parts.join(".") || "request"}: ${safeCode ?? "invalid"}`)
+  }
+  return entries.length ? entries.join("; ") : undefined
 }
 
 export class GitHubToolGuidanceError extends GitHubAccessError {}
@@ -1199,7 +1221,8 @@ export class GitHubAccess {
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
-        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
+        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. For new GitHub checkouts, use git clone --filter=blob:none with the catalog HTTPS URL into repositories/<owner>/<name> and keep origin on that URL. Uncached history needs the relay.",
+        'After installing dependencies or building, you may declare regenerable outputs in the workspace-root .moyai/disposable-outputs.json: {"uv":["workspace/relative/project"],"cargo":["workspace/relative/crate"]} (use "." for the root). Checkpoints omit the declared default .venv or target when the project has its lockfile and manifest. After restore, use the notice to regenerate what you need: run uv sync --frozen or cargo build --locked in the corresponding project. Declare only outputs you generated and verified contain no user work.',
         "Questions and reviews are read-only. When the current requester asks for code or docs changes, open or update a PR by default using their linked GitHub account.",
         "Use a task branch off the requested base or the default branch. Before publishing an existing branch, fetch it and bring any remote commits into your local branch without force-pushing. Commit locally, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, current HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
@@ -1239,15 +1262,15 @@ export class GitHubAccess {
   turnRefresh(binding: TurnBinding, grant: RefreshGrant) {
     if (!this.turnCredentials || !Object.keys(grant.scopes).length) return undefined
     return {
-      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, expires: this.now() + RUN_CREDENTIAL_TTL_MS }),
+      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, ...turnGrantExpiry(this.now()) }),
       expiresAt: grant.expiresAt,
       repositories: Object.keys(grant.scopes),
     }
   }
 
   async refreshTurnCredential(capability: string, repository: string) {
-    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number }>(refreshPurpose, capability)
-    if (!access || access.expires <= this.now() || !Object.hasOwn(access.scopes, repository)) return null
+    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number; renews?: true }>(refreshPurpose, capability)
+    if (!access || !Object.hasOwn(access.scopes, repository)) return null
     const scope = access.scopes[repository]!
     const active = async () => {
       const run = await this.store.getRun(access.runId)
@@ -1255,7 +1278,7 @@ export class GitHubAccess {
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
         session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && run.initiatorUserId === access.userId &&
-        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && access.expires > this.now()
+        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && await unexpiredGrant(this.store, access, this.now())
     }
     if (!await active()) return null
     const currentApp = async () => {

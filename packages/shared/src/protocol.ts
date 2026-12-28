@@ -232,6 +232,7 @@ export const RunnerCheckpointRequestSchema = z.object({
   archiveBudgetMs: z.number().int().nonnegative().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
+export const CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED = "archive_deadline_exceeded"
 
 export const RunnerRestoreRequestSchema = z.object({
   sessionId: z.string(),

@@ -111,6 +111,8 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
   if (bot) {
     const current = await store.getBot(bot.id)
     if (current?.ownerId !== input.userId) throw taskError(404, "Bot not found")
+    // Before the version check: pausing changes the bot, and a paused occurrence is a skip, not a failure.
+    if (input.scheduled && current?.enabled && current.schedulePaused) return "rejected"
     if (!current?.enabled || current.updatedAt !== bot.updatedAt) throw taskError(409, "Bot settings changed. Reopen the bot and try again.")
     if (await store.countTasks({ botId: bot.id }) >= current.maxChildSessions) return "concurrency"
   }

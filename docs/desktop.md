@@ -31,6 +31,8 @@ If the deployment is behind Cloudflare Access, the browser's Access session is p
 
 Password accounts can also sign in directly in the app.
 
+Connecting an MCP server opens your browser too, so it can reuse the identity provider session there. That browser must be signed in to Moyai.
+
 ## Sessions on this computer
 
 With local sessions, Claude Code and Codex run on your computer instead of in a cloud sandbox. They use your files, terminal and Git credentials. The conversation is saved in Moyai like any other session.

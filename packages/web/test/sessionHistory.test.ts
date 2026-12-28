@@ -5,7 +5,7 @@ import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session } from "@moyai/shared"
-import { filterableRows, filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
+import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
@@ -554,12 +554,12 @@ test("the sidebar's Needs you holds the same sessions as the board's, wherever t
   ].map(session => ({ ...session, title: `Task ${session.id}.`, titleEdited: true }) as Session)
   for (const folders of [[], [{ id: "work", name: "Work" }]]) {
     const markup = renderToStaticMarkup(createElement(SessionHistory, {
-      rows: historyRows(sessions, new Set()), folders, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+      rows: historyRows(personalSessions(sessions), new Set()), folders, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
     }))
     const section = (label: string) => [...(markup.split(`<summary>${label}<`)[1]?.split("</details>")[0] ?? "")
       .matchAll(/class="session-title">Task ([\w-]+)\./g)].map(match => match[1]).sort()
     const board = boardTasks(sessions, folders, new Set()).filter(task => task.column === "needs_input").map(task => task.session.id).sort()
-    assert.deepEqual(board, ["chat", "filed", "pinned", "pinned-kid", "plain"])
+    assert.deepEqual(board, ["filed", "pinned", "pinned-kid", "plain"])
     assert.deepEqual(section("Needs you"), board)
     assert.deepEqual(section("Pinned"), ["pinned-parent"])
     assert.deepEqual(section("Working"), ["approval", "running"])
@@ -631,4 +631,24 @@ test("Home on a phone leads with two asks, links to the rest and counts running 
   assert.match(render([first, child]), />1 working/, "a quiet parent with a running child is working")
   assert.doesNotMatch(render([{ ...first, needsYou: "Pick" }, child]), /working/, "a family that needs you is not also counted as working")
   assert.equal(render([first]), "", "nothing to say means no empty heading")
+})
+
+test("bots and their work stay off the personal list and open beside their bot instead", () => {
+  const chat = { ...first, id: "chat", botId: "bot", isBotChat: true }
+  const task = { ...first, id: "task", botId: "bot", taskKey: "weekly", parentSessionId: "chat" }
+  const followUp = { ...first, id: "follow-up", parentSessionId: "task" }
+  const thread = { ...first, id: "thread", botId: "bot" }
+  const delegated = { ...first, id: "delegated", botId: "bot", taskKey: "handed", parentSessionId: "first" }
+  const orphan = { ...first, id: "orphan", botId: "bot", parentSessionId: "gone" }
+  // A teammate's bot lists none of their work for anyone else, so the session list keeps it.
+  const joined = { ...first, id: "joined", botId: "theirs", sharedBy: "Olivia Owner" }
+  const sessions = [first, chat, task, followUp, thread, delegated, orphan, joined]
+  const personal = personalSessions(sessions)
+  assert.deepEqual(personal.map(session => session.id), ["first", "delegated", "joined"])
+  assert.deepEqual([chat, task, followUp, thread].map(session => botSession(session, personal)), [chat, task, followUp, thread])
+  // Work a personal session handed to a bot is listed under that session, so opening it keeps the list.
+  assert.deepEqual([first, delegated, undefined].map(session => botSession(session, personal)), [null, null, null])
+  assert.deepEqual(botSessions("bot", sessions).map(session => session.id), ["task", "follow-up", "thread", "orphan"])
+  assert.equal(botChat("bot", [task, { ...chat, id: "theirs", sharedBy: "Olivia Owner" }, chat])?.id, "chat")
+  assert.equal(botChat("other", sessions), undefined)
 })

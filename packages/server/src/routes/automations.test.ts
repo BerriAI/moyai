@@ -28,7 +28,7 @@ function setup(onStart?: () => Promise<void>) {
   const scheduler = new AutomationScheduler(store, orchestrator)
   const app = Fastify()
   registerAutomationRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store, scheduler)
-  return { app, store, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
+  return { app, store, orchestrator, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
 }
 
 describe("automation management", () => {
@@ -248,6 +248,37 @@ describe("automation management", () => {
     await fire()
     assert.equal(context.calls.length, 1)
     assert.equal(context.calls[0].operationKey, "tick")
+  })
+
+  it("holds back scheduled runs while the bot's schedule is paused, but not Run now or events", async t => {
+    const context = setup()
+    t.after(context.close)
+    const bot = BotSchema.parse({ id: "paused", name: "Paused", ownerId: automation().ownerId, schedulePaused: true, createdAt: timestamp, updatedAt: timestamp })
+    await context.store.upsertBot(bot)
+    const auto = automation({ cronExpression: "* * * * *", botId: bot.id })
+    await context.store.upsertAutomation(auto)
+    const fire = () => context.scheduler.fire(auto.id, timestamp, "tick", new Date(timestamp))
+    await fire()
+    assert.equal(context.calls.length, 0)
+    await context.scheduler.trigger(auto)
+    await context.scheduler.trigger(auto, "{}", undefined, false, true)
+    assert.equal(context.calls.length, 2)
+    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    await fire()
+    assert.equal(context.calls.length, 3)
+    // Paused after the scheduler read the bot: admission skips the occurrence and still refuses other changes.
+    const paused = await context.store.upsertBot({ ...bot, updatedAt: "2026-01-02T00:00:00.000Z" })
+    const task = { userId: bot.ownerId, bot: { ...bot, schedulePaused: false }, automation: auto, prompt: auto.prompt }
+    assert.equal(await admitTask(context.store, { ...task, scheduled: true }), "rejected")
+    await assert.rejects(() => admitTask(context.store, task), /Bot settings changed/)
+    // A real failure is recorded even if the bot was paused meanwhile.
+    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    t.mock.method(context.orchestrator, "startTask", async () => {
+      await context.store.upsertBot(paused)
+      throw new Error("Sandbox allocation timed out.")
+    })
+    await assert.rejects(fire, /Sandbox allocation timed out/)
+    assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "failed")
   })
 
   it("stores, edits and clears a condition script, normalizing blanks to null", async () => {

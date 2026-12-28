@@ -19,7 +19,7 @@ const run = SessionSchema.parse({
   id: "sess-1", title: "Nightly run", userId: "moe", modelId: "m", harnessId: "h", blueprintId: "b", automationId: "nightly", status: "paused", createdAt: stamp, updatedAt: stamp, lastActiveAt: stamp,
 })
 
-async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean }) {
+async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[] }) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/automations", pretendToBeVisual: true })
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
@@ -33,6 +33,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     if (path.startsWith("/api/bots")) return Response.json({ bots: [bot] })
     if (options.fail?.()) { failures++; return Response.json({ error: "List unavailable" }, { status: 500 }) }
     if (path.endsWith("/runs")) return Response.json({ statuses: { "sess-1": "failed" } })
+    if (path.startsWith("/api/automations/wakes/")) return Response.json({ ok: true })
     const id = path.split("/")[3]
     if (path.endsWith("/run")) return Response.json({ ok: false, sessionId: null })
     if (method === "POST") {
@@ -44,7 +45,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
       return Response.json({ automation: automations.find(item => item.id === id) })
     }
     if (method === "DELETE") { automations = automations.filter(item => item.id !== id); return Response.json({ ok: true }) }
-    return Response.json({ automations, nextRuns: {} })
+    return Response.json({ automations, nextRuns: {}, sessionWakes: requests.some(request => request.path.includes("/wakes/")) ? [] : options.wakes })
   }
   const globals = {
     window, document: window.document, Event: window.Event, CustomEvent: window.CustomEvent, Element: window.Element, HTMLElement: window.HTMLElement,
@@ -68,7 +69,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
   let route: AutomationRoute = { tab: "automations", automationId: null, q: "", ...options.route }
   function Host() {
     const [current, setCurrent] = React.useState(route)
-    const [sessions, updateSessions] = React.useState([run])
+    const [sessions, updateSessions] = React.useState(options.sessions ?? [run])
     route = current
     setSessions = updateSessions
     return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
@@ -86,7 +87,12 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     button.click()
   })
   await until(() => !page().includes("Loading automation"))
-  return { page, click, until, requests, opened, route: () => route, failures: () => failures, setSessions: (sessions: Session[]) => act(async () => setSessions(sessions)) }
+  // A closing dialog hands focus back a moment later, which must happen before the page goes away.
+  const settled = async () => {
+    await until(() => client.isFetching() === 0)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  }
+  return { page, click, until, settled, requests, opened, route: () => route, failures: () => failures, setSessions: (sessions: Session[]) => act(async () => setSessions(sessions)) }
 }
 
 const nightly = make({ id: "nightly", name: "Check the build", botId: "bot-1", lastRunAt: stamp, lastRunStatus: "failed", lastRunSessionId: "sess-1", lastRunError: "Could not clone" })
@@ -156,4 +162,24 @@ test("a failed load offers a retry, and an unknown link says so", { timeout: 200
   failing = false
   await view.click("Retry")
   await view.until(() => view.page().includes("Automation not found"))
+})
+
+test("a recurring timer set in a bot's chat is listed with that bot, opens the chat and can be removed", { timeout: 20000 }, async t => {
+  const chat = SessionSchema.parse({ ...run, id: "chat", title: "Build bot", botId: bot.id, isBotChat: true, automationId: null })
+  const wake = { id: "wake-1", sessionId: "chat", sessionTitle: "Build bot", prompt: "Check mobile\nThen report", dueAt: "2026-12-02T09:00:00Z", cron: "0 9 * * *", timezone: "UTC", watch: null, destination: "session" }
+  const once = { ...wake, id: "wake-2", prompt: "Look again later", cron: null }
+  const view = await mount(t, { automations: [], sessions: [chat], wakes: [wake, once] })
+  await view.until(() => /Check mobile.*Build bot/.test(view.page()))
+  const rows = [...document.querySelectorAll(".automation-list li")].map(row => row.textContent ?? "")
+  assert.equal(rows.length, 1, "a one-time reminder isn't an automation")
+  assert.match(rows[0], /Check mobile.*Build bot.*Every day at/)
+  await view.click("Check mobile")
+  assert.match(view.page(), /Then report/)
+  await view.click("Open chat")
+  assert.deepEqual(view.opened, ["chat"])
+  await view.click("Remove")
+  await view.click("Remove schedule")
+  await view.until(() => view.page().includes("No automations yet"))
+  await view.settled()
+  assert.deepEqual(view.requests.map(request => `${request.method} ${request.path}`), ["DELETE /api/automations/wakes/wake-1"])
 })
