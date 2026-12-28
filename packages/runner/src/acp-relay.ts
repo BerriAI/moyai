@@ -172,7 +172,7 @@ class McpAuthRejected extends Error {
 }
 
 function mcpAuthFailure(endpoint: Endpoint, response: Response): GatewayMcpAuthFailure | undefined {
-  if (!endpoint.url.endsWith(gatewayMcpPath) || response.status !== 401) return
+  if (response.status !== 401 || !(endpoint.url.endsWith(gatewayMcpPath) || endpoint.url.endsWith("/api/internal/gateway/admin/mcp"))) return
   const code = response.headers.get(GATEWAY_MCP_ERROR_HEADER)
   if (code === GATEWAY_MCP_AUTH_EXPIRED.code) return GATEWAY_MCP_AUTH_EXPIRED
   if (code === GATEWAY_MCP_CREDENTIAL_REJECTED.code) return GATEWAY_MCP_CREDENTIAL_REJECTED

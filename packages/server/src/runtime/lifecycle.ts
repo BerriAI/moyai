@@ -5,6 +5,7 @@ import type { ChatSurfaceId } from "../agentchat/types.js"
 import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
+import { adminMcpSession } from "../credentials/gateway.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
@@ -2301,7 +2302,7 @@ export class SessionOrchestrator {
       probe: () => Promise<{ activity: RunnerActivity; restoreUrl: string | null }>
     },
     recovery?: Recovery,
-    attachMcp?: (grants: { slackToken?: string; gatewayBaseUrl: string; gatewayMcpToken?: string }) => void,
+    attachMcp?: (grants: { slackToken?: string; gatewayBaseUrl: string; gatewayMcpToken?: string; adminMcp?: boolean }) => void,
   ) {
     const { sessionId } = run
     const automation = run.initiatorSource === "automation"
@@ -2373,13 +2374,14 @@ export class SessionOrchestrator {
     const access = session.unpersonalized ? { ...usable, gatewayMcpToken: undefined, skills: undefined } : usable
     const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
     const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
+    const adminMcp = !!gatewayMcpToken && !!access.adminMcp && adminMcpSession(run, session)
     // Bot sessions attach early too. The grants must be the ones the turn will carry:
     // the runner discards the prepared session when the attached servers differ.
     if ((workspace?.slackToken || gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
         run.harnessId === "claude-code") {
       attachMcp?.({
         ...(workspace?.slackToken ? { slackToken: workspace.slackToken } : {}),
-        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken,
+        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken, ...(adminMcp && { adminMcp }),
       })
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
@@ -2603,7 +2605,7 @@ export class SessionOrchestrator {
       progressDeadline,
       workloadIdentity, workloadIdentityDenial,
       gatewayModelMetadata,
-      gatewayMcpScope, attribution, restoreUrl,
+      ...(adminMcp && { adminMcp }), gatewayMcpScope, attribution, restoreUrl,
       workspaceFiles: { ...memories.files, ...handoff.workspaceFiles, ...bundle.workspaceFiles },
       env: {
         ...blueprint.env,

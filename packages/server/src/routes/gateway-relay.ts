@@ -1,4 +1,5 @@
 import { publishedArtifact } from "./artifacts.js"
+import { adminMcpSession } from "../credentials/gateway.js"
 import { manageGateway } from "../gateway/management.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
@@ -27,7 +28,10 @@ import { withUpstreamRequest } from "../gateway/upstream.js"
 import { activeCredentialGrant, automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
 
+const adminMcpPath = "/admin/mcp"
+
 interface RunAccess extends LoginRef {
+  adminMcp?: boolean
   connectorId?: string
   service?: boolean
   task?: boolean
@@ -325,7 +329,7 @@ function relayPurpose(path: string) {
   if (path === managementPath) return "run-management"
   if (path === skillsPath) return "run-skills"
   if (path === imagesPath) return "run-images"
-  return path === "/mcp" ? "run-mcp" : "run"
+  return path === "/mcp" || path === adminMcpPath ? "run-mcp" : "run"
 }
 
 export function extractGatewayRelayTraceparent(
@@ -451,14 +455,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     register(scripts, "/v1/models", true)
     register(scripts, "/*", true)
   })
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, managementPath, imagesPath, geminiPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", adminMcpPath, skillsPath, managementPath, imagesPath, geminiPath]) {
     register(app, path, false)
   }
 
   function register(routes: FastifyInstance, registered: string, script: boolean) {
     const route = script ? `/scripts${registered}` : registered
     const catalog = registered === "/v1/models"
-    const mcp = registered === "/mcp"
+    const adminMcp = registered === adminMcpPath
+    const mcp = registered === "/mcp" || adminMcp
     const gemini = registered === geminiPath
     const modelRelay = !mcp && route !== managementPath && route !== skillsPath && route !== imagesPath
     const earlyTraceParent = modelRelay && !catalog
@@ -525,6 +530,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           !await activeCredentialGrant(store, {
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
           }, { creatorOptional: true })) return refuseInactive("grant_inactive")
+        if (adminMcp && (!access.adminMcp || !adminMcpSession(run, session) || !await gateway.adminMcpEnabled())) {
+          return refuseInactive("admin_mcp_disabled")
+        }
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
         if (session.unpersonalized && inlineMcp) return reply.code(403).send({ error: "Connectors are off in this unpersonalized chat." })
@@ -640,7 +648,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         let servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
-        if (access.perUser && !access.connectorId && rpc?.method === "tools/list") {
+        if (!adminMcp && access.perUser && !access.connectorId && rpc?.method === "tools/list") {
           // Scope only discovery. LiteLLM enforces the calling user's grants on
           // every invocation, including changes since discovery.
           // A gateway can allow /mcp without exposing its management API.
@@ -867,7 +875,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           // A stateful MCP session can only be reused by the run that initialized it.
           const mcpSession = request.headers["mcp-session-id"]
-          const purpose = `mcp-session:${run.id}`
+          const purpose = adminMcp ? `admin-mcp-session:${run.id}` : `mcp-session:${run.id}`
           if (mcp && (closing || mcpSession !== undefined)) {
             const id = typeof mcpSession === "string" && login.open<{ id: string }>(purpose, mcpSession)?.id
             if (!id) {
@@ -986,7 +994,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // scope, the bot's tool selection and the forwarded (clamped)
             // protocol version, so a rotation or scope change never serves a
             // stale catalog.
-            const replayScope = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
+            const replayScope = !adminMcp && !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
               mcpSession === undefined && rpc.params?.cursor === undefined && !access.perUser && !access.connectorId
               ? await login.sharedMcpDiscoveryScope(access.userId, revision) : undefined
             toolListKey = replayScope !== undefined
@@ -1000,7 +1008,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               endSpan()
               return reply.header("cache-control", "no-store").send({ ...fresh, id: rpc!.id })
             }
-            const sendMcp = access.perUser ? login.connectorRequest.bind(login)
+            const sendMcp = adminMcp || access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
             const dispatch = (signal: AbortSignal) => context.with(relayCtx, async () =>
               sendMcp(access.userId, path, {
