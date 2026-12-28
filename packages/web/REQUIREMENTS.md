@@ -8,7 +8,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Sessions group by day (Today, Yesterday, then dates), newest first within a group.
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
-- Automation runs collect in one `[Auto]` group above Recent, closed until opened or until one of its sessions is the open one. Runs that need the user, are working, are pinned or are filed in a project stay in those groups.
+- Automation runs collect in one group per automation, headed by its name, above Recent. The automation that ran last leads, and each group is closed until opened or until one of its sessions is the open one. Runs that need the user, are working, are pinned or are filed in a project stay in those groups.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 

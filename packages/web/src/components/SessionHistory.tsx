@@ -523,8 +523,10 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
-export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, ...actions }: Actions & {
+export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** Current automation names by id, which head each automation's group of runs. */
+  automationNames?: ReadonlyMap<string, string>
   /** Leaves out the group heading of a flat list that already has its own. */
   unlabeled?: boolean
   /** Narrows Recent to the families it accepts. Search results ignore it. */
@@ -545,7 +547,7 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
     {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} matches={matches}
       chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} {...actions} />)}
-    <DayGroups rows={recent} matches={matches} {...actions} />
+    <DayGroups rows={recent} matches={matches} automationNames={automationNames} {...actions} />
   </>
 }
 
@@ -634,8 +636,8 @@ export function workingFamilies(rows: Row[], now = Date.now()) {
     .filter(family => !family.some(member => needsYou(member.session)) && family.some(member => inProgress(member, now)))
 }
 
-function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
-  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
+function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean; automationNames?: ReadonlyMap<string, string>
 }) {
   const now = useMinuteClock() // A family moves between groups as its state changes, on the shared clock.
   const unseen = React.useContext(UnseenSessions)
@@ -649,7 +651,7 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   // Families that need the user and live families lead so the list answers "what needs me?" before "what happened?".
   const asking: Row[] = []
   const working: Row[] = []
-  const automated: Row[] = []
+  const automated = new Map<string, Row[]>()
   const rest: Row[] = []
   const archived: Row[] = []
   for (const row of recent) {
@@ -661,18 +663,23 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
     else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))
       && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
-    // Automation runs share one closed group. A run that leads someone's own session on the same pull request stays in Recent with it.
+    // Each automation's runs share a closed group. A run that leads someone's own session on the same pull request stays in Recent with it.
     else if (family.length && row.session.automationId
       && !family.some(member => related.has(member.session.id) && !member.session.automationId)) {
-      automated.push({ ...row, title: row.title.replace(/^\[Auto\] /, "") })
+      const runs = automated.get(row.session.automationId) ?? []
+      automated.set(row.session.automationId, [...runs, { ...row, title: row.title.replace(/^\[Auto\] /, "") }])
     }
     else rest.push(row)
   }
-  const groups: [string, Row[]][] = [
+  // A deleted automation is no longer listed, but its runs were titled after it. Agents can retitle a run, so any run may hold the name.
+  const automationName = (id: string) => automationNames?.get(id)
+    ?? rows.find(row => row.session.automationId === id && row.session.title.startsWith("[Auto] "))?.session.title.slice("[Auto] ".length)
+    ?? "Automation"
+  const groups: [label: string, items: Row[], automationId?: string][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
     ...(asking.length ? [["Needs you", asking] as [string, Row[]]] : []),
     ...(working.length ? [["Working", working] as [string, Row[]]] : []),
-    ...(automated.length ? [["[Auto]", automated] as [string, Row[]]] : []),
+    ...[...automated].map(([id, runs]) => [automationName(id), runs, id] as [string, Row[], string]),
     ...(rest.length ? [["Recent", rest] as [string, Row[]]] : []),
     ...(archived.length ? [["Archive", archived] as [string, Row[]]] : []),
   ]
@@ -686,12 +693,14 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
   })
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
   // The Archive and automation runs start closed: kept, not shown. Opening a run reveals its group.
-  const startsOpen = (label: string, items: Row[]) => label === "[Auto]"
+  const startsOpen = (label: string, items: Row[], automationId?: string) => automationId
     ? items.some(row => [row, ...descendants(row.session.id)].some(member => member.session.id === rowProps.selected))
     : label !== "Archive"
-  return <>{groups.map(([label, items]) => (
-    <details className="session-day" data-group={label} key={label} open={startsOpen(label, items) || undefined}>
-      <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
+  return <>{groups.map(([label, items, automationId]) => (
+    // Automations are keyed by id: two can share a name, or be named like a built-in group.
+    <details className="session-day" data-group={automationId ? `automation:${automationId}` : label} key={automationId ? `automation:${automationId}` : label}
+      open={startsOpen(label, items, automationId) || undefined}>
+      <summary>{automationId ? <span className="session-day-name" title={label}>{label}</span> : label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
       {list(items)}
     </details>
   ))}</>

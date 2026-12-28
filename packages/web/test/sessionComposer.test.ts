@@ -138,12 +138,13 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
     & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions" | "folders">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
-    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
+    const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
+    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
       onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
       onMoveSessionToFolder: async () => {}, ...props,
-    }))))
+    })))))
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")

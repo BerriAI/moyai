@@ -65,6 +65,8 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   display: flex; align-items: center; gap: 4px; padding: 8px 10px; list-style: none;
   color: var(--ui-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em; outline-offset: -2px;
 }
+.session-day-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-day summary > :is(small, svg) { flex-shrink: 0; }
 .session-day summary small { color: var(--ui-muted); font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; opacity: .8; }
 .session-day summary::-webkit-details-marker { display: none; }
 .session-day:not([open]) summary svg { transform: rotate(-90deg); }

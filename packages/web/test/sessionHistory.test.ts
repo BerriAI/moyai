@@ -633,29 +633,43 @@ test("Home on a phone leads with two asks, links to the rest and counts running 
   assert.equal(render([first]), "", "nothing to say means no empty heading")
 })
 
-test("automation runs collect in one closed [Auto] group", () => {
+test("automation runs collect in one closed group per automation, headed by its name", () => {
   const run = { ...first, id: "run", title: "[Auto] Nightly sweep", automationId: "sweep" }
   const child = { ...first, id: "run-child", title: "Sweep helper", parentSessionId: "run" }
-  const render = (sessions: Session[], selected: string | null = null, flat = false) => renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows(sessions, new Set()), flat, selected, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
-  }))
+  const triage = { ...first, id: "triage-run", title: "[Auto] Triage", automationId: "triage" }
+  const render = (sessions: Session[], { selected = null, flat = false, names }: { selected?: string | null; flat?: boolean; names?: Map<string, string> } = {}) =>
+    renderToStaticMarkup(createElement(SessionHistory, {
+      rows: historyRows(sessions, new Set()), flat, selected, automationNames: names,
+      onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    }))
   const group = (html: string, label: string) => html.split("<details").find(part => part.includes(`data-group="${label}"`))
-  const html = render([first, run, child, { ...run, id: "run-2" }])
-  assert.match(group(html, "[Auto]")!, /<summary>\[Auto\]<small>2</)
-  assert.doesNotMatch(group(html, "[Auto]")!, /^[^>]*\sopen/)
-  assert.match(group(html, "[Auto]")!, />Nightly sweep</, "the group already says [Auto]")
+  const heading = (html: string, label: string) => group(html, label)?.match(/<summary>(.*?)<svg/)?.[1].replace(/<[^>]+>/g, "|")
+  const html = render([first, run, child, { ...run, id: "run-2" }, triage])
+  assert.equal(heading(html, "automation:sweep"), "|Nightly sweep||2|")
+  assert.equal(heading(html, "automation:triage"), "|Triage||1|")
+  assert.doesNotMatch(group(html, "automation:sweep")!, /^[^>]*\sopen/)
+  assert.doesNotMatch(html, />\[Auto\]/)
   assert.match(group(html, "Recent")!, /<summary>Recent<small>1</)
-  assert.match(group(render([first, run, child], "run"), "[Auto]")!, /^[^>]*\sopen/)
-  assert.match(group(render([first, run, child], "run-child"), "[Auto]")!, /^[^>]*\sopen/)
+  // The automation's current name wins; without it, any run that still carries the name supplies it.
+  const retitled = { ...run, id: "run-3", title: "Fixed two flaky tests", lastUserMessage: { at: later, text: "sweep" } }
+  assert.equal(heading(render([run, retitled], { names: new Map([["sweep", "Weekly sweep"]]) }), "automation:sweep"), "|Weekly sweep||2|")
+  assert.equal(heading(render([run, retitled]), "automation:sweep"), "|Nightly sweep||2|")
+  assert.equal(heading(render([retitled]), "automation:sweep"), "|Automation||1|")
+  // Only the group holding the open session opens.
+  for (const selected of ["run", "run-child"]) {
+    const opened = render([first, run, child, triage], { selected })
+    assert.match(group(opened, "automation:sweep")!, /^[^>]*\sopen/)
+    assert.doesNotMatch(group(opened, "automation:triage")!, /^[^>]*\sopen/)
+  }
   // What the user has to see, or chose to keep, stays where it was.
   assert.match(group(render([{ ...run, needsYou: "Pick" }]), "Needs you")!, /Nightly sweep/)
   assert.match(group(render([{ ...run, status: "running" }]), "Working")!, /Nightly sweep/)
   assert.match(group(render([{ ...run, pinned: true }]), "Pinned")!, /Nightly sweep/)
-  assert.equal(group(render([first, run], null, true), "[Auto]"), undefined, "search results stay in one ranked list")
+  assert.equal(group(render([first, run], { flat: true }), "automation:sweep"), undefined, "search results stay in one ranked list")
   // A run that leads the user's own session on the same pull request must not hide it.
   const pullRequests = [{ repository: "o/r", prNumber: 1, branch: "b", status: "open" }]
   const newer = { ...run, pullRequests, lastUserMessage: { at: later, text: "sweep" } }
-  assert.equal(group(render([newer, { ...first, pullRequests }]), "[Auto]"), undefined)
+  assert.equal(group(render([newer, { ...first, pullRequests }]), "automation:sweep"), undefined)
 })
 
 test("bots and their work stay off the personal list and open beside their bot instead", () => {
