@@ -812,7 +812,8 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: { error: { code: -32000, message: "issue not found", data: { secret } } },
       code: "not_found", retryable: false, sse: true },
     { body: textError("request timed out"), code: "upstream_timeout", retryable: true },
-    { body: textError("Search failed\nrequest timed out"), code: "upstream_timeout", retryable: true, detail: "Search failed" },
+    { body: textError("Search failed\nrequest timed out"), code: "upstream_timeout", retryable: true, detail: "Search failed",
+      text: /^Search failed\nrequest timed out$/ },
     { body: textError("Search timed out\n404: result identifier"), code: "upstream_timeout", retryable: true, detail: "Search timed out" },
     { body: textError("requires authorization"), code: "upstream_auth", retryable: false },
     { body: textError("too many requests"), code: "rate_limited", retryable: true },
@@ -840,6 +841,17 @@ it("returns safe connector failure causes and retryability in tool results and r
     { http: 503, code: "upstream_error", retryable: true },
     { http: 403, code: "upstream_auth", retryable: false },
     { http: 422, code: "invalid_arguments", retryable: false },
+    // The first two are production failures verbatim. The class names the outcome and the model reads the connector's own words.
+    { body: textError("This workspace reached its Query Data Source usage limit, which everyone in the workspace and every connected app share. It resets in about 3 minutes."),
+      code: "rate_limited", retryable: true, text: /resets in about 3 minutes/ },
+    { body: textError("This credential is not allowed to use this admin tool."), code: "permission_denied", retryable: false },
+    { body: textError("parse error at line 1, col 46: syntax error: unexpected $end"),
+      code: "tool_failed", retryable: false, detail: "Connector did not provide a safe error detail", text: /^parse error at line 1, col 46: syntax error: unexpected \$end$/ },
+    { body: textError("Invalid arguments for tool CreateIssue: team: Required\nPass {\"team\":{\"key\":\"ENG\"}}"),
+      code: "invalid_arguments", retryable: false, detail: "Invalid connector arguments", text: /team: Required\nPass \{"team"/ },
+    { body: textError("500 Internal Server Error: {\"error\":\"query too broad, narrow the time range\"}"),
+      code: "upstream_error", retryable: false, status: 500, detail: "Upstream connector request failed", text: /query too broad, narrow the time range/ },
+    { body: textError("lookup failed: " + "x".repeat(3000)), code: "tool_failed", retryable: false, text: /^lookup failed: x+…$/ },
     { body: { result: { content: [{ type: "text", text: "cursor expired" }] } }, sse: false },
     { body: { result: { content: [{ type: "text", text: "cursor expired" }] } }, sse: true },
   ]
@@ -861,7 +873,7 @@ it("returns safe connector failure causes and retryability in tool results and r
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   provider.register()
   t.after(async () => { await provider.shutdown(); trace.disable() })
-  for (const [id, { code, retryable, sse, http, status, detail }] of cases.entries()) await t.test(String(id), async () => {
+  for (const [id, { code, retryable, sse, http, status, detail, text }] of cases.entries()) await t.test(String(id), async () => {
     exporter.reset()
     const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pylon-search_issues" } })
     assert.equal(response.statusCode, 200)
@@ -879,15 +891,18 @@ it("returns safe connector failure causes and retryability in tool results and r
     assert.equal(error.code, code)
     assert.equal(error.retryable, retryable)
     assert.equal(error.status, http ?? status)
-    assert.ok(error.message.length > 0 && error.message.length <= 200)
-    if (detail) assert.equal(error.message, detail)
+    assert.ok(error.message.length > 0 && error.message.length <= 2000)
+    if (text) assert.match(error.message, text)
     if (id === 0) assert.match(error.message, /filter_json/i)
     if (id === 1 || id === 2) assert.match(error.message, /cursor expired/i)
     const span = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_request")
     assert.ok(span)
     assert.equal(span.status.code, SpanStatusCode.ERROR)
     assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code)
-    assert.equal(span.attributes["moyai.tool.error.detail"], error.message)
+    const spanDetail = String(span.attributes["moyai.tool.error.detail"])
+    assert.ok(spanDetail.length > 0 && spanDetail.length <= 200)
+    assert.doesNotMatch(spanDetail, /[:{}\n]/, "the span keeps the strict detail")
+    if (detail) assert.equal(spanDetail, detail)
     assert.ok(!JSON.stringify([span.status, span.attributes, span.events]).includes(secret))
   })
 })

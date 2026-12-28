@@ -6,10 +6,23 @@ export function isMcpArgumentParseFailure(line: string) {
   return /\bfailed to parse [a-z][\w.-]{0,63}: Client error: /i.test(line.trimStart().split(/\r?\n/, 1)[0])
 }
 
+const credentialMarker = /\b(?:authorization|cookie|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|password)\s*[:=]|\b(?:bearer|basic)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i
+const MCP_ERROR_TEXT_LIMIT = 2000
+
+// The connector's own error text for the model that made the call. It says
+// which argument was wrong or why the upstream refused, so the model can fix
+// the call in one step. Everything from the first credential marker on is
+// dropped. Telemetry keeps the stricter safeMcpErrorDetail.
+export function mcpErrorTextForCaller(value: unknown): string | undefined {
+  if (typeof value !== "string") return
+  const text = value.split(credentialMarker, 1)[0].replace(/[^\P{C}\n\t]/gu, "").trim()
+  if (text) return text.length > MCP_ERROR_TEXT_LIMIT ? text.slice(0, MCP_ERROR_TEXT_LIMIT - 1) + "…" : text
+}
+
 export function safeMcpErrorDetail(value: unknown): string | undefined {
   if (typeof value !== "string") return
   const line = value.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]
-    .split(/\b(?:authorization|cookie|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|password)\s*[:=]|\b(?:bearer|basic)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i, 1)[0]
+    .split(credentialMarker, 1)[0]
     .replace(/^failed to [a-z ]{1,60}:\s*/i, "")
     .trimEnd()
   const detail = safeManagementErrorDetail(line)

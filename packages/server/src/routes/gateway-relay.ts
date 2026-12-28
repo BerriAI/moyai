@@ -10,7 +10,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { createParser } from "eventsource-parser"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, mcpErrorTextForCaller, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -105,7 +105,8 @@ function mcpSignalStatus(signal: string) {
 // A bare "timeout" is a transient failure unless the text is about a timeout argument ("timeout must be positive",
 // "invalid timeout"). "limit exceeded" is a rate or quota limit unless it names a size ("page size limit exceeded").
 const mcpTimeoutSignal = /\b(?:timed out|deadline exceeded|ETIMEDOUT|TimeoutError)\b|(?<!\b(?:invalid|unsupported|unknown|bad|negative|missing)\s)\btimeout\b(?!\s(?:must|should|cannot|can't|is (?:invalid|required|too|out of)|parameter|argument|option|field|setting)\b)/i
-const mcpRateLimitSignal = /\b(?:rate[ -]limit(?:ed|ing)?|quota exceeded|too many requests)\b|(?<!\b(?:size|length|depth|page|rows?|results?|characters?|tokens?|lines?|bytes?|files?|memory|recursion)\s)\blimit (?:is )?exceeded\b/i
+// "reached its Query Data Source usage limit" is a quota the caller waits out.
+const mcpRateLimitSignal = /\b(?:rate[ -]limit(?:ed|ing)?|quota exceeded|too many requests)\b|\breached (?:its|the|your) [^.\r\n]{0,60}\b(?:usage|rate|request|quota) limit\b|(?<!\b(?:size|length|depth|page|rows?|results?|characters?|tokens?|lines?|bytes?|files?|memory|recursion)\s)\blimit (?:is )?exceeded\b/i
 
 function classifyMcpToolError(error: unknown, blocks: string[] = []) {
   const fields = mcpErrorFields(error)
@@ -125,7 +126,7 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
       matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/im) ? "invalid_arguments"
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
-    : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i) ? "permission_denied"
+    : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden|not allowed to (?:use|access|call|perform))\b/i) ? "permission_denied"
     : fields?.code === -32001 || matches(mcpTimeoutSignal) ? "upstream_timeout"
     : matches(/\b(?:aborted|cancelled|canceled|AbortError)\b/i) ? "cancelled"
     : matches(/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i) ? "credential_handoff_required"
@@ -138,7 +139,10 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : code === "upstream_auth" ? undefined : safeMcpErrorDetail(fields?.detail) ??
       safeMcpErrorDetail(status === undefined ? undefined : signals[statuses.indexOf(status)]) ??
       signals.map(safeMcpErrorDetail).find(Boolean)
-  return { code, status, detail }
+  // The reconnect guidance replaces an authorization failure's own text.
+  const text = code === "upstream_auth" ? undefined : mcpErrorTextForCaller(
+    [fields?.detail, fields?.message, error].find(value => typeof value === "string" && value.trim()) ?? blocks.join("\n"))
+  return { code, status, detail, text }
 }
 
 function mcpToolError(message: unknown, id: string | number) {
@@ -773,7 +777,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
           .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
         const mcpToolCallId = rpc?.method === "tools/call" && !isArtifactTool(rpc.params?.name) ? rpc.id : undefined
-        const mcpToolFailurePayload = (code: McpToolCode, status?: number, detail = mcpToolCauses[code]) => {
+        // The span keeps the safe detail. The model gets the connector's own words.
+        const mcpToolFailurePayload = (code: McpToolCode, status?: number, detail = mcpToolCauses[code], text = detail) => {
           relaySpan.setAttributes({
             "moyai.tool.error.type": "mcp." + code,
             "moyai.tool.error.detail": detail,
@@ -783,13 +788,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return {
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
               type: "text", text: JSON.stringify({ error: {
-                code, status, message: detail, retryable: mcpToolRetryable(code, status),
+                code, status, message: text, retryable: mcpToolRetryable(code, status),
               } }),
             }] },
           }
         }
-        const mcpToolFailure = (code: McpToolCode, status?: number, detail?: string) =>
-          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(code, status, detail))
+        const mcpToolFailure = (code: McpToolCode, status?: number, detail?: string, text?: string) =>
+          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(code, status, detail, text))
         const mcpFailure = (status: number, code: string | undefined, cause: string, retryable: boolean) => {
           relaySpan.setAttribute("http.response.status_code", status)
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
@@ -1216,12 +1221,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           let source = Readable.fromWeb(response.body)
           if (mcpToolCallId !== undefined && response.status === 200) {
             if (isEventStream) {
-              source = rewriteMcpToolEvents(source, mcpToolCallId, ({ code, status, detail }) => mcpToolFailurePayload(code, status, detail))
+              source = rewriteMcpToolEvents(source, mcpToolCallId, ({ code, status, detail, text }) => mcpToolFailurePayload(code, status, detail, text))
             } else {
               const inspected = await inspectMcpToolReply(source, mcpToolCallId)
               if (inspected.failure) {
-                const { code, status, detail } = inspected.failure
-                return mcpToolFailure(code, status, detail)
+                const { code, status, detail, text } = inspected.failure
+                return mcpToolFailure(code, status, detail, text)
               }
               source = inspected.source
             }
