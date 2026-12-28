@@ -4160,10 +4160,7 @@ export class SessionOrchestrator {
     return this.store.withSession(session.id, finish)
   }
 
-  /**
-   * Switching harnesses creates a linked session rather than assuming mid-session
-   * compatibility across different native harness runtimes.
-   */
+  /** Reuse the session when requested and compatible, otherwise create a linked session. */
   async switchHarness(params: {
     sessionId: string
     harnessId: string

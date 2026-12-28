@@ -4762,6 +4762,22 @@ test("the signed Slack webhook routes a mention to the model command even if the
   assert.match(delivered[0].text, /model `anthropic\/claude-fable-5`/)
 })
 
+test("Slack switches harnesses in the same session and keeps the thread there", async t => {
+  const { starts, send, reply, store, turns, sessions } = await sharedThread(t)
+  const id = starts[0].sessionId
+  turns.switchHarness = sessions.switchHarness.bind(sessions)
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  await store.updateSession(id, { status: "idle" })
+  const result = await send(reply("1700.101", "!harness codex", "U2"))
+  assert.match(result!, /Switched to Codex/)
+  assert.doesNotMatch(result!, /linked session/)
+  assert.equal((await store.getSession(id))?.harnessId, "codex")
+  assert.equal((await store.listSessions()).length, 1)
+  await send(reply("1700.102", "continue here", "U2", "message"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts.at(-1)?.sessionId, id)
+})
+
 test("the owner can switch the agent and the thread follows the linked session", async t => {
   const { starts, send, reply, store, turns } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!

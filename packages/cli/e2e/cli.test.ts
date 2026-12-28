@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { test, type TestContext } from "node:test"
+import { Client } from "../src/client"
 import { fakeServer } from "../test/fake-server"
 
 const bin = resolve(import.meta.dirname, "../dist/main.cjs")
@@ -45,6 +46,20 @@ test("signs in through the browser and keeps the sign-in private", async t => {
   const signedOut = await run(["sessions"])
   assert.equal(signedOut.code, 1)
   assert.match(signedOut.stderr, /signed out/)
+})
+
+test("switching harnesses keeps the session and its history", async t => {
+  const { directory, run, login } = await setup(t)
+  assert.equal((await login()).code, 0)
+  assert.equal((await run(["-p", "hello"])).code, 0)
+  const client = new Client({ MOYAI_CONFIG_DIR: directory })
+  const [source] = await client.sessions()
+  const before = await client.session(source.id)
+  const switched = await client.switchHarness(source.id, { harnessId: "codex" })
+  assert.equal(switched.id, source.id)
+  assert.equal(switched.harnessId, "codex")
+  assert.deepEqual((await client.session(source.id)).events, before.events)
+  assert.equal((await client.sessions()).length, 1)
 })
 
 test("refuses an address that isn't Moyai", async t => {

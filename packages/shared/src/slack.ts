@@ -302,7 +302,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!model` (show current harness and model, with a dropdown plus Save button), " +
   "`!model <model-id>` (switch model from the next turn; the provider prefix is optional), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
-  "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
+  "`!harness <harness> [model-id]` (switch harnesses in this session when compatible), " +
   "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
   "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
