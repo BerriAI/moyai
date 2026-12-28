@@ -24,7 +24,7 @@ const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", na
 const models = [{ id: "anthropic/claude-fable-5" }, { id: "bedrock/us.anthropic.claude-opus-5-6" }, { id: "openai/gpt-6.2-sol" }] as ModelItem[]
 const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
-async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; models?: ModelItem[]; defaults?: typeof defaults }) {
+async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; models?: ModelItem[]; defaults?: typeof defaults | null }) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/automations", pretendToBeVisual: true })
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
@@ -82,7 +82,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     const [catalog, updateCatalog] = React.useState(options.models ?? models)
     setSessions = updateSessions
     setModels = updateCatalog
-    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, harnesses, models: catalog, defaults: options.defaults ?? defaults, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
+    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, harnesses, models: catalog, defaults: options.defaults === undefined ? defaults : options.defaults ?? undefined, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
   }
   await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Host))))
   const page = () => document.body.textContent ?? ""
@@ -233,6 +233,33 @@ test("a harness picked before the models load waits for one it can run", { timeo
   await view.click("Save changes")
   await view.until(() => view.page().includes("updated"))
   assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["codex", "openai/gpt-6.2-sol"])
+  await view.settled()
+})
+
+for (const [name, catalog] of [["loaded", models], ["still loading", []]] as const) {
+  test(`an untouched new automation follows the server's defaults before they load, models ${name}`, { timeout: 20000 }, async t => {
+    const view = await mount(t, { automations: [], models: [...catalog], defaults: null })
+    await view.click("New automation")
+    await view.click("Weekly account brief")
+    await view.click("Create automation")
+    await view.until(() => view.route().automationId === "made")
+    assert.equal(view.requests[0].body?.modelId, null)
+    assert.ok(!("harnessId" in view.requests[0].body!))
+    await view.settled()
+  })
+}
+
+test("a saved model is not carried to the workspace harness before the models load", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ harnessId: "codex", modelId: "openai/gpt-6.2-sol" })], route: { automationId: "inbox" }, models: [] })
+  await edit(view)
+  await choose(view, "Harness", "Claude Code")
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("Models haven’t loaded"))
+  await view.setModels(models)
+  await view.until(() => !!document.querySelector('[aria-label^="Model, Workspace default"]'))
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["claude-code", null])
   await view.settled()
 })
 

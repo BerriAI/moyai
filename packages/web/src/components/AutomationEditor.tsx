@@ -60,7 +60,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
   const wantedModel = modelChoice?.modelId ?? editing?.modelId ?? ""
   // A model saved or picked with this harness stands. Any other harness gets one it can run, worked out on
   // each render so it settles once the catalog loads and a passing harness never changes what was asked for.
-  const refit = harnessId !== (modelChoice?.harnessId ?? editing?.harnessId ?? defaults?.harnessId)
+  // Only a picked harness counts: defaults that are still loading are not a change.
+  const refit = harnessChoice !== undefined && harnessId !== (modelChoice?.harnessId ?? editing?.harnessId ?? defaults?.harnessId)
   const modelId = refit ? modelForChangedHarness(models, harnessId, wantedModel, defaults) : wantedModel
   const [frequency, setFrequency] = React.useState<Frequency>(schedule.frequency)
   const [time, setTime] = React.useState(schedule.time)
@@ -110,7 +111,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
       setFormError("Enter the GitHub repository as owner/name."); return
     }
     if (trigger === "github" && !botId) { setFormError("GitHub events need a bot. Choose one under Run with."); return }
-    if (!botId && refit && !models.length && harnessId !== defaults?.harnessId) {
+    if (!botId && refit && !models.length && (wantedModel || harnessId !== defaults?.harnessId)) {
       setFormError("Models haven’t loaded, so this harness has no model yet. Wait a moment or reload the page."); return
     }
     setFormError("")
