@@ -9,9 +9,13 @@ import { promisify } from "node:util"
 import { chromium, type BrowserContext, type Page } from "playwright-core"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
-import { agentIsolation, isolatedHarness, signalIsolatedHarness } from "../agent-isolation.js"
+import { agentIsolation, control, isolatedHarness, resetSubscription, signalIsolatedHarness } from "../agent-isolation.js"
 
 const exec = promisify(execFile)
+const terminalArgs = [
+  "-geometry", "120x36", "-fa", "Liberation Mono", "-fs", "12",
+  "-bg", "black", "-fg", "white", "-xrm", "XTerm*VT100.translations: #override Ctrl <Key>v: insert-selection(CLIPBOARD)",
+]
 export const screen = { width: 1280, height: 800 }
 export const resolution = `${screen.width}x${screen.height}`
 
@@ -44,6 +48,7 @@ export class Display {
   private browser?: BrowserContext
   private ocu?: Client
   private terminal?: ChildProcess
+  private isolatedTerminal = false
   private accessDir?: string
   readonly env: Record<string, string>
 
@@ -74,7 +79,8 @@ export class Display {
       }
       await removeStaleDisplayLock(env.DISPLAY)
       const xvfb = await display.launch("Xvfb", [
-        env.DISPLAY, "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
+        // xhost exits at once. Keep its grant until the terminal connects.
+        env.DISPLAY, ...(subscription && agentIsolation ? ["-noreset"] : []), "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
       ])
       await display.launch("dbus-daemon", ["--session", "--nofork", `--address=${env.DBUS_SESSION_BUS_ADDRESS}`])
       if (agentIsolation && !subscription) {
@@ -88,17 +94,24 @@ export class Display {
       }
       await display.waitForXvfb(xvfb)
       await display.launch("openbox", ["--sm-disable"])
-      if (subscription) {
+      if (subscription && agentIsolation) {
+        // The CLI runs model-driven commands. Give it its own UID and home so it
+        // cannot read the runner, and the agent cannot read its sign-in.
+        await resetSubscription()
+        await display.run("xhost", "+si:localuser:moyai-subscription")
+        display.isolatedTerminal = true
+        env.BROWSER = "/usr/bin/chromium"
+        display.terminal = await display.launch(control, ["subscription", "exec", "/usr/bin/python3",
+          "-I", "/usr/local/lib/moyai-terminal.py", ...terminalArgs, "-e", "/usr/local/bin/" + subscription.command,
+        ], subscription.workspace)
+      } else if (subscription) {
         // Keep both native sign-in and browser state outside the workspace checkpoint.
         env.BROWSER = "/usr/bin/chromium"
         // Codex requires its helper binaries to live outside its temporary directory.
         env.TMPDIR = join(display.dir, "tmp")
         await mkdir(env.TMPDIR)
         display.terminal = await display.launch("python3", [
-          "-I", "/usr/local/lib/moyai-terminal.py",
-          "-geometry", "120x36", "-fa", "Liberation Mono", "-fs", "12",
-          "-bg", "black", "-fg", "white", "-xrm", "XTerm*VT100.translations: #override Ctrl <Key>v: insert-selection(CLIPBOARD)",
-          "-e", "/usr/local/bin/" + subscription.command,
+          "-I", "/usr/local/lib/moyai-terminal.py", ...terminalArgs, "-e", "/usr/local/bin/" + subscription.command,
         ], subscription.workspace)
       } else {
         await display.page()
@@ -228,8 +241,15 @@ export class Display {
   }
 
   async close() {
+    let failure: unknown
     // Let the supervisor reap the CLI and its browser before removing HOME.
-    if (this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode) {
+    if (this.isolatedTerminal) {
+      // The runner cannot signal another UID. The helper stops every process and clears the home.
+      const running = this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode
+      const stopped = running ? once(this.terminal!, "close") : undefined
+      await resetSubscription().catch(error => { failure = error })
+      if (!failure) await stopped
+    } else if (this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode) {
       const stopped = once(this.terminal, "close")
       this.terminal.kill("SIGTERM")
       await stopped
@@ -252,5 +272,6 @@ export class Display {
     // Native clients can finish writing their profile while X shuts down.
     await rm(this.dir, { recursive: true, force: true, maxRetries: 5 })
     if (this.accessDir) await rm(this.accessDir, { recursive: true, force: true })
+    if (failure) throw failure
   }
 }

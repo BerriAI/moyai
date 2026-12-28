@@ -36,23 +36,39 @@ it("reaps a detached sign-in browser before deleting the terminal home", async t
   t.mock.method(Display.prototype, "launch", function (name, args, cwd) {
     if (args.at(-1) === "/usr/local/bin/claude") {
       args = [...args.slice(0, -1), "sh", "-c",
-        'setsid "$BROWSER" --no-first-run --disable-dev-shm-usage about:blank & echo $! > "$HOME/browser.pid"; wait']
+        'id -u > /workspace/cli.uid; touch "$HOME/profile"; ' +
+        'setsid "$BROWSER" --no-first-run --disable-dev-shm-usage about:blank & echo $! > /workspace/browser.pid; wait']
     }
     return launch.call(this, name, args, cwd)
   })
+  t.after(() => Promise.all(["cli.uid", "browser.pid"].map(name => rm("/workspace/" + name, { force: true }))))
+  const isolated = process.env.MOYAI_ISOLATE_HARNESS === "true"
+  const exec = promisify(execFile)
+  const home = () => exec("/usr/local/bin/moyai-agent-isolation", ["subscription", "exec", "/usr/bin/find", "/home/moyai-subscription", "-mindepth", "1"])
   const display = await Display.start({ command: "claude", workspace: "/workspace" })
   let pid
   try {
     await eventually(() => display.run("xdotool", "search", "--onlyvisible", "--class", "chromium")
       .catch(() => ""), Boolean)
-    pid = Number(await readFile(join(display.dir, "browser.pid"), "utf8"))
+    pid = Number(await readFile("/workspace/browser.pid", "utf8"))
     assert.ok(pid > 1)
-    process.kill(pid, 0)
+    if (isolated) {
+      // The CLI and its browser run under their own UID, away from the runner and the agent.
+      assert.equal((await readFile("/workspace/cli.uid", "utf8")).trim(), "1002")
+      assert.match(await readFile(`/proc/${pid}/status`, "utf8"), /Uid:\t1002\t1002\t1002\t1002/)
+      assert.throws(() => process.kill(pid, 0), { code: "EPERM" })
+      await assert.rejects(readdir("/home/moyai-subscription"), { code: "EACCES" })
+      assert.match((await home()).stdout, /\/home\/moyai-subscription\/profile/)
+    } else {
+      process.kill(pid, 0)
+    }
   } finally {
     await display.close()
   }
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
   await assert.rejects(readdir(display.dir), { code: "ENOENT" })
+  // The helper recreates the empty temporary directory for each command.
+  if (isolated) assert.equal((await home()).stdout, "/home/moyai-subscription/tmp\n")
 })
 
 it("clears stale display files before launching Xvfb and closes it cleanly", async t => {

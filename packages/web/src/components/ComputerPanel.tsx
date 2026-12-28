@@ -31,6 +31,13 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
     return () => document.removeEventListener("fullscreenchange", update)
   }, [])
 
+  // A hidden panel drops its stream. Never start a new subscription session
+  // or retake control when the panel is shown again.
+  React.useEffect(() => () => {
+    setSubscription(undefined)
+    setMode("view")
+  }, [])
+
   const connection = React.useCallback((connected: boolean) => {
     // Keep the current mode until the release response refreshes state.controlled.
     if (!connected && release.current) {

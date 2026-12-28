@@ -46,6 +46,60 @@ assert not Path("/home/moyai-agent/.git-credentials").exists()
 assert pid_file.exists(), "principal reset must preserve shared work"
 print("UID teardown killed the setsid double-fork child and wiped its private home")
 
+# A personal subscription CLI must not run as the runner or as the agent.
+probe = """
+import os, pathlib, subprocess, sys
+assert (os.getuid(), os.geteuid(), os.getgid()) == (1002, 1002, 1002)
+assert os.getgroups() == [1000]
+assert pathlib.Path.home() == pathlib.Path("/home/moyai-subscription")
+assert os.environ["TMPDIR"] == "/home/moyai-subscription/tmp"
+assert "NoNewPrivs:\\t1" in pathlib.Path("/proc/self/status").read_text()
+for private in (f"/proc/{sys.argv[1]}/environ", "/home/moyai-agent", "/home/runner-secret"):
+    try:
+        os.listdir(private) if os.path.isdir(private) else open(private).close()
+    except PermissionError:
+        continue
+    raise AssertionError(private)
+for mode in (["reset"], ["exec", "/usr/bin/id"], ["subscription", "reset"]):
+    assert subprocess.run(["/usr/local/bin/moyai-agent-isolation", *mode]).returncode
+pathlib.Path.home().joinpath(".credentials.json").write_text("token")
+pathlib.Path("/workspace/subscription.txt").write_text("shared")
+if os.fork():
+    os._exit(0)
+os.setsid()
+pathlib.Path("/workspace/child.pid").write_text(str(os.getpid()))
+import time
+while True:
+    time.sleep(1)
+"""
+secret = Path("/home/runner-secret")
+secret.write_text("gateway key")
+os.chown(secret, 1000, 1000)
+secret.chmod(0o600)
+pid_file.write_text("")
+run_as_runner(control, "subscription", "reset")
+keeper = subprocess.Popen(["sleep", "30"], user=1000, group=1000, extra_groups=[], env={"MOYAI_GATEWAY_KEY": "secret"})
+run_as_runner(control, "subscription", "exec", sys.executable, "-c", probe, str(keeper.pid))
+for _ in range(100):
+    if pid_file.read_text():
+        break
+    time.sleep(0.01)
+status = Path(f"/proc/{int(pid_file.read_text())}/status")
+assert "Uid:\t1002\t1002\t1002\t1002" in status.read_text()
+assert Path("/workspace/subscription.txt").read_text() == "shared"
+credentials = "/home/moyai-subscription/.credentials.json"
+assert subprocess.run([control, "exec", "/usr/bin/cat", credentials], user=1000, group=1000, extra_groups=[]).returncode
+assert subprocess.run(["cat", credentials], user=1000, group=1000, extra_groups=[]).returncode
+assert Path(credentials).exists()
+run_as_runner(control, "subscription", "reset")
+if status.exists():
+    assert "State:\tZ" in status.read_text()
+assert not Path(credentials).exists() and not Path("/home/moyai-subscription/tmp").exists()
+keeper.kill()
+secret.unlink()
+Path("/workspace/subscription.txt").unlink()
+print("Subscription CLI ran under its own UID, away from the runner and the agent")
+
 run_as_runner("node", "--input-type=module", "-e", """
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
