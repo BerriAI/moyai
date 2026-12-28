@@ -11,6 +11,7 @@ import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { ALWAYS_LOAD_TOOL_META, type Run, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
+import { githubPrincipal } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -1085,6 +1086,41 @@ describe("control plane orchestration MCP", () => {
     assert.equal(childRun.initiatorUserId, null)
     const start = await store.turnStart(created.session.id, childRun.id)
     assert.equal(start?.taskOrigin, undefined)
+  })
+
+  it("starts the owner's other sessions and bot chats with the owner's access when their own turn messages them", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const userId = "user-dev"
+    const bot = async () => (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Mobile" } })).json().bot
+    const chat = async () => (await app.inject({ method: "POST", url: `/api/bots/${(await bot()).id}/chat` })).json().session.id as string
+    const session = async () => (await orchestrator.createSession({ userId, title: "Other" })).id
+    const caller = await orchestrator.createSession({ userId, title: "Caller" })
+    await activeRun(store, caller.id, "run-owner")
+    const send = async (sessionId: string) => {
+      const sent = parseJson((await call("run-owner", undefined, "send_message", { sessionId, prompt: "Audit the repo" })).result)
+      assert.equal(sent.delivery, "started")
+      return (await store.getRun(sent.run.id))!
+    }
+    for (const target of [await chat(), await session()]) {
+      const run = await send(target)
+      assert.equal(run.initiatorSource, "web")
+      assert.equal(await githubPrincipal(store, run), userId)
+      // The agent wrote the message, so that turn cannot pass the owner's access on.
+      assert.equal(((await store.turnStart(target, run.id))?.taskOrigin as { agentStarted?: boolean })?.agentStarted, true)
+    }
+
+    // An automation's session keeps the automation's own access.
+    const automated = await session()
+    await store.updateSession(automated, { automationId: "auto-other", taskKey: "task-other" })
+    assert.equal(await githubPrincipal(store, await send(automated)), null)
+
+    // Someone else steered this turn, so it cannot reach the owner's other sessions at all.
+    const other = await session()
+    await store.updateGatewayGrant("slack:turn:run-owner:participant:1", async () => "test-marker")
+    assert.equal((await call("run-owner", undefined, "send_message", { sessionId: other, prompt: "Audit the repo" })).result?.isError, true)
+    assert.equal((await store.listRuns(other)).length, 0)
   })
 
   it("passes the owner's grant from an interactive wake and an automation task turn to spawned children", async (t) => {
