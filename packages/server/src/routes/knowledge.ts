@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import { KnowledgeScope, toolErrorContent, type KnowledgeEntry, type KnowledgeToolErrorClass, type Run, type Session } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
+import { trace } from "@opentelemetry/api"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
 import { getRequestUser } from "../auth/auth.js"
@@ -139,6 +140,10 @@ function tools(knowledge: Knowledge) {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
     } catch (error) {
       const { errorClass, message } = toolFailure(error)
+      // knowledge.unavailable covers a gateway error, a timeout, a dropped connection and a reply
+      // Moyai could not read. The error's type name tells them apart without any of its text.
+      const name = error instanceof Error && /^\w{1,64}$/.test(error.name) ? error.name : "Error"
+      trace.getActiveSpan()?.setAttributes({ "moyai.knowledge.error_class": errorClass, "moyai.knowledge.error_name": name })
       return { isError: true, content: [toolErrorContent(errorClass, message)] }
     }
   }

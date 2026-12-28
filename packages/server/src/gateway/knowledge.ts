@@ -1,3 +1,4 @@
+import { trace } from "@opentelemetry/api"
 import { z } from "zod"
 import { KnowledgeEntry, KnowledgePage, type KnowledgeResult, type KnowledgeSkips, type KnowledgeSpace } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
@@ -26,6 +27,8 @@ async function send(request: Request, path: string, method = "GET", input?: obje
     method, signal: AbortSignal.timeout(10000), headers: { "content-type": "application/json" }, body: JSON.stringify(input),
   })
   const data = await response.json().catch(() => null)
+  // Every refusal below reaches the caller as one of three messages. The status keeps the cause on the request's span.
+  if (!response.ok) trace.getActiveSpan()?.setAttribute("moyai.knowledge.upstream_status", response.status)
   if (path.startsWith(memory + "?")) {
     if (response.status === 404 || (response.ok && legacy.safeParse(data).success)) return { setup: "upgrade" }
     const error = problem.safeParse(data).data

@@ -1053,7 +1053,9 @@ export function registerGitHubTools(
   })
 
   register("workflow_runs", {
-    description: "List GitHub Actions workflow runs, rerun a workflow run (or failed jobs), or dispatch a workflow.",
+    description: "List GitHub Actions workflow runs, rerun a workflow run (or failed jobs), or dispatch a workflow. " +
+      "list needs the GitHub App's Actions: read permission. rerun, rerun_failed and dispatch need Actions: write, and fail " +
+      "with app_permission_missing until an organization owner grants it; do not retry them in the same session.",
     inputSchema: {
       repository: GitHubRepoName,
       action: z.enum(["list", "rerun", "rerun_failed", "dispatch"]).optional().default("list"),

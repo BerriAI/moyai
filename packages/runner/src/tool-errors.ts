@@ -266,13 +266,22 @@ export function invalidArgumentFields(text: string) {
     const issue = invalidArgumentIssue.exec(line.trimEnd())
     if (!issue || issue[2].length > 64) break
     const types = /^Expected (\w{1,32}), received (\w{1,32})$/.exec(issue[1])
+    const bound = /^Number must be (less|greater) than (or equal to )?(-?\d{1,16})$/.exec(issue[1])
     fields.push(schemaFieldPath(issue[2]) + ": " + (issue[1] === "Required" ? "required"
-      : types ? `expected ${types[1]}, received ${types[2]}` : "invalid"))
+      : types ? `expected ${types[1]}, received ${types[2]}`
+      : bound ? `expected ${bound[1] === "less" ? "<" : ">"}${bound[2] ? "=" : ""}${bound[3]}` : "invalid"))
   }
   return fields.length ? fields.join("; ") : undefined
 }
 
-export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "TaskStop", text: string) {
+  if (name === "TaskStop") {
+    // The harness refuses to stop a background task that already ended or that
+    // it no longer tracks. Nothing was left running, but the call did fail.
+    if (/\b(?:is not running|not (?:currently )?running|already (?:completed|stopped|finished|exited|killed))\b/i.test(text)) return "task_stop.not_running"
+    if (/\bno (?:task|shell|agent) found\b/i.test(text)) return "task_stop.not_found"
+    return
+  }
   if (name === "Read") {
     if (/\b(?:ENOENT|no such file or directory|file (?:does not exist|not found))\b/i.test(text)) return "read.not_found"
     if (/\b(?:EISDIR|is a directory)\b/i.test(text)) return "read.is_directory"

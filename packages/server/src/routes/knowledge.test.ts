@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import Fastify from "fastify"
+import { trace } from "@opentelemetry/api"
 import { BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -239,9 +240,19 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
     [400, "knowledge.invalid_arguments"], [422, "knowledge.invalid_arguments"],
   ] as const) {
     outage = status
+    const recorded: Record<string, unknown> = {}
+    const span = t.mock.method(trace, "getActiveSpan", () => ({
+      setAttribute(key: string, value: unknown) { recorded[key] = value },
+      setAttributes(values: Record<string, unknown>) { Object.assign(recorded, values) },
+    }))
     const failed = (await call("tools/call", { name: "search_knowledge", arguments: {} })).json().result
+    span.mock.restore()
     assert.equal(failed.isError, true)
     assert.ok(failed.content[0].text.startsWith(`Moyai tool error: ${errorClass}\n`), failed.content[0].text)
+    // The span keeps what the shared message hides: which status the gateway answered with.
+    assert.deepEqual(recorded, {
+      "moyai.knowledge.upstream_status": status, "moyai.knowledge.error_class": errorClass, "moyai.knowledge.error_name": "Error",
+    })
   }
   outage = undefined
   const rejected = (await call("tools/call", { name: "search_knowledge", arguments: { scope_id: "anything" } })).json().result

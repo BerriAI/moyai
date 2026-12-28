@@ -13,7 +13,7 @@ import { agentFileMode } from "./agent-isolation.js"
 
 // Checkpoint rules can preserve tracked source files with sensitive names.
 // Sharing a file outside the workspace is a separate decision.
-const privateName = /^(?:\.|node_modules$)|credentials|secret|\.(?:pem|key|p12)$/i
+export const privateName = /^(?:\.|node_modules$)|credentials|secret|\.(?:pem|key|p12)$/i
 
 type Attachment = { handle: FileHandle; size: number }
 export type ReadCapture = (path: string) => Promise<Attachment | undefined> | undefined
@@ -35,19 +35,19 @@ export function attachmentErrorMessage(error: unknown) {
 export async function openAttachment(workspace: string, path: string, capture?: ReadCapture): Promise<Attachment> {
   const denied = (message = defaultAttachmentError, code?: string) => new AttachmentError(message, code)
   if (path.split(sep).includes("..") || /[\\\p{Cc}]/u.test(path)) {
-    throw denied("path cannot contain '..', backslashes, or control characters.")
+    throw denied("path cannot contain '..', backslashes, or control characters.", "INVALID_PATH")
   }
   const local = relative(workspace, resolve(workspace, path))
   if (isAbsolute(local) || local.split(sep)[0] === "..") {
     const file = await capture?.(path)
     if (!file) {
-      throw denied("path is outside the workspace and not a saved desktop capture. Copy the file into the workspace or pass a saved capture path.")
+      throw denied("path is outside the workspace and not a saved desktop capture. Copy the file into the workspace or pass a saved capture path.", "OUTSIDE_WORKSPACE")
     }
     return file
   }
   const parts = local.split(sep)
   if (parts.some(name => !name || privateName.test(name))) {
-    throw denied("Hidden files, node_modules, and secret/credential filenames (.pem, .key, .p12, credentials, secret) cannot be shared. Copy or rename the file if it is safe to share.")
+    throw denied("Hidden files, node_modules, and secret/credential filenames (.pem, .key, .p12, credentials, secret) cannot be shared. Copy or rename the file if it is safe to share.", "PRIVATE_NAME")
   }
 
   const root = await realpath(workspace)
@@ -62,18 +62,18 @@ export async function openAttachment(workspace: string, path: string, capture?: 
   }
   const resolved = await realpath(target).catch(mapFsError)
   if (resolved !== target) {
-    throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+    throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.", "ELOOP")
   }
   const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(mapFsError)
   try {
     const info = await handle.stat()
     // Recheck the opened file, including an ancestor replaced during open.
     const check = await lstat(target)
-    if (!info.isFile()) throw denied("Path must be a regular file, not a directory or special file.")
+    if (!info.isFile()) throw denied("Path must be a regular file, not a directory or special file.", "EISDIR")
     if (info.nlink !== 1 || info.dev !== check.dev || info.ino !== check.ino ||
         await realpath(target) !== target ||
         (process.platform === "linux" && await realpath(`/proc/self/fd/${handle.fd}`) !== target)) {
-      throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+      throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.", "ELOOP")
     }
     return { handle, size: info.size }
   } catch (error) {

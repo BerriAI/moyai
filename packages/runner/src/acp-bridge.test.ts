@@ -4214,6 +4214,7 @@ describe("ACP process reuse", () => {
     const text = (message: string) => ({ type: "text", text: message + "\n" + privateInput })
     const raw = (message: string) => ({ rawOutput: { result: { content: [text(message)] } } })
     const content = (message: string) => ({ content: [{ type: "content", content: text(message) }] })
+    const exact = (message: string) => ({ content: [{ type: "content", content: { type: "text", text: message } }] })
     const cases = [
       ["mcp__moyai__github_workflow_runs", "github.workflow_runs_rate_limited", raw("Moyai tool error: github.workflow_runs_rate_limited")],
       ["moyai: github_merge_pr", "github.merge_pr_not_mergeable", content("Moyai tool error: github.merge_pr_not_mergeable")],
@@ -4239,6 +4240,15 @@ describe("ACP process reuse", () => {
       ["WebSearch", "web_search.invalid_arguments", content("Invalid query")],
       ["WebSearch", "web_search.rate_limited", {}, { output: "Received HTTP status 429 for " + privateInput }],
       ["WebSearch", "web_search.failed", content("Unexpected response")],
+      ["TaskStop", "task_stop.not_running", content("Task b1 is not running (status: completed)")],
+      ["TaskStop", "task_stop.not_found", { rawOutput: "No task found with ID: " + privateInput }],
+      ["TaskStop", "task_stop.failed", content("Unexpected response")],
+      ["TaskStop", undefined, { ...content("Task b1 is not running"), status: "completed" }],
+      // The Claude ACP adapter's closing line for a call the harness never ran is not a tool failure class.
+      ["mcp__moyai__github_comment_on_pr", "harness.tool_not_run", exact("Claude stopped this tool call before it ran.")],
+      ["TaskStop", "harness.tool_not_run", exact("Claude stopped this tool call before it ran.")],
+      ["mcp__wait__wait_for_task", "harness.tool_no_result", exact("Claude ended the turn without returning a result for this tool.")],
+      ["mcp__moyai__github_comment_on_pr", "mcp.tool_failed", content("Claude stopped this tool call before it ran.")],
     ] as const
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env,
