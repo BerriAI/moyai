@@ -271,6 +271,7 @@ export class LiteLLMGateway {
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
+      gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.

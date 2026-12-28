@@ -28,72 +28,46 @@ const assertion = {
 }
 
 describe("a2a gateway options", () => {
-  it("is unconfigured by default and round-trips url, template and sealed key", async () => {
+  it("defaults to direct delegation and round-trips only the routing policy", async () => {
     const gateway = options()
     assert.equal(await gateway.current(), null)
-    const view = await gateway.view()
-    assert.deepEqual(view, { url: null, agentTemplate: DEFAULT_AGENT_TEMPLATE, hasApiKey: false, updatedAt: null })
-
-    const saved = await gateway.save({ url: "https://litellm.example.test/", agentTemplate: "team-{botId}", apiKey: "sk-secret" })
-    assert.equal(saved.url, "https://litellm.example.test")
-    assert.equal(saved.agentTemplate, "team-{botId}")
-    assert.equal(saved.hasApiKey, true)
+    assert.deepEqual(await gateway.view(), { enabled: false, agentTemplate: DEFAULT_AGENT_TEMPLATE, updatedAt: null })
+    const saved = await gateway.save({ enabled: true, agentTemplate: "team-{botId}" })
     assert.ok(saved.updatedAt)
-
-    const effective = await gateway.current()
-    assert.deepEqual(effective, { url: "https://litellm.example.test", agentTemplate: "team-{botId}", apiKey: "sk-secret" })
-
-    // Partial update keeps the saved key and clears only what was asked.
-    const kept = await gateway.save({ agentTemplate: null })
-    assert.equal(kept.agentTemplate, DEFAULT_AGENT_TEMPLATE)
-    assert.equal(kept.hasApiKey, true)
-    const cleared = await gateway.save({ apiKey: null })
-    assert.equal(cleared.hasApiKey, false)
-
-    const reset = await gateway.reset()
-    assert.equal(reset.url, null)
+    assert.deepEqual(await gateway.current(), { agentTemplate: "team-{botId}" })
+    await gateway.save({ agentTemplate: null })
+    assert.deepEqual(await gateway.current(), { agentTemplate: DEFAULT_AGENT_TEMPLATE })
+    await gateway.reset()
     assert.equal(await gateway.current(), null)
   })
 
-  it("never stores the gateway key in plain text", async () => {
+  it("rejects separate credentials and destinations and drops old ones on save", async () => {
     const store = new MemoryStore()
     const gateway = new A2AGatewayOptions(config, store)
-    await gateway.save({ url: "https://litellm.example.test", apiKey: "sk-very-secret" })
-    const stored = JSON.stringify((await store.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value)
-    assert.ok(!stored.includes("sk-very-secret"))
+    for (const extra of [{ url: "https://other.example" }, { apiKey: "shared" }]) {
+      await assert.rejects(gateway.save({ enabled: true, ...extra }), /Unrecognized/)
+    }
+    await store.putSetting(A2A_GATEWAY_OPTIONS_KEY, { url: "https://other.example", apiKeySealed: "old" })
+    assert.deepEqual(await gateway.current(), { agentTemplate: DEFAULT_AGENT_TEMPLATE })
+    await gateway.save({ enabled: false })
+    assert.deepEqual((await store.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value, { enabled: false, agentTemplate: DEFAULT_AGENT_TEMPLATE })
   })
 
-  it("rejects invalid urls and agent templates", async () => {
+  it("rejects invalid agent templates", async () => {
     const gateway = options()
-    for (const url of ["ftp://gw.example", "https://user:pass@gw.example", "https://gw.example?x=1", "not a url"]) {
-      await assert.rejects(gateway.save({ url }), /HTTP or HTTPS base URL/)
-    }
     await assert.rejects(gateway.save({ agentTemplate: "no-placeholder" }), /\{botId\}/)
     await assert.rejects(gateway.save({ agentTemplate: "a/b-{botId}" }), /may only use/)
     assert.equal(await options().current(), null)
-  })
-
-  it("refuses a gateway whose saved key cannot be read instead of calling it without one", async () => {
-    const store = new MemoryStore()
-    await new A2AGatewayOptions(config, store).save({ url: "https://litellm.example.test", apiKey: "sk-secret" })
-    const rotated = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "a-different-session-secret-0123456789" })
-    const gateway = new A2AGatewayOptions(rotated, store)
-    assert.equal((await gateway.view()).hasApiKey, true)
-    await assert.rejects(gateway.current(), /saved A2A gateway key cannot be read/)
   })
 
   it("requires a deployment session secret before a gateway is configured or used", async () => {
     for (const env of [{ MOYAI_AUTH_MODE: "dev" }, { MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "too-short" }]) {
       const weak = loadConfig(env)
       const store = new MemoryStore()
-      await assert.rejects(new A2AGatewayOptions(weak, store).save({ url: "https://litellm.example.test" }), /MOYAI_SESSION_SECRET/)
+      await assert.rejects(new A2AGatewayOptions(weak, store).save({ enabled: true }), /MOYAI_SESSION_SECRET/)
       assert.equal(await new A2AGatewayOptions(weak, store).current(), null)
-      // A key is never sealed under a weak secret, with or without a URL.
-      await assert.rejects(new A2AGatewayOptions(weak, store).save({ apiKey: "sk-gateway" }), /MOYAI_SESSION_SECRET/)
-      await assert.rejects(new A2AGatewayOptions(weak, store).save({ url: "", apiKey: "sk-gateway" }), /MOYAI_SESSION_SECRET/)
-      assert.equal((await new A2AGatewayOptions(weak, store).view()).hasApiKey, false)
       // Saved under a real secret, then the deployment fell back to a weak one.
-      await new A2AGatewayOptions(config, store).save({ url: "https://litellm.example.test" })
+      await new A2AGatewayOptions(config, store).save({ enabled: true })
       await assert.rejects(new A2AGatewayOptions(weak, store).current(), /MOYAI_SESSION_SECRET/)
     }
   })
@@ -126,7 +100,7 @@ describe("delegation assertions", () => {
 })
 
 describe("sendGatewayDelegation", () => {
-  const gateway = { url: "https://litellm.example.test", agentTemplate: "moyai-{botId}", apiKey: "sk-key" }
+  const gateway = { agentTemplate: "moyai-{botId}" }
   const signed = signDelegation(config.sessionSecret, assertion)
 
   it("posts a message/send to the agent url and returns the created task", async () => {
@@ -134,10 +108,10 @@ describe("sendGatewayDelegation", () => {
     const result = await sendGatewayDelegation(gateway, signed, "Review the schema", (async (url: unknown, init: RequestInit) => {
       seen = { url: String(url), init }
       return Response.json({ jsonrpc: "2.0", id: signed.messageId, result: { id: "sess-child", status: { state: "submitted" } } })
-    }) as typeof fetch)
+    }))
     assert.deepEqual(result, { taskId: "sess-child", state: "submitted" })
-    assert.equal(seen?.url, "https://litellm.example.test/a2a/moyai-bot-2")
-    assert.equal((seen?.init.headers as Record<string, string>).authorization, "Bearer sk-key")
+    assert.equal(seen?.url, "/a2a/moyai-bot-2")
+    assert.equal(new Headers(seen?.init.headers).has("authorization"), false)
     const body = JSON.parse(String(seen?.init.body))
     assert.equal(body.method, "message/send")
     assert.equal(body.params.message.kind, "message")
@@ -150,11 +124,11 @@ describe("sendGatewayDelegation", () => {
   it("accepts the A2A 1.0 task envelope a gateway returns for agents pinned to 1.0", async () => {
     const result = await sendGatewayDelegation(gateway, signed, "x", (async () => Response.json({
       jsonrpc: "2.0", id: signed.messageId, result: { task: { id: "sess-child", status: { state: "TASK_STATE_INPUT_REQUIRED" } } },
-    })) as typeof fetch)
+    })))
     assert.deepEqual(result, { taskId: "sess-child", state: "input-required" })
     await assert.rejects(
       sendGatewayDelegation(gateway, signed, "x", (async () =>
-        Response.json({ jsonrpc: "2.0", id: 1, result: { message: { messageId: "m" } } })) as typeof fetch),
+        Response.json({ jsonrpc: "2.0", id: 1, result: { message: { messageId: "m" } } }))),
       /unexpected response/,
     )
   })
@@ -162,15 +136,15 @@ describe("sendGatewayDelegation", () => {
   it("surfaces gateway refusals and transport failures", async () => {
     await assert.rejects(
       sendGatewayDelegation(gateway, signed, "x", (async () =>
-        Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "budget exceeded" } })) as typeof fetch),
+        Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "budget exceeded" } }))),
       /refused the delegation: budget exceeded/,
     )
     await assert.rejects(
-      sendGatewayDelegation(gateway, signed, "x", (async () => new Response("nope", { status: 503 })) as typeof fetch),
+      sendGatewayDelegation(gateway, signed, "x", (async () => new Response("nope", { status: 503 }))),
       /HTTP 503/,
     )
     await assert.rejects(
-      sendGatewayDelegation(gateway, signed, "x", (async () => { throw new Error("connect ECONNREFUSED") }) as typeof fetch),
+      sendGatewayDelegation(gateway, signed, "x", (async () => { throw new Error("connect ECONNREFUSED") })),
       /could not be reached/,
     )
   })

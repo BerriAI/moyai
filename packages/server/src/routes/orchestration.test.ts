@@ -2278,15 +2278,31 @@ describe("platform tools catalog and conversational automations", () => {
     assert.doesNotMatch(JSON.stringify(body), /tool_unavailable/)
   })
 
+  function mockCallerGateway(t: import("node:test").TestContext, { credentials }: Awaited<ReturnType<typeof fixture>>["orchestrator"]) {
+    const original = credentials.gateway.forTurn.bind(credentials.gateway)
+    t.mock.method(credentials.gateway, "forTurn", async (...args: Parameters<typeof original>) => ({
+      ...await original(...args), gatewayMcpToken: "test-grant", gatewayRevision: "caller-revision",
+    }))
+    t.mock.method(credentials.gateway, "delegationRequest", (userId: string, revision: string) => {
+      assert.equal(userId, "user-dev")
+      assert.equal(revision, "caller-revision")
+      return (path: string, init: RequestInit) => fetch(`https://litellm.example.test${path}`, {
+        ...init, headers: { ...init.headers, authorization: "Bearer sk-caller" },
+      })
+    })
+  }
+
   it("routes bot-to-bot delegation through a configured A2A gateway and reports the result back", async t => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
     t.after(close)
+    mockCallerGateway(t, orchestrator)
+    let callerToken: string | undefined
     const userId = "user-dev"
     const saved = await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: {
-      url: "https://litellm.example.test", apiKey: "sk-gateway-key",
+      enabled: true,
     } })
     assert.equal(saved.statusCode, 200)
-    assert.equal(saved.json().hasApiKey, true)
+    assert.equal(saved.json().enabled, true)
 
     const lead = (await app.inject({ method: "POST", url: "/api/bots", payload: {
       name: "Lead", systemPrompt: "Coordinate the team.", harnessId: "codex", maxChildSessions: 2,
@@ -2316,6 +2332,7 @@ describe("platform tools catalog and conversational automations", () => {
       if (!target.endsWith("/turns")) return Response.json({ ok: true })
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
       turns.push(turn)
+      callerToken ??= turn.orchestration?.token
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "Task finished." }) + "\n")
     })
@@ -2330,7 +2347,7 @@ describe("platform tools catalog and conversational automations", () => {
     const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true,
       prompt: "Assign the rollout check", initiator: { source: "web", userId } })
     await wait(() => pending.has(run.id))
-    const invoke = (name: string, args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, undefined, name, args)
+    const invoke = (name: string, args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, callerToken, name, args)
 
     const delegatedCall = await invoke("delegate_to_bot", { botId: worker.id, prompt: "Check the rollout", operationKey: "assign-1" })
     assert.ok(!delegatedCall.result?.isError)
@@ -2339,7 +2356,7 @@ describe("platform tools catalog and conversational automations", () => {
     assert.ok(delegatedResult.sessionId)
     assert.equal(gatewayCalls.length, 1)
     assert.equal(gatewayCalls[0].url, `https://litellm.example.test/a2a/moyai-${worker.id}`)
-    assert.equal(gatewayCalls[0].authorization, "Bearer sk-gateway-key")
+    assert.equal(gatewayCalls[0].authorization, "Bearer sk-caller")
     const sentMessage = (gatewayCalls[0].body.params as { message: Record<string, unknown> }).message
     assert.ok((sentMessage.metadata as Record<string, unknown>).moyaiDelegation)
 
@@ -2377,7 +2394,7 @@ describe("platform tools catalog and conversational automations", () => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
     t.after(close)
     const userId = "user-dev"
-    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { url: "https://litellm.example.test" } })
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
     const lead = (await app.inject({ method: "POST", url: "/api/bots", payload: {
       name: "Lead", systemPrompt: "Coordinate the team.", harnessId: "codex", maxChildSessions: 2,
     } })).json().bot
@@ -2416,15 +2433,11 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(turnCount, 1)
     assert.equal((await store.listSessions(userId)).filter(session => session.botId === worker.id).length, 0)
 
-    // A saved key that no longer opens is reported as such, not as a retryable read failure.
-    t.mock.method(store, "getSetting", async (key: string) => {
-      const row = await getSetting(key)
-      return key === "a2a_gateway_options" && row ? { ...row, value: { ...row.value, apiKeySealed: "not-a-sealed-key" } } : row
-    })
-    const unreadable = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
+    // A turn with no personal grant cannot borrow the deployment credential.
+    t.mock.method(store, "getSetting", getSetting)
+    const missingGrant = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
       { botId: worker.id, prompt: "Check it", operationKey: "closed-2" })
-    assert.match(JSON.stringify(unreadable.result), /saved A2A gateway key cannot be read/)
-    assert.doesNotMatch(JSON.stringify(unreadable.result), /Try again/)
+    assert.match(JSON.stringify(missingGrant.result), /no personal gateway access/)
     assert.equal(gatewayHits, 0)
     assert.equal(turnCount, 1)
   })
@@ -2433,7 +2446,7 @@ describe("platform tools catalog and conversational automations", () => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
     t.after(close)
     const userId = "user-dev"
-    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { url: "https://litellm.example.test" } })
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
     const worker = (await app.inject({ method: "POST", url: "/api/bots", payload: {
       name: "Worker", systemPrompt: "Do the assigned task.", harnessId: "codex", maxChildSessions: 2,
     } })).json().bot
@@ -2465,7 +2478,7 @@ describe("platform tools catalog and conversational automations", () => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
     t.after(close)
     const userId = "user-dev"
-    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { url: "https://litellm.example.test" } })
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
     const hidden = (await app.inject({ method: "POST", url: "/api/bots", payload: {
       name: "Hidden", systemPrompt: "Keep notes.", harnessId: "codex", maxChildSessions: 2, incognito: true,
     } })).json().bot
@@ -2498,8 +2511,10 @@ describe("platform tools catalog and conversational automations", () => {
   it("hands back a reusable operationKey when the gateway fails after forwarding the delegation", async t => {
     const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
     t.after(close)
+    mockCallerGateway(t, orchestrator)
+    let callerToken: string | undefined
     const userId = "user-dev"
-    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { url: "https://litellm.example.test" } })
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
     const make = async (name: string) => (await app.inject({ method: "POST", url: "/api/bots", payload: {
       name, systemPrompt: "Do the assigned task.", harnessId: "codex", maxChildSessions: 2,
     } })).json().bot
@@ -2521,13 +2536,14 @@ describe("platform tools catalog and conversational automations", () => {
       if (target.endsWith("/steer")) return Response.json({ outcome: "injected" })
       if (!target.endsWith("/turns")) return Response.json({ ok: true })
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      callerToken ??= turn.orchestration?.token
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
     const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true,
       prompt: "Delegate", initiator: { source: "web", userId } })
     for (let i = 0; i < 250 && !pending.has(run.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
-    const invoke = (args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot", args)
+    const invoke = (args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, callerToken, "delegate_to_bot", args)
 
     const failed = await invoke({ botId: worker.id, prompt: "Check it" })
     assert.equal(failed.result?.isError, true)

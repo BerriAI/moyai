@@ -1153,14 +1153,17 @@ export function registerOrchestration(
         try {
           gateway = await a2aGateway.current()
         } catch (error) {
-          // A weak session secret or an unreadable saved key is a lasting
-          // misconfiguration with its own message; anything else is a read failure.
           const reason = error instanceof A2AGatewayError
             ? error.message
             : "The A2A gateway settings could not be read. Try again."
           return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
         }
         if (gateway) {
+          const request = grant.revision && !shared && await activeCredentialGrant(store, grant)
+            ? orchestrator.credentials.gateway.delegationRequest(principal, grant.revision) : undefined
+          if (!request) {
+            return textResult({ error: "The delegation was not started. This turn has no personal gateway access." }, "orchestration.operation_failed")
+          }
           // Fixed before the call so a retry after an ambiguous failure can
           // reuse it and land on the same child task.
           const gatewayKey = operationKey ?? randomUUID()
@@ -1173,7 +1176,7 @@ export function registerOrchestration(
             messageId: `${run.id}:${gatewayKey}`,
           })
           try {
-            const result = await sendGatewayDelegation(gateway, signed, prompt)
+            const result = await sendGatewayDelegation(gateway, signed, prompt, request)
             return textResult({ botId: bot.id, sessionId: result.taskId, status: result.state, via: "a2a-gateway" })
           } catch (error) {
             // The gateway may have forwarded the message before failing or

@@ -3,8 +3,6 @@ import { z } from "zod"
 import type { A2AGatewayOptionsInput, A2AGatewayOptionsView } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { SecretBox } from "../workspace/messages.js"
-import { stripTrailingSlashes } from "./url.js"
 
 export const A2A_GATEWAY_OPTIONS_KEY = "a2a_gateway_options"
 export const DEFAULT_AGENT_TEMPLATE = "moyai-{botId}"
@@ -30,84 +28,35 @@ export function delegationSecretUsable(sessionSecret: string): boolean {
 
 const WEAK_SECRET_MESSAGE = "Set MOYAI_SESSION_SECRET to a random string of at least 32 characters before routing bot-to-bot delegation through an A2A gateway."
 
-function validBaseUrl(value: string): boolean {
-  let url: URL
-  try { url = new URL(value) } catch { return false }
-  return (url.protocol === "http:" || url.protocol === "https:")
-    && !url.username && !url.password && !url.search && !url.hash
-}
-
 const AgentTemplateSchema = z.string().trim().min(1).max(256)
   .refine(value => value.includes("{botId}"), "The agent template must contain a {botId} placeholder.")
   .refine(value => /^[\w.{}-]+$/.test(value), "The agent template may only use letters, digits, '.', '_', '-' and the {botId} placeholder.")
 
 export const A2AGatewayOptionsInputSchema = z.object({
-  url: z.string().trim().max(2048).nullable().optional(),
+  enabled: z.boolean().optional(),
   agentTemplate: AgentTemplateSchema.nullable().optional(),
-  apiKey: z.string().max(16_384).nullable().optional(),
 }).strict()
 
-const StoredSchema = z.object({
-  url: z.string().optional(),
-  agentTemplate: z.string().optional(),
-  apiKeySealed: z.string().optional(),
-})
-
-type Stored = z.infer<typeof StoredSchema>
-
-export interface EffectiveA2AGateway {
-  url: string
-  agentTemplate: string
-  apiKey?: string
+// A legacy URL means routing was enabled. Never use it as a credential destination.
+function storedOptions(value: Record<string, unknown> = {}) {
+  const enabled = z.boolean().parse(value.enabled ?? Boolean(value.url))
+  const agentTemplate = AgentTemplateSchema.parse(value.agentTemplate ?? DEFAULT_AGENT_TEMPLATE)
+  return { enabled, agentTemplate }
 }
 
-/**
- * Admin-configured LiteLLM A2A gateway. When set, bot-to-bot delegation is
- * sent to the gateway as an A2A message/send instead of being started
- * in-process, so gateway policy (keys, budgets, guardrails, logging) applies.
- */
 export class A2AGatewayOptions {
-  private readonly box: SecretBox
+  constructor(private readonly config: AppConfig, private readonly store: Store) {}
 
-  constructor(private readonly config: AppConfig, private readonly store: Store) {
-    this.box = new SecretBox(config.sessionSecret, "moyai-a2a-gateway-v1")
-  }
-
-  private parseStored(value: Record<string, unknown> | undefined): Stored {
-    if (!value) return {}
-    const parsed = StoredSchema.safeParse(value)
-    return parsed.success ? parsed.data : {}
-  }
-
-  /**
-   * The configured gateway, or null when bot-to-bot delegation stays in-process.
-   * Throws when a gateway is configured but cannot be used as saved, so callers
-   * refuse the delegation instead of sending it unauthenticated or in-process.
-   */
-  async current(): Promise<EffectiveA2AGateway | null> {
-    const stored = this.parseStored((await this.store.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value)
-    if (!stored.url) return null
+  async current() {
+    const { enabled, agentTemplate } = await this.view()
+    if (!enabled) return null
     if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE, 503)
-    const apiKey = this.box.open<{ key?: string }>(A2A_GATEWAY_OPTIONS_KEY, stored.apiKeySealed)?.key
-    if (stored.apiKeySealed && !apiKey) {
-      throw new A2AGatewayError("The saved A2A gateway key cannot be read. Save the key again in Settings.", 503)
-    }
-    return {
-      url: stored.url,
-      agentTemplate: stored.agentTemplate ?? DEFAULT_AGENT_TEMPLATE,
-      ...(apiKey ? { apiKey } : {}),
-    }
+    return { agentTemplate }
   }
 
   async view(): Promise<A2AGatewayOptionsView> {
     const row = await this.store.getSetting(A2A_GATEWAY_OPTIONS_KEY)
-    const stored = this.parseStored(row?.value)
-    return {
-      url: stored.url ?? null,
-      agentTemplate: stored.agentTemplate ?? DEFAULT_AGENT_TEMPLATE,
-      hasApiKey: Boolean(stored.apiKeySealed),
-      updatedAt: row?.updatedAt ?? null,
-    }
+    return { ...storedOptions(row?.value), updatedAt: row?.updatedAt ?? null }
   }
 
   async save(raw: A2AGatewayOptionsInput): Promise<A2AGatewayOptionsView> {
@@ -115,34 +64,11 @@ export class A2AGatewayOptions {
     if (!parsed.success) {
       throw new A2AGatewayError(parsed.error.issues[0]?.message ?? "Invalid A2A gateway options.")
     }
-    const input = parsed.data
     await this.store.withDirectoryLock(async tx => {
-      const next: Stored = { ...this.parseStored((await tx.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value) }
-      if (input.url !== undefined) {
-        if (input.url === null || input.url === "") delete next.url
-        else {
-          if (!validBaseUrl(input.url)) {
-            throw new A2AGatewayError("The A2A gateway URL must be an HTTP or HTTPS base URL without credentials, query or fragment.")
-          }
-          if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE)
-          next.url = stripTrailingSlashes(input.url)
-        }
-      }
-      if (input.agentTemplate !== undefined) {
-        if (input.agentTemplate === null) delete next.agentTemplate
-        else next.agentTemplate = input.agentTemplate
-      }
-      if (input.apiKey !== undefined) {
-        if (input.apiKey === null || input.apiKey.trim() === "") delete next.apiKeySealed
-        else {
-          // Sealing under the public default secret would not protect the key,
-          // so refuse it whether or not a URL is saved alongside.
-          if (!delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE)
-          next.apiKeySealed = this.box.seal(A2A_GATEWAY_OPTIONS_KEY, { key: input.apiKey.trim() })
-        }
-      }
-      const empty = !next.url && !next.agentTemplate && !next.apiKeySealed
-      await tx.putSetting(A2A_GATEWAY_OPTIONS_KEY, empty ? null : next)
+      const previous = storedOptions((await tx.getSetting(A2A_GATEWAY_OPTIONS_KEY))?.value)
+      const next = storedOptions({ ...previous, ...parsed.data })
+      if (next.enabled && !delegationSecretUsable(this.config.sessionSecret)) throw new A2AGatewayError(WEAK_SECRET_MESSAGE)
+      await tx.putSetting(A2A_GATEWAY_OPTIONS_KEY, next)
     })
     return this.view()
   }
@@ -231,20 +157,17 @@ export interface A2ADelegationResult {
 
 /** Send a delegation to the gateway as an A2A message/send and return the created task. */
 export async function sendGatewayDelegation(
-  gateway: EffectiveA2AGateway,
+  gateway: { agentTemplate: string },
   signed: DelegationAssertion & { sig: string },
   prompt: string,
-  fetchImpl: typeof fetch = fetch,
+  request: (path: string, init: RequestInit) => Promise<Response>,
 ): Promise<A2ADelegationResult> {
   const agent = gateway.agentTemplate.replaceAll("{botId}", signed.botId)
   let response: Response
   try {
-    response = await fetchImpl(`${gateway.url}/a2a/${agent}`, {
+    response = await request(`/a2a/${encodeURIComponent(agent)}`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(gateway.apiKey ? { authorization: `Bearer ${gateway.apiKey}` } : {}),
-      },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: signed.messageId,
@@ -261,8 +184,8 @@ export async function sendGatewayDelegation(
       }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
-  } catch (error) {
-    throw new A2AGatewayError(`The A2A gateway could not be reached: ${error instanceof Error ? error.message : String(error)}`, 502)
+  } catch {
+    throw new A2AGatewayError("The A2A gateway could not be reached with the caller’s credentials. Check your gateway sign-in and access.", 502)
   }
   let body: unknown
   try { body = await response.json() } catch { body = undefined }

@@ -24,10 +24,8 @@ function A2AGatewayForm({ options, saved, onEdit, onChange }: {
   onEdit: () => void
   onChange: (next: A2AGatewayOptionsView, message: string) => void
 }) {
-  const [url, setUrl] = React.useState(options.url ?? "")
+  const [enabled, setEnabled] = React.useState(options.enabled)
   const [agentTemplate, setAgentTemplate] = React.useState(options.agentTemplate)
-  const [apiKey, setApiKey] = React.useState("")
-  const [clearApiKey, setClearApiKey] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [formError, setFormError] = React.useState("")
 
@@ -37,13 +35,10 @@ function A2AGatewayForm({ options, saved, onEdit, onChange }: {
     setBusy(true)
     try {
       const input: A2AGatewayOptionsInput = {
-        url: url.trim() || null,
+        enabled,
         agentTemplate: agentTemplate.trim() || null,
-        ...(clearApiKey ? { apiKey: null } : apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       }
       const next = await api.saveA2AGatewayOptions(input)
-      setApiKey("")
-      setClearApiKey(false)
       onChange(next, "A2A gateway options saved.")
     } catch (err) {
       setFormError(errorMessage(err))
@@ -57,8 +52,6 @@ function A2AGatewayForm({ options, saved, onEdit, onChange }: {
     setBusy(true)
     try {
       const next = await api.resetA2AGatewayOptions()
-      setApiKey("")
-      setClearApiKey(false)
       onChange(next, "A2A gateway options cleared.")
     } catch (err) {
       setFormError(errorMessage(err))
@@ -72,34 +65,18 @@ function A2AGatewayForm({ options, saved, onEdit, onChange }: {
     <div className="settings-card">
       <div className="settings-card-body">
         <h3 className="settings-card-title">Bot-to-bot A2A gateway</h3>
+        <label className="management-check">
+          <input type="checkbox" checked={enabled} onChange={e => { onEdit(); setEnabled(e.target.checked) }} />
+          Route bot-to-bot delegation through the AI Gateway
+        </label>
         <p className="management-muted">
-          When set, delegation between bots is sent to this LiteLLM gateway as an A2A task
-          (<code>POST &lt;url&gt;/a2a/&lt;agent&gt;</code>) so gateway policy, budgets and logging apply.
-          Leave the URL empty to keep bot-to-bot delegation in-process.
+          Uses the caller’s existing gateway credentials. If the caller has no personal gateway access,
+          delegation fails instead of using a shared key. When off, bots delegate directly.
         </p>
-        <Field label="Gateway base URL">
-          <input className="management-input" value={url} placeholder="https://litellm.example.com"
-            onChange={e => { onEdit(); setUrl(e.target.value) }} />
-        </Field>
-        <Field label="Agent name template ({botId} is replaced with the target bot id)">
+        {enabled && <Field label="Agent name template ({botId} is replaced with the target bot id)">
           <input className="management-input" value={agentTemplate} placeholder="moyai-{botId}"
             onChange={e => { onEdit(); setAgentTemplate(e.target.value) }} />
-        </Field>
-        <Field label="Gateway virtual key (encrypted at rest)">
-          {options.hasApiKey && !clearApiKey && (
-            <p className="management-muted">A gateway key is saved. Leave blank to keep it.</p>
-          )}
-          <input className="management-input" type="password" value={apiKey} autoComplete="off"
-            placeholder={options.hasApiKey ? "Leave blank to keep the saved key…" : "sk-…"}
-            onChange={e => { onEdit(); setClearApiKey(false); setApiKey(e.target.value) }} />
-        </Field>
-        {options.hasApiKey && (
-          <label className="management-check">
-            <input type="checkbox" checked={clearApiKey}
-              onChange={e => { onEdit(); setClearApiKey(e.target.checked) }} />
-            Clear the saved gateway key
-          </label>
-        )}
+        </Field>}
       </div>
     </div>
     <div className="management-actions">
