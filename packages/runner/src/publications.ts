@@ -7,7 +7,7 @@ import {
   sharedMediaInfo, sharedMediaType, type RunnerTurnRequest, type SharedMediaKind,
 } from "@moyai/shared"
 import { z } from "zod"
-import { attachmentErrorMessage, openAttachment, type ReadCapture } from "./attachments.js"
+import { attachmentErrorMessage, capturePathHint, openAttachment, workspacePathHint, type ReadCapture } from "./attachments.js"
 import { configuredServer } from "./relay.js"
 import { failedTool, type PublicationErrorClass } from "./tool-errors.js"
 import { registerTurnMcp } from "./turn-mcp.js"
@@ -115,7 +115,7 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
         }
         server.registerTool("attach_file", {
           description: "Attach a copy of a text, code or document file from the workspace to the Moyai chat side panel so the user can open it. To show an image or video inline in the chat, use send_file instead. Never attach secrets. Files must be at most 2 MiB.",
-          inputSchema: { path: z.string().min(1).max(4096) },
+          inputSchema: { path: z.string().min(1).max(4096).describe(workspacePathHint) },
         }, async ({ path }, extra) => {
           let local: string
           try {
@@ -143,7 +143,7 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
         // In a Slack-linked turn, Slack's send_file already shows media in both places. One tool name per job.
         if (!options.slackFiles) server.registerTool("send_file", {
           description: `Show an image or video inline in the Moyai chat, such as a generated image, a chart, a rendered video, or a saved desktop screenshot or recording. Accepts a workspace path or a capture path: ${mediaFormats}. Use attach_file for text, code or documents. Never share secrets.`,
-          inputSchema: { path: z.string().min(1).max(4096), text: SharedFile.shape.text },
+          inputSchema: { path: z.string().min(1).max(4096).describe(capturePathHint), text: SharedFile.shape.text },
         }, async ({ path, text }, extra) => {
           const shared = await shareMedia(path, String(extra.requestId), text, AbortSignal.any([signal, extra.signal]))
           if (shared.ok) return result(`Shown inline in the Moyai chat as ${shared.kind === "video" ? "a video" : "an image"}.`)
