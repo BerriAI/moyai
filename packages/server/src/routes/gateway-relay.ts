@@ -100,7 +100,7 @@ function mcpSignalStatus(signal: string) {
 
 // A bare "timeout" is a transient failure unless the text is about a timeout argument ("timeout must be positive",
 // "invalid timeout"). "limit exceeded" is a rate or quota limit unless it names a size ("page size limit exceeded").
-const mcpTimeoutSignal = /\b(?:timed out|deadline exceeded|ETIMEDOUT|TimeoutError)\b|(?<!\b(?:invalid|unsupported|unknown|bad|negative|missing)\s)\btimeout\b(?!\s(?:must|should|cannot|can't|is|was|value|parameter|argument|option|field|setting)\b)/i
+const mcpTimeoutSignal = /\b(?:timed out|deadline exceeded|ETIMEDOUT|TimeoutError)\b|(?<!\b(?:invalid|unsupported|unknown|bad|negative|missing)\s)\btimeout\b(?!\s(?:must|should|cannot|can't|is (?:invalid|required|too|out of)|parameter|argument|option|field|setting)\b)/i
 const mcpRateLimitSignal = /\b(?:rate[ -]limit(?:ed|ing)?|quota exceeded|too many requests)\b|(?<!\b(?:size|length|depth|page|rows?|results?|characters?|tokens?|lines?|bytes?|files?|memory|recursion)\s)\blimit (?:is )?exceeded\b/i
 
 function classifyMcpToolError(error: unknown, blocks: string[] = []) {
