@@ -19,8 +19,9 @@ const run = SessionSchema.parse({
   id: "sess-1", title: "Nightly run", userId: "moe", modelId: "m", harnessId: "h", blueprintId: "b", automationId: "nightly", status: "paused", createdAt: stamp, updatedAt: stamp, lastActiveAt: stamp,
 })
 
-async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[] }) {
+async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; desktop?: boolean }) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/automations", pretendToBeVisual: true })
+  if (options.desktop) window.moyaiDesktop = { notify() {}, setBadge() {}, onCommand: () => () => {} } as unknown as typeof window.moyaiDesktop
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
   let automations = options.automations
@@ -125,6 +126,37 @@ test("a refused run explains itself until the next action, and pausing saves", {
   await view.until(() => view.page().includes("Resume"))
   assert.deepEqual(view.requests.at(-1), { method: "PATCH", path: "/api/automations/inbox", body: { enabled: false } })
   assert.doesNotMatch(view.page(), /Not started/)
+})
+
+test("the desktop app mutes and unmutes an automation, and the browser does not offer it", { timeout: 40000 }, async t => {
+  const bells = () => document.querySelectorAll('[aria-label="Notifications muted"]').length
+  const items = async () => {
+    const trigger = document.querySelector<HTMLButtonElement>('[aria-label="More actions"]')!
+    await act(async () => { trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+    return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+  }
+  await t.test("desktop", async t => {
+    const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" }, desktop: true })
+    const choose = async (label: string) => {
+      const item = (await items()).find(item => item.textContent === label)
+      assert.ok(item, label)
+      await act(async () => item.click())
+    }
+    await choose("Mute notifications")
+    assert.equal(bells(), 1)
+    await view.click("Automations")
+    assert.equal(bells(), 1)
+    await view.click("Triage inbox")
+    await choose("Unmute notifications")
+    assert.equal(bells(), 0)
+    await view.settled()
+  })
+  await t.test("browser", async t => {
+    const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
+    assert.deepEqual((await items()).map(item => item.textContent), ["Edit", "Remove"])
+    await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+    await view.settled()
+  })
 })
 
 test("a failed refresh keeps known run outcomes and does not call a schedule unscheduled", { timeout: 20000 }, async t => {

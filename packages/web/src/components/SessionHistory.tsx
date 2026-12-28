@@ -8,6 +8,7 @@ import { usePhone } from "../phone"
 import { sessionPath } from "../sessionRoute"
 import { sessionStatus } from "./SessionStatus"
 import { IncognitoIcon } from "./Incognito"
+import { MuteAction, MutedBell } from "./Notifications"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -355,6 +356,7 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
       <span className="sidebar-session-heading">
         {child && tone === "working" && <LoaderCircle className="session-spinner" size={13} aria-hidden />}
         <span className="session-title">{title}</span>{linked}
+        <MutedBell kind="session" id={session.id} />
         <UnseenDot id={session.id} />
       </span>
       <span className="session-byline">
@@ -379,6 +381,8 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
       {phone && asking.length > 0 && <DropdownMenu.Item onSelect={() => onAcknowledge(asking)}><Check size={15} />Acknowledge</DropdownMenu.Item>}
       {phone && <DropdownMenu.Item onSelect={() => onTogglePin(session)}><Pin size={15} />{session.pinned ? "Unpin session" : "Pin session"}</DropdownMenu.Item>}
       <CopyLinkAction session={session} />
+      {/* Child sessions never send alerts. */}
+      {!session.parentSessionId && <MuteAction kind="session" id={session.id} />}
       {/* Only the owner organizes, renames or deletes a session. */}
       {!session.sharedBy && <>
         <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>

@@ -12,6 +12,7 @@ import { AutomationEditor, WebhookCredentials, type WebhookCredential } from "./
 import { automationAgent, automationScheduleLabel, lastRun, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
 import { BotAvatar } from "./BotAvatar"
 import { EmptyState, ErrorNotice, errorMessage, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
+import { MuteAction, MutedBell } from "./Notifications"
 import "./bots.css"
 import "./automations.css"
 
@@ -156,6 +157,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             <DropdownMenu.Trigger asChild><Button size="icon-sm" variant="ghost" aria-label="More actions"><MoreHorizontal /></Button></DropdownMenu.Trigger>
             <DropdownMenu.Portal><DropdownMenu.Content className="menu" align="end" sideOffset={4}>
               <DropdownMenu.Item onSelect={() => setEditor({ item: selected })}><Pencil size={16} />Edit</DropdownMenu.Item>
+              <MuteAction kind="automation" id={selected.id} size={16} />
               <DropdownMenu.Item data-danger onSelect={() => { removal.reset(); setRemoving(selected) }}><Trash2 size={16} />Remove</DropdownMenu.Item>
             </DropdownMenu.Content></DropdownMenu.Portal>
           </DropdownMenu.Root>
@@ -189,7 +191,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             const agent = automationAgent(item, bots)
             const next = nextLabel(item)
             return <li key={item.id}><button className="automation-columns" data-paused={!item.enabled || undefined} onClick={() => navigate({ ...route, automationId: item.id })}>
-              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}</b><small>{agent.name}</small></span></span>
+              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}<MutedBell kind="automation" id={item.id} /></b><small>{agent.name}</small></span></span>
               <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled && !botPaused(item) ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
               <span className="automation-last"><LastRun auto={item} sessions={sessions} /></span>
             </button></li>
@@ -246,7 +248,7 @@ function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error
   }, [version, refetch])
   const problem = error || item.lastStartError || (item.lastRunStatus === "failed" || item.lastRunStatus === "auth_required" ? item.lastRunError : "")
   return <>
-    <PanelHeader title={item.name}>{actions}</PanelHeader>
+    <PanelHeader title={<>{item.name}<MutedBell kind="automation" id={item.id} size={18} /></>}>{actions}</PanelHeader>
     {problem && <ErrorNotice>{problem}</ErrorNotice>}
     <dl className="automation-facts">
       <div><dt>Schedule</dt><dd>{fullSchedule(item)}</dd></div>
