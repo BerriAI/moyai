@@ -36,7 +36,7 @@ function TeamKnowledgeSwitch({ excluded, onChange }: { excluded: boolean; onChan
       Use team knowledge in my sessions
     </label>
     <p className="management-muted">{excluded
-      ? "Your sessions skip entries from all your teams, and new knowledge saves as personal. Your teammates’ sessions don’t change."
+      ? "Your sessions skip entries from all your teams. New knowledge saves as personal, or to the bot in bot chats. Your teammates’ sessions don’t change."
       : "Turn this off to skip entries from all your teams. Your teammates’ sessions don’t change."}</p>
     {error && <ErrorNotice>{error}</ErrorNotice>}
   </div>
