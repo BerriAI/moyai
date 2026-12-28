@@ -6,10 +6,11 @@ import { BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { BotKnowledge } from "../gateway/bot-knowledge.js"
-import { Knowledge } from "../gateway/knowledge.js"
+import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
+import { readKnowledgeSkips, writeKnowledgeSkip } from "../response-preferences.js"
 import { SecretBox } from "../workspace/messages.js"
 import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, registerKnowledge } from "./knowledge.js"
 
@@ -314,6 +315,124 @@ it("writes the sender's readable memories as files that rotate with every turn",
   assert.equal(knowledgeFilesPrompt(none), undefined)
   login.connectorRequest = async () => { throw new Error("down") }
   assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
+})
+
+it("keeps team knowledge out of the turns of a person who turned it off", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const store = new MemoryStore()
+  const org = { ...team, scope: "org", scope_id: "org" }
+  const skippable = "33333333-3333-4333-8333-333333333333"
+  const facts = [
+    { ...fact, ...team, memory_id: skippable, value: "Team fact." }, { ...fact, ...org, value: "Org fact." }, { ...fact, ...personal, value: "Own fact." },
+  ]
+  const saved: { scope: string }[] = []
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (_id: string, path: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        saved.push(JSON.parse(String(init.body)))
+        return Response.json(fact)
+      }
+      const scope = new URL(path, "https://example.test").searchParams.get("scope")
+      return page([personal, team, org], facts.filter(m => !scope || m.scope === scope))
+    },
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: async () => page([agent], [{ ...fact, ...agent, value: "Bot fact." }]),
+  }) } as unknown as BotKnowledge
+  await store.upsertBot(bot)
+  registerKnowledge(app, config, gateway, store)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", title: "", userId: "owner", teamId: team.scope_id, sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    id: "run", initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "test", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  const access = await knowledgeAccess(config, store, gateway, session, run)
+  assert.ok(access)
+  const tool = async (name: string, args: object) => JSON.parse((await app.inject({
+    method: "POST", url: new URL(access.url).pathname,
+    headers: { authorization: "Bearer " + access.token, accept: "application/json, text/event-stream" },
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+  })).json().result.content[0].text)
+  const scopes = async (args = {}) => (await tool("search_knowledge", args)).memories.map((m: { scope: string }) => m.scope).sort()
+  const files = async (sender: string, target = session) => Object.values((await knowledgeFiles(store, gateway, target, sender)).files).join("")
+
+  assert.deepEqual(await scopes(), ["org", "personal", "team"])
+  assert.match(await files("owner"), /Team fact/)
+
+  await writeKnowledgeSkip(store, "owner", { team: true })
+  assert.deepEqual(await scopes(), ["org", "personal"])
+  assert.deepEqual(await scopes({ scope: "team" }), ["team"])
+  const own = await files("owner")
+  assert.match(own, /Own fact/)
+  assert.match(own, /Org fact/)
+  assert.doesNotMatch(own, /Team fact/)
+  const withBot = await files("owner", { ...session, botId: bot.id })
+  assert.match(withBot, /Bot fact/)
+  assert.doesNotMatch(withBot, /Team fact/)
+  assert.match(await files("peer"), /Team fact/)
+
+  // One entry off: even a team search leaves it out.
+  await writeKnowledgeSkip(store, "owner", { entry: skippable, skip: true })
+  assert.deepEqual(await scopes({ scope: "team" }), [])
+  await writeKnowledgeSkip(store, "owner", { entry: skippable, skip: false })
+
+  await tool("save_knowledge", { content: "Default" })
+  await tool("save_knowledge", { content: "Asked", scope: "team", scope_id: team.scope_id })
+  assert.deepEqual(saved.map(s => s.scope), ["personal", "team"])
+
+  await writeKnowledgeSkip(store, "owner", { team: false })
+  assert.match(await files("owner"), /Team fact/)
+})
+
+it("keeps single skipped entries out of a person's turns, however many come first", async () => {
+  const store = new MemoryStore()
+  const org = { ...team, scope: "org", scope_id: "org" }
+  const uuid = (n: number) => `11111111-1111-4111-8111-${String(n).padStart(12, "0")}`
+  // The first 60 entries fill a whole page of the memory files and more than a tool search returns.
+  const facts = Array.from({ length: 72 }, (_, n) => ({ ...fact, ...(n % 2 ? team : org), memory_id: uuid(n), value: `Fact ${n}.` }))
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (_id: string, path: string) => {
+      const params = new URL(path, "https://example.test").searchParams
+      const [number, size, scope] = [Number(params.get("page")), Number(params.get("page_size")), params.get("scope")]
+      const all = facts.filter(m => !scope || m.scope === scope)
+      return Response.json({ spaces: [personal, team, org], memories: all.slice((number - 1) * size, number * size), total: all.length })
+    },
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  const session = SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  })
+  for (const m of facts.slice(0, 60)) await writeKnowledgeSkip(store, "owner", { entry: m.memory_id, skip: true })
+
+  const own = await knowledgeFiles(store, gateway, session, "owner")
+  assert.equal(own.count, 12)
+  assert.equal(own.omitted, 0)
+  assert.doesNotMatch(Object.values(own.files).join(""), /Fact [0-5]?\d\./)
+  assert.equal((await knowledgeFiles(store, gateway, session, "peer")).count, 72)
+
+  const recall = async (filters = {}) => {
+    const knowledge = await knowledgeFor(store, gateway, "owner", undefined, undefined, false, await readKnowledgeSkips(store, "owner"))
+    const result = await knowledge.recall(filters, 10)
+    assert.ok("memories" in result)
+    return { total: result.total, values: result.memories.map(m => m.value) }
+  }
+  assert.deepEqual(await recall(), { total: 12, values: facts.slice(60, 70).map(m => m.value) })
+  assert.deepEqual((await recall({ scope: "team" })).values, facts.slice(60).filter(m => m.scope === "team").map(m => m.value))
+
+  // Turning a whole team off and on again keeps the single choices.
+  await writeKnowledgeSkip(store, "owner", { team: true })
+  assert.deepEqual((await recall()).values, facts.slice(60).filter(m => m.scope === "org").map(m => m.value))
+  await writeKnowledgeSkip(store, "owner", { team: false })
+  await writeKnowledgeSkip(store, "owner", { entry: uuid(0), skip: false })
+  assert.equal((await knowledgeFiles(store, gateway, session, "owner")).count, 13)
 })
 
 it("blanks memory files when a later page fails and caps them below the turn body limit", async () => {

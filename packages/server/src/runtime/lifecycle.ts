@@ -86,7 +86,7 @@ import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, ownerFollowupKey, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt } from "../routes/knowledge.js"
-import { responsePreferencePrompt } from "../response-preferences.js"
+import { readKnowledgeSkips, responsePreferencePrompt } from "../response-preferences.js"
 import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
@@ -2573,6 +2573,8 @@ export class SessionOrchestrator {
           "If they ask for one of these, say it needs a personalized chat." : undefined,
         knowledge ? "When asked to remember something, save or update it with save_knowledge, not in harness memory files such as ~/.claude/projects/*/memory, which no other session sees. " +
           (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : session.incognito ? "This chat is incognito and the person's other sessions can read saved knowledge, so save only when they ask you to. Saves stay personal by default."
+          : userId && (await readKnowledgeSkips(this.store, userId)).team
+            ? "This person turned team knowledge off, so saves stay personal by default. Save to a team or organization-wide only when asked."
           : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
         // Learn style and feedback only from messages a person typed.
         knowledge ? voicePrompt(Boolean(bot), (Boolean(bot) || !session.incognito) && learnsFromTurn(userId, session.taskKey, run.operationKey, agentStarted)) : undefined,

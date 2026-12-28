@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { KnowledgeEntry, KnowledgePage, type KnowledgeResult, type KnowledgeSpace } from "@moyai/shared"
+import { KnowledgeEntry, KnowledgePage, type KnowledgeResult, type KnowledgeSkips, type KnowledgeSpace } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { canUseBot } from "../runtime/bot-access.js"
 import type { Store } from "../db/store.js"
@@ -18,6 +18,8 @@ const legacy = z.object({ memories: z.array(z.unknown()), spaces: z.never().opti
 const problem = z.object({ detail: z.string().optional(), error: z.object({ message: z.string() }).optional() })
 const setup = z.object({ setup: z.enum(["upgrade", "enable"]) })
 const memory = "/v1/memory"
+const maxPageSize = 500
+const noSkips: KnowledgeSkips = { team: false, entries: [] }
 
 async function send(request: Request, path: string, method = "GET", input?: object) {
   const response = await request(path, {
@@ -37,28 +39,31 @@ async function send(request: Request, path: string, method = "GET", input?: obje
   return data
 }
 
-export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string, incognito = false) {
+export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string,
+  incognito = false, skips = noSkips) {
   const login = gateway.login
   if (!login?.connectorRequest) throw forbidden()
   const account = await login.account(userId, revision, revision ? "task" : undefined)
   const user: Request = (path, init) => login.connectorRequest!(userId, path, init, account.revision)
-  if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined, incognito)
+  if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined, incognito, skips)
   const bot = await store.getBot(botId)
   if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
   const agent = await gateway.botKnowledge.forBot(bot.id)
-  return new Knowledge(user, { ...agent, name: bot.name })
+  return new Knowledge(user, { ...agent, name: bot.name }, undefined, false, skips)
 }
 
 export class Knowledge {
   constructor(private user: Request, private bot?: { id: string; name: string; request: Request }, private team?: string,
     /** An incognito chat never saves to a shared space unless asked. */
-    readonly personalOnly = false) {}
+    readonly personalOnly = false,
+    /** With team skipped, team entries need an explicit scope. Single skipped entries never reach a session. */
+    readonly skips = noSkips) {}
 
   get defaultScope(): "agent" | "personal" { return this.bot ? "agent" : "personal" }
 
   /** A bot shares with its users. A person shares with their own team when the gateway lists it, else keeps it personal. */
   async saveDestination(): Promise<{ scope: Scope; scope_id?: string }> {
-    if (this.bot || !this.team || this.personalOnly) return { scope: this.defaultScope }
+    if (this.bot || !this.team || this.personalOnly || this.skips.team) return { scope: this.defaultScope }
     const teams = await this.search({ scope: "team", page_size: 1 })
     return "spaces" in teams && teams.spaces.some(s => s.scope_id === this.team)
       ? { scope: "team", scope_id: this.team } : { scope: "personal" }
@@ -76,7 +81,7 @@ export class Knowledge {
   async search(filters: Filters): Promise<KnowledgeResult> {
     const { scope, scope_id, query = "", page = 1, page_size = 50 } = filters
     if (scope_id && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
-    if (this.bot && !scope) return this.searchSpaces(filters)
+    if ((this.bot || this.skips.team) && !scope) return this.searchSpaces(filters)
     const target = scope ? this.target(scope, scope_id) : { request: this.user, scope_id }
     const params = new URLSearchParams({ query, page: String(page), page_size: String(page_size) })
     if (scope) params.set("scope", scope)
@@ -102,7 +107,7 @@ export class Knowledge {
 
   private async searchSpaces(filters: Filters): Promise<KnowledgeResult> {
     const { page = 1, page_size = 50 } = filters
-    const scopes = [this.defaultScope, "team", "org"] as const
+    const scopes: Scope[] = [this.defaultScope, ...(this.skips.team ? [] : ["team" as const]), "org"]
     const pages: KnowledgePage[] = []
     const results = await Promise.all(scopes.map(part => this.search({ ...filters, scope: part, page: 1 })))
     for (const result of results) {
@@ -114,6 +119,16 @@ export class Knowledge {
       if ("setup" in next) throw forbidden()
       return next
     })
+  }
+
+  isSkipped(entry: KnowledgeEntry) { return this.skips.entries.includes(entry.memory_id) }
+
+  /** The best matches a session may see. Asks for enough rows that skipped entries can't crowd out the rest. */
+  async recall(filters: Filters, limit: number): Promise<KnowledgeResult> {
+    const result = await this.search({ ...filters, page_size: Math.min(limit + this.skips.entries.length, maxPageSize) })
+    if ("setup" in result) return result
+    const memories = result.memories.filter(m => !this.isSkipped(m))
+    return { ...result, memories: memories.slice(0, limit), total: result.total - (result.memories.length - memories.length) }
   }
 
   async save(content: string, scope?: Scope, id?: string) {

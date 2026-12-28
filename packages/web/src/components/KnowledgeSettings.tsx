@@ -1,6 +1,6 @@
 import React from "react"
 import { BookOpenText, Bot, Building2, Check, ChevronRight, Eye, Pencil, Plus, RefreshCw, Server, Trash2, UserRound, Users } from "lucide-react"
-import type { KnowledgeEntry, KnowledgePage, KnowledgeResult, KnowledgeSpace } from "@moyai/shared"
+import type { KnowledgeEntry, KnowledgePage, KnowledgeResult, KnowledgeSkip, KnowledgeSkips, KnowledgeSpace } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
@@ -19,6 +19,9 @@ export interface KnowledgePanelProps {
   isAdmin?: boolean
   onOpenGatewaySettings?: () => void
   scopedBot?: { id: string; name: string }
+  /** The shared knowledge this person keeps out of their own sessions. */
+  skips?: KnowledgeSkips
+  onSkip?: (change: KnowledgeSkip) => Promise<void>
 }
 
 function Setup({ enabledVersion, isAdmin, onOpenGatewaySettings, retry, embedded }: {
@@ -149,15 +152,19 @@ function Editor({ draft, spaces, botId, close, done }: {
   </ManagementDialog>
 }
 
-function Rows({ entries, spaces, edit, select, inherited = false }: {
+const isShared = (entry: KnowledgeEntry) => entry.scope === "team" || entry.scope === "org"
+
+function Rows({ entries, spaces, edit, select, use, inherited = false }: {
   entries: KnowledgeEntry[]
   spaces: KnowledgeSpace[]
   edit: (draft: Draft) => void
   select?: (space: KnowledgeSpace) => void
+  use?: { skips: KnowledgeSkips; busy: boolean; onSkip: (change: KnowledgeSkip) => void }
   inherited?: boolean
 }) {
-  return <div>
-    <div className="knowledge-row labels"><span>Saved knowledge</span><span>Saved in</span><span>Access</span><span>Updated</span></div>
+  const choices = entries.some(isShared) ? use : undefined
+  return <div className={choices && "knowledge-choices"}>
+    <div className="knowledge-row labels"><span>Saved knowledge</span><span>Saved in</span><span>Access</span><span>Updated</span>{choices && <span>In my sessions</span>}</div>
     {entries.map(entry => {
       const space = spaces.find(s => s.scope === entry.scope && s.scope_id === entry.scope_id)
       if (!space) return null
@@ -178,6 +185,13 @@ function Rows({ entries, spaces, edit, select, inherited = false }: {
           {entry.can_edit ? "Editable" : "Read-only"}
         </span>
         <time title={updated.toLocaleString()}>{formatRelativeTime(updated)}</time>
+        {choices && (isShared(entry) ? <label className="use">
+          <input type="checkbox" aria-label={"Use in my sessions: " + entry.value}
+            checked={!(entry.scope === "team" && choices.skips.team) && !choices.skips.entries.includes(entry.memory_id)}
+            disabled={choices.busy || (entry.scope === "team" && choices.skips.team)}
+            onChange={event => choices.onSkip({ entry: entry.memory_id, skip: !event.target.checked })} />
+          <span aria-hidden="true">In my sessions</span>
+        </label> : <span className="use" />)}
         <Button variant="ghost" size="icon-sm" aria-label={entry.can_edit ? "Edit entry" : "View entry"} onClick={open}>
           {entry.can_edit ? <Pencil /> : <Eye />}
         </Button>
@@ -192,6 +206,8 @@ export function KnowledgePanel({
   isAdmin = false,
   onOpenGatewaySettings,
   scopedBot,
+  skips = { team: false, entries: [] },
+  onSkip,
 }: KnowledgePanelProps) {
   const [tab, setTab] = React.useState<Tab>(scopedBot ? "agent" : "all")
   const [id, setId] = React.useState(scopedBot?.id ?? "")
@@ -204,6 +220,8 @@ export function KnowledgePanel({
   const [loading, setLoading] = React.useState(true)
   const [draft, edit] = React.useState<Draft>()
   const [shared, setShared] = React.useState(false)
+  const [skipping, setSkipping] = React.useState(false)
+  const [skipError, setSkipError] = React.useState("")
 
   const query = controlledQuery !== undefined ? controlledQuery : localQuery
   const [pageQuery, setPageQuery] = React.useState(query)
@@ -252,8 +270,14 @@ export function KnowledgePanel({
 
   function select(next: Tab, destination = "") {
     if (scopedBot) return
-    setTab(next); setId(destination); setQuery(""); setPage(1); setShared(false); setResult(undefined)
+    setTab(next); setId(destination); setQuery(""); setPage(1); setShared(false); setResult(undefined); setSkipError("")
   }
+
+  async function skip(change: KnowledgeSkip) {
+    setSkipping(true); setSkipError("")
+    try { await onSkip?.(change) } catch (err) { setSkipError(errorMessage(err)) } finally { setSkipping(false) }
+  }
+  const use = onSkip && { skips, busy: skipping, onSkip: (change: KnowledgeSkip) => void skip(change) }
 
   const wrap = (content: React.ReactNode) => scopedBot
     ? <div className="knowledge knowledge-embedded">{content}</div>
@@ -298,10 +322,21 @@ export function KnowledgePanel({
       </div>}
       <p className="knowledge-info">
         {viewAudience(effectiveTab, current, scopedBot)}
+        {effectiveTab === "all" && skips.team && " Your sessions skip team entries."}
         {botId && <> <button onClick={() => { setShared(!shared); setPage(1); setResult(undefined) }}>
           {shared ? "Hide inherited knowledge" : "Show what this bot inherits"}
         </button></>}
       </p>
+      {effectiveTab === "team" && use && <div className="knowledge-team-switch">
+        <label className="management-check">
+          <input type="checkbox" checked={!skips.team} disabled={skipping} onChange={event => use.onSkip({ team: !event.target.checked })} />
+          Use team knowledge in my sessions
+        </label>
+        <p className="management-muted">{skips.team
+          ? "Your sessions skip entries from all your teams. New knowledge saves as personal, or to the bot in bot chats. Your teammates’ sessions don’t change."
+          : "Turn this off to skip entries from all your teams, or turn off single entries below. Your teammates’ sessions don’t change."}</p>
+      </div>}
+      {skipError && <ErrorNotice>{skipError}</ErrorNotice>}
       {error ? <ErrorNotice>{error} <Button variant="link" onClick={refresh}>Check again</Button></ErrorNotice>
         : loading ? <p role="status" className="management-muted">Loading knowledge…</p>
         : data?.memories.length ? (
@@ -315,11 +350,11 @@ export function KnowledgePanel({
             <div className="knowledge-group">
               <h3>Inherited from team and organization {!paginated && <span>{inheritedMemories.length}</span>}</h3>
               {inheritedMemories.length
-                ? <Rows entries={inheritedMemories} spaces={spaces} edit={edit} select={rowSelect} inherited />
+                ? <Rows entries={inheritedMemories} spaces={spaces} edit={edit} select={rowSelect} use={use} inherited />
                 : <p className="management-muted">{paginated ? "No inherited team or organization entries on this page." : "No inherited team or organization entries."}</p>}
             </div>
           </div>
-          : <Rows entries={data.memories} spaces={spaces} edit={edit} select={rowSelect} />
+          : <Rows entries={data.memories} spaces={spaces} edit={edit} select={rowSelect} use={use} />
         )
         : <EmptyState icon={BookOpenText} title={query ? "No matching knowledge" : "Nothing saved here yet"}
           description={query ? "Try a shorter phrase or clear the search." : target

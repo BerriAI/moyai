@@ -140,6 +140,24 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
     assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
     assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    const skip = (change: unknown, id = accountId) => call("PUT", "/api/me/knowledge-skips", member, { accountId: id, change })
+    const skips = async (user = member) => (await call("GET", "/api/me", user)).json().knowledgeSkips
+    const [one, two] = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
+    const none = { team: false, entries: [] }
+    assert.deepEqual(await skips(), none)
+    assert.equal((await skip({ team: true }, adminId)).statusCode, 409)
+    for (const bad of [{}, { team: "yes" }, { entry: one }, { entry: "one", skip: true }, { team: true, entry: one, skip: true }]) {
+      assert.equal((await skip(bad)).statusCode, 400)
+    }
+    assert.deepEqual((await skip({ team: true })).json(), { knowledgeSkips: { team: true, entries: [] } })
+    await Promise.all([skip({ entry: one, skip: true }), skip({ entry: two, skip: true }), skip({ entry: one, skip: true })])
+    assert.deepEqual({ ...await skips(), entries: (await skips()).entries.sort() }, { team: true, entries: [one, two] })
+    assert.deepEqual(await skips(admin), none)
+    await skip({ team: false })
+    await skip({ entry: one, skip: false })
+    assert.deepEqual(await skips(), { team: false, entries: [two] })
+    await skip({ entry: two, skip: false })
+    assert.deepEqual(await skips(), none)
     assert.deepEqual((await save("  ")).json(), { responsePreference: null })
     assert.equal((await call("GET", "/api/me", member)).json().responsePreference, null)
 

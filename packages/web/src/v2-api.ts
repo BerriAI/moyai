@@ -28,6 +28,8 @@ import type {
   GitHubStatus,
   HarnessEntry,
   KnowledgeResult,
+  KnowledgeSkip,
+  KnowledgeSkips,
   LiveSessionWake,
   ManualBoardStage,
   ReasoningEffort,
@@ -223,6 +225,8 @@ export const api = {
   team: () => req<TeamView>("/api/settings/team"),
   saveResponsePreference: (accountId: string, text: string | null) =>
     req<{ responsePreference: string | null }>("/api/me/response-preference", { method: "PUT", body: JSON.stringify({ accountId, text }) }),
+  saveKnowledgeSkip: (accountId: string, change: KnowledgeSkip) =>
+    req<{ knowledgeSkips: KnowledgeSkips }>("/api/me/knowledge-skips", { method: "PUT", body: JSON.stringify({ accountId, change }) }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
