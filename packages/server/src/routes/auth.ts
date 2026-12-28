@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import {
-  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, gatewayUsageUrl, SessionPreferenceSchema,
+  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, gatewayUsageUrl, KnowledgeSkip, SessionPreferenceSchema,
   type AuthOptions,
 } from "@moyai/shared"
 import { sealSignIn } from "@moyai/shared/desktop-sign-in"
@@ -15,7 +15,7 @@ import { supportsPasswordSkills, type GatewaySettings } from "../gateway/setting
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
 import {
-  readResponsePreference, readTeamKnowledgeExcluded, ResponsePreferenceText, writeResponsePreference, writeTeamKnowledgeExcluded,
+  readKnowledgeSkips, readResponsePreference, ResponsePreferenceText, writeKnowledgeSkip, writeResponsePreference,
 } from "../response-preferences.js"
 import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
@@ -27,7 +27,7 @@ export const DisplayName = z.string().trim().min(1).max(160)
 const Setup = z.object({ name: DisplayName, email: Email, password: Password })
 const SignIn = z.object({ email: z.string().max(254), password: z.string().max(256) })
 const ResponsePreferenceInput = z.object({ accountId: z.string().min(1), text: ResponsePreferenceText.nullable() }).strict()
-const TeamKnowledgeInput = z.object({ accountId: z.string().min(1), excluded: z.boolean() }).strict()
+const KnowledgeSkipInput = z.object({ accountId: z.string().min(1), change: KnowledgeSkip }).strict()
 const SessionPreferenceInput = z.object({ accountId: z.string().min(1), choice: SessionPreferenceSchema.nullable() }).strict()
 
 export interface AuthRouteOptions {
@@ -83,7 +83,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
       responsePreference: store && await readResponsePreference(store, account?.id ?? directoryId(user)),
-      teamKnowledgeExcluded: store && await readTeamKnowledgeExcluded(store, account?.id ?? directoryId(user)),
+      knowledgeSkips: store && await readKnowledgeSkips(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
@@ -125,13 +125,13 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     return { responsePreference: await writeResponsePreference(store, owner, text) }
   })
 
-  if (store) app.put("/api/me/team-knowledge", async (request, reply) => {
+  if (store) app.put("/api/me/knowledge-skips", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const { accountId, excluded } = TeamKnowledgeInput.parse(request.body)
+    const { accountId, change } = KnowledgeSkipInput.parse(request.body)
     const owner = (await accounts?.me(user))?.id ?? directoryId(user)
     if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your choice." })
-    return { teamKnowledgeExcluded: await writeTeamKnowledgeExcluded(store, owner, excluded) }
+    return { knowledgeSkips: await writeKnowledgeSkip(store, owner, change) }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

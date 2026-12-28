@@ -192,13 +192,13 @@ test("paginated inherited bot view scopes empty-group copy to the current page",
 })
 
 test("a member can turn team knowledge off from the Teams tab", async t => {
-  const choices: boolean[] = []
+  const choices: object[] = []
   let fail = true
   const props = {
-    teamKnowledgeExcluded: false,
-    onExcludeTeamKnowledge: async (excluded: boolean) => {
+    skips: { team: false, entries: [] as string[] },
+    onSkip: async (change: object) => {
       if (fail) throw new Error("Couldn’t save.")
-      choices.push(excluded)
+      choices.push(change)
     },
   }
   const { container, render } = await mountKnowledge(t, async () => json({
@@ -218,8 +218,36 @@ test("a member can turn team knowledge off from the Teams tab", async t => {
 
   fail = false
   await act(async () => checkbox()!.click())
-  assert.deepEqual(choices, [true])
-  await render({ ...props, teamKnowledgeExcluded: true })
+  assert.deepEqual(choices, [{ team: true }])
+  await render({ ...props, skips: { team: true, entries: [] } })
   assert.equal(checkbox()?.checked, false)
   assert.match(container.textContent ?? "", /Your sessions skip entries from all your teams/)
+})
+
+test("a member can turn off single shared entries, but not personal ones", async t => {
+  const [own, shared, policy] = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]
+  const entry = (memory_id: string, scope: string, scope_id: string, value: string) =>
+    ({ memory_id, scope, scope_id, value, updated_at: new Date().toISOString(), can_edit: scope === "personal" })
+  const changes: object[] = []
+  const props = { skips: { team: false, entries: [policy] }, onSkip: async (change: object) => { changes.push(change) } }
+  const { container, render } = await mountKnowledge(t, async () => json({
+    spaces: [{ scope: "personal", scope_id: "u1", name: "Personal" }, { scope: "team", scope_id: "t1", name: "Platform" }, { scope: "org", scope_id: "o1", name: "Acme" }],
+    memories: [entry(own, "personal", "u1", "Mine."), entry(shared, "team", "t1", "Deploy on Tuesdays."), entry(policy, "org", "o1", "Use tabs.")],
+    total: 3,
+  }), props)
+  const box = (value: string) => container.querySelector<HTMLInputElement>(`input[aria-label="Use in my sessions: ${value}"]`)
+  assert.equal(box("Mine."), null)
+  assert.equal(box("Deploy on Tuesdays.")?.checked, true)
+  assert.equal(box("Use tabs.")?.checked, false)
+
+  await act(async () => box("Deploy on Tuesdays.")!.click())
+  await act(async () => box("Use tabs.")!.click())
+  assert.deepEqual(changes, [{ entry: shared, skip: true }, { entry: policy, skip: false }])
+
+  // With all team knowledge off, a single team entry can't be turned on. Organization entries still can.
+  await render({ ...props, skips: { team: true, entries: [] } })
+  assert.equal(box("Deploy on Tuesdays.")?.checked, false)
+  assert.equal(box("Deploy on Tuesdays.")?.disabled, true)
+  assert.equal(box("Use tabs.")?.checked, true)
+  assert.equal(box("Use tabs.")?.disabled, false)
 })

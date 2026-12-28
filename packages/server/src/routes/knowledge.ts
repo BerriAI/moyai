@@ -12,7 +12,7 @@ import type { Store } from "../db/store.js"
 import { Knowledge, KnowledgeRejected, knowledgeFor } from "../gateway/knowledge.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
-import { readTeamKnowledgeExcluded } from "../response-preferences.js"
+import { readKnowledgeSkips } from "../response-preferences.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { internalMcpAccess, internalMcpGrant } from "../runtime/delegation-access.js"
 
@@ -52,7 +52,7 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
   const account = await gateway.login.account(principal, revision, "task")
   if (account.user.teamId !== session.teamId) return
   const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision, session.incognito,
-    await readTeamKnowledgeExcluded(store, principal))
+    await readKnowledgeSkips(store, principal))
   return { knowledge, revision: account.revision }
 }
 
@@ -91,23 +91,25 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
   // Without gateway memory there is nothing to write or rotate.
   if (!gateway.login?.connectorRequest) return { files: {}, count: 0, omitted: 0 }
   let memories: KnowledgeEntry[] = []
-  let total = 0
+  let unread = 0
   if (senderId) {
     try {
       const knowledge = await knowledgeFor(store, gateway, senderId, session.botId ?? undefined, revision, false,
-        await readTeamKnowledgeExcluded(store, senderId))
+        await readKnowledgeSkips(store, senderId))
+      let read = 0
       for (let page = 1; page <= knowledgePageLimit; page++) {
         const result = await knowledge.search({ page, page_size: knowledgePageSize })
         if ("setup" in result) break
-        total = result.total
-        memories.push(...result.memories)
+        read += result.memories.length
+        unread = Math.max(0, result.total - read)
+        memories.push(...result.memories.filter(m => !knowledge.isSkipped(m)))
         if (!result.memories.length || page * knowledgePageSize >= result.total) break
       }
     } catch {
       // A sender without gateway memory, or a failed later page, still rotates
       // out the previous sender's files instead of writing a partial view.
       memories = []
-      total = 0
+      unread = 0
     }
   }
   const lines: Record<string, string[]> = Object.fromEntries(knowledgeFileScopes.map(scope => [scope, []]))
@@ -125,13 +127,13 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
     count++
   }
   const files = Object.fromEntries(knowledgeFileScopes.map(scope => [`${KNOWLEDGE_DIR}/${scope}.md`, lines[scope].join("")]))
-  return { files, count, omitted: skipped + Math.max(0, total - memories.length) }
+  return { files, count, omitted: skipped + unread }
 }
 
 function tools(knowledge: Knowledge) {
   const server = new McpServer({ name: "knowledge", version: "1.0.0" })
   const defaultsTo = knowledge.defaultScope === "agent" ? "this bot, shared with its users"
-    : knowledge.personalOnly || knowledge.excludeTeam ? "personal" : "your team, or personal without one"
+    : knowledge.personalOnly || knowledge.skips.team ? "personal" : "your team, or personal without one"
   const result = async (operation: Promise<unknown>) => {
     try {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
@@ -142,9 +144,9 @@ function tools(knowledge: Knowledge) {
   }
   server.registerTool("search_knowledge", {
     description: "Find saved facts and their IDs. Omit query to list recent facts and available spaces." +
-      (knowledge.excludeTeam ? " This person turned team knowledge off. Set scope to team only when they ask for it." : ""),
+      (knowledge.skips.team ? " This person turned team knowledge off. Set scope to team only when they ask for it." : ""),
     inputSchema: { query, ...destination },
-  }, args => result(knowledge.search({ ...args, page_size: 10 })))
+  }, args => result(knowledge.recall(args, 10)))
   server.registerTool("save_knowledge", {
     description: (knowledge.personalOnly ? "Save a fact, only when asked: other sessions can read it. Defaults to " : "Save a fact. Defaults to ") + defaultsTo +
       ". Set personal or org only when asked. If several match, use scope_id from search_knowledge.",

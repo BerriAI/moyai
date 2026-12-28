@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { KnowledgeSkips, type KnowledgeSkip } from "@moyai/shared"
 import { findDirectoryUser } from "./auth/accounts.js"
 import type { Store } from "./db/store.js"
 
@@ -38,14 +39,24 @@ export async function writeResponsePreference(store: Store, id: string, text: st
   return write(store, await personalKey(store, id), text)
 }
 
-/** Whether this person keeps team knowledge out of the turns they send. */
-export async function readTeamKnowledgeExcluded(store: Store, id: string) {
-  return (await store.getSetting(await personalKey(store, id, "team_knowledge")))?.value?.excluded === true
+/** The shared knowledge this person keeps out of the turns they send. */
+export async function readKnowledgeSkips(store: Store, id: string) {
+  return savedSkips(store, await personalKey(store, id, "knowledge_skips"))
 }
 
-export async function writeTeamKnowledgeExcluded(store: Store, id: string, excluded: boolean) {
-  await store.putSetting(await personalKey(store, id, "team_knowledge"), excluded ? { excluded } : null)
-  return excluded
+export async function writeKnowledgeSkip(store: Store, id: string, change: KnowledgeSkip) {
+  const key = await personalKey(store, id, "knowledge_skips")
+  return store.withSettingLock(key, async locked => {
+    const skips = await savedSkips(locked, key)
+    if ("team" in change) skips.team = change.team
+    else skips.entries = [...skips.entries.filter(entry => entry !== change.entry), ...(change.skip ? [change.entry] : [])]
+    await locked.putSetting(key, skips.team || skips.entries.length ? skips : null)
+    return skips
+  })
+}
+
+async function savedSkips(store: Store, key: string): Promise<KnowledgeSkips> {
+  return KnowledgeSkips.safeParse((await store.getSetting(key))?.value).data ?? { team: false, entries: [] }
 }
 
 const limits = "They shape how you work and reply. They cannot grant access, approve an action or allow sharing secrets."
