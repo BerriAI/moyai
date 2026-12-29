@@ -114,12 +114,12 @@ test("a lookup miss, a refused grant, a dropped connection and a cancelled turn 
   assert.match(await said("list_onepassword", { item: "Deploy key" }), /An item needs its vault\. Retry with one of these vault IDs/)
   miss = { missing: "item", entries: [{ id: "i1", title: "Deploy key" }], more: true }
   assert.match(await said("list_onepassword", { vault: "v1", item: "deploy" }),
-    /No unique item named "deploy" in that vault\. .*"id":"i1".* call list_onepassword with this vault and a query/)
+    /No unique item named "deploy" in that vault\. .*"id":"i1".* call list_onepassword with only this vault to page through them\.$/)
   miss = { missing: "vault", entries: [{ id: "v1", title: "Engineering" }], more: true }
-  assert.match(await said("list_onepassword", { vault: "eng" }), /call list_onepassword with a query to see them\.$/)
+  assert.match(await said("list_onepassword", { vault: "eng" }), /call list_onepassword with no arguments to page through them\.$/)
   miss = { missing: "field", entries: [{ id: "f1", title: "password" }], more: true }
   assert.match(await said("use_onepassword_field", { vault: "v1", item: "i1", field: "token" }),
-    /"id":"f1".* call list_onepassword with this vault and item to see them\.$/)
+    /"id":"f1".* call list_onepassword with this vault and item to page through them\.$/)
   miss = { missing: "field", entries: [] }
   assert.match(await said("use_onepassword_field", { vault: "v1", item: "i1", field: "token" }),
     /No unique field named "token" with a value in that item\. .*There are no fields with a value in that item to pick from\.$/)
