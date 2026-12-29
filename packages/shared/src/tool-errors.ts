@@ -6,7 +6,9 @@ export function isMcpArgumentParseFailure(line: string) {
   return /\bfailed to parse [a-z][\w.-]{0,63}: Client error: /i.test(line.trimStart().split(/\r?\n/, 1)[0])
 }
 
-const credentialMarker = /\b(?:authorization|cookie|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|password)\s*[:=]|\b(?:bearer|basic)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i
+// Credential names match inside longer names (client_secret) and as quoted
+// JSON keys ("password":), and a URL's user:password@ part counts too.
+const credentialMarker = /(?:authorization|cookie|api[_ -]?key|token|secret|password|passwd|credential)s?["']?\s*[:=]|\b(?:bearer|basic)\s+\S|:\/\/[^\s\/@]*:[^\s\/@]*@|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i
 const MCP_ERROR_TEXT_LIMIT = 2000
 
 // The connector's own error text for the model that made the call. It says
