@@ -479,6 +479,15 @@ function mcpClientRejectionFailure(httpStatus: number, text: string) {
   }
 }
 
+// The Claude ACP adapter closes a tool call the harness never finished with one
+// of these lines. The tool did not fail: it never ran, or its result never came
+// back, usually because the model response that made the call was cut off.
+const HARNESS_UNFINISHED_CALLS = new Map([
+  ["Claude stopped this tool call before it ran.", "harness.tool_not_run"],
+  ["Claude Code replaced the response that made this tool call, and stopped the call. If it had started, some of its effects may have happened.", "harness.tool_retracted"],
+  ["Claude ended the turn without returning a result for this tool.", "harness.tool_no_result"],
+])
+
 function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
   const attributes: Record<string, string> = {}
   const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
@@ -500,12 +509,12 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  if (name === "Read" || name === "WebSearch") {
+  if (name === "Read" || name === "WebSearch" || name === "TaskStop") {
     for (const text of signals) {
       const errorClass = readBuiltinToolErrorClass(name, text)
       if (errorClass) return errorClass
     }
-    return name === "Read" ? "read.failed" : "web_search.failed"
+    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : "task_stop.failed"
   }
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
@@ -555,6 +564,10 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   }
   // The tool's own error text. Buffered stderr, stdout and earlier output are added below for classification only.
   const errorSignals = signals.filter((signal): signal is string => !!signal)
+  for (const signal of errorSignals) {
+    const unfinished = HARNESS_UNFINISHED_CALLS.get(signal.trim())
+    if (unfinished) return { reason: unfinished, type: unfinished }
+  }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   const nonemptySignals = signals.filter((signal): signal is string => !!signal)
   const boundedSignals = nonemptySignals.map(signal =>

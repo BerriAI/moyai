@@ -26,6 +26,9 @@ async function send(request: Request, path: string, method = "GET", input?: obje
     method, signal: AbortSignal.timeout(10000), headers: { "content-type": "application/json" }, body: JSON.stringify(input),
   })
   const data = await response.json().catch(() => null)
+  // Every refusal below reaches the caller as one of three messages. The status rides on the error so a
+  // caller that reports the failure can record the cause, and a handled refusal records nothing.
+  const refused = (error: AccountError) => Object.assign(error, { upstreamStatus: response.status })
   if (path.startsWith(memory + "?")) {
     if (response.status === 404 || (response.ok && legacy.safeParse(data).success)) return { setup: "upgrade" }
     const error = problem.safeParse(data).data
@@ -33,9 +36,9 @@ async function send(request: Request, path: string, method = "GET", input?: obje
       "Content search requires a gateway user or an authenticated agent.",
     )) return { setup: "enable" }
   }
-  if ([401, 403, 404].includes(response.status)) throw forbidden()
-  if (response.status === 400 || response.status === 422) throw new KnowledgeRejected()
-  if (!response.ok) throw new AccountError("Couldn’t reach LiteLLM memory. Try again.", 502)
+  if ([401, 403, 404].includes(response.status)) throw refused(forbidden())
+  if (response.status === 400 || response.status === 422) throw refused(new KnowledgeRejected())
+  if (!response.ok) throw refused(new AccountError("Couldn’t reach LiteLLM memory. Try again.", 502))
   return data
 }
 

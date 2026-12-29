@@ -395,6 +395,9 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   return new Proxy(github, {
     get(target, property, receiver) {
       if (property === "apiRequest") return apiRequest
+      if (property === "appPermission") {
+        return (repository: string, key: string, options?: { cached?: boolean }) => github.appPermission(repository, key, { cached: options?.cached })
+      }
       if (property === "assertGitHubPermissions") {
         return (_userId: string, repository: string, permissions: readonly string[]) => github.assertGitHubPermissions(undefined, repository, permissions)
       }
@@ -403,11 +406,40 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   })
 }
 
-export function registerGitHubTools(
+const actionsWriteUnavailable = "Rerunning and dispatching workflows is not available for this repository: " +
+  "the Moyai GitHub App has no Actions: write permission there. Do not retry. List the runs instead, " +
+  "or tell the user which run to rerun in GitHub."
+
+// GitHub answers a linked account that may not write to the repository with the same refusal as an App
+// without the permission, so this text names neither. The class and span detail stay as GitHub gave them.
+const actionsWriteRefused = "GitHub refused to rerun or dispatch this workflow for the account making the call. " +
+  "Do not retry. List the runs instead, or tell the user which run to rerun in GitHub."
+
+async function readActionsWriteError(response: Response): Promise<never> {
+  try {
+    return await readApiJson<never>(response, "Actions: write")
+  } catch (error) {
+    if (error instanceof GitHubToolGuidanceError && error.reason === "app_permission_missing") error.message = actionsWriteRefused
+    throw error
+  }
+}
+
+// Rerun and dispatch need Actions: write. They are offered unless this server already knows the App lacks
+// it for every repository. Only the last installation record seen is read here, so listing tools never
+// waits on GitHub; the call itself checks again. An unknown level counts as possible.
+async function mayWriteActions(github: GitHubAccess, userId: string, repositories: string[]) {
+  const owners = new Map(repositories.map(repo => [repo.split("/")[0]!.toLowerCase(), repo]))
+  const levels = await Promise.all([...owners.values()].map(repo =>
+    github.appPermission(repo, "actions", { userId, cached: true }).catch(() => undefined)))
+  return levels.some(level => level === undefined || level === "write")
+}
+
+export async function registerGitHubTools(
   server: McpServer, github: GitHubAccess, userId: string, repositories: string[],
   run: { store: Store; id: string }, draining?: AbortSignal,
-): void {
+): Promise<void> {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
+  const actionsWrite = await mayWriteActions(github, userId, repositories)
   const register = <T extends z.ZodRawShape>(action: Exclude<GitHubToolAction, "open_pull_request">,
     config: { description: string; inputSchema: T }, fn: (input: z.output<z.ZodObject<T>>) => Promise<unknown>) =>
     server.registerTool<never, z.ZodRawShape>(`github_${action}`, config, async input => {
@@ -420,7 +452,9 @@ export function registerGitHubTools(
           return ok(await fn(input as z.output<z.ZodObject<T>>))
         } catch (error) {
           if (error instanceof GitHubAppPermissionDenial) {
-            return ok(reportGitHubPermissionDenial(error.denial, error.message))
+            // Actions: write is not a permission anyone is asked to grant, so the result says what to do without it.
+            return ok(reportGitHubPermissionDenial(error.denial,
+              error.denial.permission === "Actions: write" ? actionsWriteUnavailable : error.message))
           }
           recordUpstreamDenial(error)
           return githubToolFailure(action, error)
@@ -1052,20 +1086,32 @@ export function registerGitHubTools(
     return { jobId, totalLines: lines.length, returnedLines: sliced.length, logs: sliced.join("\n") }
   })
 
+  const workflowRunsInput = {
+    repository: GitHubRepoName,
+    action: z.enum(["list", "rerun", "rerun_failed", "dispatch"]).optional().default("list"),
+    branch: z.string().optional(),
+    runId: z.number().int().positive().optional(),
+    workflowId: z.union([z.string().min(1), z.number().int().positive()]).optional(),
+    ref: z.string().optional(),
+    inputs: z.record(z.string(), z.unknown()).optional(),
+    perPage: z.number().int().min(1).max(100).optional().default(20),
+  }
+  // Without Actions: write the schema offers list alone. A rerun or dispatch sent anyway is refused
+  // as an invalid action before any GitHub request, not silently answered with a list.
+  const listRunsInput = {
+    repository: workflowRunsInput.repository, action: z.enum(["list"]).optional().default("list"),
+    branch: workflowRunsInput.branch, perPage: workflowRunsInput.perPage,
+  } as unknown as typeof workflowRunsInput
   register("workflow_runs", {
-    description: "List GitHub Actions workflow runs, rerun a workflow run (or failed jobs), or dispatch a workflow.",
-    inputSchema: {
-      repository: GitHubRepoName,
-      action: z.enum(["list", "rerun", "rerun_failed", "dispatch"]).optional().default("list"),
-      branch: z.string().optional(),
-      runId: z.number().int().positive().optional(),
-      workflowId: z.union([z.string().min(1), z.number().int().positive()]).optional(),
-      ref: z.string().optional(),
-      inputs: z.record(z.string(), z.unknown()).optional(),
-      perPage: z.number().int().min(1).max(100).optional().default(20),
-    },
+    description: actionsWrite
+      ? "List GitHub Actions workflow runs, rerun a workflow run (or failed jobs), or dispatch a workflow."
+      : "List GitHub Actions workflow runs. Rerunning and dispatching workflows is not available in this workspace.",
+    inputSchema: actionsWrite ? workflowRunsInput : listRunsInput,
   }, async ({ repository, action, branch, runId, workflowId, ref, inputs, perPage }) => {
     const base = repoPath(repository)
+    // Several organizations can share one session, and only some may hold the permission.
+    const level = action === "list" ? undefined : await github.appPermission(repository, "actions", { userId }).catch(() => undefined)
+    if (level && level !== "write") throw new GitHubToolGuidanceError(actionsWriteUnavailable, 403, "app_permission_missing")
     if (action === "list") {
       const params = new URLSearchParams({ per_page: String(perPage) })
       if (branch) params.set("branch", branch)
@@ -1084,14 +1130,14 @@ export function registerGitHubTools(
       const res = await github.apiRequest(userId, `${base}/actions/runs/${runId}/${suffix}`, {
         repository, method: "POST",
       })
-      if (!res.ok) await readApiJson(res, "Actions: write")
+      if (!res.ok) await readActionsWriteError(res)
       return { ok: true, action, runId }
     }
     if (!workflowId || !ref) throw new GitHubToolGuidanceError("workflowId and ref are required to dispatch a workflow.", 400)
     const res = await github.apiRequest(userId, `${base}/actions/workflows/${encodeURIComponent(String(workflowId))}/dispatches`, {
       repository, method: "POST", body: JSON.stringify({ ref, inputs: inputs ?? {} }),
     })
-    if (!res.ok) await readApiJson(res, "Actions: write")
+    if (!res.ok) await readActionsWriteError(res)
     return { ok: true, action, workflowId, ref }
   })
 

@@ -179,6 +179,14 @@ function tools(knowledge: Knowledge) {
       return { content: [{ type: "text" as const, text: JSON.stringify(await operation) }] }
     } catch (error) {
       const { errorClass, message } = toolFailure(error)
+      // knowledge.unavailable covers a gateway error, a timeout, a dropped connection and a reply
+      // Moyai could not read. The error's type name tells them apart without any of its text.
+      const name = error instanceof Error && /^\w{1,64}$/.test(error.name) ? error.name : "Error"
+      const status = (error as { upstreamStatus?: unknown } | null)?.upstreamStatus
+      trace.getActiveSpan()?.setAttributes({
+        ...(typeof status === "number" && { "moyai.knowledge.upstream_status": status }),
+        "moyai.knowledge.error_class": errorClass, "moyai.knowledge.error_name": name,
+      })
       return { isError: true, content: [toolErrorContent(errorClass, message)] }
     }
   }
