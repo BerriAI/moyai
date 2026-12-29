@@ -6,10 +6,35 @@ export function isMcpArgumentParseFailure(line: string) {
   return /\bfailed to parse [a-z][\w.-]{0,63}: Client error: /i.test(line.trimStart().split(/\r?\n/, 1)[0])
 }
 
+// Credential names match inside longer names (client_secret) and as quoted
+// JSON keys ("password":), and a URL's user:password@ part counts too. Paging
+// and counting names (page_token, max_tokens) and reauthorization are not
+// credentials, and the model needs the reason that follows them.
+export const mcpCredentialMarker = /(?:(?<![a-z])(?:authorization|cookie)|api[_ -]?key|(?<!(?:page|next|continuation|cursor|sync|max|min|input|output|total|prompt|completion)[_-]?)token|secret|password|passwd|credential)s?["']?\s*[:=]|\bbearer\s*[:=]\s*\S|\b(?:bearer|basic)\s+\S|:\/\/[^\s\/@:]*:[^\s\/@]*@|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i
+const MCP_ERROR_TEXT_LIMIT = 2000
+
+// Text before the first credential marker, without the start of the name the
+// marker sits in: "client_secret=…" leaves nothing, not "client_".
+function beforeCredential(text: string) {
+  let end = text.search(mcpCredentialMarker)
+  if (end < 0) return text
+  while (end > 0 && /[\w-]/.test(text[end - 1])) end--
+  return text.slice(0, end)
+}
+
+// The connector's own error text for the model that made the call. It says
+// which argument was wrong or why the upstream refused, so the model can fix
+// the call in one step. Everything from the first credential marker on is
+// dropped. Telemetry keeps the stricter safeMcpErrorDetail.
+export function mcpErrorTextForCaller(value: unknown): string | undefined {
+  if (typeof value !== "string") return
+  const text = beforeCredential(value).replace(/[^\P{C}\n\t]/gu, "").trim()
+  if (text) return text.length > MCP_ERROR_TEXT_LIMIT ? text.slice(0, MCP_ERROR_TEXT_LIMIT - 1) + "…" : text
+}
+
 export function safeMcpErrorDetail(value: unknown): string | undefined {
   if (typeof value !== "string") return
-  const line = value.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]
-    .split(/\b(?:authorization|cookie|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|password)\s*[:=]|\b(?:bearer|basic)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i, 1)[0]
+  const line = beforeCredential(value.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0])
     .replace(/^failed to [a-z ]{1,60}:\s*/i, "")
     .trimEnd()
   const detail = safeManagementErrorDetail(line)

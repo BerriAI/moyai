@@ -6,8 +6,10 @@ import type { Store } from "../db/store.js"
 import { createAuthenticator, type Authenticator } from "../auth/auth.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
+import { verifyDelegation, type DelegationAssertion } from "../gateway/a2a-gateway.js"
+import { botAgentCard, botCallbackKey } from "../gateway/agents.js"
 
-export const A2A_PROTOCOL_VERSION = "0.3.0"
+export { A2A_PROTOCOL_VERSION } from "../gateway/agents.js"
 
 // A2A-reserved JSON-RPC error codes (https://a2a-protocol.org/latest/specification/).
 const JSONRPC_INVALID_REQUEST = -32600
@@ -29,6 +31,7 @@ const MessageSendParams = z.object({
     messageId: z.string().min(1),
     taskId: z.string().optional(),
     parts: z.array(z.record(z.unknown())).min(1),
+    metadata: z.record(z.unknown()).optional(),
   }),
 })
 
@@ -124,33 +127,38 @@ export function registerA2ARoutes(
     if (!authorize(config, request, reply)) return reply
     const bot = await enabledBot(store, request.params.botId, (await authenticate(request))?.id)
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
-    return {
-      protocolVersion: A2A_PROTOCOL_VERSION,
-      name: bot.name,
-      description: bot.description || `${bot.name} is a Moyai coding agent.`,
-      url: `${baseUrl}/a2a/bots/${bot.id}`,
-      preferredTransport: "JSONRPC",
-      version: "1.0.0",
-      capabilities: { streaming: false, pushNotifications: false },
-      defaultInputModes: ["text/plain"],
-      defaultOutputModes: ["text/plain"],
-      skills: [{
-        id: "coding-task",
-        name: `${bot.name} task`,
-        description: bot.description || "Run a background coding task and report the result.",
-        tags: ["coding"],
-      }],
-    }
+    return botAgentCard(bot, baseUrl)
   })
 
   app.post<{ Params: { botId: string } }>("/a2a/bots/:botId", async (request, reply) => {
-    if (!authorize(config, request, reply)) return reply
+    // A provisioned agent has a bot-scoped callback key, never the deployment secret.
+    // It is valid only for a signed delegation, not for general A2A access.
+    const callback = config.a2aSecret && equalSecret(request.headers.authorization ?? "",
+      `Bearer ${botCallbackKey(config.a2aSecret, request.params.botId)}`)
+    if (!callback && !authorize(config, request, reply)) return reply
     const envelope = JsonRpcEnvelope.safeParse(request.body)
     if (!envelope.success) {
       return reply.status(400).send(jsonRpcError(null, JSONRPC_INVALID_REQUEST, "Expected a JSON-RPC 2.0 request."))
     }
     const { id = null, method, params } = envelope.data
-    const bot = await enabledBot(store, request.params.botId, (await authenticate(request))?.id)
+
+    // A gateway-routed bot-to-bot delegation carries a deployment-signed owner
+    // assertion instead of a request identity: the gateway authenticated the
+    // caller, and only this deployment can mint the assertion.
+    let delegation: DelegationAssertion | undefined
+    if (method === "message/send") {
+      const metadata = MessageSendParams.safeParse(params).data?.message.metadata
+      if (metadata && "moyaiDelegation" in metadata) {
+        const verified = verifyDelegation(config.sessionSecret, metadata.moyaiDelegation)
+        if (!verified || verified.botId !== request.params.botId) {
+          return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "Invalid or expired delegation assertion.")
+        }
+        delegation = verified
+      }
+    }
+
+    if (callback && !delegation) return reply.status(401).send({ error: "A signed delegation is required." })
+    const bot = await enabledBot(store, request.params.botId, delegation?.ownerId ?? (await authenticate(request))?.id)
     if (!bot) return reply.status(404).send(jsonRpcError(id, A2A_TASK_NOT_FOUND, "Bot not found"))
 
     if (method === "message/send") {
@@ -162,13 +170,23 @@ export function registerA2ARoutes(
       if (message.taskId) {
         return jsonRpcError(id, A2A_UNSUPPORTED_OPERATION, "Continuing an existing task is not supported. Send a new message without taskId.")
       }
+      if (delegation && delegation.messageId !== message.messageId) {
+        return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "The delegation assertion does not match this message.")
+      }
       const prompt = textPrompt(message.parts)
       if (!prompt) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "message.parts must include a non-empty text part.")
       try {
-        // background keeps gateway-initiated tasks out of the owner's personal tool grants.
+        // background keeps gateway-initiated tasks out of the owner's personal
+        // tool grants. A delegation runs the regular cross-bot admission checks
+        // against the asserted parent turn and reports its result back to it.
         const task = await orchestrator.startTask({
           userId: bot.ownerId, bot, prompt, userAuthored: true, background: true,
           operationKey: `a2a:${message.messageId}`,
+          ...(delegation ? {
+            teamId: delegation.teamId,
+            parentSessionId: delegation.parentSessionId,
+            parentRunId: delegation.parentRunId,
+          } : {}),
         })
         if (!task) return jsonRpcError(id, A2A_AGENT_ERROR, "This bot has reached its background task limit.")
         return { ...(await taskResult(store, task.session)), id }

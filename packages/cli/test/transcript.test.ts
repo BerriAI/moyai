@@ -95,6 +95,8 @@ test("draws the startup panel to fit the terminal", () => {
   const narrow = welcome(plain, { ...info, columns: 40 }).slice(0, -1)
   assert.deepEqual([...new Set(narrow.map(width))], [39])
   assert.ok(!narrow.some(row => row.includes("Recent sessions")))
+  const long = welcome(plain, { ...info, version: "2026.1229.310-4-gabc1234", columns: 30 }).slice(0, -1)
+  assert.deepEqual([...new Set(long.map(width))], [29])
 })
 
 test("shows the session title under the input, sharing the row with the model", t => {

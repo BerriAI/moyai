@@ -118,6 +118,9 @@ it("names the rejected fields of an MCP input-schema failure without repeating a
     "points: expected array, received string; id: required")
   // Issue text that can quote the caller's input is reduced to the field path.
   assert.equal(invalidArgumentFields(prefix + "Invalid enum value. Expected 'update' | 'win', received 'private-value' at kind"), "kind: invalid")
+  // A numeric bound is a schema constant, so the limit the caller exceeded is safe to keep.
+  assert.equal(invalidArgumentFields(prefix + "Number must be less than or equal to 600 at timeout_seconds"), "timeout_seconds: expected <=600")
+  assert.equal(invalidArgumentFields(prefix + "Number must be greater than 0 at count"), "count: expected >0")
   assert.equal(invalidArgumentFields(prefix + "Unrecognized key(s) in object: 'private-key'"), undefined)
   assert.equal(invalidArgumentFields(prefix + "a\nb\nc\nRequired at id"), undefined)
   assert.equal(invalidArgumentFields(prefix + ["a", "b", "c", "d"].map(name => "Required at " + name).join("\n")),
