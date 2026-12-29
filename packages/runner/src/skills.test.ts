@@ -162,7 +162,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const warnings: string[] = []
   const failed = await skills.begin(selected, new AbortController().signal, message => warnings.push(message))
   assert.deepEqual(warnings, ["Couldn’t load /handoff. Select it again or send without it."])
-  assert.match(failed!.prompt, /skill \/handoff failed to load.*\n\nUser request:\nPrepare a handoff/s)
+  assert.match(failed!.prompt, /skill \/handoff failed to load.*Say so to the user in text before your next tool call\.\n\nUser request:\nPrepare a handoff/s)
   assert.doesNotMatch(failed!.prompt + warnings.join(" "), /upstream detail|example-skills/)
   assert.ok(failed?.skillServer)
   await skills.end()
