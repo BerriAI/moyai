@@ -17,6 +17,8 @@ export { GitHubAccessError } from "./github-connections.js"
 export class GitHubApiError extends GitHubAccessError {
   /** Identifier-like resource.field: code entries from GitHub's validation errors; safe to show the agent. */
   rejectedFields?: string
+  /** GitHub's free-text validation errors. Matched against known refusals only; never shown to the agent. */
+  upstreamErrors?: string[]
   constructor(message: string, statusCode: number, readonly failureStatus: number, upstreamStatus: number) {
     super(message, statusCode, undefined, { errorClass: "http", statusCode: upstreamStatus })
   }
@@ -40,6 +42,19 @@ export function githubRejectedFields(body: unknown): string | undefined {
     entries.push(`${parts.join(".") || "request"}: ${safeCode ?? "invalid"}`)
   }
   return entries.length ? entries.join("; ") : undefined
+}
+
+// Some refusals (approving your own pull request, a comment outside the diff) arrive
+// only as plain strings in the errors array, beside a generic top-level message.
+export function githubUpstreamErrors(body: unknown): string[] | undefined {
+  if (!body || typeof body !== "object") return
+  const errors = (body as { errors?: unknown }).errors
+  if (!Array.isArray(errors)) return
+  const texts = errors.slice(0, 10).flatMap(entry => typeof entry === "string" ? [entry]
+    : entry && typeof entry === "object" && typeof (entry as { message?: unknown }).message === "string"
+      ? [(entry as { message: string }).message] : [])
+    .map(text => text.slice(0, 300))
+  return texts.length ? texts : undefined
 }
 
 export class GitHubToolGuidanceError extends GitHubAccessError {}

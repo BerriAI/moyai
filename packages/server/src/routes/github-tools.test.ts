@@ -528,6 +528,31 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     await expectHint("Check the arguments against the GitHub API requirements")
   })
 
+  it("tells the agent why GitHub refused a review", async t => {
+    let errors: unknown[] = []
+    const { app, run, mcpToken } = await createLiveFixture(path => path.endsWith("/pulls/10/reviews")
+      ? json({ message: "Unprocessable Entity", errors }, 422) : undefined)
+    t.after(() => app.close())
+    // The class stays the same, the hint names the cause, and GitHub's own text never reaches the agent.
+    const expectHint = (hint: string) => callMcpTool(app, run.id, mcpToken, "github_submit_pr_review",
+      { repository: "Example/repo-1", prNumber: 10, event: "APPROVE" },
+      new RegExp("^(?![\\s\\S]*(?:Can not|Pull request review thread|Private upstream))"
+        + "Moyai tool error: github\\.submit_pr_review_http_422_validation_failed\n[\\s\\S]*" + hint))
+    for (const [upstream, hint] of [
+      ["Can not approve your own pull request", "does not let an account approve its own pull request[\\s\\S]*Use event COMMENT"],
+      ["Can not request changes on your own pull request", "does not let an account request changes on its own pull request"],
+      ["Pull request review thread line must be part of the diff", "not in this pull request's diff"],
+      ["Path could not be resolved", "not in this pull request's diff"],
+    ] as const) {
+      errors = [upstream]
+      await expectHint(hint)
+    }
+    errors = [{ resource: "PullRequestReview", code: "custom", message: "Can not approve your own pull request" }]
+    await expectHint("does not let an account approve its own pull request")
+    errors = ["Private upstream detail"]
+    await expectHint("Check the arguments against the GitHub API requirements")
+  })
+
   it("reports safe status and reason for issue comments and reviews", async t => {
     const privateDetail = randomBytes(24).toString("base64url")
     const { app, run, mcpToken } = await createLiveFixture(path => {

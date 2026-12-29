@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto"
 import Fastify from "fastify"
-import { GitHubAccess, githubRejectedFields } from "./github.js"
+import { GitHubAccess, githubRejectedFields, githubUpstreamErrors } from "./github.js"
 import { loadConfig } from "./config.js"
 import { registerGitHubRoutes } from "./routes/github.js"
 import { MemoryStore, PostgresStore } from "./db/store.js"
@@ -1607,5 +1607,15 @@ describe("GitHub validation error reporting", () => {
     assert.equal(githubRejectedFields({ message: "Not Found" }), undefined)
     assert.equal(githubRejectedFields({ errors: "nope" }), undefined)
     assert.equal(githubRejectedFields(undefined), undefined)
+  })
+
+  it("collects the free-text validation errors for refusal matching", () => {
+    assert.deepEqual(githubUpstreamErrors({
+      message: "Unprocessable Entity",
+      errors: ["Can not approve your own pull request", { message: "second" }, { code: "invalid" }, 7],
+    }), ["Can not approve your own pull request", "second"])
+    assert.equal(githubUpstreamErrors({ message: "Not Found" }), undefined)
+    assert.equal(githubUpstreamErrors({ errors: [{ code: "invalid" }] }), undefined)
+    assert.equal(githubUpstreamErrors(undefined), undefined)
   })
 })
