@@ -1575,6 +1575,22 @@ describe("GitHub App permission levels", () => {
       assert.equal(lookups.filter(path => path === "/orgs/Example/installation").length, 1)
     })
   }
+  it("keeps an installation record saved while an older lookup was in flight", async () => {
+    let answer!: (response: Response) => void
+    const github = new GitHubAccess(config, async input => {
+      if (new URL(String(input)).pathname === "/orgs/Example/installation") return new Promise<Response>(resolve => { answer = resolve })
+      throw new Error("Unexpected GitHub fixture request")
+    }, () => Date.now(), new MemoryStore())
+    const level = github.appPermission("Example/repo-1", "actions")
+    while (!answer) await new Promise(resolve => setImmediate(resolve))
+    // A turn start reads the installation after the lookup left and sees the permission granted.
+    github["rememberInstallation"](github.connections.legacyApp!, {
+      ...installation, account: { login: "Example", type: "Organization" }, repository_selection: "selected", permissions: { actions: "write" },
+    }, Date.now() + 1)
+    answer(json({ ...installation, permissions: { actions: "read" } }))
+    assert.equal(await level, "write")
+    assert.equal(await github.appPermission("Example/repo-1", "actions", { cached: true }), "write")
+  })
 })
 
 describe("GitHub validation error reporting", () => {

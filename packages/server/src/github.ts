@@ -536,15 +536,18 @@ export class GitHubAccess {
   // Installation records already pass through here at every turn start and on every App-token call.
   // Keeping the newest one per organization tells whether the App holds a permission before a tool is offered.
   private readonly appPermissions = new Map<string, {
-    expires: number; granted?: Record<string, string>; pending?: Promise<Record<string, string> | undefined>
+    expires: number; asked: number; granted?: Record<string, string>; pending?: Promise<Record<string, string> | undefined>
   }>()
 
   private appClientId?: Promise<boolean | undefined>
   private linkedClientIsApp?: boolean
 
-  private rememberInstallation(app: AppKey, installation: Installation) {
-    this.appPermissions.set(`${app.id}:${installation.account.login.toLowerCase()}`, {
-      expires: Date.now() + APP_PERMISSION_TTL_MS, granted: installation.suspended_at ? undefined : installation.permissions,
+  // asked is when the request for this record left. Answers can arrive out of order, and the newest question wins.
+  private rememberInstallation(app: AppKey, installation: Installation, asked: number) {
+    const key = `${app.id}:${installation.account.login.toLowerCase()}`
+    if ((this.appPermissions.get(key)?.asked ?? 0) > asked) return
+    this.appPermissions.set(key, {
+      expires: Date.now() + APP_PERMISSION_TTL_MS, asked, granted: installation.suspended_at ? undefined : installation.permissions,
     })
   }
 
@@ -579,13 +582,17 @@ export class GitHubAccess {
         const stored = settings?.installations.find(item => item.organization.toLowerCase() === owner)
         return stored ? this.findInstallationById(app, stored.id) : null
       }
-      const pending = entry?.pending ?? lookup()
+      const asked = Date.now()
+      const pending: Promise<Record<string, string> | undefined> = entry?.pending ?? lookup()
         .then(found => found && !found.suspended_at ? found.permissions : undefined, () => undefined)
         .then(found => {
-          this.appPermissions.set(cacheKey, { expires: Date.now() + APP_PERMISSION_TTL_MS, granted: found })
+          // A record saved while this lookup was in flight is newer than its answer, so it stays.
+          const current = this.appPermissions.get(cacheKey)
+          if (current?.pending !== pending) return current?.granted
+          this.appPermissions.set(cacheKey, { expires: Date.now() + APP_PERMISSION_TTL_MS, asked, granted: found })
           return found
         })
-      this.appPermissions.set(cacheKey, { expires: entry?.expires ?? 0, granted, pending })
+      this.appPermissions.set(cacheKey, { expires: entry?.expires ?? 0, asked: entry?.asked ?? 0, granted, pending })
       if (!options.cached) granted = await pending
     }
     return granted && permission(granted[key])
@@ -619,6 +626,7 @@ export class GitHubAccess {
         const denial = await cachedGitHubPermission(scope, [pushPermission])
         if (denial) throw new GitHubAppPermissionDenial(denial)
       }
+      const asked = Date.now()
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
       if (!installed.ok) throw await pullRequestError(installed)
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
@@ -626,7 +634,7 @@ export class GitHubAccess {
         throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
           404, "invalid_github_response", { errorClass: "invalid_response", statusCode: installed.status })
       }
-      if (String(installation.data.app_id) === app!.id) this.rememberInstallation(app!, installation.data)
+      if (String(installation.data.app_id) === app!.id) this.rememberInstallation(app!, installation.data, asked)
       if (installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
           installation.data.account.login.toLowerCase() !== owner!.toLowerCase() ||
@@ -1469,6 +1477,7 @@ export class GitHubAccess {
 
   private async findInstallation(): Promise<Installation | null> {
     return withSpan("moyai.github.find_installation", { "moyai.github.organization": this.organization ?? "" }, async () => {
+      const asked = Date.now()
       const response = await this.request(`/orgs/${encodeURIComponent(this.organization!)}/installation`, this.appJwt(this.connections.legacyApp!))
       if (response.status === 404) return null
       if (!response.ok) throw new GitHubAccessError(`GitHub repository access could not be checked (${response.status}). Ask your organization administrator to check the app installation.`,
@@ -1478,7 +1487,7 @@ export class GitHubAccess {
         || String(parsed.data.app_id) !== this.config.githubAppId!.trim()) {
         throw new GitHubAccessError("GitHub returned an installation outside the configured organization or app.")
       }
-      this.rememberInstallation(this.connections.legacyApp!, parsed.data)
+      this.rememberInstallation(this.connections.legacyApp!, parsed.data, asked)
       return parsed.data
     })
   }
@@ -1514,6 +1523,7 @@ export class GitHubAccess {
 
   private async findInstallationById(app: AppKey, id: number): Promise<Installation | null> {
     return withSpan("moyai.github.installation_check", { "moyai.github.installation_id": id }, async () => {
+      const asked = Date.now()
       const response = await this.request(`/app/installations/${id}`, this.appJwt(app))
       if (response.status === 404) return null
       if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.",
@@ -1521,7 +1531,7 @@ export class GitHubAccess {
       const parsed = InstallationSchema.safeParse(await this.readJson(response))
       if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id ||
         !this.matchesOrganization(parsed.data.account.login)) return null
-      this.rememberInstallation(app, parsed.data)
+      this.rememberInstallation(app, parsed.data, asked)
       return parsed.data
     })
   }
