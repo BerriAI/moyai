@@ -127,6 +127,10 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \
     > /etc/chromium/policies/managed/moyai.json
 
+# The agent desktop's browser runs as the agent, never as the runner.
+RUN printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/moyai-agent-isolation exec /usr/bin/chromium "$@"' \
+      > /usr/local/bin/moyai-agent-chromium && chmod 755 /usr/local/bin/moyai-agent-chromium
+
 WORKDIR /app
 COPY packages/runner/agent-isolation.c /tmp/agent-isolation.c
 RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \

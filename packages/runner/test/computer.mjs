@@ -107,6 +107,24 @@ it("never starts a program from desktop input to the window manager", async () =
   }
 })
 
+it("runs the agent desktop's browser as the agent", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async () => {
+  const { control } = await import("../dist/agent-isolation.js")
+  const display = await Display.start()
+  try {
+    const page = await display.page()
+    await page.goto("data:text/html,<title>ready</title>")
+    assert.equal(await page.title(), "ready")
+    // The agent drives this browser, so none of it may hold the runner's access to files.
+    const owners = (await promisify(execFile)("ps", ["-eo", "uid=,comm="])).stdout.split("\n")
+      .map(line => line.trim().split(/\s+/)).filter(([, name]) => name === "chromium").map(([uid]) => uid)
+    assert.ok(owners.length > 0)
+    assert.deepEqual([...new Set(owners)], ["1001"])
+  } finally {
+    await display.close()
+    await promisify(execFile)(control, ["reset"], { env: {} })
+  }
+})
+
 it("keeps the subscription account off the agent desktop", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async () => {
   const { control } = await import("../dist/agent-isolation.js")
   const display = await Display.start()
@@ -117,7 +135,7 @@ it("keeps the subscription account off the agent desktop", { skip: process.env.M
     const open = (...account) => promisify(execFile)(control,
       [...account, "exec", "/usr/bin/env", cookie, "/usr/bin/xdpyinfo", "-display", ":99"], { env: {} })
     assert.match((await open()).stdout, /name of display:\s+:99/)
-    // Its browser runs as the runner and can open the runner's private files.
+    // The agent's desktop is not the subscription account's to drive.
     await assert.rejects(open("subscription"), /unable to open display/)
   } finally {
     await display.close()

@@ -50,6 +50,7 @@ export class Display {
   private terminal?: ChildProcess
   private isolatedTerminal = false
   private accessDir?: string
+  private browserProfile?: string
   readonly env: Record<string, string>
 
   private constructor(readonly dir: string, private readonly helpers: Set<number>, screenId: string) {
@@ -214,8 +215,16 @@ export class Display {
     signal?.throwIfAborted()
     if (!this.browser) {
       // Playwright owns a private pipe to the visible Chromium. No debug port.
-      const context = await chromium.launchPersistentContext(join(this.dir, "chromium"), {
-        executablePath: "/usr/bin/chromium", chromiumSandbox: true,
+      // The agent drives this browser. Run it as the agent, so a page it opens
+      // never reads the runner's files or starts a program as the runner.
+      if (agentIsolation && !this.browserProfile) {
+        // Only the agent may enter its profile. The runner keeps just the name.
+        const profile = join(tmpdir(), `moyai-agent-browser-${randomBytes(8).toString("hex")}`)
+        await exec(control, ["exec", "/bin/mkdir", "-m", "700", profile], { env: {} })
+        this.browserProfile = profile
+      }
+      const context = await chromium.launchPersistentContext(this.browserProfile ?? join(this.dir, "chromium"), {
+        executablePath: agentIsolation ? "/usr/local/bin/moyai-agent-chromium" : "/usr/bin/chromium", chromiumSandbox: true,
         headless: false, viewport: null, env: this.env,
         args: ["--start-maximized", "--disable-dev-shm-usage", "--disable-background-networking"],
         timeout: 15000,
@@ -282,6 +291,9 @@ export class Display {
     // Native clients can finish writing their profile while X shuts down.
     await rm(this.dir, { recursive: true, force: true, maxRetries: 5 })
     if (this.accessDir) await rm(this.accessDir, { recursive: true, force: true })
+    if (this.browserProfile) {
+      await exec(control, ["exec", "/bin/rm", "-rf", this.browserProfile], { env: {} }).catch(() => undefined)
+    }
     if (failure) throw failure
   }
 }
