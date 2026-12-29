@@ -213,7 +213,13 @@ test("npm run moyai signs in before a piped terminal command", { timeout: 60_000
     env: { PATH: "/nonexistent", HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) },
     stdio: ["ignore", "pipe", "pipe"],
   })
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill()
+      await once(child, "exit")
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  })
   let output = ""
   child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk })
   for await (const line of createInterface({ input: child.stderr })) if (line.includes("Waiting for you to approve")) break
@@ -222,6 +228,13 @@ test("npm run moyai signs in before a piped terminal command", { timeout: 60_000
   assert.equal(code, 0)
   // Sign-in messages stay off the output a pipe reads.
   assert.equal(output, "")
+
+  // Commands that need no server access run without asking for a sign-in.
+  const version = spawnSync(process.execPath, [launcher, "--version"], {
+    env: { PATH: "/nonexistent", HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) }, encoding: "utf8", timeout: 30_000,
+  })
+  assert.equal(version.status, 0, version.stderr)
+  assert.match(version.stdout, /^\d+\.\d+\.\d+\n$/)
 })
 
 test("npm run moyai explains which key to set", () => {
