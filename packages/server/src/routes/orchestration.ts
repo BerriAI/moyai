@@ -1024,14 +1024,14 @@ export function registerOrchestration(
         return terminalSessionLookup()
       }
       const events = (await store.listEvents(target.id)).filter(
-        (event) => CONVERSATION_KINDS.has(event.kind) && (beforeSeq === undefined || event.seq < beforeSeq),
+        // Rows with no readable text are dropped before paging, so one cannot fill a page and hide older messages.
+        (event) => CONVERSATION_KINDS.has(event.kind) && (beforeSeq === undefined || event.seq < beforeSeq) && messageText(event) !== "",
       )
       const slice = events.slice(-limit)
       let remaining = MAX_TOTAL_CHARS
       const messages: Array<{ seq: number; role: string; text: string; createdAt: string }> = []
       for (const event of slice.reverse()) {
         const text = messageText(event)
-        if (!text) continue
         if (messages.length > 0 && text.length > remaining) break
         remaining -= text.length
         messages.push({
