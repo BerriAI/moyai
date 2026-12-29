@@ -55,7 +55,7 @@ RUN --mount=type=cache,target=/root/.npm \
     find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} + && \
     # The prebuilt bridge is all that runs. Its Rust sources only add lockfiles for scanners to report. \
     bridge="$(dirname "$(dirname "$target")")" && \
-    rm -rf "$bridge/sdk-core" "$bridge/Cargo.lock"
+    rm -rf "$bridge/sdk-core" "$bridge/Cargo.lock" /app/node_modules/.package-lock.json
 
 FROM node AS builder
 WORKDIR /app

@@ -7,8 +7,8 @@ from importlib.metadata import version
 from pathlib import Path
 
 LOCKFILES = {
-    "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
-    "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum", "flake.lock",
+    "package-lock.json", ".package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock",
+    "bun.lock", "bun.lockb", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum", "flake.lock",
 }
 # A dependency scanner reports every package these trees name, installed or not.
 SCANNED = ("/opt/hermes-src", "/opt/hermes", "/opt/hermes-python", "/app")
