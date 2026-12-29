@@ -1,7 +1,25 @@
 import { profileModelPattern, type Run } from "@moyai/shared"
 
 const maxReasonChars = 300
-const secrets = /\b(Bearer|Basic)\s+[\w.~+/=-]+|\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|AKIA)[\w.-]+|(?<=:\/\/)[^\s/@]+@/gi
+const secrets = [
+  // The words that follow a scheme's name in prose, as in "Bearer token is missing", are not its credential.
+  /\b(?:Bearer|Basic)\s+(?:token\s+)?(?!(?:auth(?:entication|orization)?|tokens?|credentials?|scheme|header|is|was|not|required|missing|invalid|expired)(?![\w~+/=-]|\.\w))[\w.~+/=-]+/gi,
+  // Labeled values, including quoted JSON keys and longer names such as client_secret. Counts such as "tokens: 210000" stay.
+  /(?!tokens["')]*\s*[:=]\s*\d[\d,.]*(?!\S))(?:api[_ -]?key|token|secret|password|passwd|credential|authorization|cookie|signature)s?["')]*(?:\s+(?:provided|received|used))?\s*[:=]\s*(?:\[redacted\]|"[^"]*"?|'[^']*'?|\S+)/gi,
+  /\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|A[KS]IA|AIza)[\w.-]+/gi,
+  // Long opaque values, such as key hashes.
+  /\b(?=\w*\d)\w{24,}\b/g,
+]
+const urls = /\b[a-z][a-z\d+.-]*:\/\/\S+/gi
+const internalFailure = /^\s*(?:Runner error \(|Checkpoint failed \(|Could not switch harnesses: )/
+// Hosts, addresses, file paths, database errors and stack frames describe our own systems, not the turn.
+const internals = [
+  /\bE(?:CONN[A-Z]+|HOST[A-Z]+|NET[A-Z]+|ADDR[A-Z]+|NOTFOUND|AI_AGAIN|TIMEDOUT|PIPE|NOENT|ACCES|PERM|EXIST|NOTDIR|ISDIR|MFILE|NOSPC|ROFS|BUSY|IO)\b/,
+  /\b(?:\d{1,3}\.){3}\d{1,3}\b|\blocalhost\b|\b[\w-]+\.(?:internal|local|svc|cluster)\b/i,
+  /(?:^|[\s'"`(=:])(?:~|\.{1,2})?\/[\w.@-]+\/[\w.@-]/,
+  /\bviolates [\w-]+ (?:\w+ )?constraint\b|\brelation "|\bsyntax error at or near\b|\bSQLSTATE\b|\bdeadlock detected\b/i,
+  /\.(?:[cm]?[jt]sx?|py):\d+/,
+]
 const wrappers = /^(?:(?:Internal error|Error|API Error|litellm\.\w+|\w+Exception|\w+Error)\s*(?::|-)\s*|(?:HTTP )?[1-5]\d\d\b[\s:-]*)+/i
 
 /** Gateways wrap the provider's JSON in their own, so the innermost message is the one that says what happened. */
@@ -16,13 +34,16 @@ function innermostMessage(error: string): string {
   return text
 }
 
-/** One line saying why a run failed, safe to post as Slack text. */
+/** One line saying why a run failed, safe to post as Slack text. Nothing when only internal diagnostics are left. */
 export function failureReason(error: string): string | undefined {
-  const line = innermostMessage(error).trim().replace(wrappers, "").split(/[\r\n]/, 1)[0]
-    .replace(secrets, "[redacted]")
-    // Angle brackets start Slack mentions and links. Format characters can hide text.
-    .replace(/[<>]/g, "").replace(/[\p{C}\s]+/gu, " ").trim()
-  if (!/[\p{L}\p{N}]/u.test(line)) return
+  // Format characters can hide text.
+  let line = innermostMessage(error).trim().replace(wrappers, "").split(/[\r\n]/, 1)[0].replace(/[\p{C}\s]+/gu, " ").trim()
+  if (internalFailure.test(error) || internals.some(pattern => pattern.test(line))) return
+  line = line.replace(urls, "[link]")
+  for (const secret of secrets) line = line.replace(secret, "[redacted]")
+  // Angle brackets start Slack mentions and links, and "](" joins a Markdown link.
+  line = line.replace(/[<>]/g, "").replace(/\](?=\()/g, "] ").trim()
+  if (!/[\p{L}\p{N}]/u.test(line.replace(/\[(?:redacted|link)\]/g, ""))) return
   return line.length > maxReasonChars ? line.slice(0, maxReasonChars - 1).trimEnd() + "…" : line
 }
 

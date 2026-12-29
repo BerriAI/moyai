@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { failureNotice } from "./failure.js"
+import { formatSlackReply } from "./workspace.js"
 
 const notice = (error: string | null, bot = false) => failureNotice({ error, modelId: "anthropic/claude-fable-5-2" }, bot)
 const provider = JSON.stringify({ type: "error", error: { type: "invalid_request_error",
@@ -26,8 +27,44 @@ test("other failures show the innermost message without its wrappers", () => {
 
 test("a reason cannot ping anyone, leak a credential or run on", () => {
   assert.equal(notice("Denied <!channel> for Bearer abc.def and sk-live12345 at https://user:pw@host/x"),
-    "The task failed: Denied !channel for [redacted] and [redacted] at https://[redacted]host/x")
+    "The task failed: Denied !channel for [redacted] and [redacted] at [link]")
   assert.ok(notice("x ".repeat(1000))!.length < 330)
+})
+
+test("labeled credentials are redacted while ordinary words and counts stay", () => {
+  for (const [error, reason] of [
+    ["Rejected password=hunter2 now", "Rejected [redacted] now"],
+    ['Rejected {"client_secret": "a b c"}', 'Rejected {"client_[redacted]}'],
+    ["Rejected password: 123456", "Rejected [redacted]"],
+    ["Rejected api_key: abc and access_token=def", "Rejected [redacted] and access_[redacted]"],
+    ["Rejected Authorization: Bearer abc", "Rejected [redacted]"],
+    ["Incorrect API key provided: abc.", "Incorrect [redacted]"],
+    ["Rejected Bearer token abc", "Rejected [redacted]"],
+    [`Invalid key. Key Hash (Token) =${"88dc28d0".repeat(8)}. Unable to find it`, "Invalid key. Key Hash ([redacted] Unable to find it"],
+    [`Unknown key ${"88dc28d0".repeat(8)}`, "Unknown key [redacted]"],
+    ["Basic authentication required", "Basic authentication required"],
+    ["Bearer token is missing.", "Bearer token is missing."],
+    ["Too many tokens: 210000", "Too many tokens: 210000"],
+  ]) assert.equal(notice(error), `The task failed: ${reason}`)
+})
+
+test("a posted reason has no links", () => {
+  for (const error of ["Please [sign in](https://evil.example/x?sig=1)", "Please [sign in](evil.example)", "See https://evil.example/x"]) {
+    assert.doesNotMatch(formatSlackReply(notice(error)!), /[<>]|evil\.example\/x/)
+  }
+})
+
+test("internal diagnostics keep the generic notice", () => {
+  for (const error of [
+    'Runner error (500): {"message":"Something broke"}',
+    'Checkpoint failed (500): {"message":"Upload refused"}',
+    "connect ECONNREFUSED 10.0.12.4:8787",
+    "getaddrinfo ENOTFOUND db.example.com",
+    "Could not reach moyai-postgres.moyai.svc",
+    "ENOENT: no such file or directory, open '/home/agent/.codex/auth.json'",
+    'duplicate key value violates unique constraint "runs_pkey"',
+    "Unexpected token at lifecycle.ts:3201",
+  ]) assert.equal(notice(error), undefined, error)
 })
 
 test("a run without a usable error keeps the generic notice", () => {
