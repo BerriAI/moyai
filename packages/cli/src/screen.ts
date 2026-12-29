@@ -138,10 +138,11 @@ export class Screen {
     return /^\/\S*$/.test(this.input) ? this.handlers.commands(this.input) : []
   }
 
-  flash(message: string) {
+  /** Shows a notice under the input until it times out or another replaces it. An empty one clears it. */
+  flash(message: string, duration = 2_000) {
     this.notice = message
     clearTimeout(this.noticeTimer)
-    this.noticeTimer = setTimeout(() => { this.notice = ""; this.render() }, 2_000)
+    this.noticeTimer = setTimeout(() => { this.notice = ""; this.render() }, duration)
     this.render()
   }
 
