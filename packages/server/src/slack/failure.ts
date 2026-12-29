@@ -8,9 +8,9 @@ const secrets = [
   // The words that follow a scheme's name in prose, as in "Bearer token is missing", are not its credential.
   /\b(?:Bearer|Basic)\s+(?:token\s+)?(?!(?:auth(?:entication|orization)?|tokens?|credentials?|scheme|header|is|was|not|required|missing|invalid|expired)(?![\w~+/=-]|\.\w))[\w.~+/=-]+/gi,
   // A labeled value can hold spaces or a scheme, so the rest of the line goes too. Counts such as "tokens: 210000" stay.
-  // Names count when they contain a credential word, apart from ordinary words such as "keyboard" and "tokenizer".
+  // Names count when they contain a credential word, apart from error names and ordinary words such as "keyboard".
   // Matching starts only at the beginning of a name, so a long one is scanned once.
-  /(?<![\w-])(?!(?:api )?[\w-]*tokens["')\\]*\s*[:=]\s*\d[\d,.]*(?![\w~+/=-]))(?=(?:api )?[\w-]*(?:(?<!mon|don|tur|hoc|joc|whis)key(?!board|word|note|pad|stroke|frame)|token(?!i)|secret(?!ar)|passw(?:or)?d|passphrase|pwd|credential|authorization|cookie|signature))(?:api )?[\w-]+["')\\]*(?:\s+(?:provided|received|used))?\s*[:=].*/gi,
+  /(?<![\w-])(?![\w-]*(?:error|exception)(?![\w-]))(?!(?:api )?[\w-]*tokens["')\\]*\s*[:=]\s*\d[\d,.]*(?![\w~+/=-]))(?=(?:api )?[\w-]*(?:(?<!mon|don|tur|hoc|joc|whis)key(?!board|word|note|pad|stroke|frame)|token(?!i)|secret(?!ar)|passw(?:or)?d|passphrase|pwd|credential|authorization|cookie|signature))(?:api )?[\w-]+["')\\]*(?:\s+(?:provided|received|used))?\s*[:=].*/gi,
   /\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|A[KS]IA|AIza)[\w.-]+/gi,
   // Long opaque values, such as key hashes.
   /\b(?=\w*\d)\w{24,}\b/g,
