@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createServer, get } from "node:http"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { createInterface } from "node:readline"
@@ -142,6 +143,7 @@ test("npm run moyai uses the saved gateway and terminal interface", { timeout: 1
   assert.match(output, /pong/)
   // The saved address is the gateway itself, so the launcher adds the API prefix.
   assert.deepEqual([...model.paths].sort(), ["/model/info", "/v1/messages"])
+  assert.equal(statSync(home).mode & 0o777, 0o700)
   // The settings hold the gateway key, so the launcher makes them private again.
   assert.equal(statSync(join(home, "settings.json")).mode & 0o777, 0o600)
 })
@@ -245,12 +247,14 @@ test("npm run moyai explains which key to set", () => {
   assert.match(result.stderr, /ANTHROPIC_API_KEY or OPENAI_API_KEY/)
 })
 
-test("the npm package keeps the runner and its moyai-oidc helper apart", { skip: !process.env.MOYAI_LAUNCHER }, async () => {
+test("the npm package holds everything the server and runner load", { skip: !process.env.MOYAI_LAUNCHER }, async () => {
   const dist = dirname(realpathSync(launcher))
   const env = { PATH: process.env.PATH, HOME: process.env.HOME }
   const helper = spawnSync(process.execPath, [join(dist, "oidc-cli.js")], { env, encoding: "utf8", timeout: 30_000 })
   assert.equal(helper.status, 1)
   assert.match(helper.stderr, /moyai-oidc token/)
+  // Loaded only when a 1Password connection is used, so nothing else would notice it missing.
+  assert.ok(createRequire(join(dist, "server.mjs")).resolve("@1password/sdk"))
 
   const workspace = mkdtempSync(join(tmpdir(), "moyai-runner-"))
   const runner = spawn(process.execPath, [join(dist, "runner.mjs")], {

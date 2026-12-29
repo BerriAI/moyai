@@ -4,6 +4,13 @@ import { Readable } from "node:stream"
 
 const hopHeaders = new Set(["host", "connection", "keep-alive", "content-length", "transfer-encoding", "expect", "authorization", "x-api-key", "accept-encoding"])
 
+// Agents hold the relay's token, so it opens model calls and nothing else the provider key can do.
+const relayed = {
+  "/messages": "anthropic", "/messages/count_tokens": "anthropic",
+  "/responses": "openai", "/responses/compact": "openai", "/chat/completions": "openai",
+  "/images/generations": "openai", "/images/edits": "openai",
+}
+
 /**
  * The model service harnesses call. A LiteLLM gateway is used as is. Otherwise
  * provider keys stay in this process: harnesses get a per-run token for a
@@ -50,11 +57,11 @@ export async function startGateway(env) {
       if (req.method === "GET" && path.split("?")[0] === "/models") {
         return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await models()))
       }
-      // Only inference is relayed; gateway management lookups have no provider equivalent.
-      if (req.method !== "POST") return res.writeHead(404).end()
-      const provider = path.startsWith("/messages") ? providers.anthropic : providers.openai
+      const owner = req.method === "POST" && Object.hasOwn(relayed, path.split("?")[0]) && relayed[path.split("?")[0]]
+      if (!owner) return res.writeHead(404).end()
+      const provider = providers[owner]
       if (!provider) {
-        const missing = path.startsWith("/messages") ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"
+        const missing = owner === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"
         return res.writeHead(400, { "content-type": "application/json" })
           .end(JSON.stringify({ error: { message: `Set ${missing} and restart Moyai to use this model.` } }))
       }

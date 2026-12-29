@@ -12,6 +12,13 @@ function freePort() {
   })
 }
 
+// What only the server needs. Everything in a runner's environment is readable by the agent it runs.
+const SERVER_ONLY = new Set([
+  "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LITELLM_API_KEY", "LITELLM_API_BASE", "LITELLM_API_URL", "DATABASE_URL",
+  "GITHUB_APP_PRIVATE_KEY", "GITHUB_USER_APP_CLIENT_SECRET", "MOYAI_AUTH_PROXY_SECRET", "MOYAI_RUNNER_BIND_PRIVATE_KEY", "MOYAI_SESSION_SECRET",
+  "MOYAI_SSO_CLIENT_SECRET", "MOYAI_WEBHOOK_SECRET", "OPENSANDBOX_API_KEY", "SLACK_CLIENT_SECRET", "SLACK_SIGNING_SECRET", "TEAMS_APP_PASSWORD",
+])
+
 /**
  * Local stand-in for the cluster sandbox controller. A session's sandbox is
  * its folder under `sessions/`, served by a runner process that is started on
@@ -35,8 +42,9 @@ export class LocalSandboxes {
       mkdirSync(dir, { recursive: true })
       const port = await freePort()
       const endpoint = `http://127.0.0.1:${port}`
+      const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !SERVER_ONLY.has(name)))
       const child = spawn(process.execPath, [this.runner], {
-        env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true" },
+        env: { ...inherited, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true" },
         stdio: ["ignore", "ignore", this.quiet ? "ignore" : "inherit"],
       })
       this.#children.add(child)

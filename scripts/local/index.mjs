@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs"
 import module from "node:module"
 import { homedir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
@@ -25,6 +25,8 @@ if (args[0] === "--version" || args[0] === "-v") {
 }
 const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
 mkdirSync(home, { recursive: true })
+// It holds keys, session files and commands Moyai runs, so on a shared computer nobody else may read or change it.
+chmodSync(home, 0o700)
 const settings = await loadSettings(home, args.includes("--setup"), command)
 // The environment wins over the saved gateway, so one run can point elsewhere.
 const saved = !process.env.LITELLM_API_BASE && settings.gateway
