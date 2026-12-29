@@ -8,7 +8,8 @@ const secrets = [
   // The words that follow a scheme's name in prose, as in "Bearer token is missing", are not its credential.
   /\b(?:Bearer|Basic)\s+(?:token\s+)?(?!(?:auth(?:entication|orization)?|tokens?|credentials?|scheme|header|is|was|not|required|missing|invalid|expired)(?![\w~+/=-]|\.\w))[\w.~+/=-]+/gi,
   // A labeled value can hold spaces or a scheme, so the rest of the line goes too. Counts such as "tokens: 210000" stay.
-  /\b(?![\w-]*tokens["')\\]*\s*[:=]\s*\d[\d,.]*(?![\w~+/=-]))(?:api )?[\w-]*(?:key|token|secret|passw(?:or)?d|passphrase|pwd|credential|authorization|cookie|signature)[\w-]*["')\\]*(?:\s+(?:provided|received|used))?\s*[:=].*/gi,
+  // Matching starts only at the beginning of a name, so a long one is scanned once.
+  /(?<![\w-])(?!(?:api )?[\w-]*tokens["')\\]*\s*[:=]\s*\d[\d,.]*(?![\w~+/=-]))(?=(?:api )?[\w-]*(?:(?<![a-z])keys?(?![a-z])|(?:api|access|account|client|encryption|master|private|secret|shared|signing)key|token(?!i)|secret(?!ar)|passw(?:or)?d|passphrase|pwd|credential|authorization|cookie|signature))(?:api )?[\w-]+["')\\]*(?:\s+(?:provided|received|used))?\s*[:=].*/gi,
   /\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|A[KS]IA|AIza)[\w.-]+/gi,
   // Long opaque values, such as key hashes.
   /\b(?=\w*\d)\w{24,}\b/g,
@@ -21,7 +22,7 @@ const internals = [
   /\bE(?:CONN[A-Z]+|HOST[A-Z]+|NET[A-Z]+|ADDR[A-Z]+|NOTFOUND|AI_AGAIN|TIMEDOUT|PIPE|NOENT|ACCES|PERM|EXIST|NOTDIR|ISDIR|MFILE|NOSPC|ROFS|BUSY|IO)\b/,
   /\b(?:\d{1,3}\.){3}\d{1,3}\b|\blocalhost\b|\b[\w-]+\.(?:internal|local|svc|cluster)\b/i,
   // API routes such as /v1/chat/completions are not file paths.
-  /(?:^|[\s'"`(=:])(?:~|\.{1,2})?\/(?!(?:api|v\d\w*)\/)[\w.@-]+\/[\w.@-]/,
+  /(?:^|[\s'"`(=:])(?:(?:~|\.{1,2})\/[\w.@-]|\/(?!(?:api|v\d\w*)\/)[\w.@-]+\/[\w.@-])/,
   /\bviolates [\w-]+ (?:\w+ )?constraint\b|\brelation "|\bsyntax error at or near\b|\bSQLSTATE\b|\bdeadlock detected\b/i,
   /\.(?:[cm]?[jt]sx?|py):\d+/,
 ]
@@ -43,8 +44,8 @@ function innermostMessage(error: string): string {
 export function failureReason(error: string): string | undefined {
   // Format characters can hide text.
   let line = innermostMessage(error.slice(0, maxErrorChars)).trim().replace(wrappers, "").split(/[\r\n]/, 1)[0].replace(/[\p{C}\s]+/gu, " ").trim()
-  // Drop the last word of a cut line, since it could be part of a credential.
-  if (line.length > maxLineChars) line = line.slice(0, maxLineChars).replace(/\S+$/, "")
+  // A line this long is a dump, not a reason. Cutting it could hide a diagnostic or split a credential.
+  if (line.length > maxLineChars) return
   if (internalFailure.test(error) || internals.some(pattern => pattern.test(line))) return
   line = line.replace(links, "[link]")
   for (const secret of secrets) line = line.replace(secret, "[redacted]")

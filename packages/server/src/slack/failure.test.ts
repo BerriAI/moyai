@@ -47,18 +47,22 @@ test("labeled credentials are redacted while ordinary words and counts stay", ()
     ["Basic authentication required", "Basic authentication required"],
     ["Bearer token is missing.", "Bearer token is missing."],
     ["Too many tokens: 210000", "Too many tokens: 210000"],
+    ["Too many API tokens: 210000", "Too many API tokens: 210000"],
+    ["Unsupported tokenizer: cl100k", "Unsupported tokenizer: cl100k"],
+    ["Unsupported monkey: abc", "Unsupported monkey: abc"],
+    ["Rejected accessKey: abc", "Rejected [redacted]"],
+    ["Rejected signing-key: abc", "Rejected [redacted]"],
     ["Too long (max_tokens=4096)", "Too long (max_tokens=4096)"],
     ["POST /v1/chat/completions is not supported", "POST /v1/chat/completions is not supported"],
   ]) assert.equal(notice(error), `The task failed: ${reason}`)
 })
 
-test("a huge error is cut before it is cleaned", () => {
+test("a huge or repetitive error is cleaned quickly", () => {
   const start = performance.now()
-  for (const error of ["a-".repeat(100_000), `Failed ${"key ".repeat(50_000)}`]) notice(error)
+  for (const error of ["a-".repeat(100_000), `Failed ${"key ".repeat(50_000)}`,
+    `Failed ${"key-".repeat(498)}`, `Failed ${"tokens-".repeat(284)}`]) notice(error)
   assert.ok(performance.now() - start < 1_000)
-  // The cut can fall inside a credential, which redaction then no longer recognizes.
-  const padding = "https://example.com/".padEnd(1_990, "x")
-  assert.equal(notice(`Failed ${padding} s${"k-live12345".repeat(5)}`), "The task failed: Failed [link]")
+  assert.equal(notice(`Failed ${"word ".repeat(500)}`), undefined)
 })
 
 test("a posted reason has no links", () => {
@@ -78,6 +82,8 @@ test("internal diagnostics keep the generic notice", () => {
     "ENOENT: no such file or directory, open '/home/agent/.codex/auth.json'",
     'duplicate key value violates unique constraint "runs_pkey"',
     "Could not read /nix/store/config",
+    "Could not read ~/config",
+    "Could not read ./v1/chat/config",
     "Unexpected token at lifecycle.ts:3201",
   ]) assert.equal(notice(error), undefined, error)
 })
