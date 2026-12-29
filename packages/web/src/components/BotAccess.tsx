@@ -1,7 +1,7 @@
 import React from "react"
 import { Plus, Search, X } from "lucide-react"
 import { useQueryClient } from "@tanstack/react-query"
-import type { Bot, BotChatAccessChange, WorkspacePerson } from "@moyai/shared"
+import { membersEditBot, type Bot, type BotChatAccessChange, type WorkspacePerson } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotChoice, BotPrivacy } from "./BotChoice"
@@ -93,7 +93,8 @@ export function BotAccessSettings({ bot, canShareWithTeam, busy, update, refresh
   const guests = bot.chatGuests ?? []
   // Added one by one in Slack before Moyai and Slack shared this setting.
   const slackOnly = slack?.audience === "shared" ? slack.members.length : 0
-  const saved: Access = visibility === "team" ? "team" : visibility !== "private" ? "everyone" : guests.length || slackOnly ? "people" : "me"
+  const editable = membersEditBot({ visibility })
+  const saved: Access = visibility === "team" || visibility === "team_edit" ? "team" : visibility !== "private" ? "everyone" : guests.length || slackOnly ? "people" : "me"
   const [choosing, setChoosing] = React.useState(false)
   const [pending, setPending] = React.useState<Access | "edit" | "incognito">()
   const [error, setError] = React.useState("")
@@ -125,9 +126,9 @@ export function BotAccessSettings({ bot, canShareWithTeam, busy, update, refresh
   function select(next: Access) {
     setPending(undefined)
     if (next === "people" && visibility === "private") return setChoosing(true)
-    if (visibility === "public" || (losing > 0 && next !== "everyone")) {
-      // Leaving "everyone can edit" drops the workspace's version, so show the latest one first.
-      if (visibility === "public") refresh()
+    if (editable || (losing > 0 && next !== "everyone")) {
+      // Leaving "can edit" drops the workspace's version, so show the latest one first.
+      if (editable) refresh()
       return setPending(next)
     }
     setChoosing(false)
@@ -153,13 +154,13 @@ export function BotAccessSettings({ bot, canShareWithTeam, busy, update, refresh
         <button type="button" disabled={busy} onClick={() => void saveSlack({ members: [] })}>Remove</button></p>}
       {slack?.audience === "owner" && access !== "me" && <p className="bot-access-note"><span>In Slack, only you can use it right now.</span>
         <button type="button" disabled={busy} onClick={() => void saveSlack({ audience: "shared" })}>Use this setting in Slack</button></p>}
-      {access === "everyone" && <label className="management-check">
-        <input type="checkbox" disabled={busy} checked={visibility === "public"}
-          onChange={event => event.target.checked ? setPending("edit") : select("everyone")} />Everyone can edit it too</label>}
-      {pending === "edit" && <div role="status"><p>Everyone in this workspace will be able to see and edit this bot’s name, avatar and instructions. You choose when to use their edits for your own runs.</p>
-        {confirm("Let everyone edit", () => void update({ visibility: "public" }).then(ok => { if (ok) setPending(undefined) }))}</div>}
+      {(access === "everyone" || access === "team") && <label className="management-check">
+        <input type="checkbox" disabled={busy} checked={editable}
+          onChange={event => event.target.checked ? setPending("edit") : select(access)} />{access === "team" ? "My team" : "Everyone"} can edit it too</label>}
+      {pending === "edit" && <div role="status"><p>{access === "team" ? "Your team" : "Everyone in this workspace"} will be able to see and edit this bot’s name, avatar and instructions, and pause its scheduled runs. You choose when to use their edits for your own runs.</p>
+        {confirm(access === "team" ? "Let my team edit" : "Let everyone edit", () => void update({ visibility: access === "team" ? "team_edit" : "public" }).then(ok => { if (ok) setPending(undefined) }))}</div>}
       {pending && pending !== "edit" && pending !== "incognito" && <div role="status">
-        <p>{visibility === "public" ? "People will no longer be able to edit this bot. Edits you haven’t used are discarded." : `${people(losing)} you added will lose access${pending === "team" ? " unless they’re on your team" : ""}.`}</p>
+        <p>{editable ? "People will no longer be able to edit this bot. Edits you haven’t used are discarded." : `${people(losing)} you added will lose access${pending === "team" ? " unless they’re on your team" : ""}.`}</p>
         {confirm("Change access", () => void apply(pending))}</div>}
     </BotAccess>}
     <BotPrivacy incognito={bot.incognito === true || pending === "incognito"} disabled={busy}

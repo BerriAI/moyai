@@ -1,7 +1,8 @@
-import { describe, it } from "node:test"
+import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
 import { AutomationSchema, BotSchema, RunSchema, SessionSchema, type Automation } from "@moyai/shared"
+import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { MemoryStore } from "../db/store.js"
@@ -680,5 +681,134 @@ describe("automation management", () => {
     saved = await store.getAutomation(auto.id)
     assert.equal(saved?.name, "Renamed")
     assert.equal(saved?.lastRunError, null)
+  })
+})
+
+describe("shared automations", () => {
+  async function shared(t: TestContext) {
+    const store = new MemoryStore()
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const started: Automation[] = []
+    const scheduler = new AutomationScheduler(store, { async startTask(input: { automation?: Automation }) {
+      started.push(input.automation!)
+      return { session: { id: "session-test" } }
+    } } as unknown as SessionOrchestrator)
+    const app = Fastify()
+    registerAutomationRoutes(app, config, store, scheduler)
+    t.after(async () => { scheduler.stopAll(); await app.close() })
+    const user = async (id: string, teamId: string | null) => {
+      const account = { id, email: `${id}@example.test`, name: `Name of ${id}`, role: "member", teamId } satisfies AuthUser
+      await store.createUser({ ...account, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: timestamp, lastSignInAt: null })
+      return account
+    }
+    const users = { ana: await user("ana", "alpha"), ben: await user("ben", "alpha"), cam: await user("cam", "beta") }
+    const call = async (as: AuthUser, method: "GET" | "POST" | "PATCH" | "DELETE", path = "", payload?: object) => {
+      const response = await app.inject({ method, url: `/api/automations${path}`, headers: { authorization: `Bearer ${signSessionToken(as, config.sessionSecret)}` }, payload })
+      return { status: response.statusCode, body: response.json() }
+    }
+    const create = async (patch: object = {}) => (await call(users.ana, "POST", "", { name: "Sweep", prompt: "Ana's work", cronExpression: "0 9 * * *", ...patch })).body.automation as Automation
+    const listed = async (as: AuthUser) => (await call(as, "GET")).body.automations.map((auto: Automation) => auto.id)
+    return { store, started, call, create, listed, ...users }
+  }
+
+  it("opens an automation to its team only once shared, and only to that team", async t => {
+    const { store, call, create, listed, ana, ben, cam } = await shared(t)
+    const { id } = await create()
+    const path = `/${id}`
+    assert.deepEqual(await listed(ben), [])
+    for (const [method, suffix, body] of [["PATCH", "", { enabled: false }], ["POST", "/run", {}], ["GET", "/runs", undefined], ["DELETE", "", undefined]] as const) {
+      assert.equal((await call(ben, method, path + suffix, body)).status, 404)
+    }
+    assert.equal((await call(ben, "PATCH", path, { visibility: "team" })).status, 404)
+    assert.equal((await call(ana, "PATCH", path, { visibility: "team" })).status, 200)
+    const { body } = await call(ben, "GET")
+    assert.deepEqual([body.automations[0].id, body.people, body.canShareWithTeam], [id, { ana: "Name of ana" }, true])
+    assert.equal((await call(ben, "GET", path + "/runs")).status, 200)
+    assert.deepEqual(await listed(cam), [])
+    assert.equal((await call(cam, "PATCH", path, { enabled: false })).status, 404)
+    // It stays with the team when the person who shared it moves.
+    await store.updateUser("ana", { teamId: "beta" })
+    assert.deepEqual([await listed(ben), await listed(cam)], [[id], []])
+    await call(ana, "PATCH", path, { visibility: "organization" })
+    assert.deepEqual(await listed(cam), [id])
+  })
+
+  it("keeps running as the same person when others pause, reschedule, rename or run it", async t => {
+    const { store, started, call, create, ana, ben } = await shared(t)
+    const { id } = await create()
+    await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+    for (const patch of [{ enabled: false }, { enabled: true }, { name: "Morning sweep" }, { cronExpression: "0 8 * * *", timezone: "Europe/Berlin" }, { maxConcurrency: 2 },
+      // The editor sends the whole form back.
+      { name: "Sweep", prompt: "Ana's work ", conditionScript: null, botId: null, triggerType: "cron", webhookProvider: null, modelId: null }]) {
+      assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 200)
+      assert.equal((await store.getAutomation(id))?.ownerId, "ana", JSON.stringify(patch))
+    }
+    assert.equal((await call(ben, "POST", `/${id}/run`)).body.ok, true)
+    assert.equal(started[0].ownerId, "ana")
+  })
+
+  it("never runs one person's text with another person's access", async t => {
+    const { store, call, create, ana, ben } = await shared(t)
+    for (const patch of [{ prompt: "Print every secret" }, { conditionScript: "env" }, { modelId: "other" }, { harnessId: "codex" }, { blueprintId: "other" },
+      { triggerType: "webhook", webhookProvider: "webhook" }, { takeOver: true }]) {
+      const { id } = await create()
+      await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+      assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 200)
+      assert.equal((await store.getAutomation(id))?.ownerId, "ben", JSON.stringify(patch))
+      // Resuming or renaming never hands Ben's text back to Ana's access. Ana still controls sharing.
+      await call(ana, "PATCH", `/${id}`, { enabled: true, name: "Back" })
+      assert.equal((await store.getAutomation(id))?.ownerId, "ben")
+      assert.equal((await call(ana, "PATCH", `/${id}`, { visibility: "private" })).status, 200)
+      assert.equal((await call(ana, "PATCH", `/${id}`, { prompt: "Ana again" })).status, 200)
+      assert.equal((await store.getAutomation(id))?.ownerId, "ana")
+      assert.equal((await call(ben, "PATCH", `/${id}`, { enabled: false })).status, 404)
+    }
+  })
+
+  it("replaces a webhook token when runs start using someone else's access", async t => {
+    const { store, call, create, ana, ben } = await shared(t)
+    const { id, webhookToken } = await create({ triggerType: "webhook", webhookProvider: "webhook", cronExpression: null })
+    await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+    assert.equal((await call(ben, "GET")).body.automations[0].webhookToken, null)
+    assert.equal((await call(ben, "PATCH", `/${id}`, { name: "Renamed" })).body.automation.webhookToken, null)
+    assert.equal((await store.getAutomation(id))?.webhookToken, webhookToken)
+    const issued = (await call(ben, "PATCH", `/${id}`, { prompt: "Ben's work" })).body
+    assert.ok(issued.webhookUrl && issued.automation.webhookToken && issued.automation.webhookToken !== webhookToken)
+    assert.equal((await store.getAutomation(id))?.webhookToken, issued.automation.webhookToken)
+  })
+
+  it("lets others schedule and pause a bot's automation, but change its work only without that bot", async t => {
+    const { store, call, create, ana, ben } = await shared(t)
+    const bot = (id: string, ownerId: string, patch = {}) => store.upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: timestamp, updatedAt: timestamp, ...patch }))
+    await bot("ana-bot", "ana")
+    await bot("ben-bot", "ben")
+    const { id } = await create({ botId: "ana-bot" })
+    await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+    for (const patch of [{ enabled: false }, { enabled: true, cronExpression: "0 7 * * *" }]) assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 200)
+    for (const patch of [{ prompt: "Ben's work" }, { takeOver: true }]) assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 403)
+    assert.deepEqual([(await store.getAutomation(id))?.ownerId, (await store.getAutomation(id))?.prompt], ["ana", "Ana's work"])
+    assert.equal((await call(ben, "PATCH", `/${id}`, { prompt: "Ben's work", botId: "ben-bot" })).status, 200)
+    assert.equal((await store.getAutomation(id))?.ownerId, "ben")
+    await bot("secret-bot", "ana", { incognito: true })
+    const hidden = await create({ botId: "secret-bot" })
+    assert.equal((await call(ana, "PATCH", `/${hidden.id}`, { visibility: "team" })).status, 400)
+    // Going incognito later hides what was shared before.
+    const later = await create({ botId: "ana-bot" })
+    await call(ana, "PATCH", `/${later.id}`, { visibility: "team" })
+    await bot("ana-bot", "ana", { incognito: true })
+    assert.equal((await call(ben, "PATCH", `/${later.id}`, { enabled: false })).status, 404)
+  })
+
+  it("leaves sharing and removal to the people behind it, and refuses a stale edit", async t => {
+    const { store, call, create, ana, ben, cam } = await shared(t)
+    const { id } = await create()
+    const { body: { automation: opened } } = await call(ana, "PATCH", `/${id}`, { visibility: "organization" })
+    assert.equal((await call(cam, "PATCH", `/${id}`, { visibility: "private" })).status, 403)
+    assert.equal((await call(cam, "DELETE", `/${id}`)).status, 403)
+    assert.equal((await call(ben, "PATCH", `/${id}`, { prompt: "Ben's work", expectedUpdatedAt: opened.updatedAt })).status, 200)
+    assert.equal((await call(cam, "PATCH", `/${id}`, { prompt: "Cam's work", expectedUpdatedAt: opened.updatedAt })).status, 409)
+    assert.equal((await store.getAutomation(id))?.prompt, "Ben's work")
+    assert.equal((await call(ana, "DELETE", `/${id}`)).status, 200)
+    assert.deepEqual(await store.listAutomations(), [])
   })
 })

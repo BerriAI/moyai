@@ -54,7 +54,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
       return Response.json({ automation: automations.find(item => item.id === id) })
     }
     if (method === "DELETE") { automations = automations.filter(item => item.id !== id); return Response.json({ ok: true }) }
-    return Response.json({ automations, nextRuns: {}, sessionWakes: requests.some(request => request.path.includes("/wakes/")) ? [] : options.wakes })
+    return Response.json({ automations, people: { ana: "Ana" }, canShareWithTeam: true, nextRuns: {}, sessionWakes: requests.some(request => request.path.includes("/wakes/")) ? [] : options.wakes })
   }
   const globals = {
     window, document: window.document, Event: window.Event, CustomEvent: window.CustomEvent, Element: window.Element, HTMLElement: window.HTMLElement,
@@ -84,7 +84,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     const [catalog, updateCatalog] = React.useState(options.models ?? models)
     setSessions = updateSessions
     setModels = updateCatalog
-    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, harnesses, models: catalog, defaults: options.defaults === undefined ? defaults : options.defaults ?? undefined, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
+    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, harnesses, models: catalog, defaults: options.defaults === undefined ? defaults : options.defaults ?? undefined, accountId: "moe", ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
   }
   await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Host))))
   const page = () => document.body.textContent ?? ""
@@ -177,7 +177,7 @@ test("the desktop app remembers a muted automation, and the browser does not off
   })
   await t.test("browser", async t => {
     const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
-    assert.deepEqual((await items()).map(item => item.textContent), ["Edit", "Remove"])
+    assert.deepEqual((await items()).map(item => item.textContent), ["Edit", "Share", "Remove"])
     await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
     await view.settled()
   })
@@ -363,4 +363,43 @@ test("a recurring timer set in a bot's chat is listed with that bot, opens the c
   await view.until(() => view.page().includes("No automations yet"))
   await view.settled()
   assert.deepEqual(view.requests.map(request => `${request.method} ${request.path}`), ["DELETE /api/automations/wakes/wake-1"])
+})
+
+const openMenu = (label: string) => act(async () => {
+  document.querySelector(`[aria-label="${label}"]`)!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+})
+const chooseItem = (name: string) => act(async () => {
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(value => value.textContent === name)
+  assert.ok(item, name)
+  item.click()
+})
+
+test("sharing opens an automation to the team and says so", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
+  await openMenu("More actions")
+  await chooseItem("Share")
+  await view.click("My team")
+  assert.match(view.page(), /Your team can see its prompt, and edit, pause and run it/)
+  await view.click("Save")
+  await view.until(() => /Who can use itShared with team.*Runs useYour access/.test(view.page()))
+  assert.deepEqual(view.requests.at(-1)?.body, { visibility: "team" })
+  await view.settled()
+})
+
+test("a teammate's automation names whose access runs use, and can be taken over but not removed", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ ownerId: "ana", sharedBy: "ana", visibility: "team", teamId: "alpha" })], route: { automationId: "inbox" } })
+  assert.match(view.page(), /Runs useAna’s access/)
+  await openMenu("More actions")
+  assert.deepEqual([...document.querySelectorAll('[role="menuitem"]')].map(item => item.textContent), ["Edit", "Run with my access"])
+  await chooseItem("Edit")
+  assert.match(view.page(), /If you change anything except the name or schedule times, later runs use yours instead/)
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.equal(view.requests.at(-1)?.body?.expectedUpdatedAt, stamp)
+  await view.settled()
+  await openMenu("More actions")
+  await chooseItem("Run with my access")
+  await view.click("Use my access")
+  await view.until(() => view.requests.at(-1)?.body?.takeOver === true)
+  await view.settled()
 })

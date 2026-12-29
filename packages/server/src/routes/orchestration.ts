@@ -384,6 +384,7 @@ export function registerOrchestration(
             const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
             return textResult({ error: detail, retryable: false, message }, "orchestration.invalid_input", detail)
           }
+          if (status === 403) return textResult({ error: detail, retryable: false }, "orchestration.scope_denied", detail)
           if (status === 404) return textResult({ error: detail, retryable: false }, "orchestration.not_found_or_inaccessible", detail)
           if (status === 409) return textResult({ error: detail }, "orchestration.operation_conflict", detail)
           return textResult({ error: detail }, "orchestration.operation_failed")
@@ -421,10 +422,10 @@ export function registerOrchestration(
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
-        description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
+        description: "List the standalone automations the session owner owns or that are shared with them, with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller))
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
         return {
           automations: result.automations.map((auto) => ({
             // A turn that can edit automations may read what it edits.
@@ -484,7 +485,7 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it.",
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule or pause makes later runs use this user's access instead, so confirm that with them first.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
@@ -509,19 +510,19 @@ export function registerOrchestration(
       }, async ({ id, ...patch }) => scheduled(async () => {
         await assertAutomation(id)
         await assertBotReach(patch.botId)
-        const automation = await automations.update(caller.userId, id, patch)
+        const automation = await automations.update(caller.userId, id, patch, caller.teamId)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }, true))
 
       registerTool("delete_automation", {
         title: "Delete automation",
-        description: "Delete a standalone automation owned by this user.",
+        description: "Delete a standalone automation this user owns or shared.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to delete."),
         },
       }, async ({ id }) => scheduled(async () => {
         await assertAutomation(id)
-        return { deleted: await automations.remove(caller.userId, id), id }
+        return { deleted: await automations.remove(caller.userId, id, caller.teamId), id }
       }))
 
       registerTool("run_automation", {

@@ -3053,7 +3053,7 @@ test("a bot's menu renames, pauses and archives it, and a shared bot offers no o
   }
   assert.deepEqual(await labels("Scout"), ["Rename", "Change avatar", "Edit job", "Share", "Pause scheduled runs", "Archive"])
   assert.deepEqual(await labels("Shared reviewer"), ["About this bot"])
-  assert.deepEqual(await labels("Open reviewer"), ["Rename", "Change avatar", "Edit job"])
+  assert.deepEqual(await labels("Open reviewer"), ["Rename", "Change avatar", "Edit job", "Pause scheduled runs"])
 
   await choose("Scout", "Pause scheduled runs")
   assert.match(container.textContent, /ScoutSchedule paused/)

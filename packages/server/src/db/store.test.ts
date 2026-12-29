@@ -34,6 +34,24 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual(await store.automationRunStatuses(randomUUID()), {})
   })
 
+  it(`moves whose access an automation uses only on a checked edit (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const id = randomUUID()
+    t.after(async () => { try { await store.deleteAutomation(id) } finally { await store.close() } })
+    await store.init()
+    const [first, second] = ["2026-01-01T00:00:00.000Z", "2026-01-01T00:00:01.000Z"]
+    const automation = AutomationSchema.parse({ id, name: "Sweep", ownerId: "ana", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: first, updatedAt: first })
+    await store.upsertAutomation(automation)
+    assert.deepEqual([(await store.getAutomation(id))?.visibility, (await store.getAutomation(id))?.teamId, (await store.getAutomation(id))?.sharedBy], ["private", null, null])
+    const taken = { ...automation, ownerId: "ben", visibility: "team" as const, teamId: "alpha", sharedBy: "ana", updatedAt: second }
+    assert.equal(await store.upsertAutomation(taken, "2025-01-01T00:00:00.000Z"), null)
+    assert.equal((await store.getAutomation(id))?.ownerId, "ana")
+    await store.upsertAutomation(taken, first)
+    const saved = await store.getAutomation(id)
+    assert.deepEqual([saved?.ownerId, saved?.visibility, saved?.teamId, saved?.sharedBy], ["ben", "team", "alpha", "ana"])
+  })
+
   it(`keeps an automation's harness and model, and an unset model as null (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()

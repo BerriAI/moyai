@@ -1903,6 +1903,15 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(missing?.isError, true)
     assert.equal(missing!.content[0]!.text, "Moyai tool error: orchestration.not_found_or_inaccessible\nAutomation not found")
 
+    // Bob's agent can pause what Alice shared, but only she can remove it.
+    const saved = (await store.getAutomation(created.automation.id))!
+    await store.upsertAutomation({ ...saved, visibility: "organization", sharedBy: saved.ownerId })
+    assert.equal(parseJson((await call("run-bob", undefined, "update_automation", { id: saved.id, enabled: false })).result).automation.ownerId, saved.ownerId)
+    const refused = (await call("run-bob", undefined, "delete_automation", { id: saved.id })).result
+    assert.match(refused!.content[0]!.text!, /^Moyai tool error: orchestration.scope_denied/)
+    assert.equal(parseJson(refused).retryable, false)
+    await store.upsertAutomation(saved)
+
     const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
     assert.equal(listedAlice.automations.length, 1)
     assert.equal(listedAlice.automations[0].id, created.automation.id)

@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
+import type { Automation, BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -136,6 +136,9 @@ export const automationsTable = pgTable("automations", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   ownerId: text("owner_id").notNull(),
+  visibility: text("visibility").$type<Automation["visibility"]>().notNull().default("private"),
+  teamId: text("team_id"),
+  sharedBy: text("shared_by"),
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
@@ -650,6 +653,9 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS model_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS team_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS shared_by TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

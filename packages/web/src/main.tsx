@@ -1138,7 +1138,7 @@ function App({ account, onAccountChange }: {
           />
         )}
         {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions}
-          harnesses={harnesses} models={models} defaults={defaults} ownerName={account?.name}
+          harnesses={harnesses} models={models} defaults={defaults} accountId={account?.id} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
             void refreshSessions().catch(() => {})

@@ -2152,7 +2152,8 @@ export class PostgresStore implements Store {
       const values = { ...settings, updatedAt: new Date(a.updatedAt) }
       // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
       const [saved] = expectedRevision
-        ? await tx.update(automationsTable).set(values).where(and(
+        // Only a checked edit may move whose access runs use.
+        ? await tx.update(automationsTable).set({ ...values, ownerId }).where(and(
           eq(automationsTable.id, id),
           sql`date_trunc('milliseconds', updated_at) = ${expectedRevision}::timestamptz`,
         )).returning()

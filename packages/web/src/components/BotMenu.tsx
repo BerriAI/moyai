@@ -85,7 +85,9 @@ export function BotRow({ bot: listed, accountId, state, current, disabled, canSh
         {mine && <>
           <DropdownMenu.Item onSelect={() => show("share")}><Users size={15} />Share</DropdownMenu.Item>
           <DropdownMenu.Separator className="bot-menu-line" />
-          <DropdownMenu.Item disabled={busy} onSelect={() => void update({ schedulePaused: !paused })}>{paused ? <><Play size={15} />Resume scheduled runs</> : <><Pause size={15} />Pause scheduled runs</>}</DropdownMenu.Item>
+        </>}
+        {(mine || editable) && <DropdownMenu.Item disabled={busy} onSelect={() => void update({ schedulePaused: !paused })}>{paused ? <><Play size={15} />Resume scheduled runs</> : <><Pause size={15} />Pause scheduled runs</>}</DropdownMenu.Item>}
+        {mine && <>
           <DropdownMenu.Item onSelect={() => show("archive")}><Archive size={15} />Archive</DropdownMenu.Item>
         </>}
         {!mine && !editable && <DropdownMenu.Item onSelect={() => show("about")}><Info size={15} />About this bot</DropdownMenu.Item>}

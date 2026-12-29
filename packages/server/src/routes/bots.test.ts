@@ -190,8 +190,15 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(editor, "PATCH", path, { expectedUpdatedAt: published.updatedAt, name: "Stale" })).statusCode, 409)
     assert.equal((await call(editor, "PATCH", path, {})).json().bot.updatedAt, saved.updatedAt)
     for (const denied of [{ visibility: "private" }, { enabled: false }, { mcpAccess: [] }, { modelId: "other" }, { harnessId: "other" },
-      { blueprintId: "portable-default" }, { maxChildSessions: 50 }, { schedulePaused: true }, { workspaceEdit: null }, { expectedWorkspaceEdit: saved.updatedAt }, { chatAccess: { addEmail: editor.email } }]) {
+      { blueprintId: "portable-default" }, { maxChildSessions: 50 }, { workspaceEdit: null }, { expectedWorkspaceEdit: saved.updatedAt }, { chatAccess: { addEmail: editor.email } }]) {
       assert.equal((await call(editor, "PATCH", path, { ...denied, name: "Forbidden" })).statusCode, 403)
+    }
+    // Pausing holds back the owner's schedules at once and changes nothing a run reads.
+    for (const schedulePaused of [true, false]) {
+      assert.equal((await call(editor, "PATCH", path, { schedulePaused })).json().bot.schedulePaused, schedulePaused)
+      const { bot: owned } = (await call(owner, "GET", path)).json()
+      assert.deepEqual([owned.schedulePaused, owned.systemPrompt, owned.updatedAt, owned.workspaceEdit.systemPrompt],
+        [schedulePaused, "Original", published.updatedAt, edits.systemPrompt])
     }
     assert.equal((await call(editor, "DELETE", path)).statusCode, 404)
     assert.equal((await call(editor, "POST", path + "/delegate", { prompt: "Review" })).statusCode, 404)
@@ -218,6 +225,35 @@ describe("bot customization and delegation", () => {
     assert.deepEqual([closed.systemPrompt, closed.workspaceEdit], [edits.systemPrompt, null])
     assert.equal((await BotPolicy.load(store, theirs))?.bot.systemPrompt, edits.systemPrompt)
     assert.equal((await call(editor, "PATCH", path, edits)).statusCode, 404)
+  })
+
+  it("lets only the owner's team edit and pause a team-editable bot", async t => {
+    const { app, config, store, close } = await fixture()
+    t.after(close)
+    const now = new Date().toISOString()
+    const user = async (id: string, teamId: string) => {
+      const account = { id, email: `${id}@example.org`, name: id, role: "member", teamId } satisfies AuthUser
+      await store.createUser({ ...account, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+      return account
+    }
+    const [owner, teammate, outsider] = [await user("owner", "alpha"), await user("teammate", "alpha"), await user("outsider", "beta")]
+    const call = (as: AuthUser, method: "GET" | "POST" | "PATCH", url: string, payload?: object) => app.inject({
+      method, url, headers: { authorization: `Bearer ${signSessionToken(as, config.sessionSecret)}` }, payload,
+    })
+    const { bot } = (await call(owner, "POST", "/api/bots", { name: "Scout", systemPrompt: "Original" })).json()
+    const path = `/api/bots/${bot.id}`
+    await call(owner, "PATCH", path, { visibility: "team" })
+    assert.equal((await call(teammate, "PATCH", path, { schedulePaused: true })).statusCode, 404)
+    assert.equal((await call(owner, "PATCH", path, { visibility: "team_edit" })).statusCode, 200)
+    const edited = (await call(teammate, "PATCH", path, { systemPrompt: "Team text", schedulePaused: true })).json().bot
+    assert.deepEqual([edited.systemPrompt, edited.schedulePaused], ["Team text", true])
+    const owned = (await call(owner, "GET", path)).json().bot
+    assert.deepEqual([owned.systemPrompt, owned.workspaceEdit.systemPrompt, owned.schedulePaused], ["Original", "Team text", true])
+    assert.equal((await call(outsider, "GET", path)).statusCode, 404)
+    assert.equal((await call(outsider, "PATCH", path, { schedulePaused: false })).statusCode, 404)
+    // A wider audience never inherits text only the team wrote.
+    const opened = (await call(owner, "PATCH", path, { visibility: "public" })).json().bot
+    assert.deepEqual([opened.systemPrompt, opened.workspaceEdit], ["Original", null])
   })
 
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {

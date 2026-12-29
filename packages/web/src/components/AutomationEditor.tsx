@@ -36,13 +36,15 @@ function modelForChangedHarness(models: ModelItem[], harnessId: string, wanted: 
 }
 
 /** Creates or edits one automation, run by Moyai or one of `bots`. Mount it to open it. */
-export function AutomationEditor({ bots, harnesses, models, defaults, editing, onClose, onSaved }: {
+export function AutomationEditor({ bots, harnesses, models, defaults, editing, actingName, onClose, onSaved }: {
   bots?: Bot[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
   /** The workspace defaults, once loaded. */
   defaults?: SessionDefaults
   editing?: Automation
+  /** Whose access runs use now, when that is someone else. */
+  actingName?: string
   onClose: () => void
   onSaved: (automation: Automation, credential?: WebhookCredential) => void
 }) {
@@ -76,7 +78,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
   const formId = React.useId()
   const saveMutation = useMutation({
     mutationFn: (body: Partial<Automation>) =>
-      editing ? api.updateAutomation(editing.id, body) : api.createAutomation(body),
+      editing ? api.updateAutomation(editing.id, { ...body, expectedUpdatedAt: editing.updatedAt }) : api.createAutomation(body),
     // The server discloses a new webhook token once. Hand it over before it is gone.
     onSuccess: ({ automation, webhookUrl }) => onSaved({ ...automation, webhookToken: null },
       automation.webhookToken && webhookUrl ? { name: automation.name, url: webhookUrl, token: automation.webhookToken } : undefined),
@@ -140,6 +142,9 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
       </Button>
     </>}>
     <form id={formId} className="management-form" onSubmit={save}>
+      {actingName && <p className="management-muted">{editing?.botId
+        ? `This runs with ${actingName}’s bot. You can change its name and schedule. To change anything else, choose Moyai or your own bot under Run with, and later runs use your access.`
+        : `Runs use ${actingName}’s access. If you change anything except the name or schedule times, later runs use yours instead, and a run in progress loses its access.`}</p>}
       {!editing && !name && !prompt && trigger === "schedule" && <div className="automation-starters">
         <Button variant="outline" type="button" onClick={() => {
           setName(accountBrief.name); setPrompt(accountBrief.prompt); setFrequency(accountBrief.frequency)
@@ -189,7 +194,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
         <SearchSelect label="Run with" value={botId} onChange={setBotId} options={[
           { value: "", label: "Moyai" },
           ...(bots ?? []).filter(item => item.enabled || item.id === botId).map(item => ({ value: item.id, label: item.name })),
-          ...(botId && !bots?.some(item => item.id === botId) ? [{ value: botId, label: "Unavailable bot" }] : []),
+          ...(botId && !bots?.some(item => item.id === botId) ? [{ value: botId, label: actingName ? `${actingName}’s bot` : "Unavailable bot" }] : []),
         ]} />
       </Field>
       {botId ? <small>Runs use this bot’s harness, model and tools.</small> : <>

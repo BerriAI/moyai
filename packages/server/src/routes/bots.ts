@@ -10,7 +10,7 @@ import type { AppConfig } from "../config.js"
 import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
-import { applyEdit, canUseBot, changeChatAccess, searchPeople } from "../runtime/bot-access.js"
+import { applyEdit, canShareWithTeam, canUseBot, changeChatAccess, searchPeople } from "../runtime/bot-access.js"
 import { requestSessions } from "../runtime/incognito.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
@@ -25,6 +25,9 @@ const GeneralSettings = BotSchema.pick({
   avatarColor: true,
   systemPrompt: true,
 }).partial().strict()
+
+// Pausing carries no text, so an editor's choice applies to the owner's schedules at once.
+const MemberSettings = GeneralSettings.extend({ schedulePaused: z.boolean().optional() }).strict()
 
 const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   harnessId: true,
@@ -154,13 +157,7 @@ export function registerBotRoutes(
       systemPrompt: canEditBot(bot, userId) ? shared.systemPrompt : "",
     }
   }
-  const canShareWithTeam = async (user: AuthUser, directory: Store = store) => {
-    if (config.authMode === "proxy" || !user.teamId) return false
-    const owner = await findDirectoryUser(directory, user.id)
-    if (!owner?.teamId || owner.disabled) return false
-    return (await directory.listUsers()).some(account =>
-      account.id !== owner.id && !account.disabled && account.teamId !== owner.teamId)
-  }
+  const teamSharing = (user: AuthUser, directory: Store = store) => canShareWithTeam(directory, config.authMode, user)
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -169,7 +166,7 @@ export function registerBotRoutes(
     let account: ReturnType<typeof findDirectoryUser> | undefined
     const viewer = () => account ??= findDirectoryUser(store, user.id)
     const allowed = await Promise.all(bots.map(bot => canUseBot(store, bot, user.id, user.teamId, viewer)))
-    return { bots: bots.filter((_, i) => allowed[i]).map(bot => visibleBot(bot, user.id)), canShareWithTeam: await canShareWithTeam(user) }
+    return { bots: bots.filter((_, i) => allowed[i]).map(bot => visibleBot(bot, user.id)), canShareWithTeam: await teamSharing(user) }
   })
 
   app.get<{ Params: { id: string } }>("/api/bots/:id", async (request, reply) => {
@@ -233,7 +230,7 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
-    if (bot.visibility === "team" && !await canShareWithTeam(user)) {
+    if ((bot.visibility === "team" || bot.visibility === "team_edit") && !await teamSharing(user)) {
       return reply.status(400).send({ error: "My team is not an available visibility option." })
     }
     await orchestrator.sandboxRegistry?.refreshIfStale()
@@ -263,10 +260,10 @@ export function registerBotRoutes(
     }
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
-      if (!existing || !canEditBot(existing, user.id)) return null
+      if (!existing || !canEditBot(existing, user.id) || !await canUseBot(tx, existing, user.id, user.teamId)) return null
       const { expectedUpdatedAt, expectedWorkspaceEdit, chatAccess, ...patch } = parsed.data
       const owner = existing.ownerId === user.id
-      if (!owner && (chatAccess || expectedWorkspaceEdit !== undefined || !GeneralSettings.safeParse(patch).success)) {
+      if (!owner && (chatAccess || expectedWorkspaceEdit !== undefined || !MemberSettings.safeParse(patch).success)) {
         throw taskError(403, "Only the bot owner can change these settings.")
       }
       // The version of what this person was shown, and of what their save replaces. The owner's
@@ -276,7 +273,7 @@ export function registerBotRoutes(
         || (expectedWorkspaceEdit !== undefined && expectedWorkspaceEdit !== existing.workspaceEdit?.updatedAt)) {
         throw taskError(409, "This bot changed while you were editing. Review the latest version, then save again.")
       }
-      if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
+      if ((patch.visibility === "team" || patch.visibility === "team_edit") && !await teamSharing(user, tx)) {
         throw taskError(400, "My team is not an available visibility option.")
       }
       const incognito = patch.incognito ?? existing.incognito ?? false

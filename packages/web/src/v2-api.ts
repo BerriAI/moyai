@@ -523,6 +523,9 @@ export const api = {
 
   listAutomations: (signal?: AbortSignal) => req<{
     automations: Automation[]
+    /** Names for the people on shared automations, by user ID. */
+    people?: Record<string, string>
+    canShareWithTeam?: boolean
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
@@ -531,7 +534,7 @@ export const api = {
     req<{ statuses: Record<string, Run["status"]> }>(`/api/automations/${encodeURIComponent(id)}/runs`, { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
-  updateAutomation: (id: string, body: Partial<Automation>) =>
+  updateAutomation: (id: string, body: Partial<Automation> & { takeOver?: true; expectedUpdatedAt?: string }) =>
     req<{ automation: Automation; webhookUrl?: string | null }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),

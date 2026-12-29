@@ -1,8 +1,8 @@
 import React from "react"
-import type { Automation, HarnessEntry, LiveSessionWake, Session } from "@moyai/shared"
+import { managesAutomation, type Automation, type HarnessEntry, type LiveSessionWake, type Session } from "@moyai/shared"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2,
+  ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2, UserRoundCheck, Users,
 } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
 import { Button } from "@/components/ui/button"
@@ -11,6 +11,7 @@ import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { AutomationEditor, WebhookCredentials, type WebhookCredential } from "./AutomationEditor"
 import { automationAgent, automationScheduleLabel, lastRun, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
 import { BotAvatar } from "./BotAvatar"
+import { BotChoice } from "./BotChoice"
 import { EmptyState, ErrorNotice, errorMessage, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
 import { MuteAction, MutedBell } from "./Notifications"
 import "./bots.css"
@@ -45,14 +46,15 @@ const firstLine = (text: string) => {
   return line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line
 }
 
-/** Every automation the signed-in person owns, whether Moyai or one of their bots runs it. */
-export function AutomationsPage({ route, navigate, sessions, harnesses, models, defaults, ownerName, onOpenSession, onRunStarted }: {
+/** Every automation the signed-in person owns or is shared with, whether Moyai or a bot runs it. */
+export function AutomationsPage({ route, navigate, sessions, harnesses, models, defaults, accountId, ownerName, onOpenSession, onRunStarted }: {
   route: AutomationRoute
   navigate: (route: AutomationRoute, options?: { replace?: boolean }) => void
   sessions: Session[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
+  accountId?: string
   ownerName?: string
   onOpenSession: (id: string) => void
   onRunStarted: () => void
@@ -64,6 +66,8 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   const bots = botList.data?.bots ?? (botList.isError ? [] : undefined)
   const [editor, setEditor] = React.useState<{ item?: Automation }>()
   const [removing, setRemoving] = React.useState<Automation>()
+  const [sharing, setSharing] = React.useState<Automation>()
+  const [takingOver, setTakingOver] = React.useState<Automation>()
   const [credentials, setCredentials] = React.useState<WebhookCredential>()
   const [notice, setNotice] = React.useState("")
   React.useEffect(() => {
@@ -77,6 +81,15 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   const timers = (automations.data?.sessionWakes ?? []).filter((wake): wake is LiveSessionWake & { dueAt: string } => !!wake.cron && !!wake.dueAt)
   const timerBot = (wake: LiveSessionWake) => bots?.find(bot => bot.id === sessions.find(session => session.id === wake.sessionId)?.botId)
   const nextRuns = automations.data?.nextRuns ?? {}
+  const mine = (item: Automation) => !accountId || item.ownerId === accountId
+  const manages = (item: Automation) => !accountId || managesAutomation(item, accountId)
+  /** Whose access runs use, when that is someone else. */
+  const actingName = (item: Automation) => mine(item) ? undefined : automations.data?.people?.[item.ownerId] ?? "someone else"
+  // Only the signed-in person's own bots are listed here.
+  const agentOf = (item: Automation) => {
+    const agent = automationAgent(item, bots)
+    return item.botId && !mine(item) ? { ...agent, name: `${actingName(item)}’s bot` } : agent
+  }
   const selected = route.automationId ? items.find(item => item.id === route.automationId) : undefined
   const selectedTimer = route.automationId ? timers.find(wake => wake.id === route.automationId) : undefined
   const openList = (options?: { replace?: boolean }) => navigate({ ...route, automationId: null }, options)
@@ -122,6 +135,15 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
       setNotice(`${item.name} removed.`)
     },
   })
+  const takeOver = useMutation({
+    mutationFn: (item: Automation) => api.updateAutomation(item.id, { takeOver: true, expectedUpdatedAt: item.updatedAt }),
+    onSuccess: ({ automation, webhookUrl }) => {
+      setTakingOver(undefined)
+      if (automation.webhookToken && webhookUrl) setCredentials({ name: automation.name, url: webhookUrl, token: automation.webhookToken })
+      applyWrite(automation.id, list => list.map(value => value.id === automation.id ? { ...automation, webhookToken: null } : value))
+      setNotice(`${automation.name} now uses your access.`)
+    },
+  })
   const [removingTimer, setRemovingTimer] = React.useState<LiveSessionWake>()
   const timerRemoval = useMutation({
     mutationFn: (wake: LiveSessionWake) => api.cancelSessionWake(wake.id),
@@ -137,7 +159,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   React.useEffect(() => reset(), [route.automationId, reset])
 
   const term = route.q.trim().toLowerCase()
-  const rows = term ? items.filter(item => [item.name, item.prompt, automationAgent(item, bots).name].some(text => text.toLowerCase().includes(term))) : items
+  const rows = term ? items.filter(item => [item.name, item.prompt, agentOf(item).name].some(text => text.toLowerCase().includes(term))) : items
   const timerName = (wake: LiveSessionWake) => timerBot(wake)?.name ?? wake.sessionTitle
   const timerRows = term ? timers.filter(wake => [timerName(wake), wake.prompt].some(text => text.toLowerCase().includes(term))) : timers
   const create = <Button onClick={() => setEditor({})}><Plus />New automation</Button>
@@ -148,7 +170,8 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
     {route.automationId ? <div className="panel-content automation-detail">
       <Button className="automation-back" variant="ghost" size="sm" onClick={() => openList()}><ArrowLeft />Automations</Button>
       {loadError}
-      {selected ? <Detail key={selected.id} item={selected} agent={automationAgent(selected, bots).name} avatar={<BotAvatar bot={automationAgent(selected, bots)} />}
+      {selected ? <Detail key={selected.id} item={selected} agent={agentOf(selected).name} avatar={<BotAvatar bot={agentOf(selected)} />}
+        actingName={actingName(selected)}
         harness={harnesses.find(harness => harness.id === selected.harnessId)?.name ?? selected.harnessId}
         ownerName={ownerName} next={nextOf(selected)} sessions={sessions} onOpenSession={onOpenSession}
         error={action.error ? errorMessage(action.error) : ""}
@@ -161,8 +184,10 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
             <DropdownMenu.Trigger asChild><Button size="icon-sm" variant="ghost" aria-label="More actions"><MoreHorizontal /></Button></DropdownMenu.Trigger>
             <DropdownMenu.Portal><DropdownMenu.Content className="menu" align="end" sideOffset={4}>
               <DropdownMenu.Item onSelect={() => setEditor({ item: selected })}><Pencil size={16} />Edit</DropdownMenu.Item>
+              {manages(selected) && <DropdownMenu.Item onSelect={() => setSharing(selected)}><Users size={16} />Share</DropdownMenu.Item>}
+              {!mine(selected) && !selected.botId && <DropdownMenu.Item onSelect={() => { takeOver.reset(); setTakingOver(selected) }}><UserRoundCheck size={16} />Run with my access</DropdownMenu.Item>}
               <MuteAction kind="automation" id={selected.id} size={16} />
-              <DropdownMenu.Item data-danger onSelect={() => { removal.reset(); setRemoving(selected) }}><Trash2 size={16} />Remove</DropdownMenu.Item>
+              {manages(selected) && <DropdownMenu.Item data-danger onSelect={() => { removal.reset(); setRemoving(selected) }}><Trash2 size={16} />Remove</DropdownMenu.Item>}
             </DropdownMenu.Content></DropdownMenu.Portal>
           </DropdownMenu.Root>
         </div>} />
@@ -192,10 +217,10 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
         : <div>
           <div className="automation-columns automation-list-head" aria-hidden><span>Automation</span><span>Schedule</span><span>Last run</span></div>
           <ul className="automation-list" aria-label="Automations">{rows.map(item => {
-            const agent = automationAgent(item, bots)
+            const agent = agentOf(item)
             const next = nextLabel(item)
             return <li key={item.id}><button className="automation-columns" data-paused={!item.enabled || undefined} onClick={() => navigate({ ...route, automationId: item.id })}>
-              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}<MutedBell kind="automation" id={item.id} /></b><small>{agent.name}</small></span></span>
+              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}<MutedBell kind="automation" id={item.id} /></b><small>{agent.name}{item.visibility !== "private" && ` · ${sharedWith[item.visibility]}`}</small></span></span>
               <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled && !botPaused(item) ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
               <span className="automation-last"><LastRun auto={item} sessions={sessions} /></span>
             </button></li>
@@ -206,7 +231,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
             </button></li>)}</ul>
         </div>}
     </div>}
-    {editor && <AutomationEditor bots={bots} harnesses={harnesses} models={models} defaults={defaults} editing={editor.item} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
+    {editor && <AutomationEditor bots={bots} harnesses={harnesses} models={models} defaults={defaults} editing={editor.item} actingName={editor.item && actingName(editor.item)} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
       if (credential) setCredentials(credential)
       applyWrite(saved.id, list => list.some(item => item.id === saved.id) ? list.map(item => item.id === saved.id ? saved : item) : [saved, ...list])
       setNotice(`${saved.name} ${editor.item ? "updated" : "created"}.`)
@@ -214,6 +239,18 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
       if (!editor.item) navigate({ ...route, automationId: saved.id })
     }} />}
     {credentials && <WebhookCredentials {...credentials} onClose={() => setCredentials(undefined)} />}
+    {sharing && <ShareDialog item={sharing} mine={mine(sharing)} canShareWithTeam={automations.data?.canShareWithTeam === true} onClose={() => setSharing(undefined)} onSaved={saved => {
+      setSharing(undefined)
+      applyWrite(saved.id, list => list.map(item => item.id === saved.id ? saved : item))
+      setNotice(saved.visibility === "private" ? `${saved.name} is no longer shared.` : `${saved.name} is shared.`)
+    }} />}
+    {takingOver && <ManagementDialog open title="Run with your access?" onOpenChange={open => { if (!open && !takeOver.isPending) setTakingOver(undefined) }}
+      footer={<><Button variant="ghost" disabled={takeOver.isPending} onClick={() => setTakingOver(undefined)}>Cancel</Button>
+        <Button disabled={takeOver.isPending} onClick={() => takeOver.mutate(takingOver)}>{takeOver.isPending ? "Saving…" : "Use my access"}</Button></>}>
+      <p>Read the prompt first. Later runs of “{takingOver.name}” will use your connectors, secrets, GitHub and Slack instead of {actingName(takingOver)}’s. A run in progress loses its access.
+        {takingOver.webhookProvider === "webhook" && " Its webhook token is replaced, so senders need the new one."}</p>
+      {takeOver.error && <ErrorNotice>{errorMessage(takeOver.error)}</ErrorNotice>}
+    </ManagementDialog>}
     {removing && <ManagementDialog open title="Remove automation?" onOpenChange={open => { if (!open && !removal.isPending) setRemoving(undefined) }}
       footer={<><Button variant="ghost" disabled={removal.isPending} onClick={() => setRemoving(undefined)}>Cancel</Button>
         <Button variant="destructive" disabled={removal.isPending} onClick={() => removal.mutate(removing)}>{removal.isPending ? "Removing…" : "Remove automation"}</Button></>}>
@@ -230,8 +267,37 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   </div>
 }
 
-function Detail({ item, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
-  item: Automation; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
+const sharedWith = { private: "Only you", team: "Shared with team", organization: "Shared with everyone" } as const
+const audienceHelp = {
+  private: "Nobody else can see or change it.",
+  team: "Your team can see its prompt, and edit, pause and run it.",
+  organization: "Everyone in your workspace can see its prompt, and edit, pause and run it.",
+} as const
+
+function ShareDialog({ item, mine, canShareWithTeam, onClose, onSaved }: {
+  item: Automation; mine: boolean; canShareWithTeam: boolean; onClose: () => void; onSaved: (saved: Automation) => void
+}) {
+  const [visibility, setVisibility] = React.useState(item.visibility)
+  const save = useMutation({
+    mutationFn: () => api.updateAutomation(item.id, { visibility }),
+    onSuccess: ({ automation }) => onSaved({ ...automation, webhookToken: null }),
+  })
+  return <ManagementDialog open title={`Share ${item.name}`} onOpenChange={open => { if (!open && !save.isPending) onClose() }}
+    footer={<><Button variant="ghost" disabled={save.isPending} onClick={onClose}>Cancel</Button>
+      <Button disabled={save.isPending || visibility === item.visibility} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</Button></>}>
+    <BotChoice<Automation["visibility"]> label="Who can use it" value={visibility} disabled={save.isPending} onChange={setVisibility}
+      options={[["private", mine ? "Only me" : "Not shared"], ...(canShareWithTeam || item.visibility === "team" ? [["team", "My team"] as const] : []), ["organization", "Everyone"]]}>
+      {visibility === "private" && !mine ? "Only you and the person it runs as can see or change it." : audienceHelp[visibility]}
+    </BotChoice>
+    {visibility !== "private" && <p className="management-muted">{item.botId
+      ? "Runs keep using the bot and its owner’s access, so other people can’t change the prompt or trigger unless they switch it to Moyai or their own bot."
+      : `Runs use ${mine ? "your" : "the same person’s"} access until someone else changes the prompt or setup. After that, they use that person’s access.`}</p>}
+    {save.error && <ErrorNotice>{errorMessage(save.error)}</ErrorNotice>}
+  </ManagementDialog>
+}
+
+function Detail({ item, actingName, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
+  item: Automation; actingName?: string; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
   actions: React.ReactNode; error: string; onOpenSession: (id: string) => void
 }) {
   const [all, setAll] = React.useState(false)
@@ -257,7 +323,10 @@ function Detail({ item, agent, avatar, harness, ownerName, next, sessions, actio
     <dl className="automation-facts">
       <div><dt>Schedule</dt><dd>{fullSchedule(item)}</dd></div>
       <div><dt>Next run</dt><dd>{next}</dd></div>
-      {ownerName && <div><dt>Created by</dt><dd>{ownerName}</dd></div>}
+      {item.visibility === "private" && !actingName ? ownerName && <div><dt>Created by</dt><dd>{ownerName}</dd></div> : <>
+        <div><dt>Who can use it</dt><dd>{item.visibility === "private" ? "Not shared" : sharedWith[item.visibility]}</dd></div>
+        <div><dt>Runs use</dt><dd>{actingName ? `${actingName}’s access` : "Your access"}</dd></div>
+      </>}
       <div><dt>Runs with</dt><dd>{avatar}{agent}</dd></div>
       {!item.botId && <div><dt>Harness</dt><dd>{harness}</dd></div>}
       {!item.botId && <div><dt>Model</dt><dd>{item.modelId ?? "Workspace default"}</dd></div>}
@@ -265,7 +334,7 @@ function Detail({ item, agent, avatar, harness, ownerName, next, sessions, actio
     <section className="automation-block"><h2>Prompt</h2><div className="automation-prompt">{item.prompt}</div></section>
     {item.conditionScript && <section className="automation-block"><h2>Only runs when this passes</h2><pre className="automation-prompt">{item.conditionScript}</pre></section>}
     <section className="automation-block"><h2>Runs{runs.length > 0 && <span>{runs.length}</span>}</h2>
-      {!runs.length ? <p className="management-muted">No runs yet.</p> : <ul className="automation-runs">{(all ? runs : runs.slice(0, runsShown)).map(session => {
+      {!runs.length ? <p className="management-muted">{actingName ? `Runs are in ${actingName}’s sessions.` : "No runs yet."}</p> : <ul className="automation-runs">{(all ? runs : runs.slice(0, runsShown)).map(session => {
         const state = runState(session, statuses?.[session.id], item)
         return <li key={session.id}><button onClick={() => onOpenSession(session.id)}>
           <span className="run-state" data-state={state}><RunIcon state={state} /><span className="run-word">{runStateLabel[state]}</span></span>

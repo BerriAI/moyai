@@ -97,8 +97,9 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
-// Team and organization shares are chat-only. Public also lets members edit general settings.
-export const BotVisibility = z.enum(["private", "team", "organization", "public"])
+// Team and organization shares are chat-only. Team edit and public (the whole
+// organization) also let those people edit general settings and pause scheduled runs.
+export const BotVisibility = z.enum(["private", "team", "team_edit", "organization", "public"])
 export type BotChatAccessChange = { addEmail: string } | { removeUserId: string } | { removeEveryone: true }
 /** Someone a bot can be shared with. */
 export interface WorkspacePerson { name: string; email: string }
@@ -126,7 +127,7 @@ export const BotMcpAccessSchema = z.union([
 ])
 export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
 
-// What members of a public bot may edit.
+// What the people a bot is shared with for editing may change.
 const generalSettings = {
   name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
@@ -144,7 +145,7 @@ export const BotSchema = z.object({
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
   chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
-  // The general settings as members of a public bot last saved them, with their
+  // The general settings as members of an editable bot last saved them, with their
   // own version. A member's save never changes the bot's own fields, so nothing
   // that runs as the owner reads a member's text or loses to a member's save.
   workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
@@ -158,7 +159,7 @@ export const BotSchema = z.object({
   // Who GitHub sees when this bot's automation runs call GitHub tools: the
   // bot owner's linked account, or the Moyai GitHub App.
   githubIdentity: BotGitHubIdentity.optional(),
-  // Holds back recurring runs until the owner resumes them. Chats, events and one-time timers still work.
+  // Holds back recurring runs until the owner or an editor resumes them. Chats, events and one-time timers still work.
   schedulePaused: z.boolean().optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
@@ -166,13 +167,19 @@ export const BotSchema = z.object({
 })
 export type Bot = z.infer<typeof BotSchema>
 
+/** Whether the people this bot is shared with may edit it, not only chat with it. */
+export function membersEditBot(bot: Pick<Bot, "visibility">) {
+  return bot.visibility === "public" || bot.visibility === "team_edit"
+}
+
+/** For someone who can already use the bot. The server checks that first. */
 export function canEditBot(bot: Bot, userId: string) {
-  return bot.ownerId === userId || (bot.enabled && bot.visibility === "public")
+  return bot.ownerId === userId || (bot.enabled && membersEditBot(bot))
 }
 
 /** The bot as everyone except its owner sees and runs it. */
 export function sharedBot(bot: Bot): Bot {
-  return bot.visibility === "public" && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
+  return membersEditBot(bot) && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
 }
 
 export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
@@ -222,10 +229,21 @@ export interface BotActivity {
   pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
 }
 
+export const AutomationVisibility = z.enum(["private", "team", "organization"])
+export type AutomationVisibility = z.infer<typeof AutomationVisibility>
+
 export const AutomationSchema = z.object({
   id: z.string(),
   name: z.string(),
+  // Whose access runs use. On a shared automation this moves to whoever last
+  // changed what a run does, so nobody's text ever runs with someone else's access.
   ownerId: z.string(),
+  // Who else can see, edit, pause and run it.
+  visibility: AutomationVisibility.default("private"),
+  // The team it is shared with. Kept here so it stays with that team when people move.
+  teamId: z.string().nullable().default(null),
+  // Who first shared it. They keep control of sharing and removal after ownerId moves.
+  sharedBy: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
@@ -253,6 +271,11 @@ export const AutomationSchema = z.object({
   updatedAt: z.string(),
 })
 export type Automation = z.infer<typeof AutomationSchema>
+
+/** Who may change an automation's sharing or remove it. */
+export function managesAutomation(auto: Pick<Automation, "ownerId" | "sharedBy">, userId: string) {
+  return auto.ownerId === userId || auto.sharedBy === userId
+}
 
 export const LiveSessionWakeSchema = z.object({
   id: z.string(),
