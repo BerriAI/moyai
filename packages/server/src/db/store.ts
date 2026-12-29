@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -24,6 +24,7 @@ import {
   type SandboxPlugin,
   type UserRole,
   type Run,
+  type RunStatus,
   type Session,
   type SessionEvent,
   type SessionEventKind,
@@ -51,6 +52,13 @@ const unstartedTaskFollowup = sql`(starts_with(r.operation_key, ${taskFollowupPr
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null, store: Store) => Promise<string | null>
+
+export type MoyaiApiDenial = {
+  route: string
+  reason: string
+  errorClass: `orchestration.moyai_api.${string}`
+}
+const MAX_RUN_API_DENIALS = 128
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -86,6 +94,8 @@ export interface SessionPullRequest {
   repository: string
   prNumber: number
   sessionId: string
+  /** Every session that ever published this pull request, current owner included. */
+  sessionIds: string[]
   branch: string
   headSha: string
   status: "open" | "clean" | "merged" | "closed"
@@ -93,9 +103,11 @@ export interface SessionPullRequest {
   updatedAt: string
 }
 
-export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "updatedAt">>
+export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "sessionIds" | "updatedAt">>
 type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status" | "closeCheckAt">
 const CLOSE_CHECK_BATCH_SIZE = 25
+// A missed webhook would otherwise leave a finished pull request open forever.
+const OPEN_CHECK_INTERVAL_MS = 6 * 60 * 60_000
 
 export class CheckpointArchiveGone extends Error {
   statusCode = 409
@@ -210,6 +222,7 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null>
   getSession(id: string, lock?: "update"): Promise<Session | null>
+  sessionExists(id: string): Promise<boolean>
   listFolders(userId: string): Promise<SessionFolder[]>
   setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
@@ -225,9 +238,13 @@ export interface Store {
   pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Makes a bot's past sessions for this user, and the sessions those started, incognito. */
+  hideBotSessions(botId: string, userId: string): Promise<void>
   /** Newest first, excluding non-conversation events. */
   conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
+  /** Clears what the agent asked for, unless it has since asked for something else. */
+  acknowledgeAsk(id: string, ask: string): Promise<void>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
 
@@ -242,6 +259,8 @@ export interface Store {
   withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
   findTask(key: string): Promise<Session | null>
   countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
+  /** How each of an automation's runs went, by session. Later messages in that session do not change it. */
+  automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>>
   noteAutomationRun(id: string): Promise<void>
   nextAutomationAttempt(): Promise<number>
   recordAutomationOutcome(id: string, outcome: AutomationOutcome): Promise<void>
@@ -249,7 +268,12 @@ export interface Store {
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
-  claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean>
+  githubPermissionDenials(runId: string): Promise<Record<string, string>>
+  recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
+  getMoyaiApiDenial(runId: string, key: string): Promise<MoyaiApiDenial | undefined>
+  recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial): Promise<void>
+  clearMoyaiApiDenials(runId: string): Promise<void>
+  claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   getRunAuthor(sessionId: string, runId: string): Promise<unknown>
@@ -272,6 +296,9 @@ export interface Store {
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
   lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  /** The newest publication of each file and preview these sessions made, newest first. */
+  listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
+  latestAnswers(sessionIds: string[]): Promise<Map<string, string>>
   previewSessionId(id: string, ownerId: string): Promise<string | undefined>
   previewIdByName(sessionId: string, name: string): Promise<string | undefined>
   consumePreviewTicket(nonce: string, expires: number): Promise<boolean>
@@ -283,7 +310,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
@@ -310,7 +337,11 @@ export interface Store {
   deleteOutcome(id: string): Promise<boolean>
   getOutcomeData(id: string): Promise<OutcomeData | null>
   // Runs under a row lock so concurrent tool calls never drop each other's writes.
-  updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null>
+  /**
+   * Changes an outcome's data under its lock. `claim` names a piece of work: `fresh` is
+   * true only the first time that name is seen, and is saved together with the change.
+   */
+  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null>
   addOutcomePost(post: OutcomePost): Promise<OutcomePost>
   listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]>
 
@@ -332,7 +363,7 @@ export interface Store {
   deleteWebhookDelivery(deliveryId: string): Promise<void>
 
   // Pull requests opened by sessions, keyed by (lowercased repository, prNumber)
-  upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
+  upsertSessionPullRequest(pr: Omit<SessionPullRequest, "sessionIds" | "updatedAt">): Promise<SessionPullRequest>
   getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
   updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null>
   duePullRequestCloses(now: string): Promise<SessionPullRequest[]>
@@ -384,7 +415,7 @@ function mapOutcome(row: Record<string, unknown>): Outcome {
     statement: String(row.statement),
     state: row.state as Outcome["state"],
     automationId: row.automation_id == null ? null : String(row.automation_id),
-    cronExpression: String(row.cron_expression),
+    cronExpression: row.cron_expression == null ? null : String(row.cron_expression),
     timezone: String(row.timezone),
     createdAt: isoTimestamp(row.created_at),
     updatedAt: isoTimestamp(row.updated_at),
@@ -524,6 +555,13 @@ export class PostgresStore implements Store {
       JOIN runs r ON r.session_id = s.id AND r.operation_key = s.task_key
       WHERE s.task_key IS NOT NULL AND r.finished_at IS NULL AND ${filter}`)
     return Number(result.rows[0].count)
+  }
+
+  async automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>> {
+    const rows = await this.db.select({ sessionId: runsTable.sessionId, status: runsTable.status }).from(sessionsTable)
+      .innerJoin(runsTable, and(eq(runsTable.sessionId, sessionsTable.id), eq(runsTable.operationKey, sessionsTable.taskKey)))
+      .where(eq(sessionsTable.automationId, automationId))
+    return Object.fromEntries(rows.map(row => [row.sessionId, row.status as RunStatus]))
   }
 
   async noteAutomationRun(id: string) {
@@ -808,7 +846,7 @@ export class PostgresStore implements Store {
   }
 
   async recoverAbandonedRuns(sessionId?: string, onRecovered?: (
-    store: PostgresStore, session: Session, runs: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId">[],
+    store: PostgresStore, session: Session, runs: Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">[],
   ) => Promise<void>) {
     const sessionIds = sessionId ? [sessionId] : (await this.db.execute<{ id: string }>(sql`
       SELECT DISTINCT s.id FROM sessions s JOIN runs r ON r.session_id = s.id
@@ -821,11 +859,11 @@ export class PostgresStore implements Store {
           SELECT id FROM sessions WHERE id = ${id} AND updated_at < now() - interval '2 minutes' FOR UPDATE
         `)
         if (!locked.rows.length) return
-        const { rows } = await tx.execute<Pick<Run, "id" | "sessionId" | "harnessId" | "modelId">>(sql`
+        const { rows } = await tx.execute<Pick<Run, "id" | "sessionId" | "harnessId" | "modelId" | "traceId">>(sql`
           UPDATE runs r
-          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
+          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now(), moyai_api_denials = '{}'::jsonb
           WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
-          RETURNING r.id, r.session_id AS "sessionId", r.harness_id AS "harnessId", r.model_id AS "modelId"
+          RETURNING r.id, r.session_id AS "sessionId", r.harness_id AS "harnessId", r.model_id AS "modelId", r.trace_id AS "traceId"
         `)
         if (!rows.length) return
         for (const { id: runId } of rows) {
@@ -1239,6 +1277,11 @@ export class PostgresStore implements Store {
     return row ? mapSession(row) : null
   }
 
+  async sessionExists(id: string): Promise<boolean> {
+    const [row] = await this.db.select({ id: sessionsTable.id }).from(sessionsTable).where(eq(sessionsTable.id, id))
+    return Boolean(row)
+  }
+
   async listFolders(userId: string) {
     return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault"
       FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
@@ -1329,9 +1372,10 @@ export class PostgresStore implements Store {
       lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
     }).from(sessionsTable).where(where).orderBy(...(first ? [desc(first)] : []), desc(sessionsTable.updatedAt))
     const rows = limit === undefined ? await query : await query.limit(limit)
-    const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
-      SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
-      FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
+    const ids = sql.param(rows.map(row => row.id))
+    const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string; sessionIds: string[] | null }>(sql`
+      SELECT session_id AS "sessionId", session_ids AS "sessionIds", repository, pr_number AS "prNumber", branch, status
+      FROM session_pull_requests WHERE session_id = ANY(${ids}::text[]) OR session_ids && ${ids}::text[]
       ORDER BY updated_at DESC, repository, pr_number`)
     const bySession = groupPullRequestSummaries(pullRequests.rows)
     return rows.map(({ lastUserMessage, ...row }) => ({
@@ -1386,6 +1430,15 @@ export class PostgresStore implements Store {
     return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
   }
 
+  async hideBotSessions(botId: string, userId: string): Promise<void> {
+    await this.db.execute(sql`WITH RECURSIVE hidden AS (
+        SELECT id FROM sessions WHERE bot_id = ${botId} AND user_id = ${userId}
+        UNION SELECT child.id FROM sessions child
+          JOIN hidden ON hidden.id IN (child.parent_session_id, child.linked_from_session_id) AND child.user_id = ${userId}
+      ) UPDATE sessions SET incognito = TRUE WHERE id IN (SELECT id FROM hidden)`)
+    await this.notifyUserSessions(this.db, userId)
+  }
+
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
@@ -1405,6 +1458,12 @@ export class PostgresStore implements Store {
       if (!archive.rows.length) throw new CheckpointArchiveGone(key)
       return update(tx)
     })
+  }
+
+  async acknowledgeAsk(id: string, ask: string): Promise<void> {
+    const [row] = await this.db.update(sessionsTable).set({ needsYou: null, updatedAt: new Date() })
+      .where(and(eq(sessionsTable.id, id), eq(sessionsTable.needsYou, ask))).returning({ userId: sessionsTable.userId })
+    if (row) await this.notifyUserSessions(this.db, row.userId)
   }
 
   async deleteSession(id: string): Promise<boolean> {
@@ -1471,6 +1530,7 @@ export class PostgresStore implements Store {
     await this.db.insert(runsTable).values({
       ...r,
       startedAt: new Date(r.startedAt),
+      executingAt: r.executingAt ? new Date(r.executingAt) : null,
       finishedAt: r.finishedAt ? new Date(r.finishedAt) : null,
     })
     // A first message adds the session to its sender's sidebar.
@@ -1483,10 +1543,44 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean> {
+  async githubPermissionDenials(runId: string) {
+    const [row] = await this.db.select({ denials: runsTable.githubPermissionDenials }).from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denials ?? {}
+  }
+
+  async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
+    await this.db.update(runsTable)
+      .set({ githubPermissionDenials: sql`${runsTable.githubPermissionDenials} || jsonb_build_object(${key}::text, ${permission}::text)` })
+      .where(eq(runsTable.id, runId))
+  }
+
+  async getMoyaiApiDenial(runId: string, key: string) {
+    const [row] = await this.db.select({ denial: sql<MoyaiApiDenial | null>`${runsTable.moyaiApiDenials} -> ${key}::text` })
+      .from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denial ?? undefined
+  }
+
+  async recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial) {
+    const denials = runsTable.moyaiApiDenials
+    await this.db.update(runsTable)
+      .set({ moyaiApiDenials: sql`${denials} || jsonb_build_object(${key}::text, ${JSON.stringify(denial)}::jsonb)` })
+      .where(and(eq(runsTable.id, runId), isNull(runsTable.finishedAt),
+        sql`NOT (${denials} ? ${key}::text) AND (SELECT count(*) FROM jsonb_object_keys(${denials})) < ${MAX_RUN_API_DENIALS}`))
+  }
+
+  async clearMoyaiApiDenials(runId: string) {
+    await this.db.update(runsTable).set({ moyaiApiDenials: {} }).where(eq(runsTable.id, runId))
+  }
+
+  async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
+    // Rows written before the per-run visible claim hold per-surface "web" /
+    // "slack" keys; either one means the run's visible reply was already sampled.
+    const alreadyClaimed = phase === "visible"
+      ? sql`${runsTable.ttfrObservations} ?| array['visible', 'web', 'slack']`
+      : sql`${runsTable.ttfrObservations} ? ${phase}`
     const result = await this.db.update(runsTable)
       .set({ ttfrObservations: sql`${runsTable.ttfrObservations} || jsonb_build_array(${phase}::text)` })
-      .where(and(eq(runsTable.id, id), sql`NOT (${runsTable.ttfrObservations} ? ${phase})`))
+      .where(and(eq(runsTable.id, id), sql`NOT (${alreadyClaimed})`))
     return Boolean(result.rowCount)
   }
 
@@ -1582,7 +1676,12 @@ export class PostgresStore implements Store {
     const values: Record<string, unknown> = { ...patch }
     delete values.initiatorUserId
     delete values.initiatorSource
-    if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
+    if (patch.finishedAt) {
+      values.finishedAt = new Date(patch.finishedAt)
+      values.moyaiApiDenials = {}
+    }
+    // The first attempt to execute wins; requeued attempts keep the original.
+    if (patch.executingAt) values.executingAt = sql`COALESCE(${runsTable.executingAt}, ${new Date(patch.executingAt)})`
     if (patch.startedAt) delete values.startedAt
     const [row] = await this.db
       .update(runsTable)
@@ -1609,7 +1708,7 @@ export class PostgresStore implements Store {
     const id = `evt-${randomUUID()}`
     const message = sidebarMessage(kind, payload, options)
     const preview = message
-      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
+      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL` : sql``
     const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
@@ -1660,6 +1759,29 @@ export class PostgresStore implements Store {
     return event?.payload
   }
 
+  async listPublications(sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    const { rows } = await this.db.execute<{ sessionId: string; kind: SessionEventKind; payload: Record<string, unknown> }>(sql`
+      SELECT "sessionId", kind, payload FROM (
+        SELECT DISTINCT ON (session_id, kind, payload->>'id') session_id AS "sessionId", kind, payload, seq
+        FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
+          AND kind IN ('artifact_published', 'preview_published')
+        ORDER BY session_id, kind, payload->>'id', seq DESC
+      ) latest ORDER BY seq DESC`)
+    return rows
+  }
+
+  async latestAnswers(sessionIds: string[]) {
+    if (!sessionIds.length) return new Map<string, string>()
+    const { rows } = await this.db.execute<{ id: string; text: string | null }>(sql`
+      SELECT target.id, answer.text FROM unnest(${sql.param(sessionIds)}::text[]) AS target(id)
+      CROSS JOIN LATERAL (
+        SELECT left(payload->>'text', 4000) AS text FROM session_events
+        WHERE session_id = target.id AND kind = 'assistant_message' ORDER BY seq DESC LIMIT 1
+      ) answer`)
+    return new Map(rows.map(row => [row.id, row.text ?? ""]))
+  }
+
   async previewSessionId(id: string, ownerId: string) {
     const { rows: [event] } = await this.db.execute<{ session_id: string }>(sql`
       SELECT event.session_id FROM session_events event JOIN sessions session ON session.id = event.session_id
@@ -1680,10 +1802,10 @@ export class PostgresStore implements Store {
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
       SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
         kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
-          'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
+          'harnessId', COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text),
           'harnessName', COALESCE(payload->>'harnessName', CASE
-            WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
-            THEN ${harnessName}::text ELSE payload->>'harnessId' END)
+            WHEN COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text) = ${source.harnessId}
+            THEN ${harnessName}::text ELSE COALESCE(payload->>'harnessId', author.harness_id) END)
         ) || CASE WHEN kind = 'assistant_delta' AND run_id IS NOT NULL AND EXISTS (
           SELECT 1 FROM session_events completed
           WHERE completed.session_id = original.session_id AND completed.run_id = original.run_id
@@ -1692,6 +1814,8 @@ export class PostgresStore implements Store {
         || CASE WHEN run_id IS NOT NULL THEN jsonb_build_object('sourceRunId', run_id) ELSE '{}'::jsonb END,
         created_at
       FROM session_events original
+      LEFT JOIN (SELECT id AS author_run, harness_id FROM runs WHERE session_id = ${source.id}) author
+        ON author.author_run = original.run_id
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
@@ -1728,11 +1852,12 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
         payload->'uploads' AS uploads, payload->'taskOrigin' AS "taskOrigin",
         payload->'reportToParent' AS "reportToParent", payload->'background' AS background,
-        payload->'interactive' AS interactive FROM session_events
+        payload->'interactive' AS interactive, payload->'userAuthored' AS "userAuthored",
+        payload->'ownerSchedule' AS "ownerSchedule" FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -1922,6 +2047,7 @@ export class PostgresStore implements Store {
           visibility: b.visibility ?? "private",
           chatGuests: b.chatGuests ?? [],
           workspaceEdit: b.workspaceEdit ?? null,
+          incognito: b.incognito ?? false,
           mcpAccess: b.mcpAccess ?? "all",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
@@ -1929,6 +2055,7 @@ export class PostgresStore implements Store {
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
           githubIdentity: b.githubIdentity ?? "owner",
+          schedulePaused: b.schedulePaused ?? false,
           enabled: b.enabled,
           updatedAt: new Date(b.updatedAt),
         },
@@ -1990,11 +2117,14 @@ export class PostgresStore implements Store {
     return result.rows[0] ? OutcomeDataSchema.parse(result.rows[0].data ?? {}) : null
   }
 
-  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
     return this.db.transaction(async tx => {
       const result = await tx.execute<{ data: unknown }>(sql`SELECT data FROM outcomes WHERE id = ${id} FOR UPDATE`)
       if (!result.rows[0]) return null
-      const next = OutcomeDataSchema.parse(update(OutcomeDataSchema.parse(result.rows[0].data ?? {})))
+      const current = OutcomeDataSchema.parse(result.rows[0].data ?? {})
+      const fresh = !claim || (await tx.execute(sql`INSERT INTO outcome_counts (outcome_id, key) VALUES (${id}, ${claim(current)})
+        ON CONFLICT DO NOTHING RETURNING key`)).rows.length > 0
+      const next = OutcomeDataSchema.parse(update(current, fresh))
       await tx.execute(sql`UPDATE outcomes SET data = ${JSON.stringify(next)}::jsonb WHERE id = ${id}`)
       return next
     })
@@ -2162,11 +2292,11 @@ export class PostgresStore implements Store {
     await this.db.delete(webhookDeliveriesTable).where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
   }
 
-  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "sessionIds" | "updatedAt">): Promise<SessionPullRequest> {
     const sameHead = sql`${sessionPullRequestsTable.headSha} = excluded.head_sha`
     const [row] = await this.db
       .insert(sessionPullRequestsTable)
-      .values({ ...pr, repository: pr.repository.toLowerCase(), closeCheckAt: pr.closeCheckAt ? new Date(pr.closeCheckAt) : null })
+      .values({ ...pr, repository: pr.repository.toLowerCase(), sessionIds: [pr.sessionId], closeCheckAt: pr.closeCheckAt ? new Date(pr.closeCheckAt) : null })
       .onConflictDoUpdate({
         target: [sessionPullRequestsTable.repository, sessionPullRequestsTable.prNumber],
         // Publishing can finish after a close webhook. Keep its queued check on
@@ -2174,6 +2304,11 @@ export class PostgresStore implements Store {
         setWhere: ne(sessionPullRequestsTable.status, "merged"),
         set: {
           sessionId: pr.sessionId,
+          // Keep every past publisher: rows from before session_ids existed fold their owner in first.
+          sessionIds: sql`array_append(array_remove(
+            CASE WHEN ${sessionPullRequestsTable.sessionId} = ANY(${sessionPullRequestsTable.sessionIds}) THEN ${sessionPullRequestsTable.sessionIds}
+                 ELSE array_append(${sessionPullRequestsTable.sessionIds}, ${sessionPullRequestsTable.sessionId}) END,
+            excluded.session_id), excluded.session_id)`,
           branch: pr.branch,
           headSha: pr.headSha,
           status: sql`CASE WHEN ${sameHead} THEN ${sessionPullRequestsTable.status} ELSE excluded.status END`,
@@ -2217,8 +2352,10 @@ export class PostgresStore implements Store {
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const pr = sessionPullRequestsTable
     const rows = await this.db.select().from(pr)
-      .where(and(lte(pr.closeCheckAt, new Date(now)), ne(pr.status, "merged")))
-      .orderBy(asc(pr.closeCheckAt), asc(pr.repository), asc(pr.prNumber))
+      .where(or(and(lte(pr.closeCheckAt, new Date(now)), ne(pr.status, "merged")),
+        and(isNull(pr.closeCheckAt), inArray(pr.status, ["open", "clean"]),
+          lte(pr.updatedAt, new Date(Date.parse(now) - OPEN_CHECK_INTERVAL_MS)))))
+      .orderBy(asc(pr.closeCheckAt), asc(pr.updatedAt), asc(pr.repository), asc(pr.prNumber))
       .limit(CLOSE_CHECK_BATCH_SIZE)
     return rows.map(mapSessionPullRequest)
   }
@@ -2227,7 +2364,9 @@ export class PostgresStore implements Store {
     if (sessionIds && sessionIds.length === 0) return []
     const query = this.db.select().from(sessionPullRequestsTable)
     const rows = sessionIds
-      ? await query.where(inArray(sessionPullRequestsTable.sessionId, sessionIds)).orderBy(desc(sessionPullRequestsTable.updatedAt))
+      ? await query.where(sql`${sessionPullRequestsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])
+          OR ${sessionPullRequestsTable.sessionIds} && ${sql.param(sessionIds)}::text[]`)
+        .orderBy(desc(sessionPullRequestsTable.updatedAt))
       : await query.orderBy(desc(sessionPullRequestsTable.updatedAt))
     return rows.map(mapSessionPullRequest)
   }
@@ -2419,6 +2558,24 @@ export class MemoryStore implements Store {
   async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }
+  async listPublications(sessionIds: string[]) {
+    const latest = new Map<string, SessionEvent>()
+    for (const sessionId of new Set(sessionIds)) for (const event of this.events.get(sessionId) ?? []) {
+      if (event.kind === "artifact_published" || event.kind === "preview_published") {
+        latest.set(`${sessionId}:${event.kind}:${event.payload.id}`, event)
+      }
+    }
+    return [...latest.values()].sort((a, b) => b.seq - a.seq)
+      .map(({ sessionId, kind, payload }) => ({ sessionId, kind, payload }))
+  }
+  async latestAnswers(sessionIds: string[]) {
+    const answers = new Map<string, string>()
+    for (const id of sessionIds) {
+      const answer = this.events.get(id)?.findLast(event => event.kind === "assistant_message")
+      if (answer) answers.set(id, typeof answer.payload.text === "string" ? answer.payload.text : "")
+    }
+    return answers
+  }
   async previewSessionId(id: string, ownerId: string) {
     for (const [sessionId, events] of this.events) {
       if (this.sessions.get(sessionId)?.userId === ownerId && events.some(event => event.kind === "preview_published" && event.payload.id === id)) return sessionId
@@ -2526,6 +2683,13 @@ export class MemoryStore implements Store {
     }).length
   }
 
+  async automationRunStatuses(automationId: string): Promise<Record<string, RunStatus>> {
+    return Object.fromEntries([...this.runs.values()].filter(run => {
+      const session = this.sessions.get(run.sessionId)
+      return session?.automationId === automationId && run.operationKey === session.taskKey
+    }).map(run => [run.sessionId, run.status]))
+  }
+
   async noteAutomationRun(id: string) {
     const auto = this.automations.get(id)
     if (auto) auto.lastRunAt = new Date().toISOString()
@@ -2562,6 +2726,8 @@ export class MemoryStore implements Store {
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
   private runTimings = new Map<string, Set<string>>()
+  private runGitHubDenials = new Map<string, Record<string, string>>()
+  private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
   /** Pins on other people's sessions, by user and then session. */
   private memberPins = new Map<string, Map<string, boolean>>()
@@ -2572,6 +2738,7 @@ export class MemoryStore implements Store {
   private bots = new Map<string, Bot>()
   private outcomes = new Map<string, Outcome>()
   private outcomeData = new Map<string, OutcomeData>()
+  private readonly outcomeCounts = new Set<string>()
   private outcomePosts: OutcomePost[] = []
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
@@ -2678,6 +2845,9 @@ export class MemoryStore implements Store {
     const s = this.sessions.get(id)
     return s ? { ...s } : null
   }
+  async sessionExists(id: string): Promise<boolean> {
+    return this.sessions.has(id)
+  }
   async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
     const sessions = [...this.sessions.values()]
       .filter((s) => !userId || s.userId === userId)
@@ -2740,6 +2910,16 @@ export class MemoryStore implements Store {
     }
     return results
   }
+  async hideBotSessions(botId: string, userId: string): Promise<void> {
+    const owned = [...this.sessions.values()].filter(session => session.userId === userId)
+    const pending = owned.filter(session => session.botId === botId)
+    for (const session of pending) {
+      session.incognito = true
+      pending.push(...owned.filter(child => !pending.includes(child)
+        && (child.parentSessionId === session.id || child.linkedFromSessionId === session.id)))
+    }
+    this.notifyUserSessions(userId)
+  }
   async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
     const existing = this.sessions.get(id)
     if (!existing) return null
@@ -2747,6 +2927,9 @@ export class MemoryStore implements Store {
     this.sessions.set(id, next)
     this.notifyUserSessions(next.userId)
     return { ...next }
+  }
+  async acknowledgeAsk(id: string, ask: string): Promise<void> {
+    if (this.sessions.get(id)?.needsYou === ask) await this.updateSession(id, { needsYou: null })
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
@@ -2808,11 +2991,32 @@ export class MemoryStore implements Store {
     const r = this.runs.get(id)
     return r ? { ...r } : null
   }
-  async claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean> {
+  async githubPermissionDenials(runId: string) {
+    return this.runGitHubDenials.get(runId) ?? {}
+  }
+  async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
+    if (this.runs.has(runId)) this.runGitHubDenials.set(runId, { ...this.runGitHubDenials.get(runId), [key]: permission })
+  }
+  async getMoyaiApiDenial(runId: string, key: string) {
+    return this.runApiDenials.get(runId)?.get(key)
+  }
+  async recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial) {
+    const run = this.runs.get(runId)
+    if (!run || run.finishedAt) return
+    let denials = this.runApiDenials.get(runId)
+    if (!denials) this.runApiDenials.set(runId, denials = new Map())
+    if (denials.size < MAX_RUN_API_DENIALS && !denials.has(key)) denials.set(key, denial)
+  }
+  async clearMoyaiApiDenials(runId: string) {
+    this.runApiDenials.delete(runId)
+  }
+  async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
     if (!this.runs.has(id)) return false
     let timings = this.runTimings.get(id)
     if (!timings) this.runTimings.set(id, timings = new Set())
-    if (timings.has(phase)) return false
+    // Legacy per-surface "web" / "slack" keys also count as a visible claim.
+    const alreadyClaimed = phase === "visible" ? ["visible", "web", "slack"] : [phase]
+    if (alreadyClaimed.some(key => timings.has(key))) return false
     timings.add(phase)
     return true
   }
@@ -2882,8 +3086,12 @@ export class MemoryStore implements Store {
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const existing = this.runs.get(id)
     if (!existing) return null
-    const next: Run = { ...existing, ...patch, initiatorUserId: existing.initiatorUserId, initiatorSource: existing.initiatorSource }
+    const next: Run = {
+      ...existing, ...patch, initiatorUserId: existing.initiatorUserId, initiatorSource: existing.initiatorSource,
+      executingAt: existing.executingAt ?? patch.executingAt ?? null,
+    }
     this.runs.set(id, next)
+    if (patch.finishedAt) this.runApiDenials.delete(id)
     return { ...next }
   }
 
@@ -2923,6 +3131,7 @@ export class MemoryStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
+      session.needsYou = null
       this.notifyUserSessions(session.userId)
     }
     return evt
@@ -2950,7 +3159,8 @@ export class MemoryStore implements Store {
         if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
       }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
-        const harnessId = String(payload.harnessId ?? source.harnessId)
+        const author = event.runId ? this.runs.get(event.runId) : undefined
+        const harnessId = String(payload.harnessId ?? (author?.sessionId === source.id ? author.harnessId : source.harnessId))
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
       }
       if (event.kind === "assistant_delta" && event.runId && completed.has(event.runId)) {
@@ -2968,7 +3178,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true, userAuthored: event.payload.userAuthored === true, ownerSchedule: event.payload.ownerSchedule === true }
   }
 
   async pendingTaskFollowup(sessionId: string) {
@@ -3145,10 +3355,12 @@ export class MemoryStore implements Store {
     return data ? structuredClone(data) : null
   }
 
-  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
     const data = this.outcomeData.get(id)
     if (!data) return null
-    const next = OutcomeDataSchema.parse(update(structuredClone(data)))
+    const key = claim && JSON.stringify([id, claim(data)])
+    const next = OutcomeDataSchema.parse(update(structuredClone(data), !key || !this.outcomeCounts.has(key)))
+    if (key) this.outcomeCounts.add(key)
     this.outcomeData.set(id, next)
     return structuredClone(next)
   }
@@ -3222,7 +3434,7 @@ export class MemoryStore implements Store {
 
   private pullRequests = new Map<string, SessionPullRequest>()
 
-  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "sessionIds" | "updatedAt">): Promise<SessionPullRequest> {
     const repository = pr.repository.toLowerCase()
     const existing = this.pullRequests.get(`${repository}#${pr.prNumber}`)
     if (existing?.status === "merged") return { ...existing }
@@ -3230,6 +3442,8 @@ export class MemoryStore implements Store {
     const saved: SessionPullRequest = {
       ...pr,
       repository,
+      // Every past publisher keeps its link when a newer session takes over.
+      sessionIds: [...(existing?.sessionIds ?? []).filter(id => id !== pr.sessionId), pr.sessionId],
       status: current?.status ?? pr.status,
       closeCheckAt: existing ? existing.closeCheckAt : isoCloseCheck(pr.closeCheckAt),
       updatedAt: new Date().toISOString(),
@@ -3259,9 +3473,12 @@ export class MemoryStore implements Store {
   }
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const cutoff = new Date(now).toISOString()
+    const stale = new Date(Date.parse(now) - OPEN_CHECK_INTERVAL_MS).toISOString()
     return [...this.pullRequests.values()]
-      .filter(pr => pr.status !== "merged" && pr.closeCheckAt && pr.closeCheckAt <= cutoff)
-      .sort((a, b) => a.closeCheckAt!.localeCompare(b.closeCheckAt!) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
+      .filter(pr => pr.closeCheckAt ? pr.status !== "merged" && pr.closeCheckAt <= cutoff
+        : (pr.status === "open" || pr.status === "clean") && pr.updatedAt <= stale)
+      // Postgres sorts missing times last, so pending closes go first here too.
+      .sort((a, b) => (a.closeCheckAt ?? "9999").localeCompare(b.closeCheckAt ?? "9999") || a.updatedAt.localeCompare(b.updatedAt) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
       .slice(0, CLOSE_CHECK_BATCH_SIZE)
       .map(pr => ({ ...pr }))
   }
@@ -3269,7 +3486,7 @@ export class MemoryStore implements Store {
     if (sessionIds && sessionIds.length === 0) return []
     const wanted = sessionIds ? new Set(sessionIds) : null
     return [...this.pullRequests.values()]
-      .filter(pr => !wanted || wanted.has(pr.sessionId))
+      .filter(pr => !wanted || wanted.has(pr.sessionId) || pr.sessionIds.some(id => wanted.has(id)))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map(pr => ({ ...pr }))
   }
@@ -3425,12 +3642,15 @@ export class MemoryStore implements Store {
   }
 }
 
-function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string })[]) {
+export function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string; sessionIds?: string[] | null })[]) {
   const bySession = new Map<string, SessionPullRequestSummary[]>()
-  for (const { sessionId, repository, prNumber, branch, status } of rows) {
-    const summaries = bySession.get(sessionId) ?? []
-    summaries.push({ repository, prNumber, branch, status: status === "clean" ? "open" : status })
-    bySession.set(sessionId, summaries)
+  for (const { sessionId, sessionIds, repository, prNumber, branch, status } of rows) {
+    // Every session that ever published the pull request keeps its link, not just the current owner.
+    for (const id of new Set([...(sessionIds ?? []), sessionId])) {
+      const summaries = bySession.get(id) ?? []
+      summaries.push({ repository, prNumber, branch, status: status === "clean" ? "open" : status })
+      bySession.set(id, summaries)
+    }
   }
   return bySession
 }
@@ -3448,11 +3668,12 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
-  const { ttfrObservations: _ttfrObservations, ...run } = r
+  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
   return {
     ...run,
     status: r.status as Run["status"],
     startedAt: toIso(r.startedAt),
+    executingAt: r.executingAt ? toIso(r.executingAt) : null,
     finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,
   }
 }
@@ -3489,6 +3710,8 @@ function isoCloseCheck(value?: string | null) {
 function mapSessionPullRequest(r: typeof sessionPullRequestsTable.$inferSelect): SessionPullRequest {
   return {
     ...r,
+    // Rows from before session_ids existed know only their current owner.
+    sessionIds: r.sessionIds.includes(r.sessionId) ? r.sessionIds : [...r.sessionIds, r.sessionId],
     status: r.status as SessionPullRequest["status"],
     closeCheckAt: r.closeCheckAt?.toISOString() ?? null,
     updatedAt: toIso(r.updatedAt),

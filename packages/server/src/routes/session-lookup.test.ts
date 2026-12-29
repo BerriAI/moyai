@@ -68,6 +68,7 @@ describe("session lookup MCP", () => {
     const call = toolCaller(app, config, store)
 
     const mine = await orchestrator.createSession({ userId: "alex", title: "Fix kubernetes deploy" })
+    const secret = await store.createSession({ ...mine, id: "sess-secret", title: "private", incognito: true })
     const other = await orchestrator.createSession({ userId: "alex", title: "Investigate flaky tests" })
     const foreign = await orchestrator.createSession({ userId: "sam", title: "Secret kubernetes work" })
     await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky" })
@@ -92,6 +93,15 @@ describe("session lookup MCP", () => {
     // Title and transcript search stay within the owner's scope.
     const byTitle = await call("run-mine", undefined, "search_sessions", { query: "kubernetes" })
     assert.deepEqual(JSON.parse(byTitle.result!.content[0].text).sessions.map((s: { id: string }) => s.id), [mine.id])
+    // A more recent matching incognito chat never takes a result slot from an ordinary session.
+    await store.appendEvent(secret.id, null, "user_message", { text: "secret note about kubernetes" })
+    await store.updateSession(secret.id, { updatedAt: new Date(Date.now() + 60_000).toISOString() })
+    for (const args of [{ query: "kubernetes", limit: 1 }, { limit: 1 }]) {
+      const limited = await call("run-mine", undefined, "search_sessions", args)
+      const ids = JSON.parse(limited.result!.content[0].text).sessions.map((s: { id: string }) => s.id)
+      assert.equal(ids.length, 1)
+      assert.notEqual(ids[0], secret.id)
+    }
     const byContent = await call("run-mine", undefined, "search_sessions", { query: "temporal timeout" })
     const contentMatches = JSON.parse(byContent.result!.content[0].text).sessions as Array<{ id: string; match?: string }>
     assert.deepEqual(contentMatches.map(s => s.id), [other.id])
@@ -111,7 +121,7 @@ describe("session lookup MCP", () => {
     assert.deepEqual(JSON.parse(paged.result!.content[0].text).messages.map((m: { role: string }) => m.role), ["user"])
 
     // Another user's session reads as missing, exactly like a nonexistent one.
-    for (const sessionId of [foreign.id, "sess-missing"]) {
+    for (const sessionId of [foreign.id, secret.id, "sess-missing"]) {
       const denied = await call("run-mine", undefined, "read_session", { sessionId })
       assert.notEqual(denied.result!.isError, true)
       assert.deepEqual(JSON.parse(denied.result!.content[0].text), {

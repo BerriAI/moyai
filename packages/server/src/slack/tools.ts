@@ -10,8 +10,9 @@ import { withSlackAuthorship } from "./avatar.js"
 import { dmSessionTag } from "./dm-metadata.js"
 import { result } from "./result.js"
 import { registerSearch } from "./search.js"
+import { postWithTables, slackTableBlocks } from "./tables.js"
 import { pageInfo, replyPage, threadMessage } from "./thread.js"
-import { formatSlackReply } from "./workspace.js"
+import { formatSlackPart, formatSlackReply } from "./workspace.js"
 
 const cursor = z.string().optional().describe("nextCursor from the previous page")
 const connectorCardTtlMs = 30 * 60_000
@@ -84,7 +85,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
     inputSchema: { ...target, cursor },
   }, ({ channel, threadTs, cursor }) => result(async () => {
     const dest = await access.resolve({ channel, threadTs }, "read")
-    if (!dest.threadTs || dest.channel.startsWith("D")) throw new WorkspaceError("Choose a Slack channel thread.")
+    if (!dest.threadTs || dest.channel.startsWith("D")) throw new WorkspaceError("read_thread needs a channel thread. Pass a C or G channel ID and threadTs, the thread root timestamp.")
     const { messages, nextCursor, partial } = await replyPage(dest.bot, dest.channel, dest.threadTs, access.binding.botUserId, cursor)
     await access.channel(dest.channel)
     return { messages, nextCursor, partial }
@@ -92,7 +93,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const text = z.string().trim().min(1)
   const message = z.object({ ...target, text })
   const requestTs = z.string().regex(/^\d+\.\d+$/).optional().describe(
-    "Message ts of the latest Slack request. Include it when posting in the current channel after any live follow-up.",
+    "Message ts of the latest Slack request. Include it when posting after any live follow-up.",
   )
   const input = message.extend({ requestTs })
   const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
@@ -103,14 +104,15 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
         ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
-      const formatted = formatSlackReply(body)
-      const safeText = access.wake
+      const safe = (formatted: string) => access.wake
         ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
         : formatted
-      const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
+      const safeText = safe(formatSlackReply(body))
+      const tables = slackTableBlocks(body, part => safe(formatSlackPart(part)))
+      const sent = await withSlackAuthorship(publisher.author, author => postWithTables(tables, blocks => publisher.client.chat.postMessage({
         ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
-        channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, unfurl_links: false, unfurl_media: false,
-      }))
+        channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
+      })))
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
     }, async () => {
@@ -120,7 +122,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe(
-      access.wake ? "Originating channel ID" : "Current channel ID, a channel ID tagged or named in the request (find named ones with list_channels), or requested DM recipient’s user ID",
+      access.wake ? "Originating channel ID" : "Current channel ID, the ID of the channel the request asks for (find it with list_channels), or requested DM recipient’s user ID",
     )
     server.registerTool(slackToolNames.sendMessage, {
       description: access.wake
@@ -133,9 +135,9 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   }
   if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {
     server.registerTool(slackToolNames.startThread, {
-      description: "Post a top-level message in a channel tagged or named in the request and start a new Moyai session in that thread, owned by the requester. Replies in the new thread steer that session, not this one. Use only when the request asks for a new thread with its own session; for a plain top-level post, use send_message.",
+      description: "Post a top-level message in the channel the request asks for and start a new Moyai session in that thread, owned by the requester. Replies in the new thread steer that session, not this one. Use only when the request asks for a new thread with its own session; for a plain top-level post, use send_message.",
       inputSchema: z.object({
-        channel: z.string().regex(/^[CG][A-Z0-9]+$/).describe("Channel ID tagged or named in the request"),
+        channel: z.string().regex(/^[CG][A-Z0-9]+$/).describe("ID of the channel the request asks for"),
         text: text.describe("The thread's opening message. It is also the new session's opening request."),
         requestTs,
       }).strict(),

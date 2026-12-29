@@ -62,6 +62,15 @@ export class GatewaySettings {
     return this.config.authMode === "litellm" ? this.seedInput() : this.current()
   }
 
+  /** Agent registration is administration, not a user request. Only use the deployment
+   * credential at its original destination, even when users supply personal keys. */
+  async agentRegistrationConnection() {
+    const current = await this.botConnection()
+    if (!current || current.token) return current
+    const seed = this.seedInput()
+    return seed?.url === current.url ? seed : null
+  }
+
   async seed(): Promise<void> {
     const seed = this.seedInput()
     if (!seed) return

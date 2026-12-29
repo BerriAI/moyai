@@ -30,7 +30,7 @@ export const slackCommandHelp = [
   "• `!model` — show this session’s harness and model, with a dropdown and a Save button to pick another model",
   "• `!model <model-id>` — use another model in this session from the next turn",
   "• `!harness` — pick a harness from a dropdown and tap Save to switch",
-  "• `!harness <harness> [model-id]` — switch harnesses; the thread continues in a linked session",
+  "• `!harness <harness> [model-id]` — switch harnesses in this session when compatible",
   "• `!effort` — show this session’s reasoning effort, with a dropdown and a Save button when the model supports levels",
   "• `!effort <level>` — set the reasoning effort from the next turn; `!effort default` returns to the model’s default",
   "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
@@ -250,7 +250,7 @@ export class SlackSessionCommands {
     return `The ${disabled.name} harness is disabled by an administrator. Available harnesses: ${this.available(catalog)}.`
   }
 
-  /** The session this chat uses now. Loading catalogs takes time, and a harness switch meanwhile moves the chat to a linked session. */
+  /** The session this chat uses now. Loading catalogs takes time, and a harness switch meanwhile can move the chat to a linked session. */
   private async currentSession(request: SwitchRequest, sender: SenderProfile, session: Session) {
     const { installation, channel, threadTs } = request
     return await this.messages.conversationSession(
@@ -523,7 +523,7 @@ export class SlackSessionCommands {
     try {
       linked = await this.sessions.switchHarness({
         sessionId: session.id, harnessId: target.id, modelId, userId: session.userId,
-        loginRevision,
+        loginRevision, inPlace: true,
       })
     } catch (error) {
       if (error instanceof SessionBusy) return `${error.message} Try again after the current turn finishes.`
@@ -532,6 +532,7 @@ export class SlackSessionCommands {
       if (error instanceof Error && typeof statusCode === "number" && statusCode < 500) return error.message
       throw error
     }
+    if (linked.id === session.id) return `Switched to ${target.name} with model \`${linked.modelId}\` in this session${withLink(this.sessionLink(session.id))}.`
     const rebound = await this.messages.rebindConversation(
       installation, senderId, session.userId, slackConversationId(channel, threadTs), session.id, linked.id,
     )

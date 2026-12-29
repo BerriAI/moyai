@@ -1,16 +1,9 @@
-import type { BotActivity } from "@moyai/shared"
+import type { Session } from "@moyai/shared"
+import { needsYou, sessionBotId } from "./SessionHistory"
 
-export type WorkFilter = "all" | "working" | "done"
-
-export const workStatus = {
-  not_started: "Not started", queued: "Queued", running: "Working", waiting_approval: "Needs approval",
-  completed: "Done", failed: "Failed", interrupted: "Stopped",
-} satisfies Record<BotActivity["work"][number]["status"], string>
-
-export function filterBotWork(work: BotActivity["work"], filter: WorkFilter) {
-  if (filter === "all") return work
-  return work.filter(item => {
-    const done = item.status === "completed" || item.status === "failed" || item.status === "interrupted"
-    return filter === "done" ? done : !done && item.status !== "not_started"
-  })
+/** One line about a bot: whether it, or anything it started, is waiting for you or working. */
+export function botState(botId: string, sessions: Session[]) {
+  const own = sessions.filter(session => !session.sharedBy && sessionBotId(session, sessions) === botId)
+  if (own.some(session => session.status === "waiting_approval" || needsYou(session))) return "Needs you"
+  if (own.some(session => ["running", "allocating"].includes(session.status))) return "Working"
 }

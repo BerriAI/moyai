@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
-import { DEFAULT_HARNESSES, type RunnerTurnRequest } from "@moyai/shared"
+import { ALWAYS_LOAD_TOOL_META, DEFAULT_HARNESSES, type RunnerTurnRequest } from "@moyai/shared"
 import { ActivityTracker } from "./activity.js"
 import { registerAcpServer } from "./acp-server.js"
 import { ORCHESTRATION_SKILL_NAME } from "./orchestration-skill.js"
@@ -239,6 +239,24 @@ describe("built-in orchestration skill", () => {
 
     const started = await skills.begin(req, controller.signal)
     assert.ok(started?.skillServer, "Expected local skill server to start when orchestration is enabled")
+
+    // Claude Code sends only the names of unmarked MCP tools at first, and a
+    // prompt that says "load it with load_skill" gets a call with no name.
+    const toolsRes = await fetch(started.skillServer.url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${started.skillServer.token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "tools/list" }),
+    })
+    assert.equal(toolsRes.status, 200)
+    const toolsPayload = await toolsRes.json() as { result: { tools: Array<{ name: string; _meta?: unknown }> } }
+    assert.deepEqual(toolsPayload.result.tools.map(({ name, _meta }) => ({ name, _meta })), [
+      { name: "search_skills", _meta: ALWAYS_LOAD_TOOL_META },
+      { name: "load_skill", _meta: ALWAYS_LOAD_TOOL_META },
+    ])
 
     const searchRes = await fetch(started.skillServer.url, {
       method: "POST",

@@ -9,22 +9,23 @@ export interface AppState {
   background?: string
 }
 
-export class StateFile {
-  private state: AppState = {}
+/** A small JSON file of settings. The CLI keeps its sign-in in one, so only its owner can read it. */
+export class StateFile<State extends object = AppState> {
+  private state = {} as State
 
   constructor(private readonly path: string) {
     try {
       const saved: unknown = JSON.parse(readFileSync(path, "utf8"))
-      if (saved && typeof saved === "object") this.state = saved
+      if (saved && typeof saved === "object") this.state = saved as State
     } catch { /* First launch, or an unreadable file: start fresh. */ }
   }
 
-  get current(): Readonly<AppState> { return this.state }
+  get current(): Readonly<State> { return this.state }
 
-  update(patch: AppState) {
+  update(patch: Partial<State>) {
     this.state = { ...this.state, ...patch }
     mkdirSync(dirname(this.path), { recursive: true })
-    writeFileSync(this.path + ".tmp", JSON.stringify(this.state))
+    writeFileSync(this.path + ".tmp", JSON.stringify(this.state), { mode: 0o600 })
     renameSync(this.path + ".tmp", this.path)
   }
 }

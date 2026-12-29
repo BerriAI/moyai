@@ -58,6 +58,7 @@ export const BlueprintSchema = z.object({
   // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.
   cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
+  memoryRequest: z.string().optional(),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
@@ -88,6 +89,7 @@ export const BlueprintSchema = z.object({
   }).optional(),
   cleanupMode: z.enum(["idle_timeout", "after_turn"]).optional(),
   pluginSource: z.enum(["builtin", "custom"]).optional(),
+  inheritsDefaultImage: z.boolean().optional(),
   computerUseEnabled: z.boolean().optional(),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
@@ -96,6 +98,7 @@ export type Blueprint = z.infer<typeof BlueprintSchema>
 // Edit harnesses.json to change a harness's default permission mode or launch env. Current env defaults:
 // - claude-code MCP_TOOL_TIMEOUT=900000: a user sign-in can outlive the one-minute default tool timeout.
 // - claude-code CLAUDE_CODE_EFFORT_LEVEL=medium.
+// - claude-code CLAUDE_CODE_DISABLE_AUTO_MEMORY=1: use Moyai Knowledge instead of harness-local memory.
 // - codex CODEX_CONFIG enables network in workspace-write; OpenSandbox still constrains egress.
 export const DEFAULT_HARNESSES: HarnessEntry[] = z.array(HarnessEntrySchema).parse(rawHarnesses)
 
@@ -116,6 +119,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     cpuLimit: "1",
     cpuRequest: "500m",
     memoryLimit: "4Gi",
+    memoryRequest: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
     idleTimeoutSeconds: 900,

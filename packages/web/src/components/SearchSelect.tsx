@@ -13,6 +13,8 @@ export type Choice<T extends string> = {
   icon?: React.ReactNode
   badge?: { label: string; icon?: React.ReactNode }
   disabled?: boolean
+  // Listed ahead of other matches while searching.
+  searchFirst?: boolean
   // Heading shown above the first option of each run that shares it.
   group?: string
 }
@@ -37,7 +39,10 @@ export function SearchOptions<T extends string>({ label, options, value, onChoos
   const [highlight, setHighlight] = React.useState<T | undefined>(value)
   const list = React.useId()
   const wanted = query.trim().toLowerCase()
-  const filtered = options.filter(option => `${choiceLabel(option)} ${option.title ?? ""}`.toLowerCase().includes(wanted))
+  const matches = options.filter(option => `${choiceLabel(option)} ${option.title ?? ""}`.toLowerCase().includes(wanted))
+  const filtered = wanted
+    ? [...matches.filter(option => option.searchFirst), ...matches.filter(option => !option.searchFirst)]
+    : matches
   const enabled = disabled ? [] : filtered.filter(option => !option.disabled)
   const active = enabled.find(option => option.value === highlight) ?? enabled[0]
   const activeId = active && `${list}-${filtered.indexOf(active)}`

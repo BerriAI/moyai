@@ -7,6 +7,21 @@ export type ArtifactTab =
 
 export const tabKey = ({ kind, id }: ArtifactTab) => `${kind}:${id}`
 
+export function workspaceTab(file: string): ArtifactTab {
+  return { kind: "workspace", id: file, name: file.split("/").at(-1) ?? file }
+}
+
+/**
+ * The path the workspace file route accepts, or undefined for a file outside the workspace.
+ * A relative path stays unresolved: the harness may have run inside a checkout, not the workspace root.
+ */
+export function workspaceRelativePath(path: string) {
+  if (!path.startsWith("/workspace/")) return
+  const file = path.slice("/workspace/".length)
+  if (file.length > 1024 || file.includes("\\") || file.split("/").some(part => !part || part === "." || part === "..")) return
+  return file
+}
+
 export function tabHref(sessionId: string, tab: ArtifactTab) {
   return `${sessionPath(sessionId)}#${new URLSearchParams({ panel: tabKey(tab) })}`
 }
@@ -20,6 +35,16 @@ export function tabFromHash(hash: string): ArtifactTab | undefined {
   const id = encoded.slice(at + 1)
   if (!id || id.length > 4096 || !["artifact", "workspace", "preview"].includes(kind)) return
   return { kind: kind as ArtifactTab["kind"], id, name: kind === "workspace" ? id.split("/").at(-1) ?? id : kind === "preview" ? "Preview" : "Attachment" }
+}
+
+/** The artifact a link opens: a page in this app, or the same page on the gateway. */
+export function linkedArtifact(href: string, origin: string) {
+  try {
+    const url = new URL(href, origin)
+    const id = url.origin === origin && /^\/artifacts\/([^/]+)\/?$/.exec(url.pathname)?.[1]
+      || /^https?:$/.test(url.protocol) && /\/ui\/artifact\/?$/.test(url.pathname) && url.searchParams.get("id")
+    if (id && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return id.toLowerCase()
+  } catch { /* Invalid link. */ }
 }
 
 export function relativeDocumentPath(href: string, file: string) {

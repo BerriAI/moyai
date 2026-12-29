@@ -1,4 +1,4 @@
-import { BookOpen, FileText, Server, type LucideIcon } from "lucide-react"
+import { Bot, BookOpen, FileText, Server, type LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { Link } from "react-router"
 import { appRouteUrl, type CustomizationRoute } from "../appRoute"
@@ -10,6 +10,7 @@ const sections = [
   [{ tab: "customizations", section: "knowledge", q: "" }, "Knowledge", FileText],
   [{ tab: "customizations", section: "skills", skillName: null, q: "" }, "Skills", BookOpen],
   [{ tab: "customizations", section: "mcp", q: "" }, "MCPs", Server],
+  [{ tab: "customizations", section: "agents", q: "" }, "Agents", Bot],
 ] as const satisfies ReadonlyArray<readonly [CustomizationRoute, string, LucideIcon]>
 
 export function Customizations({ section, hasAccount, skillsEnabled, children }: {

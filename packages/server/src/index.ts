@@ -30,18 +30,18 @@ import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
-import { GatewaySpendClient } from "./gateway/spend.js"
-import { UsageAnalyticsService } from "./analytics/usage.js"
-import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
+import { registerPageUsageRoutes } from "./routes/page-usage.js"
 import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes, registerPostHogSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
 import { GatewayAppOptions } from "./gateway/app-options.js"
+import { A2AGatewayOptions } from "./gateway/a2a-gateway.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
@@ -59,6 +59,7 @@ import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
+import { registerIncognitoGuard } from "./runtime/incognito.js"
 import { registerOutcomeRoutes } from "./routes/outcomes.js"
 import { OutcomeService } from "./runtime/outcomes.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
@@ -143,6 +144,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const login = new GatewayLogin(config, store, gatewayOptions)
     sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+      gatewayUiRoot: () => login.gatewayUiRoot,
     })
   } else if (sso) {
     const settings = sso
@@ -172,7 +174,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
     } catch { /* telemetry must never block startup */ }
     readTelemetryEnabled(store).then(enabled => {
-      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Security & privacy > Telemetry.")
+      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP, skills and page usage to LiteLLM. Turn it off in Settings > Security & privacy > Telemetry.")
     }, () => {})
     stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
   }
@@ -355,8 +357,15 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store, profiles })
   registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
+  registerPageUsageRoutes(app, config, store, telemetryAvailable ? mainPool : undefined)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
-  registerAppSettingsRoutes(app, config, gatewayOptions)
+  const botSettings = gatewaySettings ?? new GatewaySettings(config, store)
+  const a2aGateway = new A2AGatewayOptions(config, store, botSettings)
+  const syncAgents = () => {
+    if (gatewayLogin) void syncBotAgents(config, store, botSettings, a2aGateway)
+      .catch(() => app.log.warn("Bot A2A registration failed. Will retry."))
+  }
+  registerAppSettingsRoutes(app, config, gatewayOptions, a2aGateway, syncAgents)
   registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
@@ -365,16 +374,15 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
-  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions))
-  registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
-    gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
+    gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
   }
   const syncBots = () => {
+    syncAgents()
     void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
   }
   if (gateway.botKnowledge) {
@@ -385,17 +393,20 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
-  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService)
-  registerOutcomeRoutes(app, config, outcomeService)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
+    slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))),
+    a2aGateway)
+  registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow, a2aGateway)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
