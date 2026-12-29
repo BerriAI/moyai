@@ -9,7 +9,15 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/hermes-python UV_PROJECT_ENVIRONMENT=/opt/hermes
 RUN curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/v1.0.4 -o /tmp/hermes.tar.gz && \
     echo '58ea134a2a8805555c71f23abbcd95693c4d84e007138a14f2894c5c24d64b5a  /tmp/hermes.tar.gz' | sha256sum -c - && \
     mkdir /opt/hermes-src && tar -xz --strip-components=1 -C /opt/hermes-src -f /tmp/hermes.tar.gz && \
+    # Hermes locks urllib3 2.8.0, which has known vulnerabilities. Its plugin installer reads \
+    # uv.lock to learn what the venv provides, so the lock moves with the install. \
+    uv lock --directory /opt/hermes-src --python 3.14 --upgrade-package urllib3==2.8.1 && \
+    grep -q 'sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435' /opt/hermes-src/uv.lock && \
     uv sync --directory /opt/hermes-src --python 3.14 --locked --no-dev --extra acp && \
+    # Image scanners report every package a lockfile names, and the copy of pip that \
+    # uv's Python installs. Hermes runs without either. \
+    find /opt/hermes-src \( -name flake.lock -o -name pnpm-lock.yaml -o -name package-lock.json \) -delete && \
+    rm -rf /opt/hermes-python/*/bin/pip* /opt/hermes-python/*/lib/python*/site-packages/pip* && \
     mv /opt/hermes/bin/hermes /opt/hermes/bin/hermes-cli && \
     rm /tmp/hermes.tar.gz
 COPY packages/runner/hermes-acp-plugin-recovery.patch /tmp/hermes-acp-plugin-recovery.patch
@@ -44,7 +52,10 @@ RUN --mount=type=cache,target=/root/.npm \
     cd packages/server && \
     binary="$(node -p 'require("@temporalio/core-bridge/common.js").getPrebuiltPath()')" && \
     target="$(dirname "$binary")" && \
-    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} +
+    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} + && \
+    # The prebuilt bridge is all that runs. Its Rust sources only add lockfiles for scanners to report. \
+    bridge="$(dirname "$(dirname "$target")")" && \
+    rm -rf "$bridge/sdk-core" "$bridge/Cargo.lock"
 
 FROM node AS builder
 WORKDIR /app
@@ -143,7 +154,7 @@ RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \
 ENV MOYAI_ISOLATE_HARNESS=true
 COPY packages/runner/src/computer/terminal.py /usr/local/lib/moyai-terminal.py
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
-COPY --from=prod-deps /app/package.json /app/package-lock.json ./
+COPY --from=prod-deps /app/package.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
 COPY --from=prod-deps /app/packages/runner/package.json ./packages/runner/
 COPY --from=prod-deps /app/packages/server/package.json ./packages/server/
@@ -162,6 +173,8 @@ RUN --network=none python3 -m venv /tmp/venv-smoke && \
     /tmp/venv-smoke/bin/python3 -m pip --version && \
     rm -rf /tmp/venv-smoke
 RUN --network=none cd packages/server && node -e 'require("@temporalio/worker")'
+RUN --network=none --mount=type=bind,source=packages/runner/test/image-contents.py,target=/tmp/image-contents.py \
+    /opt/hermes/bin/python /tmp/image-contents.py
 RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
     python3 /tmp/agent-isolation.py && rm /workspace/child.pid
 
