@@ -73,7 +73,7 @@ import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settin
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
-  LIVE_SAVE_ARCHIVE_BUDGET_MS, LIVE_SAVE_BUDGET_MS, LIVE_SAVE_IDLE_MS, LIVE_SAVE_MAX_BYTES,
+  LIVE_SAVE_ARCHIVE_BUDGET_MS, LIVE_SAVE_BUDGET_MS, LIVE_SAVE_CONCURRENCY, LIVE_SAVE_IDLE_MS, LIVE_SAVE_MAX_BYTES,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError, GitHubToolGuidanceError, localHandoffInstructions } from "../github.js"
 import { findDirectoryUser } from "../auth/accounts.js"
@@ -320,6 +320,11 @@ function savedSinceLastActive(session: Session): boolean {
   return savedAt !== undefined && Number(savedAt) >= Date.parse(session.lastActiveAt)
 }
 
+/** Whether a checkpoint is stopping the agent's processes to release the sandbox. A live save leaves them running. */
+function releasingSandbox(session: Session): boolean {
+  return session.status === "checkpointing" && !session.checkpointKeepsSandbox
+}
+
 /** Refusals that are part of normal operation, so their spans are not counted as failed checkpoints. */
 function checkpointSkipReason(error: unknown): string | undefined {
   if (error instanceof CheckpointSkipped) return error.skipReason
@@ -505,11 +510,10 @@ export class SessionOrchestrator {
   private reaperTimer: NodeJS.Timeout | null = null
   /** When this replica last renewed the lease of a session that is waiting to retry an idle checkpoint. */
   private readonly idleCheckpointRenewals = new Map<string, number>()
-  /**
-   * Live saves this replica will not repeat, by session: the lastActiveAt it already tried, or the
-   * sandboxId when the workspace is too big or slow to save live at all.
-   */
+  /** The lastActiveAt of the live save this replica already tried for a session, so it is not repeated. */
   private readonly liveSaveAttempts = new Map<string, string>()
+  /** Whether an earlier sweep is still saving idle workspaces. */
+  private savingIdleSessions = false
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
@@ -1737,7 +1741,7 @@ export class SessionOrchestrator {
 
   async computerTarget(session: Session) {
     const key = this.computerKey(session)
-    if (!key || !session.sandboxId || !session.sandboxEndpoint || session.status === "checkpointing") return
+    if (!key || !session.sandboxId || !session.sandboxEndpoint || releasingSandbox(session)) return
     const { endpoint, headers } = await this.runner(session)
     return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
   }
@@ -1757,7 +1761,7 @@ export class SessionOrchestrator {
 
   async previewTarget(session: Session) {
     const key = this.previewKey(session)
-    if (!key || !session.sandboxEndpoint || ["archived", "checkpointing"].includes(session.status)) return
+    if (!key || !session.sandboxEndpoint || session.status === "archived" || releasingSandbox(session)) return
     const { endpoint, headers } = await this.runner(session)
     return { endpoint, headers: { ...headers, "x-moyai-preview-key": key } }
   }
@@ -3972,6 +3976,10 @@ export class SessionOrchestrator {
         if (save && savedSinceLastActive(current)) {
           throw new CheckpointSkipped(`Session ${sessionId} is already saved`, "already_saved")
         }
+        // Or found it too large or slow to save while it runs, which holds for as long as it keeps this sandbox.
+        if (save && current.liveSaveRefusedFor === current.sandboxId) {
+          throw new CheckpointSkipped(`Session ${sessionId} is saved only on release`, "live_save_refused")
+        }
         if ((idle || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
           throw new SessionHasUnfinishedRun()
         }
@@ -3983,6 +3991,7 @@ export class SessionOrchestrator {
         const checkpointStartedAt = new Date().toISOString()
         await tx.updateSession(sessionId, {
           status: "checkpointing", checkpointStartedAt, checkpointAfterFailure: current.status === "failed",
+          checkpointKeepsSandbox: save,
         })
         return { claimed: current, checkpointStartedAt }
       })
@@ -4082,8 +4091,11 @@ export class SessionOrchestrator {
           // The delay is saved in the write that returns the session to idle, so no replica sees it idle
           // without the delay. It is keyed to the session as claimed, under the session lock.
           const idleCheckpointRetry = idleReap ? nextIdleCheckpointRetry(claimed, err) : undefined
+          // Saved with the session so no replica builds the same archive again, including after a restart.
+          const refused = save && (err instanceof CheckpointTooLarge || err instanceof CheckpointArchiveDeadlineExceeded)
           this.dispatchTaskFollowup(await this.finishCheckpoint(session, checkpointStartedAt, {
             status: claimed.status, ...(idleCheckpointRetry && { idleCheckpointRetry }),
+            ...(refused && { liveSaveRefusedFor: session.sandboxId }),
           }))
         }
         throw err
@@ -4604,8 +4616,10 @@ export class SessionOrchestrator {
         const startedAt = current.checkpointStartedAt
         // The attempt died without saving its delay, so it counts as a failure here. Otherwise the next
         // sweep would retry at once, whatever stopped the checkpoint. A delay that was already waiting,
-        // under a checkpoint the reaper did not start, is kept.
-        const idleCheckpointRetry = nextIdleCheckpointRetry(current, new Error("Checkpoint abandoned"))
+        // under a checkpoint the reaper did not start, is kept. An abandoned live save records none: it is
+        // best effort and must not delay the release.
+        const idleCheckpointRetry = current.checkpointKeepsSandbox
+          ? undefined : nextIdleCheckpointRetry(current, new Error("Checkpoint abandoned"))
         const updated = await tx.updateSession(s.id, {
           status: "idle", checkpointStartedAt: null, ...(idleCheckpointRetry && { idleCheckpointRetry }),
         })
@@ -4626,30 +4640,34 @@ export class SessionOrchestrator {
     }
   }
 
+  private wantsLiveSave(s: Session, now: number): boolean {
+    return now - Date.parse(s.lastActiveAt) >= LIVE_SAVE_IDLE_MS && !savedSinceLastActive(s) &&
+      s.liveSaveRefusedFor !== s.sandboxId && this.liveSaveAttempts.get(s.id) !== s.lastActiveAt
+  }
+
   /**
    * Saves an idle session's workspace without pausing it, so a sandbox lost before the idle timeout
    * costs little work. Best effort: the checkpoint taken on release does not depend on it.
    */
   private async saveIdleSession(s: Session, now: number): Promise<void> {
-    if (now - Date.parse(s.lastActiveAt) < LIVE_SAVE_IDLE_MS || savedSinceLastActive(s)) return
-    const attempted = this.liveSaveAttempts.get(s.id)
-    if (attempted === s.lastActiveAt || attempted === s.sandboxId) return
+    if (!this.wantsLiveSave(s, now)) return
     this.liveSaveAttempts.set(s.id, s.lastActiveAt)
     try {
       await this.checkpointAndRelease(s.id, undefined, "save")
     } catch (error) {
-      if (error instanceof CheckpointTooLarge || error instanceof CheckpointArchiveDeadlineExceeded) {
-        this.liveSaveAttempts.set(s.id, s.sandboxId!)
-      } else if (!backsOffIdleCheckpoint(error) && !isUnusableSandbox(error)) {
+      const busy = error instanceof CheckpointSkipped && error.skipReason === "workspace_busy"
+      if (busy || (!backsOffIdleCheckpoint(error) && !isUnusableSandbox(error))) {
         // Work was still active, so try again on the next sweep.
         this.liveSaveAttempts.delete(s.id)
-      } else if (!checkpointSkipReason(error)) {
+      } else if (!checkpointSkipReason(error) &&
+          !(error instanceof CheckpointTooLarge || error instanceof CheckpointArchiveDeadlineExceeded)) {
         console.warn(`Could not save idle workspace: sessionId=${s.id} errorClass=${error?.constructor?.name ?? "Error"}`)
       }
     }
   }
 
-  private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
+  /** `unsaved` collects sessions that are not due for release and may need a live save. */
+  private async reapIdleSession(s: Session, now = Date.now(), unsaved?: Session[]): Promise<boolean> {
     if (s.status === "checkpointing") {
       await this.recoverAbandonedCheckpoint(s, now)
       return false
@@ -4660,7 +4678,7 @@ export class SessionOrchestrator {
     const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??
       blueprint?.idleTimeoutSeconds ?? runtime.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) {
-      await this.saveIdleSession(s, now)
+      if (this.wantsLiveSave(s, now)) unsaved?.push(s)
       return false
     }
     // The backoff lives on the session so every replica shares it and a restart keeps it. The sweep's
@@ -4747,13 +4765,23 @@ export class SessionOrchestrator {
     for (const s of sessions) await this.recoverAbandonedCheckpoint(s, now)
     await this.sandboxRegistry.refreshIfStale()
     let released = 0
+    const unsaved: Session[] = []
     for (const s of sessions) {
       if (s.status === "checkpointing") continue
-      const reaped = await this.reapIdleSession(s, now).catch(() => {
+      const reaped = await this.reapIdleSession(s, now, unsaved).catch(() => {
         console.warn(`Could not check idle sandbox for session ${s.id}.`)
         return false
       })
       if (reaped) released += 1
+    }
+    // Live saves run after the release checks and lease renewals, a few at a time, so a slow archive holds
+    // up neither. A sweep that starts while they are still running leaves its saves to the next one.
+    if (unsaved.length && !this.savingIdleSessions) {
+      this.savingIdleSessions = true
+      const queue = unsaved.values()
+      await Promise.all(Array.from({ length: LIVE_SAVE_CONCURRENCY }, async () => {
+        for (const s of queue) await this.saveIdleSession(s, now)
+      })).finally(() => { this.savingIdleSessions = false })
     }
     const live = new Set(sessions.map(s => s.id))
     for (const id of tracked) {

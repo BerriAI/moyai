@@ -1297,11 +1297,50 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const current = (await server.store.getSession(sessionId))!
       assert.equal(current.status, "idle")
       assert.equal(current.idleCheckpointRetry ?? null, null, "a failed live save must not delay the release")
+      // Kept with the session, so another server or a restarted one does not build the archive again.
+      assert.equal(current.liveSaveRefusedFor, current.sandboxId)
       assert.equal(checkpoints, 1)
     }
     await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
     assert.equal(await server.orchestrator.reapIdleSessions(), 1)
     assert.equal((await server.store.getSession(sessionId))?.status, "paused")
+  })
+
+  it("retries a live save the runner refused as busy, and keeps the workspace reachable during one", async t => {
+    let checkpoints = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async reply => {
+      if (++checkpoints <= 1) await reply.status(409).send({ error: "Workspace busy", code: "STALE_WRITER" })
+    })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(Date.now() - 60_000).toISOString() })
+    await server.orchestrator.reapIdleSessions()
+    assert.equal((await server.store.getSession(sessionId))?.latestCheckpointKey ?? null, null)
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(checkpoints, 2)
+    const saved = (await server.store.getSession(sessionId))!
+    assert.ok(saved.latestCheckpointKey)
+
+    // The desktop stays reachable during a live save, which leaves the agent's processes running.
+    const saving = { ...saved, status: "checkpointing" as const }
+    assert.ok(await server.orchestrator.computerTarget({ ...saving, checkpointKeepsSandbox: true }))
+    assert.equal(await server.orchestrator.computerTarget({ ...saving, checkpointKeepsSandbox: false }), undefined)
+  })
+
+  it("does not delay the release after a live save is abandoned", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const abandoned = { status: "checkpointing" as const, checkpointStartedAt: new Date(Date.now() - 60 * 60_000).toISOString() }
+    await server.store.updateSession(sessionId, { ...abandoned, checkpointKeepsSandbox: true })
+    await server.orchestrator.reapIdleSessions()
+    let current = (await server.store.getSession(sessionId))!
+    assert.equal(current.status, "idle")
+    assert.equal(current.idleCheckpointRetry ?? null, null)
+
+    await server.store.updateSession(sessionId, { ...abandoned, checkpointKeepsSandbox: false })
+    await server.orchestrator.reapIdleSessions()
+    current = (await server.store.getSession(sessionId))!
+    assert.equal(current.status, "idle")
+    assert.equal(current.idleCheckpointRetry?.failures, 1)
   })
 
   it("renews without reaping a zero-idle-timeout sandbox while a durable turn is queued", async t => {

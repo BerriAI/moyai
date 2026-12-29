@@ -434,6 +434,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.get("/activity", async () => activityState())
 
   let resetting = false
+  // A save that keeps the agent running only reads the workspace, so previews and git reads stay available.
+  let savingLive = false
   app.post("/acp/prewarm", async (_request, reply) => {
     if (process.env.MOYAI_ACP_PREWARM !== "true") return reply.code(404).send()
     const state = activity.getActivity()
@@ -534,9 +536,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   let pushing = false
   let workspaceGeneration = 0
-  const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
+  const ownsGitWorkspace = (sessionId: string, writerEpoch: number, exclusive = false) => {
     const state = activity.getActivity()
-    return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
+    return (!resetting || (savingLive && !exclusive)) && !isRestorePending() &&
+      state.sessionId === sessionId && state.writerEpoch === writerEpoch
   }
   const preview = registerRunnerPreview(app, ownsGitWorkspace)
 
@@ -706,7 +709,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch, true)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
       return conflict("run_inactive", "This run is no longer active.")
     }
@@ -751,7 +754,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch, true)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
       return conflict("run_inactive", "This run is no longer active.")
     }
@@ -896,6 +899,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.raw.once("close", abortCheckpoint)
     if (reply.raw.destroyed) abortCheckpoint()
     resetting = true
+    savingLive = parsed.keepRunning === true
     try {
       if (!parsed.keepRunning) {
         if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -929,6 +933,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } finally {
       reply.raw.off("close", abortCheckpoint)
       resetting = false
+      savingLive = false
     }
   })
 

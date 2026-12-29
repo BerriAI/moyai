@@ -12,6 +12,8 @@ export const LIVE_SAVE_BUDGET_MS = 30_000
 export const LIVE_SAVE_ARCHIVE_BUDGET_MS = 15_000
 /** Larger workspaces are saved only on release: storing them after every turn would multiply archive storage. */
 export const LIVE_SAVE_MAX_BYTES = 64 * 1024 * 1024
+/** Most live saves one server runs at once. */
+export const LIVE_SAVE_CONCURRENCY = 4
 
 /** Most time a renewable provider may spend extending the sandbox lease before the runner request starts. */
 export const CHECKPOINT_LEASE_RENEWAL_WINDOW_MS = 30_000
