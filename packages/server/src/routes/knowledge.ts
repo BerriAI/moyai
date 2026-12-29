@@ -143,7 +143,11 @@ function tools(knowledge: Knowledge) {
       // knowledge.unavailable covers a gateway error, a timeout, a dropped connection and a reply
       // Moyai could not read. The error's type name tells them apart without any of its text.
       const name = error instanceof Error && /^\w{1,64}$/.test(error.name) ? error.name : "Error"
-      trace.getActiveSpan()?.setAttributes({ "moyai.knowledge.error_class": errorClass, "moyai.knowledge.error_name": name })
+      const status = (error as { upstreamStatus?: unknown } | null)?.upstreamStatus
+      trace.getActiveSpan()?.setAttributes({
+        ...(typeof status === "number" && { "moyai.knowledge.upstream_status": status }),
+        "moyai.knowledge.error_class": errorClass, "moyai.knowledge.error_name": name,
+      })
       return { isError: true, content: [toolErrorContent(errorClass, message)] }
     }
   }

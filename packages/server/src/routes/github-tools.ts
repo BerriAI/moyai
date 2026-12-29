@@ -395,6 +395,9 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   return new Proxy(github, {
     get(target, property, receiver) {
       if (property === "apiRequest") return apiRequest
+      if (property === "appPermission") {
+        return (repository: string, key: string, options?: { cached?: boolean }) => github.appPermission(repository, key, { cached: options?.cached })
+      }
       if (property === "assertGitHubPermissions") {
         return (_userId: string, repository: string, permissions: readonly string[]) => github.assertGitHubPermissions(undefined, repository, permissions)
       }
@@ -407,23 +410,27 @@ const actionsWriteUnavailable = "Rerunning and dispatching workflows is not avai
   "the Moyai GitHub App has no Actions: write permission there. Do not retry. List the runs instead, " +
   "or tell the user which run to rerun in GitHub."
 
-// A linked user's call that GitHub still refuses for the App permission keeps its class and span
-// detail. Only the guidance changes, to the same text as the cases caught before the call.
+// GitHub answers a linked account that may not write to the repository with the same refusal as an App
+// without the permission, so this text names neither. The class and span detail stay as GitHub gave them.
+const actionsWriteRefused = "GitHub refused to rerun or dispatch this workflow for the account making the call. " +
+  "Do not retry. List the runs instead, or tell the user which run to rerun in GitHub."
+
 async function readActionsWriteError(response: Response): Promise<never> {
   try {
     return await readApiJson<never>(response, "Actions: write")
   } catch (error) {
-    if (error instanceof GitHubToolGuidanceError && error.reason === "app_permission_missing") error.message = actionsWriteUnavailable
+    if (error instanceof GitHubToolGuidanceError && error.reason === "app_permission_missing") error.message = actionsWriteRefused
     throw error
   }
 }
 
-// Rerun and dispatch need the App's Actions: write. Without it GitHub refuses the call whichever
-// credential makes it, so the actions are offered only where at least one repository may have it.
-// A level that cannot be told counts as possible, so a failed lookup never removes a working tool.
-async function mayWriteActions(github: GitHubAccess, repositories: string[]) {
+// Rerun and dispatch need Actions: write. They are offered unless this server already knows the App lacks
+// it for every repository. Only the last installation record seen is read here, so listing tools never
+// waits on GitHub; the call itself checks again. An unknown level counts as possible.
+async function mayWriteActions(github: GitHubAccess, userId: string, repositories: string[]) {
   const owners = new Map(repositories.map(repo => [repo.split("/")[0]!.toLowerCase(), repo]))
-  const levels = await Promise.all([...owners.values()].map(repo => github.appPermission(repo, "actions").catch(() => undefined)))
+  const levels = await Promise.all([...owners.values()].map(repo =>
+    github.appPermission(repo, "actions", { userId, cached: true }).catch(() => undefined)))
   return levels.some(level => level === undefined || level === "write")
 }
 
@@ -432,7 +439,7 @@ export async function registerGitHubTools(
   run: { store: Store; id: string }, draining?: AbortSignal,
 ): Promise<void> {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
-  const actionsWrite = await mayWriteActions(github, repositories)
+  const actionsWrite = await mayWriteActions(github, userId, repositories)
   const register = <T extends z.ZodRawShape>(action: Exclude<GitHubToolAction, "open_pull_request">,
     config: { description: string; inputSchema: T }, fn: (input: z.output<z.ZodObject<T>>) => Promise<unknown>) =>
     server.registerTool<never, z.ZodRawShape>(`github_${action}`, config, async input => {
@@ -1103,7 +1110,7 @@ export async function registerGitHubTools(
   }, async ({ repository, action, branch, runId, workflowId, ref, inputs, perPage }) => {
     const base = repoPath(repository)
     // Several organizations can share one session, and only some may hold the permission.
-    const level = action === "list" ? undefined : await github.appPermission(repository, "actions").catch(() => undefined)
+    const level = action === "list" ? undefined : await github.appPermission(repository, "actions", { userId }).catch(() => undefined)
     if (level && level !== "write") throw new GitHubToolGuidanceError(actionsWriteUnavailable, 403, "app_permission_missing")
     if (action === "list") {
       const params = new URLSearchParams({ per_page: String(perPage) })

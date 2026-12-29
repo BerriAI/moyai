@@ -535,40 +535,59 @@ export class GitHubAccess {
 
   // Installation records already pass through here at every turn start and on every App-token call.
   // Keeping the newest one per organization tells whether the App holds a permission before a tool is offered.
-  private readonly appPermissions = new Map<string, { expires: number; granted: Promise<Record<string, string> | undefined> }>()
+  private readonly appPermissions = new Map<string, {
+    expires: number; granted?: Record<string, string>; pending?: Promise<Record<string, string> | undefined>
+  }>()
+
+  private appClientId?: Promise<boolean | undefined>
+  private linkedClientIsApp?: boolean
 
   private rememberInstallation(app: AppKey, installation: Installation) {
     this.appPermissions.set(`${app.id}:${installation.account.login.toLowerCase()}`, {
-      expires: Date.now() + APP_PERMISSION_TTL_MS,
-      granted: Promise.resolve(installation.suspended_at ? undefined : installation.permissions),
+      expires: Date.now() + APP_PERMISSION_TTL_MS, granted: installation.suspended_at ? undefined : installation.permissions,
     })
   }
 
   /**
-   * The level the GitHub App holds for one permission in the repository's organization. A linked user's
-   * token is issued for the same App, so it cannot exceed this level. Undefined when it cannot be told.
+   * The level the GitHub App holds for one permission in the repository's organization, when that level
+   * bounds the credential making the call: the App's own token, or a linked account's token issued by the
+   * same App. Undefined when it cannot be told. With cached set, answers from the last record this server
+   * saw without waiting on GitHub, and refreshes an old or missing record in the background.
    */
-  async appPermission(repository: string, key: string): Promise<"none" | "read" | "write" | undefined> {
+  async appPermission(repository: string, key: string, options: { userId?: string; cached?: boolean } = {}):
+  Promise<"none" | "read" | "write" | undefined> {
     const owner = repository.split("/")[0]!.toLowerCase()
     const settings = await this.connections.settings()
     const app = this.connections.app(settings)
     if (!app || !this.matchesOrganization(owner)) return
+    // A separately configured OAuth client may be another GitHub App with its own permissions. The App
+    // reports its own client ID, read once per server, which tells whether the linked token is the App's.
+    const client = this.connections.legacyClient
+    if (client && options.userId && await this.connections.link(options.userId, client)) {
+      this.appClientId ??= this.request("/app", this.appJwt(app))
+        .then(async response => z.object({ client_id: z.string() }).safeParse(response.ok ? await this.readJson(response) : null).data?.client_id)
+        .then(id => (this.linkedClientIsApp = id === undefined ? undefined : id === client.id), () => undefined)
+        .finally(() => { if (this.linkedClientIsApp === undefined) this.appClientId = undefined })
+      if (!(options.cached ? this.linkedClientIsApp : await this.appClientId)) return
+    }
     const cacheKey = `${app.id}:${owner}`
-    let entry = this.appPermissions.get(cacheKey)
+    const entry = this.appPermissions.get(cacheKey)
+    let granted = entry?.granted
     if (!entry || entry.expires <= Date.now()) {
-      // No record on this server yet, or a stale one: read the installation once and keep it.
       const lookup = async () => {
         if (this.connections.legacyApp) return this.organization ? await this.findInstallation() : null
         const stored = settings?.installations.find(item => item.organization.toLowerCase() === owner)
         return stored ? this.findInstallationById(app, stored.id) : null
       }
-      entry = {
-        expires: Date.now() + APP_PERMISSION_TTL_MS,
-        granted: lookup().then(found => found && !found.suspended_at ? found.permissions : undefined, () => undefined),
-      }
-      this.appPermissions.set(cacheKey, entry)
+      const pending = entry?.pending ?? lookup()
+        .then(found => found && !found.suspended_at ? found.permissions : undefined, () => undefined)
+        .then(found => {
+          this.appPermissions.set(cacheKey, { expires: Date.now() + APP_PERMISSION_TTL_MS, granted: found })
+          return found
+        })
+      this.appPermissions.set(cacheKey, { expires: entry?.expires ?? 0, granted, pending })
+      if (!options.cached) granted = await pending
     }
-    const granted = await entry.granted
     return granted && permission(granted[key])
   }
 

@@ -255,6 +255,17 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
       "moyai.knowledge.upstream_status": status, "moyai.knowledge.error_class": errorClass, "moyai.knowledge.error_name": "Error",
     })
   }
+  // A refusal Moyai handles is not a failure, so it leaves no status behind.
+  outage = 404
+  const handled: Record<string, unknown> = {}
+  const quiet = t.mock.method(trace, "getActiveSpan", () => ({
+    setAttribute(key: string, value: unknown) { handled[key] = value },
+    setAttributes(values: Record<string, unknown>) { Object.assign(handled, values) },
+  }))
+  const upgrade = (await call("tools/call", { name: "search_knowledge", arguments: {} })).json().result
+  quiet.mock.restore()
+  assert.notEqual(upgrade.isError, true)
+  assert.deepEqual(handled, {})
   outage = undefined
   const rejected = (await call("tools/call", { name: "search_knowledge", arguments: { scope_id: "anything" } })).json().result
   assert.ok(rejected.content[0].text.startsWith("Moyai tool error: knowledge.invalid_arguments\n"), rejected.content[0].text)

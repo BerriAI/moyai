@@ -392,11 +392,16 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         if (path.endsWith("/actions/runs/301/rerun")) return new Response(null, { status: 201 })
       })
       t.after(() => app.close())
-      const listed = await app.inject({
+      const list = () => app.inject({
         method: "POST", url: `/api/internal/delegation/${run.id}`,
         headers: { authorization: `Bearer ${mcpToken}`, accept: "application/json, text/event-stream" },
         payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
       })
+      // Listing tools never waits on GitHub. A server with no installation record yet starts reading one
+      // and answers at once; the listings after it use the record.
+      await list()
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const listed = await list()
       type Tool = { name: string; description: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }
       const tool = listed.json<{ result: { tools: Tool[] } }>().result.tools.find(item => item.name === "github_workflow_runs")!
       assert.deepEqual(tool.inputSchema.properties.action!.enum, offered ? ["list", "rerun", "rerun_failed", "dispatch"] : ["list"])
