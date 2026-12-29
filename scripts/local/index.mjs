@@ -104,7 +104,8 @@ if (cli) {
   terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
     stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli") },
   })
-  terminal.once("exit", code => stop(code ?? 1))
+  // When Moyai is already stopping it ended the terminal app itself, so let that stop finish.
+  terminal.once("exit", code => { if (!stopping) void stop(code ?? 1) })
 } else {
   process.on("SIGINT", () => stop(0))
   console.log(`Open ${origin}`)
