@@ -1312,6 +1312,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
       if (++checkpoints <= 1) await reply.status(409).send({ error: "Workspace busy", code: "STALE_WRITER" })
     })
     const sessionId = await createSource("Start work")
+    // A save that was queued before the session was used again does not start right after that turn.
+    await assert.rejects(server.orchestrator.checkpointAndRelease(sessionId, undefined, "save"), /used too recently/)
+    assert.equal(checkpoints, 0)
+    assert.equal((await server.store.getSession(sessionId))?.status, "idle")
     await server.store.updateSession(sessionId, { lastActiveAt: new Date(Date.now() - 60_000).toISOString() })
     await server.orchestrator.reapIdleSessions()
     assert.equal((await server.store.getSession(sessionId))?.latestCheckpointKey ?? null, null)
