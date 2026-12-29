@@ -141,6 +141,46 @@ test("npm run moyai uses the saved gateway and terminal interface", { timeout: 1
   assert.equal(statSync(join(home, "settings.json")).mode & 0o777, 0o600)
 })
 
+test("npm run moyai signs in at a saved gateway without a key", { timeout: 60_000 }, async (t) => {
+  // A gateway that offers hosted sign-in, as LiteLLM does.
+  const gateway = createServer((req, res) => {
+    const issuer = `http://127.0.0.1:${gateway.address().port}`
+    const reply = body => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body))
+    if (req.url === "/.well-known/litellm-cli-auth") {
+      return reply({ issuer, resource: issuer, authorization_endpoint: `${issuer}/authorize`, dpop_signing_alg_values_supported: ["ES256"], code_challenge_methods_supported: ["S256"] })
+    }
+    if (req.url === "/register") return reply({ client_id: "local-moyai" })
+    res.writeHead(404).end()
+  }).listen(0, "127.0.0.1")
+  await once(gateway, "listening")
+  t.after(() => gateway.close())
+  const home = mkdtempSync(join(tmpdir(), "moyai-local-"))
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ interface: "browser", gateway: { baseUrl: `http://127.0.0.1:${gateway.address().port}/v1`, signIn: "sso" } }))
+  const port = await freePort()
+  const child = spawn(process.execPath, [launcher], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(port) },
+    stdio: ["ignore", "pipe", "inherit"],
+  })
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill()
+      await once(child, "exit")
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  })
+  for await (const line of createInterface({ input: child.stdout })) if (line.startsWith("Open ")) break
+  const origin = `http://127.0.0.1:${port}`
+  // Nothing works before signing in, and signing in goes to the gateway with no key anywhere.
+  assert.equal((await fetch(`${origin}/api/sessions`)).status, 401)
+  const start = await fetch(`${origin}/api/auth/litellm/start`, { method: "POST" })
+  assert.equal(start.status, 200, await start.clone().text())
+  const authorize = new URL((await start.json()).url)
+  assert.equal(authorize.origin + authorize.pathname, `http://127.0.0.1:${gateway.address().port}/authorize`)
+  assert.equal(authorize.searchParams.get("client_id"), "local-moyai")
+  assert.equal(authorize.searchParams.get("redirect_uri"), `${origin}/auth/litellm/callback`)
+  assert.equal(readFileSync(join(home, "settings.json"), "utf8").includes("apiKey"), false)
+})
+
 test("npm run moyai explains which key to set", () => {
   const result = spawnSync(process.execPath, [launcher], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: "utf8" })
   assert.equal(result.status, 1)

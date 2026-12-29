@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto"
 import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createInterface } from "node:readline/promises"
@@ -7,9 +8,10 @@ import { Writable } from "node:stream"
  * Reads `settings.json` from the Moyai home folder, asking for it on the first
  * interactive run or when `setup` is set:
  *
- *   { "interface": "browser" | "cli", "gateway": { "baseUrl": "...", "apiKey": "..." } }
+ *   { "interface": "browser" | "cli", "gateway": { "baseUrl": "...", "signIn": "sso" | "key", "apiKey": "..." } }
  *
  * Without `gateway`, models come from the Anthropic and OpenAI keys in the environment.
+ * With `signIn: "sso"` no key is stored: you sign in to the gateway in the browser.
  */
 export async function loadSettings(home, setup) {
   const file = join(home, "settings.json")
@@ -48,8 +50,15 @@ export async function loadSettings(home, setup) {
     if (models === 1) {
       const baseUrl = await ask(`Gateway address${saved?.gateway ? ` [${saved.gateway.baseUrl}]` : ""}: `) || saved?.gateway?.baseUrl
       if (!baseUrl) throw new Error("A gateway address is required.")
-      const apiKey = await ask(`Gateway key${saved?.gateway?.apiKey ? " [keep saved key]" : ""}: `, true) || saved?.gateway?.apiKey || ""
-      settings.gateway = { baseUrl, apiKey }
+      const signIn = await choose("How do you sign in to the gateway?", [
+        "Single sign-on in the browser, no key needed",
+        "A gateway key",
+      ], saved?.gateway?.apiKey ? 1 : 0)
+      if (signIn === 0) settings.gateway = { baseUrl, signIn: "sso" }
+      else {
+        const apiKey = await ask(`Gateway key${saved?.gateway?.apiKey ? " [keep saved key]" : ""}: `, true) || saved?.gateway?.apiKey || ""
+        settings.gateway = { baseUrl, signIn: "key", apiKey }
+      }
     }
     settings.interface = ["browser", "cli"][await choose("How do you want to use Moyai?", [
       "In the browser", "In this terminal",
@@ -62,4 +71,11 @@ export async function loadSettings(home, setup) {
   } finally {
     reader.close()
   }
+}
+
+/** The secret that protects browser sign-ins, created once and kept private to its owner. */
+export function sessionSecret(home) {
+  const file = join(home, "session-secret")
+  if (!existsSync(file)) writeFileSync(file, randomBytes(32).toString("hex"), { mode: 0o600 })
+  return readFileSync(file, "utf8").trim()
 }

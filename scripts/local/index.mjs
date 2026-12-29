@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { build } from "./build.mjs"
 import { startGateway } from "./gateway.mjs"
 import { LocalSandboxes } from "./sandboxes.mjs"
-import { loadSettings } from "./settings.mjs"
+import { loadSettings, sessionSecret } from "./settings.mjs"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
 const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
@@ -15,17 +15,20 @@ mkdirSync(home, { recursive: true })
 const args = process.argv.slice(2)
 const settings = await loadSettings(home, args.includes("--setup"))
 // The environment wins over the saved gateway, so one run can point elsewhere.
-if (settings.gateway && !process.env.LITELLM_API_BASE) {
-  process.env.LITELLM_API_BASE = settings.gateway.baseUrl
-  process.env.LITELLM_API_KEY = settings.gateway.apiKey ?? ""
+const saved = !process.env.LITELLM_API_BASE && settings.gateway
+// With single sign-on the server signs you in at the gateway and uses your own access, so no key is involved.
+const sso = Boolean(saved) && saved.signIn === "sso"
+if (saved && !sso) {
+  process.env.LITELLM_API_BASE = saved.baseUrl
+  process.env.LITELLM_API_KEY = saved.apiKey ?? ""
 }
-const gateway = await startGateway(process.env)
+const gateway = sso ? { close() {} } : await startGateway(process.env)
 if (!gateway) {
   console.error("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or run npm run moyai -- --setup to use an AI gateway you already have.")
   process.exit(1)
 }
 // With the built-in relay, provider keys stay here and never reach a sandbox.
-if (!process.env.LITELLM_API_BASE) {
+if (!sso && !process.env.LITELLM_API_BASE) {
   for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"]) delete process.env[name]
 }
 
@@ -58,8 +61,9 @@ Object.assign(process.env, {
   MOYAI_HTTP_DRAIN_SECONDS: "1",
   MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_LOCAL_CHECKPOINT_DIR: join(home, "checkpoints"),
-  LITELLM_API_BASE: gateway.base,
-  LITELLM_API_KEY: gateway.key,
+  ...(sso
+    ? { MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: saved.baseUrl.replace(/\/v1\/?$/, ""), MOYAI_SESSION_SECRET: sessionSecret(home) }
+    : { LITELLM_API_BASE: gateway.base, LITELLM_API_KEY: gateway.key }),
 })
 
 const sandboxes = new LocalSandboxes(entries.runner, home, cli)

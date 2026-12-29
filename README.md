@@ -30,11 +30,11 @@ The first run asks two questions and saves the answers in `~/.moyai/settings.jso
 ```json
 {
   "interface": "browser",
-  "gateway": { "baseUrl": "https://litellm.example.com/v1", "apiKey": "sk-..." }
+  "gateway": { "baseUrl": "https://litellm.example.com", "signIn": "sso" }
 }
 ```
 
-`interface` is `browser` or `cli`. Leave out `gateway` to use your Anthropic and OpenAI keys. In the browser, open the `127.0.0.1` link it prints. In the terminal, arguments after `--` go to the [CLI](docs/cli.md), for example `npm run moyai -- -p "fix the failing test"`. The first run also builds the app, which takes about a minute. After that it starts in one to two seconds.
+`interface` is `browser` or `cli`. Leave out `gateway` to use your Anthropic and OpenAI keys. With `"signIn": "sso"` no key is stored: Moyai sends you to the gateway to sign in and uses your own models and tools there. This needs a LiteLLM gateway with hosted sign-in. Use `"signIn": "key"` with an `"apiKey"` for a gateway key instead. In the browser, open the `127.0.0.1` link it prints. In the terminal, arguments after `--` go to the [CLI](docs/cli.md), for example `npm run moyai -- -p "fix the failing test"`. The first run also builds the app, which takes about a minute. After that it starts in one to two seconds.
 
 - **Harnesses.** Claude Code and Codex come with the checkout. Other harnesses show up when their command is on your `PATH`.
 - **Models.** Your keys stay in the launcher. Harnesses get a per-run token for a loopback relay that forwards to Anthropic and OpenAI. A saved gateway, or `LITELLM_API_BASE` and `LITELLM_API_KEY` for one run, replaces the relay.
