@@ -1,8 +1,15 @@
 import type { RunnerStreamEvent } from "@moyai/shared"
 
+/** Open Computer Use's tools, for sessions on a person's own computer. */
+const appTools = "list_apps|list_windows|get_app_state|query|click|perform_secondary_action|scroll|drag|type_text|press_key|set_value|select_text"
+const tools = `browser|desktop|capture|request_handoff|${appTools}`
+const usesApps = new RegExp(`^Computer · (?:${appTools})$`)
+const named = new RegExp(`^Computer(?: · (?:${tools}))?$`)
+const called = new RegExp(`^(?:mcp__)?computer(?:_{1,2}|:\\s*|\\.|/)(${tools})\\b`, "i")
+
 export function computerToolName(title: string, envelope: Record<string, unknown>) {
-  if (/^Computer(?: · (?:browser|desktop|capture|request_handoff))?$/.test(title)) return title
-  const match = /^(?:mcp__)?computer(?:_{1,2}|:\s*|\.)(browser|desktop|capture|request_handoff)\b/i.exec(title)
+  if (named.test(title)) return title
+  const match = called.exec(title)
   const input = (envelope.rawInput ?? envelope) as Record<string, unknown>
   const action = input.action as { server?: string } | undefined
   if (match || input.server === "computer" || action?.server === "computer") {
@@ -23,7 +30,8 @@ export function computerEvents(emit: (event: RunnerStreamEvent) => void) {
           calls.add(event.callId)
           return emit({ ...event, name, input: {}, details: undefined })
         }
-        return emit({ ...event, toolName: name, input: {} })
+        // On their own computer a person has to see which app and what text they are allowing.
+        return emit({ ...event, toolName: name, input: usesApps.test(name) ? event.input : {} })
       }
     }
     if (event.type === "tool_result" && calls.has(event.callId)) {

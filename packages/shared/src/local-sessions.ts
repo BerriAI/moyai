@@ -5,6 +5,8 @@ export const LocalSessionSettingsSchema = z.object({
   enabled: z.boolean().default(false),
   /** Ask before every command, whatever the session chose. */
   requireApproval: z.boolean().default(false),
+  /** Let agents use the apps on the computer. macOS still asks the person for permission. */
+  computerUse: z.boolean().default(true),
 }).strict()
 export type LocalSessionSettings = z.infer<typeof LocalSessionSettingsSchema>
 

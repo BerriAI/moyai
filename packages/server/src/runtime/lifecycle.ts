@@ -63,7 +63,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { COMPUTER_TOOL, MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
@@ -2592,7 +2592,8 @@ export class SessionOrchestrator {
       workspacePreparation,
       condition,
       delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
-      computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
+      computerKey: allowTools && harness.capabilities.supportsComputerUse
+        && (!session.computerId || (await readLocalSessionSettings(this.store)).computerUse) ? this.computerKey(session) : undefined,
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
         ? workspaceInstructions + "\n" + localHandoffInstructions : workspaceInstructions,
       prompt: [
@@ -3515,6 +3516,8 @@ export class SessionOrchestrator {
                       // Everyone in a shared session can read this log. Only the owner can read the approval itself.
                       : event.type === "approval_request" && event.toolName === TEST_PASSWORD_TOOL
                       ? { ...payload, summary: "The session owner can see the password and site in this request." }
+                      // The approval has the details while it is open. The conversation keeps none of what is typed into apps.
+                      : event.type === "approval_request" && event.toolName.startsWith(COMPUTER_TOOL) ? { ...payload, input: {} }
                       : payload)
                 }
                 if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)

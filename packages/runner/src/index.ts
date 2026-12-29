@@ -55,6 +55,7 @@ import { registerRunnerPreview } from "./preview.js"
 import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
+import { registerLocalComputer } from "./local-computer.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { harnessSettingsWrites } from "./harness-settings.js"
@@ -343,6 +344,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
+    : projectDir ? process.env.MOYAI_LOCAL_COMPUTER ? registerLocalComputer(app, process.env.MOYAI_LOCAL_COMPUTER) : undefined
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app, workspaceDir) : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture, projectDir)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia, projectDir)
