@@ -7,6 +7,7 @@ import {
   sharedMediaInfo, sharedMediaType, type RunnerTurnRequest, type SharedMediaKind,
 } from "@moyai/shared"
 import { z } from "zod"
+import { shareLocation } from "./local-project.js"
 import { attachmentErrorMessage, capturePathHint, openAttachment, workspacePathHint, type ReadCapture } from "./attachments.js"
 import { configuredServer } from "./relay.js"
 import { failedTool, type PublicationErrorClass } from "./tool-errors.js"
@@ -47,7 +48,7 @@ async function* mediaBody(metadata: Buffer, handle: FileHandle) {
   yield* handle.createReadStream({ start: 0, autoClose: false })
 }
 
-export function registerPublications(app: FastifyInstance, workspace: string, capture?: ReadCapture) {
+export function registerPublications(app: FastifyInstance, workspace: string, capture?: ReadCapture, project?: string) {
   const mcp = registerTurnMcp(app, publicationsPath)
   let current: { endpoint: string; token: string; writerEpoch: number } | undefined
 
@@ -57,7 +58,10 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
     const grant = current
     if (!grant) return { ok: false, message: "Moyai chat is unavailable for this turn.", reason: "transfer_failed" }
     let file
-    try { file = await openAttachment(workspace, path, capture) } catch (err) {
+    try {
+      const at = shareLocation(workspace, path, project)
+      file = await openAttachment(at.root, at.path, capture)
+    } catch (err) {
       return { ok: false, message: attachmentErrorMessage(err), reason: "unreadable" }
     }
     const { handle, size } = file
@@ -123,12 +127,13 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
           inputSchema: { path: z.string().min(1).max(4096).describe(workspacePathHint) },
         }, async ({ path }, extra) => {
           let local: string
+          const at = shareLocation(workspace, path, project)
           try {
-            local = ArtifactPath.parse(relative(workspace, resolve(workspace, path)))
+            local = ArtifactPath.parse(relative(at.root, resolve(at.root, at.path)))
           } catch { return failedTool("publication.invalid_path", "Choose a file inside the workspace.") }
           let file
           try {
-            file = await openAttachment(workspace, path)
+            file = await openAttachment(at.root, at.path)
           } catch (err) { return failedTool("publication.unreadable", attachmentErrorMessage(err)) }
           const { handle, size } = file
           let bytes: Buffer

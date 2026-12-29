@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload, SlackUploadDenial, SlackUploadInvalid } from "@moyai/shared"
+import { shareLocation } from "./local-project.js"
 import { attachmentErrorMessage, capturePathHint, openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 import { failedTool, type SlackFileErrorClass } from "./tool-errors.js"
 import { shownInWebChat, type ShareMedia } from "./publications.js"
@@ -169,6 +170,7 @@ interface TurnScope {
 function fileMcp(
   endpoint: string, token: string, workspace: string, signal: AbortSignal,
   capture?: ReadCapture, shareMedia?: ShareMedia, scope: TurnScope = {},
+  project?: string,
 ) {
   const server = new McpServer({ name: "slack_files", version: "1.0.0" })
   const authorization = "Bearer " + token
@@ -247,7 +249,8 @@ function fileMcp(
     const metadata = Buffer.from(JSON.stringify(meta.data))
     let file
     try {
-      file = await openAttachment(workspace, path, capture)
+      const at = shareLocation(workspace, path, project)
+      file = await openAttachment(at.root, at.path, capture)
     } catch (error) {
       return failedTool("slack.file_unreadable", attachmentErrorMessage(error))
     }
@@ -291,14 +294,14 @@ function fileMcp(
   return server
 }
 
-export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture, shareMedia?: ShareMedia) {
+export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture, shareMedia?: ShareMedia, project?: string) {
   const mcp = registerTurnMcp(app, "/slack-files/mcp")
   let scope: TurnScope = {}
   return {
     begin(slack: { url: string; token: string } | undefined, abort: AbortSignal) {
       if (!slack) return
       scope = {}
-      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture, shareMedia, scope))
+      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture, shareMedia, scope, project))
     },
     setTurn(turn: TurnScope) {
       scope = turn
