@@ -4498,7 +4498,7 @@ describe("ACP process reuse", () => {
       const call = new AbortController(), turn = new AbortController()
       const seen: string[] = []
       return bridge.askOwner({ toolName: "Question", summary: "Allow it?" }, {
-        sessionId: "session", runId: "run", signal: turn.signal, onExpiry: () => seen.push("tracked"),
+        sessionId: "session", runId: "run", ownerKey: "owner-key", signal: turn.signal, onExpiry: () => seen.push("tracked"),
         emit: event => {
           seen.push(event.type)
           if (event.type === "approval_request") act(event.approvalId, call, turn)

@@ -1729,6 +1729,11 @@ export class SessionOrchestrator {
     return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
   }
 
+  // The runner accepts some decisions only with the owner's key, which the agent never sees.
+  private async controlTarget(session: Session) {
+    return await this.computerTarget(session) ?? this.runner(session)
+  }
+
   private previewKey(session: Session) {
     const secret = this.config.authProxySecret ?? this.config.sessionSecret
     if (!this.config.previewDomain || secret.length < 32 || !session.sandboxId) return
@@ -3757,7 +3762,7 @@ export class SessionOrchestrator {
             return updated
           })
         }
-        const { endpoint, headers } = await this.runner(session)
+        const { endpoint, headers } = await this.controlTarget(session)
         const approveUrl = `${endpoint}/approvals/${encodeURIComponent(approvalId)}/decide`
         // ACP can call the relay as soon as it receives either decision, before
         // the runner's HTTP response reaches us. Commit the transition first.
@@ -3823,7 +3828,7 @@ export class SessionOrchestrator {
         "moyai.sandbox.id": run.sandboxId,
       },
       async () => {
-        const { endpoint, headers } = await this.runner(session)
+        const { endpoint, headers } = await this.controlTarget(session)
         const options = {
           method: "POST",
           headers: injectTraceHeaders(headers),

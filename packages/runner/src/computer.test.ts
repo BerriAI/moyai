@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { it } from "node:test"
+import { it, type TestContext } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -11,7 +11,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { SpanStatusCode, context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { errors } from "playwright-core"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, TEST_PASSWORD_TOOL, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
 import { Capture, RecordingError } from "./computer/capture.js"
@@ -865,6 +865,23 @@ it("keeps a private handoff protected after the tool stops waiting", async t => 
   assert.equal(screenshot.mock.callCount(), 2)
 })
 
+// A page with one password field, reached through the same Playwright calls as a real one.
+function loginPage(t: TestContext) {
+  const login = { url: "http://localhost:4000/login", typed: "" }
+  const frame = { url: () => login.url, isDetached: () => false, locator: () => ({
+    evaluateAll: async (check: (fields: { value: string }[], approved: readonly string[]) => boolean, approved: readonly string[]) =>
+      check([{ value: login.typed }], approved),
+  }) }
+  const field = { ownerFrame: async () => frame, fill: async (value: string) => { login.typed = value } }
+  const page = {
+    context: () => ({ pages: () => [page] }), frames: () => [frame], mainFrame: () => frame, title: async () => "Demo",
+    ariaSnapshot: async () => "- heading Demo",
+    getByRef: () => ({ getAttribute: async () => "password", elementHandle: async () => field }),
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  return login
+}
+
 it("types a password only on a sandbox site and only after a person approves that value", async t => {
   const computer = new Computer()
   const asked: string[][] = []
@@ -880,19 +897,7 @@ it("types a password only on a sandbox site and only after a person approves tha
   await server.connect(serverTransport)
   await client.connect(clientTransport)
   t.after(async () => { await client.close(); await server.close(); await computer.close() })
-  let url = "http://localhost:4000/login"
-  let typed = ""
-  const frame = { url: () => url, isDetached: () => false, locator: () => ({
-    evaluateAll: async (check: (fields: { value: string }[], approved: readonly string[]) => boolean, approved: readonly string[]) =>
-      check([{ value: typed }], approved),
-  }) }
-  const field = { ownerFrame: async () => frame, fill: async (value: string) => { typed = value } }
-  const page = {
-    context: () => ({ pages: () => [page] }), frames: () => [frame], mainFrame: () => frame, title: async () => "Demo",
-    ariaSnapshot: async () => "- heading Demo",
-    getByRef: () => ({ getAttribute: async () => "password", elementHandle: async () => field }),
-  }
-  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  const login = loginPage(t)
   const fill = async (value: string) => {
     const { content, isError } = await client.callTool({ name: "browser", arguments: { action: "fill", ref: "e1", value } })
     return { text: (content as { text: string }[])[0].text, isError }
@@ -907,36 +912,90 @@ it("types a password only on a sandbox site and only after a person approves tha
     const refused = await fill("fake-1")
     assert.match(refused.text, message)
     assert.equal(refused.isError, isError)
-    assert.equal(typed, "")
+    assert.equal(login.typed, "")
   }
   answer = "approved"
   asked.length = 0
   assert.match((await fill("fake-1")).text, /heading Demo/)
-  assert.equal(typed, "fake-1")
+  assert.equal(login.typed, "fake-1")
   assert.match((await fill("fake-1")).text, /heading Demo/)
   assert.deepEqual(asked, [["http://localhost:4000", "fake-1"]], "the same password on the same site is asked once")
 
   // Another value, or the same value on another site, is a new question.
   await fill("fake-2")
-  url = "http://127.0.0.1:5000/"
+  login.url = "http://127.0.0.1:5000/"
   await fill("fake-1")
   assert.deepEqual(asked.slice(1), [["http://localhost:4000", "fake-2"], ["http://127.0.0.1:5000", "fake-1"]])
 
   // A password someone typed by hand still hides the page.
-  typed = "typed-by-hand"
+  login.typed = "typed-by-hand"
   const guarded = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
   assert.match((guarded.content as { text: string }[])[0].text, /Sign-in is still open/)
 
-  typed = ""
+  login.typed = ""
   asked.length = 0
-  for (url of ["https://example.com/", "http://localhost.example.com/", "http://127.0.0.1.example.com/", "http://localhost@example.com/",
+  for (login.url of ["https://example.com/", "http://localhost.example.com/", "http://127.0.0.1.example.com/", "http://localhost@example.com/",
     "http://10.0.0.5/", "about:srcdoc", "file:///login.html", ""]) {
-    assert.equal((await fill("fake-1")).text, "Request a private sign-in.", url)
-    assert.equal(typed, "")
+    assert.equal((await fill("fake-1")).text, "Request a private sign-in.", login.url)
+    assert.equal(login.typed, "")
   }
-  url = "http://localhost:4000/"
+  login.url = "http://localhost:4000/"
   assert.equal((await fill("")).text, "Request a private sign-in.")
   assert.deepEqual(asked, [])
+})
+
+it("takes the answer to a test password only from the control plane and never asks about a saved secret", async t => {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-test-password-"))
+  const app = createRunnerApp({ workspaceDir, computer: true })
+  t.after(async () => { await app.close(); await rm(workspaceDir, { recursive: true, force: true }) })
+  const login = loginPage(t)
+  t.mock.method(AcpBridge.prototype, "runTurn", async (...[turn, , , emit]: Parameters<AcpBridge["runTurn"]>) => {
+    const client = new Client({ name: "test-client", version: "1" })
+    await client.connect(new StreamableHTTPClientTransport(new URL(turn.computer!.url), {
+      requestInit: { headers: { authorization: "Bearer " + turn.computer!.token } },
+    }))
+    const { content } = await client.callTool({ name: "browser", arguments: { action: "fill", ref: "e1", value: turn.prompt } })
+    await client.close()
+    emit({ type: "complete", text: (content as { text: string }[])[0].text })
+  })
+  const base = await app.listen({ port: 0, host: "127.0.0.1" })
+  const statuses: number[] = []
+  const run = async (runId: string, prompt: string) => {
+    const response = await fetch(base + "/turns", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...req, runId, prompt }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    const events: RunnerStreamEvent[] = []
+    let buffer = ""
+    for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+      const lines = (buffer + chunk).split("\n")
+      buffer = lines.pop()!
+      for (const line of lines.filter(Boolean)) {
+        const event = JSON.parse(line) as RunnerStreamEvent
+        events.push(event)
+        if (event.type !== "approval_request") continue
+        for (const key of [undefined, "guess", req.computerKey]) {
+          assert.equal(login.typed, "")
+          const { statusCode } = await app.inject({ method: "POST", url: `/approvals/${event.approvalId}/decide`,
+            headers: key ? { "x-moyai-computer": key } : {}, payload: { approved: true } })
+          statuses.push(statusCode)
+        }
+      }
+    }
+    return events
+  }
+  const asked = await run("fake", "sk-fake")
+  assert.deepEqual(statuses, [403, 403, 200])
+  assert.equal(login.typed, "sk-fake")
+  const request = asked.find(event => event.type === "approval_request")
+  assert.equal(request?.toolName, TEST_PASSWORD_TOOL)
+  assert.match(request!.summary, /"sk-fake".*http:\/\/localhost:4000\./)
+
+  login.typed = ""
+  const secret = await run("secret", req.gatewayApiKey!)
+  assert.ok(!secret.some(event => event.type === "approval_request"))
+  assert.match((secret.at(-1) as { text: string }).text, /saved secret/)
+  assert.equal(login.typed, "")
 })
 
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {

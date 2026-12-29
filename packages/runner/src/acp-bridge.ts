@@ -1451,6 +1451,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" 
  */
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
+  private readonly ownerKeys = new Map<string, string>()
   private readonly processes = new Map<string, LiveProcess>()
   private readonly prepared = new Map<string, {
     entry: LiveProcess
@@ -2021,10 +2022,16 @@ export class AcpBridge {
     return true
   }
 
+  /** The agent can reach the runner's port, so an owner question needs the key only the control plane holds. */
+  mayDecide(approvalId: string, key: unknown) {
+    const ownerKey = this.ownerKeys.get(approvalId)
+    return ownerKey === undefined || ownerKey === key
+  }
+
   /** Puts a runner tool's own question to the session owner, whatever the session's permission mode. */
   async askOwner(
     request: { toolName: string; summary: string },
-    turn: { sessionId: string; runId: string; signal: AbortSignal; emit: (event: RunnerStreamEvent) => void; onExpiry: (approvalId: string) => void },
+    turn: { sessionId: string; runId: string; ownerKey: string; signal: AbortSignal; emit: (event: RunnerStreamEvent) => void; onExpiry: (approvalId: string) => void },
     signal: AbortSignal,
     timeoutMs: number,
   ): Promise<"approved" | "denied" | "expired"> {
@@ -2038,6 +2045,7 @@ export class AcpBridge {
       let timer: NodeJS.Timeout | undefined
       try {
         const answer = await new Promise<"approved" | "denied" | "expired">(resolve => {
+          this.ownerKeys.set(approvalId, turn.ownerKey)
           this.pendingApprovals.set(approvalId, ({ approved }) => resolve(approved ? "approved" : "denied"))
           expire = () => {
             if (!this.pendingApprovals.delete(approvalId)) return
@@ -2055,6 +2063,7 @@ export class AcpBridge {
         span.setAttribute("moyai.approval.approved", answer === "approved")
         return answer
       } finally {
+        this.ownerKeys.delete(approvalId)
         clearTimeout(timer)
         signal.removeEventListener("abort", expire)
       }

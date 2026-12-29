@@ -4595,7 +4595,8 @@ describe("stale approval expiry", () => {
   it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {
     let approvalId = "ap-always"
     let toolName = "bash"
-    const turns: Array<{ permissionMode?: string }> = []
+    const turns: Array<{ permissionMode?: string; computerKey?: string }> = []
+    const ownerKeys: unknown[] = []
     const decisions: Array<Record<string, unknown>> = []
     let stream: ServerResponse | undefined
     const runner = createHttpServer(async (req, res) => {
@@ -4604,6 +4605,7 @@ describe("stale approval expiry", () => {
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}
       if (req.url === `/approvals/${approvalId}/decide`) {
         decisions.push(body)
+        ownerKeys.push(req.headers["x-moyai-computer"])
         res.end(JSON.stringify({ ok: true }))
         stream?.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
         return
@@ -4650,6 +4652,8 @@ describe("stale approval expiry", () => {
     const narrowed = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
     assert.equal(narrowed.statusCode, 200, narrowed.body)
     assert.deepEqual([decisions.at(-1)?.approved, decisions.at(-1)?.always], [true, false])
+    assert.ok(turns.at(-1)?.computerKey)
+    assert.equal(ownerKeys.at(-1), turns.at(-1)?.computerKey, "the decision proves it came from the control plane")
     assert.equal((await server.store.getSession(session.id))?.permissionMode, "ask")
     await settle(password)
 

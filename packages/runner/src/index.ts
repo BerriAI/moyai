@@ -909,6 +909,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    if (!bridge.mayDecide(approvalId, request.headers["x-moyai-computer"])) return reply.status(403).send({ ok: false })
     // A replay must match the whole decision, including Always allow, to be acknowledged.
     const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
@@ -1322,7 +1323,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               summary: `Type ${JSON.stringify(password)} into the password field on ${site}. Approve it only if this password is fake. ` +
                 "The agent can then use it on this site again without asking.",
             }, {
-              sessionId: parsed.sessionId, runId: parsed.runId, signal: controller.signal, emit,
+              sessionId: parsed.sessionId, runId: parsed.runId, ownerKey: parsed.computerKey!, signal: controller.signal, emit,
               onExpiry: approvalId => stream.trackApprovalExpiry(approvalId),
             }, signal, timeoutMs)
           })
