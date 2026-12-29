@@ -211,7 +211,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   assert.deepEqual(snapshot.browser.events, [])
 
   await t.test("preserves desktop control guidance in the tool result but not the span", async () => {
-    const recovery = "Control changed. Inspect the current screen before acting."
+    const recovery = "Control changed. Look at the current screen before acting: capture inspect or screenshot, browser snapshot, or desktop get_app_state."
     agent.mock.mockImplementationOnce(async () => {
       throw Object.assign(new Error(recovery), { statusCode: 409 })
     })
@@ -730,10 +730,38 @@ it("distinguishes pending handoff, inspect-first, and closed desktop failures", 
   const closed = await desktop()
   for (const [result, reason] of [
     [pending, "computer.handoff_pending\nA handoff is still waiting on the user, so the computer is unavailable until they finish or dismiss it in Moyai. Retrying will not change that. If your own request_handoff call is still running, wait for its result. Otherwise tell the user what is needed and continue without the computer."],
-    [inspect, "computer.desktop_observation_required\nControl changed. Inspect the current screen before acting."],
+    [inspect, "computer.desktop_observation_required\nControl changed. Look at the current screen before acting: capture inspect or screenshot, browser snapshot, or desktop get_app_state."],
     [closed, "computer.desktop_closed\nThe desktop is no longer available."],
   ] as const) {
     assert.deepEqual(result, { isError: true, content: [{ type: "text", text: "Moyai tool error: " + reason }] })
+  }
+})
+
+it("accepts a saved screenshot as the look at the screen after control changes", { timeout: 5000 }, async t => {
+  const computer = new Computer()
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {} }))
+  t.mock.method(Capture.prototype, "screenshot", async () => ({ data: Buffer.from("screen"), path: "/tmp/screen.png" }))
+  const signal = new AbortController().signal
+  const server = computerMcp(computer, signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+  const call = async (name: string, action: string) => JSON.stringify(await client.callTool({ name, arguments: { action } }))
+  const required = /computer\.desktop_observation_required/
+
+  for (const look of ["screenshot", "inspect"]) {
+    const handoff = computer.request("Finish the private step", false, signal)
+    assert.match(await call("desktop", "open_editor"), /computer\.handoff_pending/)
+    const request = (await computer.state()).request
+    assert.ok(request)
+    await computer.action({ action: "confirm", requestId: request.id, clientId: "viewer" })
+    assert.equal(await handoff, "confirmed")
+    assert.match(await call("desktop", "open_editor"), required)
+    assert.match(await call("capture", "start_recording"), required)
+    assert.doesNotMatch(await call("capture", look), /isError/)
+    assert.doesNotMatch(await call("desktop", "open_editor"), required)
   }
 })
 
