@@ -441,7 +441,7 @@ async function browserWithApproval(computer: Computer, signal: AbortSignal, inpu
     if (!approve) return text(PRIVATE_SIGN_IN)
     const answer = await approve(result.site, result.password, signal, handoffTimeoutMs())
     if (answer === "saved_secret") {
-      return text("That is a saved secret, not a test password, so nothing was typed. " + PRIVATE_SIGN_IN)
+      return text("That matches a saved secret, so nothing was typed. Use a made-up password instead. For a real one: " + PRIVATE_SIGN_IN)
     }
     if (answer === "expired") {
       return text("Nobody answered the approval request, so nothing was typed. Tell the user what you need, then try again when they reply.")

@@ -906,7 +906,7 @@ it("types a password only on a sandbox site and only after a person approves tha
   for (const [outcome, message, isError] of [
     ["denied", /did not approve this password/, true],
     ["expired", /Nobody answered/, undefined],
-    ["saved_secret", /saved secret.*Request a private sign-in/, undefined],
+    ["saved_secret", /matches a saved secret.*Request a private sign-in/, undefined],
   ] as const) {
     answer = outcome
     const refused = await fill("fake-1")
@@ -960,9 +960,9 @@ it("takes the answer to a test password only from the control plane and never as
   })
   const base = await app.listen({ port: 0, host: "127.0.0.1" })
   const statuses: number[] = []
-  const run = async (runId: string, prompt: string) => {
+  const run = async (runId: string, prompt: string, env?: Record<string, string>) => {
     const response = await fetch(base + "/turns", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...req, runId, prompt }),
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...req, runId, prompt, ...(env && { env }) }),
       signal: AbortSignal.timeout(10_000),
     })
     const events: RunnerStreamEvent[] = []
@@ -991,11 +991,17 @@ it("takes the answer to a test password only from the control plane and never as
   assert.equal(request?.toolName, TEST_PASSWORD_TOOL)
   assert.match(request!.summary, /"sk-fake".*http:\/\/localhost:4000\./)
 
-  login.typed = ""
-  const secret = await run("secret", req.gatewayApiKey!)
-  assert.ok(!secret.some(event => event.type === "approval_request"))
-  assert.match((secret.at(-1) as { text: string }).text, /saved secret/)
-  assert.equal(login.typed, "")
+  const env = { DATABASE_URL: "postgres://app:Real%40Pass99@db.example.test/app", SERVICE_CREDENTIAL: JSON.stringify({ password: 'quoted"value1' }) }
+  for (const [index, secret] of [req.gatewayApiKey!, "Real@Pass99", "Real%40Pass99", 'quoted"value1'].entries()) {
+    login.typed = ""
+    const refused = await run("secret-" + index, secret, env)
+    assert.ok(!refused.some(event => event.type === "approval_request"), secret)
+    assert.match((refused.at(-1) as { text: string }).text, /matches a saved secret/)
+    assert.equal(login.typed, "")
+  }
+  // A short made-up value that happens to appear inside a secret can still be approved.
+  assert.ok((await run("short", "app", env)).some(event => event.type === "approval_request"))
+  assert.equal(login.typed, "app")
 })
 
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {

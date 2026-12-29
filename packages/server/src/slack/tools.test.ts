@@ -9,7 +9,7 @@ import sharp from "sharp"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { AutomationSchema, BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { AutomationSchema, BotSchema, ApprovalSchema, TEST_PASSWORD_TOOL, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -19,6 +19,7 @@ import { SessionOrchestrator, toolFirstProgress } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
+import { SlackNotices } from "./notices.js"
 import { SecretBox, WorkspaceError, type SenderLogin, type WorkspaceReply } from "../workspace/messages.js"
 import { slackBlocks } from "./cards.js"
 import { SlackTools } from "./access.js"
@@ -3177,6 +3178,31 @@ test("concurrent approval cards identify the same requests as the session withou
     const actions = blocks?.find(block => block.type === "actions")
     assert.deepEqual(actions?.elements.map(element => element.type === "button" && element.value), [id, id])
   }
+})
+
+test("a test password is approved in Moyai, never blindly from Slack", async t => {
+  const { store, start, workspace, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const decide = t.mock.method(sessions, "decideApproval", async () => { assert.fail("Slack must not decide a test password") })
+  const { worker, privateNotices } = recovery(t, store, sessions)
+  const approval = await store.createApproval(ApprovalSchema.parse({
+    id: "12345678-abcd-4000-8000-000000000003", runId, sessionId, toolName: TEST_PASSWORD_TOOL,
+    summary: 'Type "sk-fake" into the password field on http://localhost:4000.', createdAt: new Date().toISOString(),
+  }))
+  await worker.recover()
+  assert.equal(privateNotices.length, 1)
+  assert.match(privateNotices[0].text, /test password.*in Moyai/)
+  assert.doesNotMatch(JSON.stringify(privateNotices), /sk-fake|localhost|approve_once/)
+
+  // An older card or a forged click cannot answer it either.
+  const notices = new SlackNotices(store, new SecretBox(config.sessionSecret), worker, async () => {}, sessions)
+  const answer = await notices.decide((await worker.current())!.installation, {
+    kind: "approval", approvalId: approval.id, approved: true, teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.123",
+  } as Parameters<SlackNotices["decide"]>[1])
+  assert.match(answer, /in Moyai/)
+  assert.equal(decide.mock.callCount(), 0)
+  assert.equal((await store.getApproval(approval.id))?.status, "pending")
 })
 
 test("channel approval posts log the Slack API result under the approval ID", async t => {

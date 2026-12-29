@@ -126,6 +126,20 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
+// Also catches a password copied out of a larger secret, such as a database URL or JSON credentials.
+// Short values are skipped because they turn up inside unrelated secrets by chance.
+function matchesSecret(value: string, secrets: readonly string[]) {
+  const quoted = JSON.stringify(value).slice(1, -1)
+  return secrets.some(secret => {
+    if (!secret) return false
+    if (value.includes(secret)) return true
+    const decoded = secret.replace(/(?:%[0-9a-f]{2})+/gi, part => {
+      try { return decodeURIComponent(part) } catch { return part }
+    })
+    return value.length >= 8 && [secret, decoded].some(text => text.includes(value) || text.includes(quoted))
+  })
+}
+
 function collectTurnSecrets(req: {
   nativeStateKey?: string
   gatewayApiKey?: string
@@ -1317,7 +1331,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal, async (site, password, signal, timeoutMs) => {
             // Never ask about a saved secret. It is not a test password, and the request would show it redacted.
-            if (secrets.some(secret => secret && password.includes(secret))) return "saved_secret"
+            if (matchesSecret(password, secrets)) return "saved_secret"
             return bridge.askOwner({
               toolName: TEST_PASSWORD_TOOL,
               summary: `Type ${JSON.stringify(password)} into the password field on ${site}. Approve it only if this password is fake. ` +

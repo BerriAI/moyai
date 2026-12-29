@@ -3492,7 +3492,11 @@ export class SessionOrchestrator {
                     })
                   }
                   await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type,
-                    event.type === "delta" ? { text: event.text } : payload)
+                    event.type === "delta" ? { text: event.text }
+                      // Everyone in a shared session can read this log. Only the owner can read the approval itself.
+                      : event.type === "approval_request" && event.toolName === TEST_PASSWORD_TOOL
+                      ? { ...payload, summary: "The session owner can see the password and site in this request." }
+                      : payload)
                 }
                 if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
               })

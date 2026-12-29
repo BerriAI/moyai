@@ -111,15 +111,26 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     screen.setBusy(transcript.busy ? transcript.activity : null)
     screen.render()
     const [approval] = transcript.approvals.values()
-    if (!approval || asking === approval.id || screen.dialog) return
+    if (!approval || !session || asking === approval.id || screen.dialog) return
     asking = approval.id
-    void screen.ask("Tool use", [theme.bold(approval.toolName), ...approval.summary.split("\n").slice(0, 8)],
-      ["Yes", "Yes, and don’t ask again for this tool", "No"]).then(async choice => {
-      transcript.approvals.delete(approval.id)
+    void ask(session.id, approval.id, transcript).catch(fail)
+  }
+
+  async function ask(sessionId: string, id: string, current: Transcript) {
+    const approval = await client.approval(sessionId, id)
+    // It can be answered elsewhere, or another dialog can open, while the request loads.
+    const waiting = () => transcript === current && current.approvals.has(id)
+    if (!approval || !waiting()) return
+    if (screen.dialog) {
       asking = undefined
-      await client.decide(approval.id, choice === 0 || choice === 1, choice === 1).catch(fail)
-      refresh()
-    })
+      return
+    }
+    const choice = await screen.ask("Tool use", [theme.bold(approval.toolName), ...approval.summary.split("\n").slice(0, 8)],
+      ["Yes", "Yes, and don’t ask again for this tool", "No"])
+    current.approvals.delete(id)
+    asking = undefined
+    await client.decide(id, choice === 0 || choice === 1, choice === 1).catch(fail)
+    refresh()
   }
 
   function follow(id: string) {

@@ -139,6 +139,11 @@ export class Client {
     await this.request(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) })
   }
   interrupt(id: string) { return this.post<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/interrupt`) }
+  /** The full request, for its owner. The session log leaves out details that others in the session must not read. */
+  async approval(sessionId: string, id: string) {
+    const { approvals } = await this.get<{ approvals: Approval[] }>(`/api/approvals?sessionId=${encodeURIComponent(sessionId)}`)
+    return approvals.find(approval => approval.id === id)
+  }
   decide(approvalId: string, approved: boolean, always = false) {
     return this.post<unknown>(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, { approved, always })
   }
