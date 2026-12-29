@@ -311,7 +311,7 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
         catch {
           signal.throwIfAborted()
           warn?.(`Couldn’t load /${skill.name}. Select it again or send without it.`)
-          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Mention this when replying.`)
+          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Say so to the user in text before your next tool call.`)
         }
       }
       return {

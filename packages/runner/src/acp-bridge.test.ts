@@ -1547,12 +1547,13 @@ describe("ACP process reuse", () => {
       "prompt should still be dispatched on the prepared process")
   })
 
-  for (const { refuse, github, refuseDelegation } of [
-    { refuse: false }, { refuse: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
+  for (const { refuse, github, refuseDelegation, wake } of [
+    { refuse: false }, { refuse: true }, { refuse: false, wake: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
   ]) it(
     refuseDelegation ? "disposes prepared MCP when admission-time delegation attachment is refused" :
       github ? "adopts a prepared GitHub-enabled Slack turn with live delegation tools" :
       refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
+      wake ? "lets a resumed Slack turn send files, and only send them" :
         "adopts a prepared Slack turn with the same live slack_files registration", async t => {
     const token = randomUUID()
     const upstream = createServer(async (request, response) => {
@@ -1590,7 +1591,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: "Continue the Slack turn", slackToken: randomUUID(),
+      prompt: "Continue the Slack turn", slackToken: randomUUID(), ...(wake && { slackScope: "wake" as const, slackOrigin: true }),
       ...(github && {
         delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
         env: { GH_TOKEN: token, GITHUB_TOKEN: token },
@@ -1625,7 +1626,7 @@ describe("ACP process reuse", () => {
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
-    const slackFiles = "download_file,download_profile_picture,send_file"
+    const slackFiles = wake ? "send_file" : "download_file,download_profile_picture,send_file"
     assert.equal(events.find(event => event.type === "complete")?.text,
       github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
@@ -5395,6 +5396,9 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /report the bundled request as done only after every child has returned/)
     assert.match(MOYAI_PRODUCT_PROMPT, /say what each one delivered instead of continuing their work/)
     assert.match(MOYAI_PRODUCT_PROMPT, /Do not delegate a quick check you can run inline/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /When the user names a skill or workflow, load it and follow it\. If it cannot be loaded, say so to the user in text before your next tool call, and do not present the work as having followed it/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Run the steps it marks as required in order, before the step they gate/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /If a required step cannot run, report it to the user as a blocker before going past it, not afterwards/)
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
     assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
