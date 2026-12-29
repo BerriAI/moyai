@@ -148,8 +148,8 @@ function autoMergeRefusal(error: unknown) {
 // 422 body. Without the reason the caller repeats the same review, so each known refusal
 // maps to fixed guidance; anything else keeps the generic hint.
 const reviewRefusals: Array<[RegExp, string]> = [
-  [/\bapprove your own pull request\b/i, "GitHub does not let an account approve its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT, or have a different account approve."],
-  [/\brequest changes on your own pull request\b/i, "GitHub does not let an account request changes on its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT instead."],
+  [/\bapprove your own pull request\b/i, "GitHub does not let an account approve its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT with a body, or have a different account approve."],
+  [/\brequest changes on your own pull request\b/i, "GitHub does not let an account request changes on its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT with a body instead."],
   [/\bmust be part of the diff\b|\b(?:path|line|position) could not be resolved\b/i, "An inline comment points at a path or line that is not in this pull request's diff. Read the changed lines with pr_events kind files, then fix or drop that comment and submit again."],
 ]
 

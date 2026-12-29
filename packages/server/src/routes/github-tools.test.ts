@@ -539,8 +539,8 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       new RegExp("^(?![\\s\\S]*(?:Can not|Pull request review thread|Private upstream))"
         + "Moyai tool error: github\\.submit_pr_review_http_422_validation_failed\n[\\s\\S]*" + hint))
     for (const [upstream, hint] of [
-      ["Can not approve your own pull request", "does not let an account approve its own pull request[\\s\\S]*Use event COMMENT"],
-      ["Can not request changes on your own pull request", "does not let an account request changes on its own pull request"],
+      ["Can not approve your own pull request", "does not let an account approve its own pull request[\\s\\S]*Use event COMMENT with a body"],
+      ["Can not request changes on your own pull request", "does not let an account request changes on its own pull request[\\s\\S]*Use event COMMENT with a body"],
       ["Pull request review thread line must be part of the diff", "not in this pull request's diff"],
       ["Path could not be resolved", "not in this pull request's diff"],
     ] as const) {
