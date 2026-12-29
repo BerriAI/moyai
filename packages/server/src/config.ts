@@ -204,6 +204,11 @@ const ConfigSchema = z.object({
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
   // Accounts mode keeps users, roles and single sign-on settings in Moyai's database.
   authMode: z.enum(["accounts", "litellm", "proxy", "local", "dev"]).default("dev"),
+  // Set only by the loopback launcher: its signed-in owner does not need workspace setup.
+  localWorkspace: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+  localHarnessAuthIds: z.string().default("").transform(value => value.split(",").map(id => id.trim()).filter(Boolean))
+    .refine(ids => ids.every(id => ["claude-code", "codex", "antigravity", "copilot"].includes(id)), "Unknown local harness"),
+  localGatewayEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   authProxySecret: z.string().min(32).optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
   // Accounts mode: single sign-on saved on startup when none is saved yet.
@@ -334,6 +339,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
+    localWorkspace: env.MOYAI_LOCAL_WORKSPACE,
+    localHarnessAuthIds: env.MOYAI_LOCAL_HARNESS_AUTH_IDS,
+    localGatewayEnabled: env.MOYAI_LOCAL_GATEWAY_ENABLED,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,

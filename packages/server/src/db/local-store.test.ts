@@ -1,0 +1,230 @@
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
+import { mkdtemp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Readable } from "node:stream"
+import { it, type TestContext } from "node:test"
+import { RunSchema, SessionSchema } from "@moyai/shared"
+import { LocalStore } from "./local-store.js"
+import { MemoryStore } from "./store.js"
+
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "moyai-local-store-test-"))
+  const path = join(dir, "state", "store.bin")
+  let store = await LocalStore.open(path)
+  t.after(async () => { try { await store.close() } finally { await rm(dir, { recursive: true, force: true }) } })
+  return { path, get store() { return store }, async restart() { await store.close(); store = await LocalStore.open(path); return store } }
+}
+const now = "2026-12-29T12:00:00.000Z"
+const session = () => SessionSchema.parse({ id: "chat", title: "Saved chat", userId: "owner", status: "paused",
+  harnessId: "codex", blueprintId: "local", modelId: "model", createdAt: now, updatedAt: now, lastActiveAt: now })
+const bytes = (text: string) => ({ size: Buffer.byteLength(text), signal: new AbortController().signal,
+  read: async () => Readable.from([Buffer.from(text)]) })
+const collect = async (body: Readable) => { const chunks: Buffer[] = []; for await (const chunk of body) chunks.push(chunk); return Buffer.concat(chunks).toString() }
+
+it("persists chats, runs, transcript, directory, grants, preferences and uploaded bytes across restart", async t => {
+  const f = await fixture(t)
+  const chat = await f.store.createSession(session())
+  await f.store.createRun(RunSchema.parse({ id: "run", sessionId: chat.id, operationKey: "operation", status: "completed",
+    prompt: "remember this", harnessId: "codex", modelId: "model", writerEpoch: 1, startedAt: now, finishedAt: now }))
+  await f.store.appendEvent(chat.id, "run", "user_message", { text: "Remember the lighthouse." }, { userAuthored: true })
+  await f.store.appendEvent(chat.id, "run", "assistant_message", { text: "I remember it." })
+  await f.store.withDirectoryLock(async tx => {
+    await tx.createFirstAdmin({ id: "owner", email: "owner@example.test", name: "Owner", role: "admin", teamId: null,
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: ["gateway-owner"], createdAt: now, lastSignInAt: now })
+    await tx.withSettingLock("default", locked => locked.putSetting("default", { model: "model" }))
+  })
+  await f.store.updateGatewayGrant("owner", async () => "already-encrypted-grant")
+  const folder = await f.store.saveFolder("owner", "Work")
+  await f.store.moveSession("owner", chat.id, folder!.id)
+  await f.store.pinSession(chat.id, "owner", true)
+  await f.store.saveImage(chat.id, "image.png", Buffer.from("image bytes"))
+  await f.store.attachments.draft({ id: "owner", teamId: null }, { id: "upload", name: "note.txt", size: 5 }, bytes("draft"))
+  await f.store.attachments.claim(chat, ["upload"])
+  await f.store.attachments.open({ sessionId: chat.id, reference: "import", ...bytes("imported") })
+  await f.store.media.save({ sessionId: chat.id, requestKey: "request", name: "saved.png", mimeType: "image/png", ...bytes("shared") })
+  await f.store.media.markPublished(chat.id, "saved.png")
+  await f.restart()
+  assert.equal((await f.store.getSession(chat.id))?.title, "Saved chat")
+  assert.equal((await f.store.getSession(chat.id))?.folderId, folder!.id)
+  assert.equal((await f.store.listRuns(chat.id))[0]?.status, "completed")
+  assert.deepEqual((await f.store.listEvents(chat.id)).map(event => [event.seq, event.payload.text]), [[1, "Remember the lighthouse."], [2, "I remember it."]])
+  assert.equal((await f.store.findUserByGrant("gateway-owner"))?.role, "admin")
+  assert.equal(await f.store.getGatewayGrant("owner"), "already-encrypted-grant")
+  assert.deepEqual((await f.store.getSetting("default"))?.value, { model: "model" })
+  assert.equal((await f.store.getImage(chat.id, "image.png"))?.toString(), "image bytes")
+  assert.equal(await collect((await f.store.attachments.read(chat.id, "upload"))!.body), "draft")
+  assert.equal(await collect((await f.store.attachments.readImport(chat.id, "import"))!.body), "imported")
+  assert.equal(await collect((await f.store.media.read(chat.id, "saved.png", 1, 4))!), "hare")
+  assert.equal((await f.store.media.save({ sessionId: chat.id, requestKey: "request", name: "saved.png", mimeType: "image/png", ...bytes("shared") })).published, true)
+  assert.equal((await stat(f.path)).mode & 0o777, 0o600)
+  assert.equal((await stat(join(f.path, ".."))).mode & 0o777, 0o700)
+})
+
+it("commits nested operations together and rolls back a failed outer transaction", async t => {
+  const f = await fixture(t)
+  await f.store.createSession(session())
+  const saved = await readFile(f.path)
+  await assert.rejects(f.store.withSession("chat", async tx => {
+    await tx.updateSession("chat", { title: "incomplete" })
+    await tx.withDirectoryLock(locked => locked.putSetting("incomplete", { value: true }))
+    await tx.appendEvent("chat", null, "user_message", { text: "incomplete" })
+    throw new Error("abort transaction")
+  }), /abort transaction/)
+  assert.equal((await f.store.getSession("chat"))?.title, "Saved chat")
+  assert.equal(await f.store.getSetting("incomplete"), null)
+  assert.deepEqual(await readFile(f.path), saved)
+  await Promise.all(Array.from({ length: 12 }, (_, index) => f.store.withSession("chat", async tx => {
+    await tx.appendEvent("chat", null, "user_message", { text: String(index) })
+  })))
+  await f.restart()
+  assert.deepEqual((await f.store.listEvents("chat")).map(event => event.seq), Array.from({ length: 12 }, (_, i) => i + 1))
+})
+
+it("rejects a second writer and keeps separate local homes isolated", async t => {
+  const f = await fixture(t)
+  await f.store.putSetting("home", { value: "first" })
+  await assert.rejects(LocalStore.open(f.path), /already open/)
+  const other = await LocalStore.open(join(f.path, "..", "other.bin"))
+  try { assert.equal(await other.getSetting("home"), null) } finally { await other.close() }
+})
+
+it("refuses corrupt data without resetting or overwriting it", async t => {
+  const f = await fixture(t)
+  await f.store.putSetting("keep", { value: true })
+  await f.store.close()
+  const damaged = await readFile(f.path)
+  damaged[damaged.length - 1] ^= 0xff
+  await writeFile(f.path, damaged)
+  await assert.rejects(LocalStore.open(f.path), /Existing data was left unchanged/)
+  await assert.rejects(LocalStore.open(f.path), /Existing data was left unchanged/)
+  assert.deepEqual(await readFile(f.path), damaged)
+})
+
+it("never acknowledges a failed disk commit and refuses subsequent writes", async t => {
+  const f = await fixture(t)
+  await f.store.putSetting("keep", { value: true })
+  const saved = await readFile(f.path)
+  await rename(f.path, f.path + ".backup")
+  await mkdir(f.path)
+  await assert.rejects(f.store.putSetting("lost", { value: true }), /Could not save local Moyai data/)
+  await rm(f.path, { recursive: true })
+  await rename(f.path + ".backup", f.path)
+  await assert.rejects(f.store.putSetting("later", { value: true }), /Could not save local Moyai data/)
+  assert.deepEqual(await readFile(f.path), saved)
+  await f.restart()
+  assert.deepEqual((await f.store.getSetting("keep"))?.value, { value: true })
+  assert.equal(await f.store.getSetting("lost"), null)
+  assert.equal(await f.store.getSetting("later"), null)
+})
+
+it("recovers a dead writer's lock and only the last committed transaction", async t => {
+  const f = await fixture(t)
+  await f.store.putSetting("value", { state: "committed" })
+  await f.store.close()
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+    import { LocalStore } from ${JSON.stringify(new URL("./local-store.ts", import.meta.url).href)};
+    const store = await LocalStore.open(${JSON.stringify(f.path)});
+    await store.withDirectoryLock(async tx => {
+      await tx.putSetting("value", { state: "uncommitted" });
+      console.log("dirty");
+      await new Promise(() => { setInterval(() => {}, 1000); });
+    });
+  `], { stdio: ["ignore", "pipe", "pipe"] })
+  t.after(() => { child.kill("SIGKILL") })
+  let errors = ""
+  child.stderr.on("data", data => { errors += data })
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("Child did not start: " + errors)), 10000)
+    child.once("error", reject)
+    child.once("exit", () => { clearTimeout(timeout); reject(new Error("Child exited: " + errors)) })
+    child.stdout.on("data", data => { if (String(data).includes("dirty")) { clearTimeout(timeout); resolve() } })
+  })
+  child.kill("SIGKILL")
+  await once(child, "exit")
+  await f.restart()
+  assert.deepEqual((await f.store.getSetting("value"))?.value, { state: "committed" })
+})
+
+it("classifies every MemoryStore field as durable data or runtime coordination", () => {
+  const store = new MemoryStore()
+  const runtime = new Set(["grantUpdates", "admissions", "sessionUpdates", "sessionListListeners", "webhookStarts", "directoryUpdates", "settingUpdates"])
+  assert.deepEqual(Object.keys(store).filter(key => !runtime.has(key)).sort(), Object.keys(store.snapshot()).sort())
+})
+
+it("concurrent stale-lock reclaimers never remove the replacement writer's lock", { timeout: 20000 }, async t => {
+  const f = await fixture(t)
+  await f.store.putSetting("kept", { value: true })
+  await f.store.close()
+  const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" })
+  await once(dead, "exit")
+  const staleToken = "00000000-0000-0000-0000-000000000000"
+  await mkdir(f.path + ".lock")
+  const staleFile = join(f.path + ".lock", "owner-" + staleToken)
+  await writeFile(staleFile, JSON.stringify({ pid: dead.pid, token: staleToken }))
+  const go = f.path + ".go"
+  const waiting: Promise<void>[] = []
+  const results: Promise<{ state: string; pid: number; error?: string }>[] = []
+  const children = Array.from({ length: 4 }, () => {
+    // Stop every contender immediately before deleting the same dead token. Once released,
+    // one publishes a new owner while the other stale readers are still reclaiming.
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const remove = fs.unlinkSync;
+      fs.unlinkSync = function(path) {
+        if (path === ${JSON.stringify(staleFile)}) {
+          process.send({ state: 'waiting', pid: process.pid });
+          const cell = new Int32Array(new SharedArrayBuffer(4));
+          const until = Date.now() + 15000;
+          while (!fs.existsSync(${JSON.stringify(go)}) && Date.now() < until) Atomics.wait(cell, 0, 0, 10);
+        }
+        return remove(path);
+      };
+      syncBuiltinESMExports();
+      const { LocalStore } = await import(${JSON.stringify(new URL("./local-store.ts", import.meta.url).href)});
+      let store;
+      try {
+        store = await LocalStore.open(${JSON.stringify(f.path)});
+        await store.putSetting('winner', { pid: process.pid });
+        process.send({ state: 'acquired', pid: process.pid });
+      } catch(error) { process.send({ state: 'rejected', pid: process.pid, error: error.message }); }
+      process.on('message', async () => { if (store) await store.close(); process.exit(0); });
+    `], { stdio: ["ignore", "ignore", "pipe", "ipc"] })
+    t.after(() => { child.kill("SIGKILL") })
+    let errors = ""
+    child.stderr!.on("data", data => { errors += data })
+    waiting.push(new Promise<void>((resolve, reject) => {
+      child.on("message", (message: { state: string }) => { if (message.state === "waiting") resolve() })
+      child.once("exit", () => reject(new Error("Contender exited before reaching the barrier: " + errors)))
+    }))
+    results.push(new Promise(resolve => {
+      child.on("message", (message: { state: string; pid: number; error?: string }) => { if (message.state !== "waiting") resolve(message) })
+    }))
+    return child
+  })
+  await Promise.all(waiting)
+  await writeFile(go, "go")
+  const outcomes = await Promise.all(results)
+  assert.equal(outcomes.filter(result => result.state === "acquired").length, 1)
+  assert.equal(outcomes.filter(result => result.state === "rejected" && /already open/.test(result.error ?? "")).length, 3)
+  await assert.rejects(LocalStore.open(f.path), /already open/)
+  const exited = children.map(child => once(child, "exit"))
+  for (const child of children) child.send("close")
+  await Promise.all(exited)
+  await f.restart()
+  assert.deepEqual((await f.store.getSetting("kept"))?.value, { value: true })
+  assert.deepEqual((await f.store.getSetting("winner"))?.value, { pid: outcomes.find(result => result.state === "acquired")!.pid })
+})
+
+it("recovers a lock directory left empty by interrupted cleanup", async t => {
+  const f = await fixture(t)
+  await f.store.putSetting("kept", { value: true })
+  await f.store.close()
+  await mkdir(f.path + ".lock")
+  await f.restart()
+  assert.deepEqual((await f.store.getSetting("kept"))?.value, { value: true })
+  await assert.rejects(LocalStore.open(f.path), /already open/)
+})

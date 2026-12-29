@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, resolveSessionPreference } from "@moyai/shared"
+import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -47,7 +47,7 @@ import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
+import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, modelLabel, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -687,7 +687,7 @@ function App({ account, onAccountChange }: {
 
   const applyProfile = async (name: string, profile: SessionProfile) => {
     if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s harness is unavailable.")
-    if (!models.some(model => model.id === profile.modelId)) throw new Error("This profile’s model is unavailable.")
+    if (!models.some(model => model.id === profile.modelId && modelAvailableForHarness(model, profile.harnessId))) throw new Error("This profile’s model is unavailable.")
     const { isCurrent, finish } = beginProfileApply(profileApplyRequests.current, accountId, activeSessionId)
     try {
       let sessionId = activeSessionId
@@ -704,14 +704,15 @@ function App({ account, onAccountChange }: {
     }
   }
 
-  const resolveCommandModel = (wanted: string) => {
+  const resolveCommandModel = (wanted: string, harnessId = selectedHarness) => {
     if (!models.length) {
       throw new Error(modelsLoading
         ? "The model catalog is still loading — try again in a moment."
         : "No models are available — reload the page or check the gateway connection.")
     }
-    const match = models.find(m => m.id.toLowerCase() === wanted.toLowerCase())
-      ?? models.find(m => m.id.toLowerCase().split("/").at(-1) === wanted.toLowerCase())
+    const offered = models.filter(model => modelAvailableForHarness(model, harnessId))
+    const match = offered.find(m => m.id.toLowerCase() === wanted.toLowerCase())
+      ?? offered.find(m => m.id.toLowerCase().split("/").at(-1) === wanted.toLowerCase())
     if (!match) throw new Error(`Couldn’t find model “${wanted}” in your catalog. Pick one from the Model dropdown.`)
     return match.id
   }
@@ -735,8 +736,8 @@ function App({ account, onAccountChange }: {
       return
     }
     const current = activeSessionId
-      ? `This session runs ${harnessName(selectedHarness)} with model ${selectedModel}.`
-      : `This draft uses ${harnessName(selectedHarness)} and model ${selectedModel}.`
+      ? `This session runs ${harnessName(selectedHarness)} with model ${modelLabel(selectedModel)}.`
+      : `This draft uses ${harnessName(selectedHarness)} and model ${modelLabel(selectedModel)}.`
     if (command.action === "model") {
       if (!command.modelId) {
         setFeedbackNotice(`${current} Pick another from the Model dropdown or send !model <model-id>.`)
@@ -744,7 +745,7 @@ function App({ account, onAccountChange }: {
       }
       const modelId = resolveCommandModel(command.modelId)
       await setSelectedModel(modelId)
-      setFeedbackNotice(`Using ${modelId} from the next turn.`)
+      setFeedbackNotice(`Using ${modelLabel(modelId)} from the next turn.`)
       return
     }
     if (!harnesses.length) throw new Error("The harness list is unavailable. Wait for it to load or reload the page.")
@@ -755,24 +756,24 @@ function App({ account, onAccountChange }: {
     }
     const target = findHarness(harnesses, command.harnessId)
     if (!target) throw new Error(`Unknown harness “${command.harnessId}”. Available harnesses: ${available}.`)
-    const modelId = command.modelId ? resolveCommandModel(command.modelId) : undefined
+    const modelId = command.modelId ? resolveCommandModel(command.modelId, target.id) : undefined
     if (!activeSessionId) {
       setSelectedHarness(target.id)
       if (modelId) await setSelectedModel(modelId)
-      setFeedbackNotice(`This draft uses ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
+      setFeedbackNotice(`This draft uses ${target.name}${modelId ? ` and model ${modelLabel(modelId)}` : ""}.`)
       return
     }
     if (target.id === selectedHarness) {
       if (modelId) {
         await setSelectedModel(modelId)
-        setFeedbackNotice(`Already running ${target.name}; using ${modelId} from the next turn.`)
+        setFeedbackNotice(`Already running ${target.name}; using ${modelLabel(modelId)} from the next turn.`)
       } else {
         setFeedbackNotice(`${current} Pick a different harness to switch: ${available}.`)
       }
       return
     }
     const session = await switchSessionHarness(target.id, modelId)
-    if (session) setFeedbackNotice(`Switched to ${target.name} with model ${session.modelId}${session.id === activeSessionId ? "." : " in a linked session."}`)
+    if (session) setFeedbackNotice(`Switched to ${target.name} with model ${modelLabel(session.modelId)}${session.id === activeSessionId ? "." : " in a linked session."}`)
   }
 
   const submitSessionMessage = (sessionId: string, send: () => Promise<{ run?: Run }>) =>

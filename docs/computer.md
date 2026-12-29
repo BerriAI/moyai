@@ -1,6 +1,28 @@
-# Take control of the sandbox desktop
+# Computer
 
-Start a chat with **Codex** or **Claude Code** using the Moyai image for the sandbox runner. The harness and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
+Computer works with **Codex** and **Claude Code**. Local Moyai on macOS controls your Mac's running applications. A hosted Moyai sandbox uses its own Linux desktop.
+
+## Use your Mac
+
+When you start Moyai with `npm run moyai` or `npx @berriai/moyai` on macOS 14 or later, computer tools are available in supported chats in both the browser and terminal interfaces. The bundled **Open Computer Use** helper operates your actual apps, including the Safari or Chrome windows you already use. It does not need a browser extension, a debugging port, or a separate browser profile.
+
+Before the first computer task:
+
+1. Open **Computer** in a chat and choose **Set up computer access**.
+2. Follow the native setup to grant **Open Computer Use** both **Accessibility** and **Screen Recording** permission in **System Settings → Privacy & Security**.
+3. Return to Moyai and choose **Check access**, then ask it to use an app. For example: “Inspect my open Google Chrome window and tell me which page is active.”
+
+In the terminal, run `npm run moyai -- --computer-setup` from a checkout, or `npx @berriai/moyai --computer-setup`. This opens the same native setup before model configuration; no API key is needed. Retry your task after granting access. You can also open the web app with `/browser` to check access there.
+
+Ordinary chat and tool discovery do not open native permission prompts. If access is missing, Moyai reports which setup step is needed. macOS requires you to approve the permission switches yourself.
+
+Computer actions happen on your visible desktop. One local session can use it at a time; **Stop task** cancels the active turn. The Computer panel shows access status and saved captures instead of streaming a copy of your own screen. Sign in or enter private credentials directly in the app when needed, then tell Moyai to continue. Ending a turn or closing Moyai leaves your applications and browser tabs open.
+
+To disable local computer tools, start Moyai with `MOYAI_COMPUTER_ENABLED=false npm run moyai` (or set the same environment variable before `npx @berriai/moyai`). Native local computer control currently supports macOS; the Linux sandbox features below remain separate.
+
+## Use a sandbox desktop
+
+With the Moyai runner image, the harness and the **Computer** panel share one Linux desktop inside the sandbox. It cannot control your local desktop. The streaming, recording, subscription sign-in, and handoff features below apply to this sandbox desktop.
 
 ## Use a Claude or ChatGPT subscription
 

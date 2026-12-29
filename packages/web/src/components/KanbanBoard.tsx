@@ -30,7 +30,7 @@ import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionF
 import { archiveAfterDays, subscribeArchiveAfter } from "../archivePreference"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
-import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
+import { draftSessionOptions, modelLabel, modelsForHarness, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { IncognitoIcon } from "./Incognito"
 import { EffortSelect } from "./EffortSelect"
@@ -452,7 +452,7 @@ function NewTaskDialog({
               onChange={event => selectModel(event.target.value)}
             >
               {!selectedModel && <option value="" disabled>Select a model…</option>}
-              {models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
+              {modelsForHarness(models, harnessId).map(item => <option key={item.id} value={item.id}>{modelLabel(item.id)}</option>)}
             </select>
           </Field>
         )}

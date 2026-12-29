@@ -99,3 +99,17 @@ test("a pair default keeps its harness and model together, and yields when eithe
   assert.equal(resolveSessionPreference(choice, defaults, id => id !== "claude-code", models), undefined)
   assert.equal(resolveSessionPreference(choice, defaults, enabled, []), undefined)
 })
+
+
+test("mixed local model catalogs keep native and gateway preferences within their harnesses", () => {
+  const mixed = [{ id: "native-default", harnessIds: ["claude-code"] }, { id: "openai/gpt-5", harnessIds: ["codex"] }]
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5" }
+  assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "claude-code" }, defaults, () => true, mixed),
+    { harnessId: "claude-code", modelId: "native-default" })
+  assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "codex" }, { harnessId: "claude-code", modelId: "native-default" }, () => true, mixed), defaults)
+  assert.equal(resolveSessionPreference({ kind: "pair", harnessId: "codex", modelId: "native-default" }, defaults, () => true, mixed), undefined)
+  assert.equal(resolveSessionPreference({ kind: "model", id: "native-default" }, defaults, () => true, mixed), undefined)
+  assert.equal(resolveSessionPreference({ kind: "profile", id: "wrong" }, defaults, () => true, mixed,
+    { wrong: { harnessId: "claude-code", modelId: "openai/gpt-5" } }), undefined)
+  assert.equal(resolveSessionPreference({ kind: "harness", id: "hermes" }, defaults, () => true, mixed), undefined)
+})

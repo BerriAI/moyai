@@ -146,6 +146,8 @@ export const RunnerTurnRequestSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  // Only a local runner may use an installed harness's existing credentials and model configuration.
+  localHarnessAuth: z.boolean().optional(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
   workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
@@ -178,6 +180,8 @@ export const RunnerTurnRequestSchema = z.object({
   personalSecrets: z.record(z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
+  // The control plane explicitly grants the owner's interactive web/CLI turn access to a local host computer.
+  localComputer: z.boolean().optional(),
   steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>

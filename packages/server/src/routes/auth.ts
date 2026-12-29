@@ -65,6 +65,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
 
   app.get("/api/auth/config", async (): Promise<AuthOptions> => ({
     mode: config.authMode,
+    ...(config.localWorkspace && { localWorkspace: true }),
     setupRequired: accounts ? await accounts.setupRequired() : false,
     passwordSignIn: Boolean(accounts && config.authMode !== "proxy"),
     ssoSignIn: config.authMode === "litellm" || Boolean(await sso?.login()),

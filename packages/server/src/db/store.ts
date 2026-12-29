@@ -1,5 +1,6 @@
 import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
+import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
@@ -2555,6 +2556,52 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  /** Data only: local persistence never saves promises, listeners or in-flight ownership claims. */
+  snapshot() {
+    return {
+      folders: this.folders,
+      grants: this.grants,
+      attempt: this.attempt,
+      lastAttempts: this.lastAttempts,
+      sessions: this.sessions,
+      runs: this.runs,
+      runTimings: this.runTimings,
+      runGitHubDenials: this.runGitHubDenials,
+      runApiDenials: this.runApiDenials,
+      sidebarMessages: this.sidebarMessages,
+      memberPins: this.memberPins,
+      events: this.events,
+      images: this.images,
+      localHandoffs: this.localHandoffs,
+      approvals: this.approvals,
+      bots: this.bots,
+      outcomes: this.outcomes,
+      outcomeData: this.outcomeData,
+      outcomeCounts: this.outcomeCounts,
+      outcomePosts: this.outcomePosts,
+      automations: this.automations,
+      connections: this.connections,
+      sandboxPlugins: this.sandboxPlugins,
+      webhooks: this.webhooks,
+      wakes: this.wakes,
+      goals: this.goals,
+      pullRequests: this.pullRequests,
+      users: this.users,
+      settings: this.settings,
+      consumedPreviewTickets: this.consumedPreviewTickets,
+      attachments: this.attachments.snapshot(), media: this.media.snapshot(),
+    }
+  }
+
+  restore(snapshot: unknown) {
+    assertSnapshot(this.snapshot(), snapshot)
+    const { attachments, media, ...data } = snapshot
+    this.attachments.restore(attachments)
+    this.media.restore(media)
+    Object.assign(this, data)
+  }
+
+
   async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }

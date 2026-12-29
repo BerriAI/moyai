@@ -7,10 +7,17 @@ import { setup as runSetup } from "./setup.mjs"
  * Reads `settings.json` from the Moyai home folder, asking for it on the first
  * interactive run or when `setup` is set:
  *
- *   { "interface": "browser" | "cli", "gateway": { "baseUrl": "...", "signIn": "sso" | "key", "apiKey": "..." } }
+ *   { "interface": "cli", "defaultHarness": "claude-code",
+ *     "harnesses": { "claude-code": { "source": "existing" }, "codex": { "source": "gateway" } },
+ *     "gateway": { "baseUrl": "...", "signIn": "sso" | "key", "apiKey": "..." } }
  *
- * Without `gateway`, models come from the Anthropic and OpenAI keys in the environment.
+ * Each enabled harness keeps its existing CLI sign-in/endpoint or uses Moyai's shared connection.
+ * For source `gateway`, models come from `gateway` or the Anthropic/OpenAI environment keys.
+ * Source `existing` needs neither: the native CLI resolves its own account and model settings.
+ * Detecting a native executable does not verify that its account is signed in or has access.
  * With `signIn: "sso"` no key is stored: you sign in to the gateway in the browser.
+ * Older files without `harnesses` retain the shared connection for all installed adapters.
+ * The CLI is the interactive entry point; /ui opens the web app alongside it.
  */
 export async function loadSettings(home, setup, command) {
   const file = join(home, "settings.json")
