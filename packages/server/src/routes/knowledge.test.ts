@@ -103,6 +103,7 @@ it("backfills once, preserves the agent through renames, and updates only the de
   let registered: object[] = []
   let identity = ""
   let deleted = false
+  let denied = false
   settings.request = async (connection, path, init) => {
     const body = init.body && JSON.parse(String(init.body))
     if (path === "/memory/settings") return Response.json({ enabled: true })
@@ -465,4 +466,57 @@ it("blanks memory files when a later page fails and caps them below the turn bod
   assert.ok(big.count > 0)
   assert.equal(big.count + big.omitted, 1000)
   assert.match(knowledgeFilesPrompt(big) ?? "", new RegExp(`${big.omitted} facts did not fit\\.$`))
+})
+
+it("moves a fact to another space by saving a copy there and removing the original", async () => {
+  const copy = randomUUID()
+  let calls: [string, string, unknown][] = []
+  let failDelete = false
+  let failCleanup = false
+  let deleted = false
+  let denied = false
+  const knowledge = new Knowledge(async (path, init) => {
+    const method = init.method ?? "GET"
+    calls.push([method, path, init.body ? JSON.parse(String(init.body)) : undefined])
+    if (method === "POST") return Response.json({ memory_id: copy })
+    if (method === "DELETE") return (path.endsWith(copy) ? failCleanup : failDelete) ? Response.json({}, { status: 500 }) : Response.json({})
+    if (path.endsWith(copy)) return Response.json({ ...fact, ...team, memory_id: copy })
+    // The original is gone once a delete went through, even when its response was lost.
+    if (denied && calls.some(([m]) => m === "DELETE")) return Response.json({}, { status: 403 })
+    if (deleted && calls.some(([m, p]) => m === "DELETE" && p.endsWith(fact.memory_id))) return Response.json({}, { status: 404 })
+    return Response.json({ ...fact, ...personal })
+  })
+  const written = () => calls.filter(([method]) => method !== "GET")
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "team", team.scope_id), { ok: true, memory_id: copy })
+  assert.deepEqual(written(), [
+    ["POST", "/v1/memory", { content: "new", scope: "team", scope_id: team.scope_id }],
+    ["DELETE", "/v1/memory/fact/" + fact.memory_id, undefined],
+  ])
+  // Naming the space it is already in is a plain edit.
+  calls = []
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "personal", personal.scope_id), { ok: true })
+  assert.deepEqual(written(), [["PUT", "/v1/memory/fact/" + fact.memory_id, { content: "new" }]])
+  // When the original cannot be removed, the copy goes too so the fact is never in both spaces.
+  calls = []
+  failDelete = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502 })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [
+    ["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id], ["DELETE", "/v1/memory/fact/" + copy],
+  ])
+  // When the copy cannot be removed either, the caller learns the fact is in both spaces.
+  calls = []
+  failCleanup = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502, message: /both spaces/ })
+  // A delete that went through behind a failed response is a finished move, so the copy stays.
+  calls = []
+  failCleanup = false
+  deleted = true
+  assert.deepEqual(await knowledge.change(fact.memory_id, "new", "team", team.scope_id), { ok: true, memory_id: copy })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
+  // A denied read does not prove the original is gone, so the move is not reported as done.
+  calls = []
+  denied = true
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502, message: /both spaces/ })
+  assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new", undefined, team.scope_id), { statusCode: 400 })
 })

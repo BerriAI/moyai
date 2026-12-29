@@ -130,9 +130,9 @@ export function registerIntegrationRoutes(
     if (!login?.connectorRequest) return { agents: [] }
     try {
       const { revision } = await login.account(user.id)
-      const agents = await listGatewayAgents((path, init) => login.connectorRequest!(user.id, path, init, revision))
-      const local = await a2aGateway?.registeredBots()
-      return { agents: agents.map(agent => ({ ...agent, botId: local?.get(agent.id) })) }
+      const agents = await listGatewayAgents((path, init) => login.connectorRequest!(user.id, path, init, revision),
+        await a2aGateway?.localAgents())
+      return { agents }
     } catch (error) {
       if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.status(502).send({ error: "Could not load gateway agents. Check your gateway access and try again." })
