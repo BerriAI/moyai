@@ -36,7 +36,8 @@ const MAX_MESSAGE_LIMIT = 50
 const DEFAULT_MESSAGE_LIMIT = 20
 const MAX_MESSAGE_CHARS = 4000
 const MAX_TOTAL_CHARS = 24000
-const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_result"])
+// A failed turn ends in an error event instead of a reply, so readers need it to tell a dead turn from a quiet one.
+const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_result", "error"])
 
 // Bounded so one read_attached_file result can't crowd out the caller's context.
 // A multiple of 3, so base64 chunks concatenate without padding in between.
@@ -114,11 +115,13 @@ function canAccessTarget(caller: Session, target: Session, allOwned: Session[], 
 }
 
 function messageText(event: SessionEvent): string {
-  const text = typeof event.payload.text === "string"
-    ? event.payload.text
-    : typeof event.payload.summary === "string"
-      ? event.payload.summary
-      : ""
+  const text = event.kind === "error"
+    ? typeof event.payload.message === "string" ? event.payload.message : ""
+    : typeof event.payload.text === "string"
+      ? event.payload.text
+      : typeof event.payload.summary === "string"
+        ? event.payload.summary
+        : ""
   return text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS)}... [truncated]` : text
 }
 
@@ -1008,7 +1011,7 @@ export function registerOrchestration(
 
     registerTool("read_session", {
       title: "Read session transcript",
-      description: "Read conversation messages from a session in your scope, newest page by default. " + terminalSessionLookupInstruction,
+      description: "Read conversation messages from a session in your scope, newest page by default. A message with role error is a turn that failed, with the failure shown in place of a reply. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         limit: z.number().int().min(1).max(MAX_MESSAGE_LIMIT).optional().describe("Messages to return (default 20)."),
@@ -1033,7 +1036,7 @@ export function registerOrchestration(
         remaining -= text.length
         messages.push({
           seq: event.seq,
-          role: event.kind === "user_message" ? "user" : event.kind === "task_result" ? "task_result" : "assistant",
+          role: event.kind === "user_message" ? "user" : event.kind === "task_result" ? "task_result" : event.kind === "error" ? "error" : "assistant",
           text,
           createdAt: event.createdAt,
         })

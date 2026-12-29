@@ -447,6 +447,11 @@ describe("control plane orchestration MCP", () => {
     const transcript = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
     assert.equal(transcript.messages.length, 3)
     assert.equal(transcript.messages[2].text, "Finished task A")
+    // A failed turn shows as an error row, so a parent can tell a dead child turn from a quiet one.
+    await store.appendEvent(childId, null, "user_message", { text: "Do task B" })
+    await store.appendEvent(childId, null, "error", { message: "Credit balance is too low", status: "failed" })
+    const failedTurn = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId, limit: 1 })).result)
+    assert.deepEqual(failedTurn.messages.map((m: { role: string; text: string }) => [m.role, m.text]), [["error", "Credit balance is too low"]])
 
     // Self-targeting rejected
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })

@@ -134,7 +134,8 @@ type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt" | "a
 
 interface ConversationMessage {
   seq: number
-  role: "user" | "assistant"
+  /** "error" is a turn that failed; its text is the failure the owner saw in place of a reply. */
+  role: "user" | "assistant" | "error"
   text: string
   at: string
 }
@@ -1398,12 +1399,13 @@ export class PostgresStore implements Store {
 
   async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
     const result = await this.db.execute(sql`
-      SELECT seq, CASE WHEN kind = 'user_message' THEN 'user' ELSE 'assistant' END AS role,
-             left(payload->>'text', ${maxChars}) AS text, created_at
+      SELECT seq, CASE kind WHEN 'user_message' THEN 'user' WHEN 'error' THEN 'error' ELSE 'assistant' END AS role,
+             left(CASE WHEN kind = 'error' THEN payload->>'message' ELSE payload->>'text' END, ${maxChars}) AS text, created_at
       FROM session_events
       WHERE session_id = ${sessionId}
         ${beforeSeq === undefined ? sql`` : sql`AND seq < ${beforeSeq}`}
-        AND kind IN ('user_message', 'assistant_message') AND jsonb_typeof(payload->'text') = 'string'
+        AND ((kind IN ('user_message', 'assistant_message') AND jsonb_typeof(payload->'text') = 'string')
+          OR (kind = 'error' AND jsonb_typeof(payload->'message') = 'string'))
       ORDER BY seq DESC LIMIT ${limit}`)
     return result.rows.map(row => ({
       seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
@@ -2891,8 +2893,10 @@ export class MemoryStore implements Store {
     for (let i = events.length - 1; i >= 0 && page.length < limit; i--) {
       const { seq, kind, payload, createdAt } = events[i]
       if (beforeSeq !== undefined && seq >= beforeSeq) continue
-      if ((kind !== "user_message" && kind !== "assistant_message") || typeof payload.text !== "string") continue
-      page.push({ seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt })
+      // A failed turn ends in an error event instead of a reply, so it is part of the conversation.
+      const text = kind === "error" ? payload.message : kind === "user_message" || kind === "assistant_message" ? payload.text : undefined
+      if (typeof text !== "string") continue
+      page.push({ seq, role: kind === "user_message" ? "user" : kind === "error" ? "error" : "assistant", text: text.slice(0, maxChars), at: createdAt })
     }
     return page
   }
