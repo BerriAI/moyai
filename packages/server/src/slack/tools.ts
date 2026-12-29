@@ -133,6 +133,25 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   } else if (!access.wake) {
     server.registerTool(slackToolNames.sendMessage, { description: "Send a Slack message to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
   }
+  if (access.nativeReply && access.fromSlack && access.origin) {
+    server.registerTool(slackToolNames.sendUpdate, {
+      description: "Post a short progress update in this Slack conversation while you keep working. Use it on long tasks at key points only: a stage finished, the plan changed, or a long wait is starting. Never use it for the answer, a question or routine steps.",
+      inputSchema: z.object({
+        text: text.max(300).describe("One short sentence: what just finished or changed, and what is running now"),
+      }).strict(),
+    }, ({ text }, extra) => result(async () => {
+      const { channel, threadTs } = await access.resolve()
+      const publisher = await access.publisher(channel)
+      return access.once(extra.requestId, { channel, threadTs, text }, async () => {
+        const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
+          ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
+          channel, ...(threadTs && { thread_ts: threadTs }), text: formatSlackReply(text), unfurl_links: false, unfurl_media: false,
+        }))
+        if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+        return { channel, ts: sent.ts }
+      }, publisher.check)
+    }))
+  }
   if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {
     server.registerTool(slackToolNames.startThread, {
       description: "Post a top-level message in the channel the request asks for and start a new Moyai session in that thread, owned by the requester. Replies in the new thread steer that session, not this one. Use only when the request asks for a new thread with its own session; for a plain top-level post, use send_message.",

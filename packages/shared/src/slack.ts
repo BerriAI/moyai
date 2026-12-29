@@ -7,6 +7,7 @@ export const slackToolNames = {
   readChannelHistory: "read_channel_history",
   readThread: "read_thread",
   sendMessage: "send_message",
+  sendUpdate: "send_update",
   startThread: "start_thread",
   requestConnectorAuth: "request_connector_auth",
   searchMessages: "search_messages",

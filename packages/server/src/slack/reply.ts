@@ -164,6 +164,8 @@ export async function replyInPlace(
     pending <= (watch.through ?? watch.cursor) && !watch.replyPosted && !run.finishedAt
     ? [...await store.listEvents(session.id, pending - 1, 1, pending), ...events]
     : events
+  // The agent's own update says more than the generic wait notice.
+  const updated = events.some(event => event.kind === "tool_call" && /(?:^|\W|__)send_update$/.test(String(event.payload.name)))
   for (const event of statusEvents) {
     if (event.runId === run.id && event.kind === "status" && event.payload.code === "long_wait" &&
       event.seq > (watch.longWaitThrough ?? 0) && typeof event.payload.message === "string") {
@@ -172,7 +174,7 @@ export async function replyInPlace(
   }
   for (const { seq, index, text, status } of outgoing.sort((a, b) => a.seq - b.seq)) {
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
-    if (status && (watch.replyPosted || (watch.longWaitRetry === seq && run.finishedAt))) {
+    if (status && (watch.replyPosted || updated || (watch.longWaitRetry === seq && run.finishedAt))) {
       watch.longWaitThrough = seq
       continue
     }
