@@ -2592,23 +2592,35 @@ describe("platform tools catalog and conversational automations", () => {
     const { token } = internalMcpAccess(config, "orchestration", { sessionId: session.id, runId: run.id,
       userId: session.userId, sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, revision: "caller-revision" })
     const call = toolCaller(app, config, store)
-    let sends = 0
+    const messages: string[] = []
+    let discoveryFailed = false
     t.mock.method(orchestrator.credentials.gateway, "delegationRequest", (userId: string, revision: string) => {
       assert.equal(userId, session.userId)
       assert.equal(revision, "caller-revision")
-      return async (path: string) => {
+      return async (path: string, init: RequestInit) => {
+        if (discoveryFailed) throw new Error("discovery unavailable")
         if (path === "/v1/agents") return Response.json([{ agent_id: "external", agent_name: "Reviewer" }])
         assert.equal(path, "/a2a/external")
-        sends++
+        messages.push(JSON.parse(String(init.body)).params.message.messageId)
+        if (messages.length === 1) throw new Error("Lost reply")
         return Response.json({ result: { parts: [{ text: "Done" }] } })
       }
     })
     const listed = parseJson((await call(run.id, token, "list_bots")).result)
     assert.equal(listed.bots[0].id, "gateway:external")
     const args = { botId: "gateway:external", prompt: "Review this" }
-    assert.equal(parseJson((await call(run.id, token, "delegate_to_bot", args)).result).text, "Done")
+    discoveryFailed = true
+    const unsent = parseJson((await call(run.id, token, "delegate_to_bot", args)).result)
+    assert.match(unsent.error, /No task was sent/)
+    assert.equal(unsent.operationKey, undefined)
+    discoveryFailed = false
+    const failure = parseJson((await call(run.id, token, "delegate_to_bot", args)).result)
+    assert.match(failure.error, /may already have started/)
+    assert.ok(failure.operationKey)
+    const retry = { ...args, operationKey: failure.operationKey }
+    assert.equal(parseJson((await call(run.id, token, "delegate_to_bot", retry)).result).text, "Done")
     assert.equal((await call(run.id, undefined, "delegate_to_bot", args)).result?.isError, true)
-    assert.equal(sends, 1)
+    assert.deepEqual(messages, Array(2).fill(`${run.id}:${failure.operationKey}`))
     assert.equal((await store.listSessions(session.userId)).length, 1)
   })
 
