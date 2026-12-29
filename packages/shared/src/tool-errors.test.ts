@@ -11,6 +11,7 @@ it("keeps a connector's error text for the caller and drops everything from a cr
     'upstream failed: {"password":"hunter2"}', "upstream failed: {'api_key' : 'hunter2'}",
     "upstream failed: client_secret=hunter2", "upstream failed: X-Auth-Token: hunter2",
     "upstream failed: connect postgres://svc:hunter2@db.internal/app", 'upstream failed: {"credentials": "hunter2"}',
+    "upstream failed: Bearer: hunter2", "upstream failed: basic=hunter2",
   ]) {
     const text = mcpErrorTextForCaller(leak) ?? ""
     assert.ok(text.startsWith("upstream failed"), leak)

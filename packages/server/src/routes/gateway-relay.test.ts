@@ -859,7 +859,10 @@ it("returns safe connector failure causes and retryability in tool results and r
     { http: 422, code: "invalid_arguments", retryable: false },
     // The first two are production failures verbatim. The class names the outcome and the model reads the connector's own words.
     { body: textError("This workspace reached its Query Data Source usage limit, which everyone in the workspace and every connected app share. It resets in about 3 minutes."),
-      code: "rate_limited", retryable: true, text: /resets in about 3 minutes/ },
+      code: "rate_limited", retryable: true, retryAfter: 180, text: /Wait 180 seconds before retrying/ },
+    // A parsed error without a detail or message keeps its other fields upstream.
+    { body: textError(JSON.stringify({ error: { code: -32000, data: { debug: "private upstream context" } } })),
+      code: "tool_failed", retryable: false, text: /^Connector did not provide a safe error detail$/ },
     { body: textError("This credential is not allowed to use this admin tool."), code: "permission_denied", retryable: false },
     { body: textError("parse error at line 1, col 46: syntax error: unexpected $end"),
       code: "tool_failed", retryable: false, detail: "Connector did not provide a safe error detail", text: /^parse error at line 1, col 46: syntax error: unexpected \$end$/ },
@@ -921,6 +924,9 @@ it("returns safe connector failure causes and retryability in tool results and r
     assert.ok(spanDetail.length > 0 && spanDetail.length <= 200)
     assert.doesNotMatch(spanDetail, /[:{}\n]/, "the span keeps the strict detail")
     if (detail) assert.equal(spanDetail, detail)
+    // The runner reads the strict detail when the message is the connector's longer text.
+    assert.equal(error.detail, error.message === spanDetail ? undefined : spanDetail)
+    assert.doesNotMatch(payload.result.content[0].text, /private upstream context/)
     assert.ok(!JSON.stringify([span.status, span.attributes, span.events]).includes(secret))
   })
 })

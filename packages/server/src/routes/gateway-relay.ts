@@ -88,24 +88,26 @@ type McpToolCode = keyof typeof mcpToolCauses
 const mcpRetryUnit = "ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?"
 const mcpRetryAfterSignal = new RegExp(
   `\\bretry[-_ ]after\\b["']?\\s*[:=]?\\s*["']?(\\d{1,5}(?:\\.\\d{1,3})?)(?:\\s*(${mcpRetryUnit})\\b|(?!\\s*[a-z]|\\d|\\.\\d))` +
-  `|\\b(?:retry|try again|wait)\\s+(?:in|for)\\s+(\\d{1,5}(?:\\.\\d{1,3})?)\\s*(${mcpRetryUnit})\\b`, "i")
+  `|\\b(?:retry|try again|wait)\\s+(?:in|for)\\s+(\\d{1,5}(?:\\.\\d{1,3})?)\\s*(${mcpRetryUnit})\\b` +
+  // "It resets in about 3 minutes."
+  `|\\bresets\\s+in\\s+(?:about\\s+)?(\\d{1,5}(?:\\.\\d{1,3})?)\\s*(${mcpRetryUnit})\\b`, "i")
 
 function mcpRetryAfterSeconds(signal: string | null | undefined) {
   const match = signal ? mcpRetryAfterSignal.exec(signal) : undefined
   if (!match) return
-  const unit = (match[2] ?? match[4] ?? "s").toLowerCase()
-  const seconds = Number(match[1] ?? match[3]) * (unit.startsWith("ms") || unit.startsWith("milli") ? 0.001
+  const unit = (match[2] ?? match[4] ?? match[6] ?? "s").toLowerCase()
+  const seconds = Number(match[1] ?? match[3] ?? match[5]) * (unit.startsWith("ms") || unit.startsWith("milli") ? 0.001
     : unit.startsWith("m") ? 60 : unit.startsWith("h") ? 3600 : unit.startsWith("d") ? 86_400 : 1)
   return Math.min(Math.max(Math.ceil(seconds), 1), 3600)
 }
 
 // The result is all the model sees of a limit, so it says how long to wait.
-function mcpRateLimitMessage(detail: string | undefined, retryAfter: number | undefined, limit = 198) {
+function mcpRateLimitMessage(detail: string | undefined, retryAfter: number | undefined) {
   const advice = retryAfter === undefined
     ? "The connector gave no retry time, so wait at least 10 seconds before retrying, and send its calls one at a time."
     : `Wait ${retryAfter} second${retryAfter === 1 ? "" : "s"} before retrying, and send calls to this connector one at a time.`
   const cause = detail?.replace(/[.\s]+$/, "")
-  return `${cause && cause.length + advice.length < limit ? cause : mcpToolCauses.rate_limited}. ${advice}`
+  return `${cause && cause.length + advice.length < 198 ? cause : mcpToolCauses.rate_limited}. ${advice}`
 }
 
 function mcpToolRetryable(code: McpToolCode, status: number | undefined) {
@@ -168,8 +170,11 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
       (code === "invalid_arguments" ? signals.map(invalidArgumentsDetail).find(Boolean) : undefined)
   const retryAfter = code === "rate_limited" ? signals.map(mcpRetryAfterSeconds).find(Boolean) : undefined
   // The reconnect guidance replaces an authorization failure's own text.
+  // A parsed error gives only its detail or message. Its other fields, such as
+  // data, stay upstream, so the raw blocks are used only when nothing parsed.
   const text = code === "upstream_auth" ? undefined : mcpErrorTextForCaller(
-    [fields?.detail, fields?.message, error].find(value => typeof value === "string" && value.trim()) ?? blocks.join("\n"))
+    [fields?.detail, fields?.message, error].find(value => typeof value === "string" && value.trim()) ??
+    (fields ? undefined : blocks.join("\n")))
   return { code, status, detail, text, retryAfter }
 }
 
@@ -834,10 +839,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         // The span keeps the safe detail. The model gets the connector's own words.
         const mcpToolFailurePayload = ({ code, status, detail, text, retryAfter }: McpToolFailure) => {
           const safe = code === "rate_limited" ? mcpRateLimitMessage(detail, retryAfter) : detail ?? mcpToolCauses[code]
-          // A limit with a parsed wait keeps the short wait hint. Without one, the connector's own
-          // words ("resets in about 3 minutes") are the only timing the model gets.
-          const message = code !== "rate_limited" ? text ?? safe
-            : retryAfter === undefined && text ? mcpRateLimitMessage(text, retryAfter, 2000) : safe
+          // A limit keeps its wait hint as the whole message.
+          const message = code === "rate_limited" ? safe : text ?? safe
           relaySpan.setAttributes({
             "moyai.tool.error.type": "mcp." + code,
             "moyai.tool.error.detail": safe,
@@ -848,6 +851,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
               type: "text", text: JSON.stringify({ error: {
                 code, status, message, retryable: mcpToolRetryable(code, status),
+                // The runner records this on its tool span in place of the longer message.
+                ...(message !== safe && { detail: safe }),
                 ...(retryAfter !== undefined && { retry_after_seconds: retryAfter }),
               } }),
             }] },
