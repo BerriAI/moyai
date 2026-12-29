@@ -24,9 +24,10 @@ export async function loadSettings(home, setup) {
   const output = new Writable({ write: (chunk, _, done) => { if (!hidden) process.stdout.write(chunk); done() } })
   const reader = createInterface({ input: process.stdin, output, terminal: true })
   const ask = async (prompt, secret = false) => {
-    process.stdout.write(prompt)
+    // readline prints the prompt itself, so it survives a redraw; only what is typed after it is hidden.
+    const answer = reader.question(prompt)
     hidden = secret
-    try { return (await reader.question("")).trim() } finally {
+    try { return (await answer).trim() } finally {
       if (secret) process.stdout.write("\n")
       hidden = false
     }
@@ -77,5 +78,6 @@ export async function loadSettings(home, setup) {
 export function sessionSecret(home) {
   const file = join(home, "session-secret")
   if (!existsSync(file)) writeFileSync(file, randomBytes(32).toString("hex"), { mode: 0o600 })
+  else if (statSync(file).mode & 0o077) chmodSync(file, 0o600)
   return readFileSync(file, "utf8").trim()
 }

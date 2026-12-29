@@ -14,8 +14,10 @@ const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ..
 /** A model provider that answers every request with the word "pong". */
 async function provider(t) {
   const keys = new Set()
+  const paths = new Set()
   const server = createServer(async (req, res) => {
     keys.add(req.headers["x-api-key"])
+    paths.add(req.url.split("?")[0])
     for await (const _ of req) { /* drain */ }
     if (req.method === "GET") {
       return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-test" }] }))
@@ -33,7 +35,7 @@ async function provider(t) {
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
   t.after(() => server.close())
-  return { url: `http://127.0.0.1:${server.address().port}`, keys }
+  return { url: `http://127.0.0.1:${server.address().port}`, keys, paths }
 }
 
 async function freePort() {
@@ -126,7 +128,7 @@ test("npm run moyai uses the saved gateway and terminal interface", { timeout: 1
   const model = await provider(t)
   const home = mkdtempSync(join(tmpdir(), "moyai-local-"))
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
-  writeFileSync(join(home, "settings.json"), JSON.stringify({ interface: "cli", gateway: { baseUrl: `${model.url}/v1`, apiKey: "gateway-key" } }))
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ interface: "cli", gateway: { baseUrl: model.url, apiKey: "gateway-key" } }))
   chmodSync(join(home, "settings.json"), 0o644)
   const child = spawn(process.execPath, [launcher, "-p", "ping", "--harness", "claude-code", "--model", "claude-test"], {
     env: { PATH: process.env.PATH, HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) },
@@ -137,6 +139,8 @@ test("npm run moyai uses the saved gateway and terminal interface", { timeout: 1
   const [code] = await once(child, "exit")
   assert.equal(code, 0, output)
   assert.match(output, /pong/)
+  // The saved address is the gateway itself, so the launcher adds the API prefix.
+  assert.deepEqual([...model.paths].sort(), ["/model/info", "/v1/messages"])
   // The settings hold the gateway key, so the launcher makes them private again.
   assert.equal(statSync(join(home, "settings.json")).mode & 0o777, 0o600)
 })
@@ -156,9 +160,12 @@ test("npm run moyai signs in at a saved gateway without a key", { timeout: 60_00
   t.after(() => gateway.close())
   const home = mkdtempSync(join(tmpdir(), "moyai-local-"))
   writeFileSync(join(home, "settings.json"), JSON.stringify({ interface: "browser", gateway: { baseUrl: `http://127.0.0.1:${gateway.address().port}/v1`, signIn: "sso" } }))
+  // A secret left readable by others, and a cluster's sign-in registration, must not carry over.
+  writeFileSync(join(home, "session-secret"), "s".repeat(64), { mode: 0o644 })
+  chmodSync(join(home, "session-secret"), 0o644)
   const port = await freePort()
   const child = spawn(process.execPath, [launcher], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(port) },
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(port), MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({ issuer: "https://cluster.example.com" }) },
     stdio: ["ignore", "pipe", "inherit"],
   })
   t.after(async () => {
@@ -170,6 +177,12 @@ test("npm run moyai signs in at a saved gateway without a key", { timeout: 60_00
   })
   for await (const line of createInterface({ input: child.stdout })) if (line.startsWith("Open ")) break
   const origin = `http://127.0.0.1:${port}`
+  assert.equal(statSync(join(home, "session-secret")).mode & 0o777, 0o600)
+  // The gateway returns to 127.0.0.1, so a page opened as localhost moves there before signing in.
+  const moved = await new Promise((resolve, reject) => get({ host: "127.0.0.1", port, path: "/?from=localhost", headers: { host: `localhost:${port}` } }, resolve).on("error", reject))
+  moved.resume()
+  assert.equal(moved.statusCode, 302)
+  assert.equal(moved.headers.location, `${origin}/?from=localhost`)
   // Nothing works before signing in, and signing in goes to the gateway with no key anywhere.
   assert.equal((await fetch(`${origin}/api/sessions`)).status, 401)
   const start = await fetch(`${origin}/api/auth/litellm/start`, { method: "POST" })
@@ -179,6 +192,36 @@ test("npm run moyai signs in at a saved gateway without a key", { timeout: 60_00
   assert.equal(authorize.searchParams.get("client_id"), "local-moyai")
   assert.equal(authorize.searchParams.get("redirect_uri"), `${origin}/auth/litellm/callback`)
   assert.equal(readFileSync(join(home, "settings.json"), "utf8").includes("apiKey"), false)
+})
+
+test("npm run moyai signs in before a piped terminal command", { timeout: 60_000 }, async (t) => {
+  const gateway = createServer((req, res) => {
+    const issuer = `http://127.0.0.1:${gateway.address().port}`
+    const reply = body => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body))
+    if (req.url === "/.well-known/litellm-cli-auth") {
+      return reply({ issuer, resource: issuer, authorization_endpoint: `${issuer}/authorize`, dpop_signing_alg_values_supported: ["ES256"], code_challenge_methods_supported: ["S256"] })
+    }
+    if (req.url === "/register") return reply({ client_id: "local-moyai" })
+    res.writeHead(404).end()
+  }).listen(0, "127.0.0.1")
+  await once(gateway, "listening")
+  t.after(() => gateway.close())
+  const home = mkdtempSync(join(tmpdir(), "moyai-local-"))
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ interface: "cli", gateway: { baseUrl: `http://127.0.0.1:${gateway.address().port}`, signIn: "sso" } }))
+  // No browser can open here; the sign-in address on stderr shows the launcher asked for one.
+  const child = spawn(process.execPath, [launcher, "-p", "ping"], {
+    env: { PATH: "/nonexistent", HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) },
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
+  let output = ""
+  child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk })
+  for await (const line of createInterface({ input: child.stderr })) if (line.includes("Waiting for you to approve")) break
+  child.kill()
+  const [code] = await once(child, "exit")
+  assert.equal(code, 0)
+  // Sign-in messages stay off the output a pipe reads.
+  assert.equal(output, "")
 })
 
 test("npm run moyai explains which key to set", () => {

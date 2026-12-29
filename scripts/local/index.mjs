@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
 import module from "node:module"
 import { homedir } from "node:os"
@@ -19,7 +20,8 @@ const saved = !process.env.LITELLM_API_BASE && settings.gateway
 // With single sign-on the server signs you in at the gateway and uses your own access, so no key is involved.
 const sso = Boolean(saved) && saved.signIn === "sso"
 if (saved && !sso) {
-  process.env.LITELLM_API_BASE = saved.baseUrl
+  // The saved address is the gateway itself; its model API lives under /v1.
+  process.env.LITELLM_API_BASE = `${saved.baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "")}/v1`
   process.env.LITELLM_API_KEY = saved.apiKey ?? ""
 }
 const gateway = sso ? { close() {} } : await startGateway(process.env)
@@ -48,7 +50,7 @@ process.env.PATH = [bin, join(root, "node_modules/.bin"), process.env.PATH].join
 
 // Settings for a cluster deployment do not apply to one person's machine. Left in
 // place, they send checkpoints over HTTP or make the server refuse to start.
-for (const name of ["OPENSANDBOX_DOMAIN", "MOYAI_SANDBOX_ENDPOINTS", "GITHUB_ORGANIZATION"]) delete process.env[name]
+for (const name of ["OPENSANDBOX_DOMAIN", "MOYAI_SANDBOX_ENDPOINTS", "GITHUB_ORGANIZATION", "MOYAI_GATEWAY_LOGIN_REGISTRATION"]) delete process.env[name]
 const port = Number(process.env.PORT || 8787)
 const origin = `http://127.0.0.1:${port}`
 Object.assign(process.env, {
@@ -75,6 +77,8 @@ const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`])
 server.app.addHook("onRequest", async (request, reply) => {
   const { host, origin: from } = request.headers
   if (!hosts.has(host) || (from && !hosts.has(from.replace(/^http:\/\//, "")))) return reply.status(403).send({ error: "Forbidden" })
+  // The gateway returns a sign-in to 127.0.0.1, so the sign-in has to start there too.
+  if (sso && request.method === "GET" && host !== `127.0.0.1:${port}`) return reply.redirect(origin + request.url)
 })
 const { DEFAULT_HARNESSES } = await import(pathToFileURL(join(root, "packages/shared/dist/index.js")).href)
 const installed = command => process.env.PATH.split(delimiter).some(dir => existsSync(join(dir, command)))
@@ -105,11 +109,20 @@ for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => stop(0))
 if (cli) {
   // The terminal app owns the keyboard, including Ctrl+C. Moyai stops when it exits.
   process.on("SIGINT", () => {})
-  terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
-    stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli") },
+  const run = (argv, stdio) => spawn(process.execPath, [entries.cli, ...argv], {
+    stdio, env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli") },
   })
-  // When Moyai is already stopping it ended the terminal app itself, so let that stop finish.
-  terminal.once("exit", code => { if (!stopping) void stop(code ?? 1) })
+  // A sign-in lasts for one launch and a piped command cannot open the browser, so sign in before it runs.
+  if (sso && !(process.stdin.isTTY && process.stdout.isTTY)) {
+    terminal = run(["login"], ["ignore", 2, 2])
+    const [code] = await once(terminal, "exit")
+    if (code !== 0 && !stopping) await stop(code ?? 1)
+  }
+  if (!stopping) {
+    terminal = run(args.filter(arg => arg !== "--setup"), "inherit")
+    // When Moyai is already stopping it ended the terminal app itself, so let that stop finish.
+    terminal.once("exit", code => { if (!stopping) void stop(code ?? 1) })
+  }
 } else {
   process.on("SIGINT", () => stop(0))
   console.log(`Open ${origin}`)
