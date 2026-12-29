@@ -68,7 +68,7 @@ export function welcome(theme: Theme, { version, name, email, host, recent, colu
     ...(recent.length ? recent.slice(0, 4).map(session => `${theme.muted(ago(session.lastActiveAt, now).padEnd(8))}${session.title}`) : [theme.muted("No sessions yet")]),
   ].map(row => truncate(row, rightSize))
   const side = theme.accent("│")
-  const title = ` ${theme.bold(theme.accent("Moyai"))} ${theme.muted(`v${version}`)} `
+  const title = ` ${theme.bold(theme.accent("Moyai"))} ${theme.muted(truncate(`v${version}`, total - 13))} `
   const rows = left.map((row, index) => rightSize > 0
     ? `${side} ${row} ${side} ${right[index] ?? ""}${" ".repeat(rightSize - width(right[index] ?? ""))} ${side}`
     : `${side} ${row} ${side}`)

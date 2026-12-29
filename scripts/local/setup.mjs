@@ -13,19 +13,34 @@ const LOGO = [
 ]
 
 const rgb = hex => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)).join(";")
-const visible = text => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").length
-/** Cuts a line to `columns` visible characters, keeping its color codes, so it never wraps and draw() can count its rows. */
+// Characters a terminal draws two columns wide, as in packages/cli/src/theme.ts.
+const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u
+const visible = text => [...text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")].reduce((total, char) => total + (WIDE.test(char) ? 2 : 1), 0)
+/** The most leading characters of plain text that fit in `columns`. */
+function head(text, columns) {
+  let out = "", used = 0
+  for (const char of text) {
+    used += visible(char)
+    if (used > columns) break
+    out += char
+  }
+  return out
+}
+const reverse = text => [...text].reverse().join("")
+const tail = (text, columns) => reverse(head(reverse(text), columns))
+/** Cuts a line to `columns` columns, keeping its color codes, so it never wraps and draw() can count its rows. */
 function fit(text, columns) {
   let out = "", used = 0, open = false
   for (const part of text.split(/(\x1b\[[0-9;?]*[A-Za-z])/)) {
     if (part.startsWith("\x1b[")) { out += part; open = !/\[(0|39|49|22|27)m$/.test(part); continue }
-    const room = Math.max(0, columns - used)
-    out += part.length > room ? part.slice(0, room) : part
-    used += Math.min(part.length, room)
+    const kept = head(part, columns - used)
+    out += kept
+    // Once something is cut, nothing after it may slip into the space left.
+    used = kept === part ? used + visible(kept) : columns
   }
   return open ? `${out}\x1b[0m` : out
 }
-const clip = (text, columns) => text.length <= columns ? text : `${text.slice(0, Math.max(0, columns - 1))}…`
+const clip = (text, columns) => visible(text) <= columns ? text : `${head(text, columns - 1)}…`
 
 function createTheme(color, light) {
   const palette = PALETTE[light ? "light" : "dark"]
@@ -112,7 +127,7 @@ export async function setup({ input, output, env, file, saved, command = "npm ru
       const typed = secret ? "•".repeat(text.length) : text
       draw([
         "", `  ${theme.bold(title)}`, hint(detail), "",
-        `  ${theme.accent("❯")} ${typed ? typed.slice(-room) : ""}${theme.inverse(" ")}${typed ? "" : theme.muted(clip(placeholder, room))}`,
+        `  ${theme.accent("❯")} ${typed ? tail(typed, room) : ""}${theme.inverse(" ")}${typed ? "" : theme.muted(clip(placeholder, room))}`,
         ...(problem ? [`  ${theme.danger(clip(problem, columns() - 2))}`] : []),
         "", hint("enter to continue · ctrl-c to cancel"),
       ])
@@ -123,7 +138,7 @@ export async function setup({ input, output, env, file, saved, command = "npm ru
         const parsed = parse(text.trim())
         if (parsed !== undefined) return parsed
         problem = text.trim() ? "That doesn’t look like an address. Try https://litellm.example.com" : "Type the address of your gateway."
-      } else if (key.name === "backspace") text = text.slice(0, -1)
+      } else if (key.name === "backspace") text = [...text].slice(0, -1).join("")
       else if (key.ctrl && key.name === "u") text = ""
       else if (sequence && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(sequence)) { text += sequence; problem = "" }
       else return undefined

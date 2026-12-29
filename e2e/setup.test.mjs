@@ -63,3 +63,21 @@ test("a narrow terminal never wraps a line, so redraws leave nothing behind", as
   const widest = Math.max(...screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "").split("\n").map(line => [...line].length))
   assert.ok(widest <= 31, `a line was ${widest} columns wide`)
 })
+
+test("wide characters in an address do not wrap either", async () => {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} })
+  const output = Object.assign(new PassThrough(), { columns: 32 })
+  let screen = ""
+  output.on("data", chunk => { screen += chunk })
+  const done = setup({ input, output, env: {}, file: "/home/someone/.moyai/settings.json" })
+  for (const key of ["2", ..."例え".repeat(12), "\x03"]) {
+    input.write(key)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  await done
+  const columns = line => [...line].reduce((total, char) => total + (/[例え]/.test(char) ? 2 : 1), 0)
+  const rows = screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "").split("\n")
+  assert.ok(rows.some(row => row.includes("例え")))
+  const widest = Math.max(...rows.map(columns))
+  assert.ok(widest <= 31, `a line was ${widest} columns wide`)
+})
