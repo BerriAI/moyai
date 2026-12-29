@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
 import module from "node:module"
 import { homedir } from "node:os"
@@ -6,11 +7,21 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { build } from "./build.mjs"
 import { startGateway } from "./gateway.mjs"
 import { LocalSandboxes } from "./sandboxes.mjs"
+import { loadSettings } from "./settings.mjs"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
+const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
+mkdirSync(home, { recursive: true })
+const args = process.argv.slice(2)
+const settings = await loadSettings(home, args.includes("--setup"))
+// The environment wins over the saved gateway, so one run can point elsewhere.
+if (settings.gateway && !process.env.LITELLM_API_BASE) {
+  process.env.LITELLM_API_BASE = settings.gateway.baseUrl
+  process.env.LITELLM_API_KEY = settings.gateway.apiKey ?? ""
+}
 const gateway = await startGateway(process.env)
 if (!gateway) {
-  console.error("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or LITELLM_API_BASE and LITELLM_API_KEY, then run npm run moyai again.")
+  console.error("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or run npm run moyai -- --setup to use an AI gateway you already have.")
   process.exit(1)
 }
 // With the built-in relay, provider keys stay here and never reach a sandbox.
@@ -19,8 +30,6 @@ if (!process.env.LITELLM_API_BASE) {
 }
 
 const entries = await build(root)
-const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
-mkdirSync(home, { recursive: true })
 // Later launches reuse compiled server code and skip most of the parse time.
 module.enableCompileCache?.(join(home, "compile-cache"))
 process.env.NODE_COMPILE_CACHE = join(home, "compile-cache")
@@ -52,7 +61,8 @@ Object.assign(process.env, {
   LITELLM_API_KEY: gateway.key,
 })
 
-const sandboxes = new LocalSandboxes(entries.runner, home)
+const cli = settings.interface === "cli"
+const sandboxes = new LocalSandboxes(entries.runner, home, cli)
 const { createServer } = await import(pathToFileURL(entries.server).href)
 const server = await createServer({ sandboxes })
 // Sign-in is off, so only this machine's own pages may call the app: reject
@@ -70,17 +80,27 @@ await server.store.putSetting("disabled_harnesses", {
 server.orchestrator.startIdleReaper()
 await server.scheduler.syncAll()
 await server.app.listen({ port, host: "127.0.0.1" })
-console.log(`Open ${origin}`)
 
 // Runners must never outlive this process, whichever way it ends.
 process.on("exit", () => sandboxes.kill())
 let stopping = false
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-  process.on(signal, async () => {
-    if (stopping) process.exit(1)
-    stopping = true
-    await server.close().catch(() => {})
-    gateway.close()
-    process.exit(0)
+async function stop(code) {
+  if (stopping) process.exit(1)
+  stopping = true
+  await server.close().catch(() => {})
+  gateway.close()
+  process.exit(code)
+}
+for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => stop(0))
+
+if (cli) {
+  // The terminal app owns the keyboard, including Ctrl+C. Moyai stops when it exits.
+  process.on("SIGINT", () => {})
+  const terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
+    stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli") },
   })
+  terminal.once("exit", code => stop(code ?? 1))
+} else {
+  process.on("SIGINT", () => stop(0))
+  console.log(`Open ${origin}`)
 }

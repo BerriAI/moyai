@@ -22,8 +22,10 @@ export class LocalSandboxes {
   #runners = new Map()
   #children = new Set()
 
-  constructor(runner, home) {
+  /** `quiet` keeps runner warnings off a terminal that an app is drawing on. */
+  constructor(runner, home, quiet = false) {
     this.runner = runner
+    this.quiet = quiet
     this.sessions = join(home, "sessions")
   }
 
@@ -35,7 +37,7 @@ export class LocalSandboxes {
       const endpoint = `http://127.0.0.1:${port}`
       const child = spawn(process.execPath, [this.runner], {
         env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true" },
-        stdio: ["ignore", "ignore", "inherit"],
+        stdio: ["ignore", "ignore", this.quiet ? "ignore" : "inherit"],
       })
       this.#children.add(child)
       child.once("exit", () => {

@@ -5,8 +5,8 @@ import { join } from "node:path"
 /**
  * Compiles the workspace on first run, then packs the server into one file.
  * Loading one file instead of a few thousand modules is most of the
- * difference between a slow start and a fast one. Returns the server and
- * runner entry points.
+ * difference between a slow start and a fast one. Returns the server,
+ * runner and terminal app entry points.
  */
 export async function build(root) {
   const output = name => join(root, "packages", name, "dist")
@@ -27,5 +27,8 @@ export async function build(root) {
       banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
     })
   }
-  return { server, runner }
+  // The terminal app is its own package and is not part of the workspace build.
+  const cli = join(output("cli"), "main.cjs")
+  if (!existsSync(cli)) execFileSync(process.execPath, ["build.mjs"], { cwd: join(root, "packages/cli"), stdio: "inherit" })
+  return { server, runner, cli }
 }

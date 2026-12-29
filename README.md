@@ -25,11 +25,20 @@ export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
 npm run moyai
 ```
 
-Open the `127.0.0.1` link it prints. The first run builds the app, which takes about a minute. After that it starts in one to two seconds.
+The first run asks two questions and saves the answers in `~/.moyai/settings.json`: whether models come from the keys above or from an AI gateway you already run, and whether to use Moyai in the browser or in the terminal. Run `npm run moyai -- --setup` to change them, or edit the file:
+
+```json
+{
+  "interface": "browser",
+  "gateway": { "baseUrl": "https://litellm.example.com/v1", "apiKey": "sk-..." }
+}
+```
+
+`interface` is `browser` or `cli`. Leave out `gateway` to use your Anthropic and OpenAI keys. In the browser, open the `127.0.0.1` link it prints. In the terminal, arguments after `--` go to the [CLI](docs/cli.md), for example `npm run moyai -- -p "fix the failing test"`. The first run also builds the app, which takes about a minute. After that it starts in one to two seconds.
 
 - **Harnesses.** Claude Code and Codex come with the checkout. Other harnesses show up when their command is on your `PATH`.
-- **Models.** Your keys stay in the launcher. Harnesses get a per-run token for a loopback relay that forwards to Anthropic and OpenAI. To use a LiteLLM gateway instead, set `LITELLM_API_BASE` and `LITELLM_API_KEY`.
-- **Sandbox.** Each session runs in its own runner process and its own folder under `~/.moyai/sessions`. This is not an isolation boundary: the agent runs as you, with your files, credentials and network. Use the [Kubernetes deployment](docs/deploy.md) when you need isolation.
+- **Models.** Your keys stay in the launcher. Harnesses get a per-run token for a loopback relay that forwards to Anthropic and OpenAI. A saved gateway, or `LITELLM_API_BASE` and `LITELLM_API_KEY` for one run, replaces the relay.
+- **Sandbox.** Each session runs in its own runner process and its own folder under `~/.moyai/sessions`. The folder is the workspace: pausing or restarting never replaces it with an older checkpoint. This is not an isolation boundary: the agent runs as you, with your files, credentials and network. Use the [Kubernetes deployment](docs/deploy.md) when you need isolation.
 - **What is left out.** Sign-in, teams, roles, Slack and Teams. You are the only user and the app only answers on `127.0.0.1`.
 - **Sessions.** Chats are kept in memory and end when you stop Moyai. Their files stay in `~/.moyai/sessions`. Set `DATABASE_URL` to a PostgreSQL database to keep chats across restarts.
 

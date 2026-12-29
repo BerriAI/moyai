@@ -122,6 +122,22 @@ test("npm run moyai runs a real harness turn in a local sandbox", { timeout: 180
   assert.deepEqual([...model.keys], ["provider-key"])
 })
 
+test("npm run moyai uses the saved gateway and terminal interface", { timeout: 180_000 }, async (t) => {
+  const model = await provider(t)
+  const home = mkdtempSync(join(tmpdir(), "moyai-local-"))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ interface: "cli", gateway: { baseUrl: `${model.url}/v1`, apiKey: "gateway-key" } }))
+  const child = spawn(process.execPath, [launcher, "-p", "ping", "--harness", "claude-code", "--model", "claude-test"], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) },
+    stdio: ["ignore", "pipe", "inherit"],
+  })
+  let output = ""
+  child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk })
+  const [code] = await once(child, "exit")
+  assert.equal(code, 0, output)
+  assert.match(output, /pong/)
+})
+
 test("npm run moyai explains which key to set", () => {
   const result = spawnSync(process.execPath, [launcher], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: "utf8" })
   assert.equal(result.status, 1)
