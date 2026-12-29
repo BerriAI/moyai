@@ -91,7 +91,7 @@ export function GatewaySignIn({ children }: {
         if (straightToSso(config, location.search)) {
           try {
             saveCurrentRoute()
-            const { url } = await api.startOidcLogin(signal)
+            const { url } = config.mode === "litellm" ? await api.startGatewayLogin(signal) : await api.startOidcLogin(signal)
             if (!isCurrent()) return
             return location.replace(url)
           } catch (err) {
@@ -152,6 +152,7 @@ export function GatewaySignIn({ children }: {
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,
+        startGatewayLogin: api.startGatewayLogin,
         savePendingRoute: saveCurrentRoute,
         replace: url => location.replace(url),
         showLogin: () => setStatus("login"),
@@ -259,7 +260,7 @@ export function GatewaySignIn({ children }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
       {showSso && <div className="sign-in-actions">
         <Button size="lg" onClick={() => void startSso()} disabled={busy}>
-          {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
+          {busy ? "Signing in…" : options.mode === "litellm" && !options.localWorkspace ? "Continue with LiteLLM" : "Continue with SSO"}
           <ArrowRight aria-hidden />
         </Button>
         {inBrowser && <p className="muted" role="status">Finish signing in in your browser. Nothing opened? Try again.</p>}

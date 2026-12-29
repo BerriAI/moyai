@@ -218,6 +218,8 @@ const choose = async (view: Awaited<ReturnType<typeof mount>>, picker: string, o
   await act(async () => {
     [...document.querySelectorAll<HTMLElement>("[role=option]")].find(item => item.textContent?.includes(option))!.click()
   })
+  // Let Radix finish restoring focus before opening the next picker.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
 }
 
 const edit = async (view: Awaited<ReturnType<typeof mount>>) => {
@@ -226,6 +228,7 @@ const edit = async (view: Awaited<ReturnType<typeof mount>>) => {
   await view.until(() => !!document.querySelector("[role=menuitem]"))
   await act(async () => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find(item => item.textContent === "Edit")!.click())
   await view.until(() => view.page().includes("Edit automation"))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
 }
 
 test("an automation picks its own harness and model, and shows them", { timeout: 20000 }, async t => {
@@ -363,4 +366,27 @@ test("a recurring timer set in a bot's chat is listed with that bot, opens the c
   await view.until(() => view.page().includes("No automations yet"))
   await view.settled()
   assert.deepEqual(view.requests.map(request => `${request.method} ${request.path}`), ["DELETE /api/automations/wakes/wake-1"])
+})
+
+test("local automation models follow the selected harness source", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" },
+    defaults: { harnessId: "claude-code", modelId: "native-default" },
+    models: [
+      { id: "native-default", provider: "local", harnessIds: ["claude-code"] },
+      { id: "openai/gpt-6.2-sol", provider: "openai", harnessIds: ["codex"] },
+    ] })
+  await edit(view)
+  await view.click("Model")
+  const options = () => [...document.querySelectorAll('[role="option"]')].map(option => option.textContent)
+  assert.deepEqual(options(), ["Workspace default (Agent’s configured model)", "Agent’s configured model"])
+  await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await choose(view, "Harness", "Codex")
+  await view.click("Model")
+  assert.deepEqual(options(), ["Workspace default (openai/gpt-6.2-sol)", "openai/gpt-6.2-sol"])
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].at(-1)!.click())
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["codex", "openai/gpt-6.2-sol"])
+  await view.settled()
 })

@@ -59,9 +59,10 @@ import {
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
-  currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
+  NATIVE_DEFAULT_MODEL, currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
+import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
 import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
@@ -518,6 +519,7 @@ export class SessionOrchestrator {
     private readonly workloadIdentity?: WorkloadIdentity,
     sandboxRegistry?: SandboxRegistry,
     private readonly runtimeSettings?: RuntimeSettings,
+    private readonly localHarnessEnv?: Record<string, string>,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
@@ -1091,10 +1093,11 @@ export class SessionOrchestrator {
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
     if (harnessId !== undefined) assertHarnessAllowed(policy, harnessId)
-    if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
+    if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId: localHarnessModel(this.config, harnessId, modelId) }
     const defaults = await resolveSessionDefaults(store, this.config, policy.disabled)
     if (harnessId === undefined) assertHarnessAllowed(policy, defaults.harnessId)
-    return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
+    const resolvedHarness = harnessId ?? defaults.harnessId
+    return { ...params, harnessId: resolvedHarness, modelId: localHarnessModel(this.config, resolvedHarness, modelId ?? defaults.modelId) }
   }
 
   private newSession(params: NewSession & { harnessId: string; modelId: string }): Session {
@@ -1347,13 +1350,16 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
+    modelId = localHarnessModel(this.config, session.harnessId, modelId)
+    // The turn chooses this model when it runs, so the chat's effort still applies.
+    const gatewayChooses = modelId === NATIVE_DEFAULT_MODEL && !usesExistingHarness(this.config, session.harnessId)
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
     // Once the opening message names the files they stay claimed, as a PostgreSQL commit would keep them.
     let runId: string | undefined
     try {
       // A web model switch and its new effort arrive together on the first message.
       const pickedEffort = modelId === (params.modelId ?? session.modelId) ? params.reasoningEffort : undefined
-      const reasoningEffort = pickedEffort ?? (modelId === session.modelId ? session.reasoningEffort ?? null : null)
+      const reasoningEffort = pickedEffort ?? (modelId === session.modelId || gatewayChooses ? session.reasoningEffort ?? null : null)
       const settingsChanged = modelId !== session.modelId || reasoningEffort !== (session.reasoningEffort ?? null)
       const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
       if (settingsChanged || clearStage || session.backlogDraft) {
@@ -2312,6 +2318,8 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const automation = run.initiatorSource === "automation"
+    const nativeEnv = usesExistingHarness(this.config, run.harnessId) ? this.localHarnessEnv : undefined
+    if (nativeEnv) for (const [key, value] of Object.entries(nativeEnv)) if (/KEY|TOKEN|SECRET|PASSWORD/.test(key)) secrets.push(value)
     const userId = await runPrincipal(this.store, run)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
@@ -2572,10 +2580,13 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
+      localHarnessAuth: usesExistingHarness(this.config, run.harnessId),
       workspacePreparation,
       condition,
       delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
+      localComputer: Boolean(allowTools && interactive && userId === session.userId && run.initiatorSource === "web"
+        && !agentStarted && !ownerFollowupKey(run.operationKey) && !session.botId && !session.automationId),
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !handoffOnly && !repositories.promptPrefix.includes(localHandoffInstructions)
         ? workspaceInstructions + "\n" + localHandoffInstructions : workspaceInstructions,
       prompt: [
@@ -2621,6 +2632,7 @@ export class SessionOrchestrator {
         ...bundle.env,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
         ...testServices,
+        ...nativeEnv,
       },
     })
     return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
@@ -2776,6 +2788,27 @@ export class SessionOrchestrator {
       }
     }
     return { report, followup }
+  }
+
+  /**
+   * A native default on a gateway agent runs a model that gateway offers. Every turn passes here, after its
+   * session is locked and saved, so the agent is settled and a slow gateway holds up nothing but this turn.
+   * Returns nothing when the chat was deleted meanwhile.
+   */
+  private async resolveRunModel(run: Run, actor: TurnActor): Promise<Run | undefined> {
+    if (run.modelId !== NATIVE_DEFAULT_MODEL || usesExistingHarness(this.config, run.harnessId)) return run
+    const userId = actor.userId ?? (await this.store.getSession(run.sessionId))?.userId ?? undefined
+    // Without a list the configured default runs, and the turn reports the gateway's own error.
+    const models = await this.gateway.listModels(userId, actor.loginRevision ?? undefined).catch(() => [])
+    const modelId = gatewayDefaultModel(this.config, run.harnessId, models)
+    return this.store.withSession(run.sessionId, async (tx, session) => {
+      if (session.modelId === run.modelId && session.harnessId === run.harnessId) await tx.updateSession(session.id, { modelId })
+      await tx.updateRun(run.id, { modelId })
+      return { ...run, modelId }
+    }).catch(error => {
+      if (!(error instanceof SessionNotFound) || error.sessionId !== run.sessionId) throw error
+      return undefined
+    })
   }
 
   private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery, followupStore?: PostgresStore): Promise<void> {
@@ -3078,6 +3111,10 @@ export class SessionOrchestrator {
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
       try {
+        const resolved = await this.resolveRunModel(run, actor)
+        if (!resolved) return
+        run = resolved
+        span.setAttribute("moyai.model_id", run.modelId)
         const admissionStartedAt = Date.now()
         const admission = await withSpan("moyai.session.admission", {
           "moyai.session_id": sessionId, "moyai.run_id": run.id,
@@ -4312,9 +4349,9 @@ export class SessionOrchestrator {
     const changingRuntime = harness.id !== source.harnessId || changingSandbox
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
     const patchFor = (bot?: { harnessId: string; modelId: string }) => {
-      const modelId = params.modelId ?? (!bot || source.botChatModelOverride ? source.modelId
+      const modelId = localHarnessModel(this.config, harness.id, params.modelId ?? (!bot || source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
-        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId)
+        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId))
       return {
         harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile,
         ...(bot && { botChatModelOverride }),

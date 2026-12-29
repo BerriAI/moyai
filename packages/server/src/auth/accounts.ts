@@ -99,6 +99,7 @@ export class Accounts {
 
   /** With single sign-on ready and no admin yet, the first person to sign in becomes admin instead. */
   async setupRequired(): Promise<boolean> {
+    if (this.config.localWorkspace) return false
     if (await this.store.hasActiveAdmin()) return false
     return !(this.config.authMode === "accounts" && await this.sso?.signInAvailable(this.store))
   }
@@ -143,13 +144,15 @@ export class Accounts {
 
   /** Applies the directory role to an identity from SSO, LiteLLM or a proxy, adding new people as members. */
   async resolve(identity: AuthUser): Promise<AuthUser> {
-    const user = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
+    const user = this.config.localWorkspace ? await this.localOwner(identity)
+      : (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
     if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
     return { ...identity, role: user.role, permissions: await resolveRolePermissions(this.store, user.role) }
   }
 
   async recordSignIn(identity: AuthUser): Promise<void> {
-    const found = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.provision(identity)
+    const found = this.config.localWorkspace ? await this.localOwner(identity)
+      : (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.provision(identity)
     const user = await this.reconcileDuplicate(found, identity)
     if (user.disabled) {
       await this.store.updateGatewayGrant(identity.id, async () => null)
@@ -360,6 +363,17 @@ export class Accounts {
       lastSignInAt: null,
       emailVerified: true,
     }
+  }
+
+  /** A local workspace belongs to its first signed-in person, including an existing unclaimed account. */
+  private localOwner(identity: AuthUser): Promise<DirectoryUser> {
+    return this.store.withDirectoryLock(async store => {
+      const user = await findDirectoryUser(store, directoryId(identity))
+      // A returning identity must never re-enable a disabled account.
+      if (user?.disabled || user?.role === "admin") return user
+      return (await store.createFirstAdmin({ ...(user ?? this.member(identity)), role: "admin" }))
+        ?? user ?? store.ensureUser(this.member(identity))
+    })
   }
 
   /**

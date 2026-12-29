@@ -26,10 +26,7 @@ const FRAMES = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "�
 const PAGE = 9
 const SYNC_ON = "\x1b[?2026h", SYNC_OFF = "\x1b[?2026l"
 
-/**
- * A transcript that scrolls like any terminal output, above a live region (streaming line, spinner,
- * input box) that is erased and redrawn in place.
- */
+/** A full-terminal transcript with a fixed composer and an independently scrollable history. */
 export class Screen {
   input = ""
   cursor = 0
@@ -52,8 +49,17 @@ export class Screen {
   private frame = 0
   private since = 0
   private ticker: NodeJS.Timeout | undefined
-  private liveRows = 0
-  private cursorRow = 0
+  private transcript: string[] = []
+  private wrapped: string[] = []
+  private wrappedColumns = 0
+  /** Null follows new output. A row index holds the view steady while reading earlier output. */
+  private scrollTop: number | null = null
+  private viewportHeight = 1
+  private contentHeight = 0
+  private welcome: ((columns: number, rows: number) => string[]) | undefined
+  private dialogBodyOffset = 0
+  private started = false
+  private wasRaw = false
   private lastInterrupt = 0
   private closed = false
 
@@ -62,45 +68,66 @@ export class Screen {
     private readonly theme: Theme, private readonly handlers: ScreenHandlers,
   ) {}
 
-  private get columns(): number { return Math.max(20, (this.stdout.columns || 80) - 1) }
+  private get columns(): number { return Math.max(1, (this.stdout.columns || 80) - 1) }
+  private get height(): number { return Math.max(1, this.stdout.rows || 24) }
 
-  start() {
-    emitKeypressEvents(this.stdin)
-    this.stdin.setRawMode(true)
-    this.stdin.resume()
-    this.stdout.write("\x1b[?2004h")
-    this.stdin.on("keypress", this.onKey)
-    this.stdout.on("resize", this.render)
+  /** The initial view is laid out again on every resize, until the first transcript line arrives. */
+  setWelcome(render: (columns: number, rows: number) => string[]) {
+    this.welcome = render
     this.render()
   }
 
+  start() {
+    if (this.started || this.closed) return
+    this.wasRaw = Boolean(this.stdin.isRaw)
+    this.started = true
+    process.on("exit", this.restore)
+    try {
+      this.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?2004h")
+      emitKeypressEvents(this.stdin)
+      this.stdin.setRawMode(true)
+      this.stdin.resume()
+      this.stdin.on("keypress", this.onKey)
+      this.stdout.on("resize", this.render)
+      this.render()
+    } catch (error) {
+      this.close()
+      throw error
+    }
+  }
+
+  private readonly restore = () => this.close()
+
   close() {
     if (this.closed) return
+    this.title("")
     this.closed = true
     clearInterval(this.ticker)
     clearTimeout(this.noticeTimer)
-    this.erase()
-    this.title("")
+    process.off("exit", this.restore)
     this.stdin.off("keypress", this.onKey)
     this.stdout.off("resize", this.render)
-    this.stdout.write("\x1b[?2004l\x1b[?25h")
-    this.stdin.setRawMode(false)
-    this.stdin.pause()
+    this.dialog?.done(null)
+    if (this.started) {
+      this.stdout.write(`${SYNC_OFF}\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h`)
+      try { this.stdin.setRawMode(this.wasRaw) } catch { /* The input may have closed already. */ }
+      this.stdin.pause()
+    }
   }
 
-  /** Adds lines to the transcript, above the live region. */
+  /** Retains logical lines so a resized terminal can rewrap earlier messages. */
   print(lines: string[]) {
     if (this.closed) return
-    if (lines.length) {
-      this.stdout.write(SYNC_ON)
-      this.erase()
-      this.stdout.write(lines.join("\r\n") + "\r\n")
-    }
-    this.draw()
-    if (lines.length) this.stdout.write(SYNC_OFF)
+    this.transcript.push(...lines)
+    if (this.wrappedColumns === this.columns) this.wrapped.push(...lines.flatMap(line => wrap(line, this.columns)))
+    this.render()
   }
 
-  readonly render = () => { if (!this.closed) { this.stdout.write(SYNC_ON); this.draw(); this.stdout.write(SYNC_OFF) } }
+  readonly render = () => {
+    if (!this.started || this.closed) return
+    this.stdout.write(SYNC_ON)
+    try { this.draw() } finally { this.stdout.write(SYNC_OFF) }
+  }
 
   setBusy(activity: string | null) {
     if (activity && !this.activity) this.since = Date.now()
@@ -113,6 +140,7 @@ export class Screen {
   ask(title: string, body: string[], options: string[], search = false): Promise<number | null> {
     return new Promise(resolve => {
       this.dialog?.done(null)
+      this.dialogBodyOffset = 0
       this.dialog = { title, body, options, selected: 0, query: search ? "" : undefined, done: index => { this.dialog = undefined; resolve(index); this.render() } }
       this.render()
     })
@@ -145,83 +173,119 @@ export class Screen {
     this.render()
   }
 
-  private erase() {
-    if (!this.liveRows) return
-    this.stdout.write(`${this.cursorRow ? `\x1b[${this.cursorRow}A` : ""}\r\x1b[J`)
-    this.liveRows = 0
+  private dialogRows(): string[] {
+    const { theme, columns, height } = this
+    const dialog = this.dialog!
+    const { title, body, options, selected, query } = dialog
+    const bordered = columns >= 6 && height >= 5
+    const inner = Math.max(1, columns - (bordered ? 4 : 0))
+    const kept = this.kept(dialog)
+    const heading = height >= 4 ? [theme.bold(theme.accent(truncate(title, inner)))] : []
+    if (height >= 8) heading.push("")
+    const search = query !== undefined && height >= 6 ? [truncate(`Search: ${query || "type to filter"}`, inner)] : []
+    if (search.length && height >= 8) search.push("")
+    const hintHeight = height >= 3 ? 1 : 0
+    const fixed = (bordered ? 2 : 0) + heading.length + search.length + hintHeight
+    const details = body.flatMap(line => wrap(line, inner))
+    const bodyHeight = Math.min(details.length, Math.floor(height / 3), Math.max(0, height - fixed - 1))
+    this.dialogBodyOffset = Math.min(this.dialogBodyOffset, Math.max(0, details.length - bodyHeight))
+    const page = Math.max(1, Math.min(PAGE, height - fixed - bodyHeight))
+    const first = Math.max(0, Math.min(selected - (page >> 1), kept.length - page))
+    const choices = kept.length ? kept.slice(first, first + page).map((index, row) => {
+      const label = `${first + row === selected ? "❯" : " "} ${query === undefined ? `${index + 1}. ` : ""}${options[index]}`
+      const text = truncate(label, inner)
+      return first + row === selected ? theme.accent(text) : text
+    }) : [theme.muted(truncate("Nothing matches", inner))]
+    const content = [...heading, ...details.slice(this.dialogBodyOffset, this.dialogBodyOffset + bodyHeight), ...search, ...choices]
+    const rows = bordered ? [
+      theme.accent(`╭${"─".repeat(columns - 2)}╮`),
+      ...content.map(row => `${theme.accent("│")} ${row}${" ".repeat(Math.max(0, inner - width(row)))} ${theme.accent("│")}`),
+      theme.accent(`╰${"─".repeat(columns - 2)}╯`),
+    ] : content
+    const position = kept.length > page ? `${selected + 1} of ${kept.length} · ` : ""
+    const detailHint = details.length > bodyHeight ? "PgUp/PgDn: details · " : ""
+    if (hintHeight) rows.push(theme.muted(truncate(`${position}${detailHint}↑↓ to choose · enter to confirm · esc to cancel`, columns)))
+    return rows.slice(0, height)
   }
 
-  private box(rows: string[], color: (text: string) => string): string[] {
-    const inner = this.columns - 4
-    const line = (row: string) => `${color("│")} ${row}${" ".repeat(Math.max(0, inner - width(row)))} ${color("│")}`
-    return [color(`╭${"─".repeat(inner + 2)}╮`), ...rows.flatMap(row => wrap(row, inner)).map(line), color(`╰${"─".repeat(inner + 2)}╯`)]
+  private composer(): { rows: string[]; row: number; column: number } {
+    const { theme, columns, height } = this
+    const prefix = columns > 2 ? 2 : 0
+    const inner = Math.max(1, columns - prefix)
+    const input = wrap(this.input, inner)
+    const before = wrap(this.input.slice(0, this.cursor), inner)
+    const cursorRow = before.length - 1
+    const framed = height >= 4
+    const matches = this.matches()
+    const menuHeight = Math.min(matches.length, 5, Math.max(0, height - 5), Math.floor(height / 3))
+    const footerHeight = menuHeight || (height >= 2 ? 1 : 0)
+    const inputHeight = Math.max(1, Math.min(input.length, 8, Math.floor(height / 3) || 1, height - (framed ? 2 : 0) - footerHeight))
+    const first = Math.max(0, Math.min(cursorRow - inputHeight + 1, input.length - inputHeight))
+    const rule = theme.muted("─".repeat(columns))
+    const rows = framed ? [rule] : []
+    rows.push(...input.slice(first, first + inputHeight).map((line, index) => `${prefix ? (first + index ? "  " : theme.accent(">") + " ") : ""}${line}`))
+    const row = (framed ? 1 : 0) + cursorRow - first
+    if (framed) rows.push(rule)
+    if (menuHeight) {
+      const start = Math.max(0, Math.min(this.menu - (menuHeight >> 1), matches.length - menuHeight))
+      rows.push(...matches.slice(start, start + menuHeight).map(({ name, description }, index) => {
+        const text = truncate(`  ${name.padEnd(12)} ${description}`, columns)
+        return start + index === this.menu ? theme.accent(text) : theme.muted(text)
+      }))
+    } else if (footerHeight) {
+      const label = this.notice || (this.scrollTop !== null ? "PgUp/PgDn to scroll · Ctrl-End for latest" : this.label)
+      const right = truncate(this.status, Math.max(columns >> 1, columns - 3 - width(label)))
+      const left = truncate(label, Math.max(0, columns - 3 - width(right)))
+      rows.push(truncate(`  ${theme.muted(left)}${" ".repeat(Math.max(1, columns - 2 - width(left) - width(right)))}${theme.muted(right)}`, columns))
+    }
+    return { rows, row, column: Math.min(columns, prefix + width(before.at(-1)!)) }
   }
 
   private draw() {
-    const { theme, columns } = this
-    this.erase()
-    const rows: string[] = []
+    const { columns, height, theme } = this
+    let rows: string[]
     let at = { row: 0, column: 0 }
-    if (this.pending) rows.push(...wrap(this.pending, columns))
-    if (this.activity) {
-      const seconds = Math.floor((Date.now() - this.since) / 1000)
-      rows.push(...(this.pending ? [""] : []), `${theme.accent(`${FRAMES[this.frame % FRAMES.length]} ${this.activity}…`)} ${theme.muted(`(${seconds}s · esc to interrupt)`)}`, "")
-    }
     if (this.dialog) {
-      const { title, body, options, selected, query } = this.dialog
-      const head = [theme.bold(theme.accent(title)), ...(body.length ? ["", ...body.map(line => `  ${line}`), ""] : [""])]
-      if (query === undefined) {
-        rows.push(...this.box([
-          ...head, ...options.map((option, index) => index === selected ? theme.accent(`❯ ${index + 1}. ${option}`) : `  ${index + 1}. ${option}`),
-        ], theme.accent))
-        rows.push(theme.muted("  ↑↓ to choose · enter to confirm · esc to cancel"))
-      } else {
-        const kept = this.kept(this.dialog)
-        const top = [...head, `  ${theme.muted("Search:")} ${query || theme.muted("type to filter")}`, ""]
-        // The box must fit the terminal: a row scrolled off the top cannot be erased on the next draw.
-        // Its fixed rows are the wrapped heading and search line, two borders and the hint below.
-        const fixed = top.flatMap(row => wrap(row, columns - 4)).length + 3
-        const height = this.stdout.rows || 24
-        // A reply still streaming above gives way when the two do not fit together.
-        if (rows.length + fixed >= height) rows.length = 0
-        const page = Math.max(1, Math.min(PAGE, height - rows.length - fixed))
-        const first = Math.max(0, Math.min(selected - (page >> 1), kept.length - page))
-        const inner = columns - 6
-        rows.push(...this.box([
-          ...top, ...(kept.length ? [] : [theme.muted("  Nothing matches")]),
-          ...kept.slice(first, first + page).map((index, row) => first + row === selected
-            ? theme.accent(`❯ ${truncate(options[index], inner)}`) : `  ${truncate(options[index], inner)}`),
-        ], theme.accent))
-        const position = kept.length > page ? `${selected + 1} of ${kept.length} · ` : ""
-        rows.push(theme.muted(truncate(`  ${position}↑↓ to choose · enter to confirm · esc to cancel`, columns)))
-      }
-      at = { row: rows.length - 1, column: 0 }
+      const dialog = this.dialogRows()
+      const top = Math.max(0, (height - dialog.length) >> 1)
+      rows = [...Array<string>(top).fill(""), ...dialog]
     } else {
-      const inner = columns - 2
-      const before = wrap(this.input.slice(0, this.cursor), inner)
-      const rule = theme.muted("─".repeat(columns))
-      const first = rows.length
-      rows.push(rule, ...wrap(this.input, inner).map((line, index) => `${index ? " " : theme.accent(">")} ${line}`), rule)
-      at = { row: first + before.length, column: 2 + width(before.at(-1)!) }
-      const matches = this.matches()
-      if (matches.length) {
-        rows.push(...matches.map(({ name, description }, index) => {
-          const row = truncate(`  ${name.padEnd(12)} ${description}`, columns)
-          return index === this.menu ? theme.accent(row) : theme.muted(row)
-        }))
-      } else {
-        // The harness and model take the room the title leaves, and never less than half the row.
-        const label = this.notice || this.label
-        const right = truncate(this.status, Math.max(columns >> 1, columns - 3 - width(label)))
-        const left = truncate(label, Math.max(0, columns - 3 - width(right)))
-        rows.push(`  ${theme.muted(left)}${" ".repeat(Math.max(1, columns - 2 - width(left) - width(right)))}${theme.muted(right)}`)
+      const composer = this.composer()
+      const activity = this.activity && height > composer.rows.length + 1 ? [truncate(
+        `${theme.accent(`${FRAMES[this.frame % FRAMES.length]} ${this.activity}…`)} ${theme.muted(`(${Math.floor((Date.now() - this.since) / 1000)}s · esc to interrupt)`)}`, columns,
+      )] : []
+      const available = Math.max(0, height - composer.rows.length - activity.length)
+      this.viewportHeight = Math.max(1, available)
+      if (this.wrappedColumns !== columns) {
+        this.wrapped = this.transcript.flatMap(line => wrap(line, columns))
+        this.wrappedColumns = columns
       }
+      const content = [...this.wrapped, ...(this.pending ? wrap(this.pending, columns) : [])]
+      this.contentHeight = content.length
+      let viewport: string[] = []
+      if (!content.length && this.welcome && available) {
+        const welcome = this.welcome(columns, available).slice(0, available).map(line => truncate(line, columns))
+        const left = Math.max(0, (columns - Math.max(0, ...welcome.map(width))) >> 1)
+        viewport = [...Array<string>(Math.max(0, (available - welcome.length) >> 1)).fill(""), ...welcome.map(line => " ".repeat(left) + line)]
+      } else {
+        const end = Math.max(0, content.length - available)
+        if (this.scrollTop !== null) this.scrollTop = Math.min(this.scrollTop, end)
+        const top = this.scrollTop ?? end
+        viewport = content.slice(top, top + available)
+      }
+      rows = [...viewport, ...Array<string>(Math.max(0, available - viewport.length)).fill(""), ...activity, ...composer.rows]
+      at = { row: available + activity.length + composer.row, column: composer.column }
     }
-    this.stdout.write(`${this.dialog ? "\x1b[?25l" : "\x1b[?25h"}${rows.join("\r\n")}`)
-    const up = rows.length - 1 - at.row
-    this.stdout.write(`${up ? `\x1b[${up}A` : ""}\x1b[${at.column + 1}G`)
-    this.liveRows = rows.length
-    this.cursorRow = at.row
+    rows.push(...Array<string>(Math.max(0, height - rows.length)).fill(""))
+    this.stdout.write(`\x1b[?25l\x1b[H${rows.map(row => truncate(row, columns) + "\x1b[K").join("\r\n")}`)
+    this.stdout.write(`\x1b[${Math.min(height, at.row + 1)};${at.column + 1}H${this.dialog ? "" : "\x1b[?25h"}`)
+  }
+
+  private scroll(direction: -1 | 1) {
+    const end = Math.max(0, this.contentHeight - this.viewportHeight)
+    const top = Math.max(0, Math.min(end, (this.scrollTop ?? end) + direction * Math.max(1, this.viewportHeight >> 1)))
+    this.scrollTop = top === end ? null : top
+    this.render()
   }
 
   private edit(input: string, cursor: number) {
@@ -247,6 +311,11 @@ export class Screen {
       return this.flash("Press Ctrl-C again to exit")
     }
     if (this.dialog) return this.dialogKey(sequence, key)
+    if (name === "pageup" || name === "pagedown") return this.scroll(name === "pageup" ? -1 : 1)
+    if (key.ctrl && (name === "home" || name === "end")) {
+      this.scrollTop = name === "home" ? 0 : null
+      return this.render()
+    }
     const { input, cursor } = this
     const matches = this.matches()
     if (this.pasting) return this.insert(name === "return" || name === "enter" ? "\n" : sequence && !key.ctrl && !key.meta ? sequence : "")
@@ -254,6 +323,7 @@ export class Screen {
       if (key.meta || key.shift || name === "enter") return this.insert("\n")
       if (input.endsWith("\\") && cursor === input.length) return this.edit(input.slice(0, -1) + "\n", cursor)
       if (!input.trim()) return
+      this.scrollTop = null
       this.history.push(input)
       this.historyAt = this.history.length
       this.input = ""
@@ -301,6 +371,10 @@ export class Screen {
     const kept = this.kept(dialog)
     const count = kept.length
     if (name === "escape") return dialog.done(null)
+    if (name === "pageup" || name === "pagedown") {
+      this.dialogBodyOffset = Math.max(0, this.dialogBodyOffset + (name === "pageup" ? -1 : 1) * Math.max(1, Math.floor(this.height / 3)))
+      return this.render()
+    }
     if (name === "return" || name === "enter") return count ? dialog.done(kept[dialog.selected]) : undefined
     if (name === "up" || name === "down") {
       if (count) dialog.selected = (dialog.selected + (name === "up" ? count - 1 : 1)) % count

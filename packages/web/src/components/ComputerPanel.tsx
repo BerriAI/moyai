@@ -9,7 +9,45 @@ import "./computer.css"
 
 type Computer = ReturnType<typeof useComputer>
 
-export function ComputerPanel({ computer, session }: { computer: Computer; session: Session }) {
+type ComputerPanelProps = { computer: Computer; session: Session }
+
+export function ComputerPanel(props: ComputerPanelProps) {
+  return props.computer.state?.local ? <LocalComputerPanel {...props} /> : <RemoteComputerPanel {...props} />
+}
+
+function LocalComputerPanel({ computer, session }: ComputerPanelProps) {
+  const { state, show, expanded, setExpanded, busy, error, sync } = computer
+  const local = state!.local!
+  const ready = local.permissions === "granted"
+  const status = ready ? "Computer access is ready." : local.permissions === "required"
+    ? "Computer access needs permission." : "Computer access hasn’t been checked yet."
+
+  return (
+    <aside className="computer-panel" aria-label="Computer">
+      <div className="computer-toolbar">
+        <span>This Mac</span>
+        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand computer"}
+          aria-label={expanded ? "Show chat" : "Expand computer"} className="computer-expand"
+          onClick={() => setExpanded(!expanded)}><PanelRight /></Button>
+        <Button size="icon" variant="ghost" aria-label="Close computer" title="Close computer" onClick={() => show(false)}><X /></Button>
+      </div>
+      <section className="computer-request" aria-label="Local computer access">
+        <p>Moyai uses the apps running on this Mac, including your current browser. Its clicks and typing happen on your screen.</p>
+        <p role="status">{busy ? "Updating computer access…" : status}</p>
+        {local.message && <p className="muted">{local.message}</p>}
+        {!ready && <p className="muted">Open setup to allow Accessibility and Screen Recording in macOS, then check access.</p>}
+        <div>
+          {!ready && <Button size="sm" disabled={busy} onClick={() => void sync({ action: "permissions" })}>Set up computer access</Button>}
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void sync({ action: "open" })}>Check access</Button>
+        </div>
+      </section>
+      {error && <p className="computer-error" role="alert">{error}</p>}
+      {!!state?.media.length && <Captures media={state.media} sessionId={session.id} />}
+    </aside>
+  )
+}
+
+function RemoteComputerPanel({ computer, session }: ComputerPanelProps) {
   const { state, show, expanded, setExpanded, busy, error, sync } = computer
   const [clientId] = React.useState(() => crypto.randomUUID())
   const [mode, setMode] = React.useState<"view" | "connecting" | "control">("view")

@@ -7,6 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { startGateway } from "./gateway.mjs"
 import { LocalSandboxes } from "./sandboxes.mjs"
 import { loadSettings, sessionSecret } from "./settings.mjs"
+import { setupComputer } from "./computer-setup.mjs"
+import { detectLocalHarnesses, LOCAL_HARNESSES } from "./harnesses.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 // Installed from npm, the server, runner, web app and terminal app are prebuilt beside this file. A checkout builds them on first run.
@@ -23,13 +25,33 @@ if (args[0] === "--version" || args[0] === "-v") {
   console.log(release)
   process.exit(0)
 }
+if (args.includes("--computer-setup")) process.exit(setupComputer())
 const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
 mkdirSync(home, { recursive: true })
 // It holds keys, session files and commands Moyai runs, so on a shared computer nobody else may read or change it.
 chmodSync(home, 0o700)
 const settings = await loadSettings(home, args.includes("--setup"), command)
+const connections = settings.harnesses
+if (connections && (!Object.keys(connections).length || Object.entries(connections).some(([id, value]) =>
+  !LOCAL_HARNESSES.some(agent => agent.id === id) || !["existing", "gateway"].includes(value?.source)))) {
+  throw new Error(`Choose at least one supported agent with ${command} --setup.`)
+}
+const existingHarnesses = connections ? Object.entries(connections).filter(([, value]) => value.source === "existing").map(([id]) => id) : []
+const gatewayNeeded = !connections || Object.values(connections).some(value => value.source === "gateway")
+const nativeCommands = detectLocalHarnesses(process.env, home)
+for (const id of existingHarnesses) {
+  if (!nativeCommands[id]) {
+    const agent = LOCAL_HARNESSES.find(agent => agent.id === id)
+    throw new Error(`${agent.name} is no longer on PATH (${agent.command}). Install it again, or run ${command} --setup to change its connection.`)
+  }
+}
+// Preserve the user's provider environment only for agents explicitly using their existing setup.
+const localHarnessEnv = Object.fromEntries(["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
+  .filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]))
+// codex-acp otherwise chooses its bundled Codex, even when a native command is on PATH.
+if (existingHarnesses.includes("codex") && !process.env.CODEX_PATH) localHarnessEnv.CODEX_PATH = nativeCommands.codex
 // The environment wins over the saved gateway, so one run can point elsewhere.
-const saved = !process.env.LITELLM_API_BASE && settings.gateway
+const saved = gatewayNeeded && !process.env.LITELLM_API_BASE && settings.gateway
 // With single sign-on the server signs you in at the gateway and uses your own access, so no key is involved.
 const sso = Boolean(saved) && saved.signIn === "sso"
 if (saved && !sso) {
@@ -37,17 +59,20 @@ if (saved && !sso) {
   process.env.LITELLM_API_BASE = `${saved.baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "")}/v1`
   process.env.LITELLM_API_KEY = saved.apiKey ?? ""
 }
-const gateway = sso ? { close() {} } : await startGateway(process.env)
+const gateway = sso || !gatewayNeeded ? { close() {} } : await startGateway(process.env)
 if (!gateway) {
-  console.error(`Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or run ${command} --setup to use an AI gateway you already have.`)
+  console.error(`Run ${command} --setup to connect an existing agent, an AI gateway, or provider API keys.`)
   process.exit(1)
 }
 // With the built-in relay, provider keys stay here and never reach a sandbox.
-if (!sso && !process.env.LITELLM_API_BASE) {
+if (gatewayNeeded && !sso && !process.env.LITELLM_API_BASE) {
   for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"]) delete process.env[name]
 }
 
-const cli = settings.interface === "cli"
+// An interactive launch always keeps the terminal available, including homes
+// that picked the browser in an older setup. /ui opens that same workspace.
+// Preserve noninteractive browser/server launches used by scripts.
+const cli = Boolean(process.stdin.isTTY && process.stdout.isTTY) || settings.interface === "cli"
 const entries = packaged
   ? { server: join(here, "server.mjs"), runner: join(here, "runner.mjs"), cli: join(here, "cli.cjs") }
   : await (await import("./build.mjs")).build(root, cli)
@@ -56,7 +81,7 @@ if (packaged) process.env.MOYAI_STATIC_DIR = join(here, "web")
 module.enableCompileCache?.(join(home, "compile-cache"))
 process.env.NODE_COMPILE_CACHE = join(home, "compile-cache")
 
-// The harnesses installed with Moyai are linked by name, wherever npm put them. Their folders stay off PATH,
+// The harnesses and native helper installed with Moyai are linked by name, wherever npm put them. Their folders stay off PATH,
 // so a project's other commands never replace yours. Any other harness comes from your own PATH.
 const bin = join(home, "bin")
 mkdirSync(bin, { recursive: true })
@@ -67,7 +92,7 @@ const installedCommand = name => {
   }
 }
 // The catalog still starts the Claude Code adapter under its earlier name.
-for (const [name, source] of Object.entries({ "claude-code-acp": "claude-agent-acp", "codex-acp": "codex-acp", codex: "codex" })) {
+for (const [name, source] of Object.entries({ "claude-code-acp": "claude-agent-acp", "codex-acp": "codex-acp", codex: "codex", ocu: "ocu" })) {
   rmSync(join(bin, name), { force: true })
   const path = installedCommand(source)
   if (path) symlinkSync(path, join(bin, name))
@@ -85,19 +110,25 @@ Object.assign(process.env, {
   MOYAI_PUBLIC_URL: origin,
   MOYAI_INTERNAL_URL: origin,
   MOYAI_AUTH_MODE: "dev",
+  MOYAI_LOCAL_WORKSPACE: "true",
+  MOYAI_LOCAL_HARNESS_AUTH_IDS: existingHarnesses.join(","),
+  MOYAI_LOCAL_GATEWAY_ENABLED: String(gatewayNeeded),
+  MOYAI_SESSION_SECRET: process.env.MOYAI_SESSION_SECRET || sessionSecret(home),
   MOYAI_TEMPORAL_ENABLED: "false",
   MOYAI_HTTP_DRAIN_SECONDS: "1",
   MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_LOCAL_CHECKPOINT_DIR: join(home, "checkpoints"),
+  // macOS uses the actual user's apps. The helper starts only when a computer tool is called.
+  MOYAI_COMPUTER_ENABLED: process.env.MOYAI_COMPUTER_ENABLED ?? String(process.platform === "darwin"),
   ...(sso
-    ? { MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: saved.baseUrl.replace(/\/v1\/?$/, ""), MOYAI_SESSION_SECRET: sessionSecret(home) }
-    : { LITELLM_API_BASE: gateway.base, LITELLM_API_KEY: gateway.key }),
+    ? { MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: saved.baseUrl.replace(/\/v1\/?$/, "") }
+    : { LITELLM_API_BASE: gateway.base ?? origin + "/v1", LITELLM_API_KEY: gateway.key ?? "" }),
 })
 
 // A runner only starts when it is run by its real path.
 const sandboxes = new LocalSandboxes(realpathSync(entries.runner), home, cli)
 const { createServer } = await import(pathToFileURL(entries.server).href)
-const server = await createServer({ sandboxes })
+const server = await createServer({ sandboxes, localDataDir: join(home, "state"), localHarnessEnv })
 // Sign-in is off, so only this machine's own pages may call the app: reject
 // other sites' requests and names that rebind to loopback.
 const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`])
@@ -110,8 +141,19 @@ server.app.addHook("onRequest", async (request, reply) => {
 const { DEFAULT_HARNESSES } = await import("../../packages/shared/dist/index.js")
 const installed = command => process.env.PATH.split(delimiter).some(dir => existsSync(join(dir, command)))
 await server.store.putSetting("disabled_harnesses", {
-  disabledHarnessIds: DEFAULT_HARNESSES.filter(harness => !installed(harness.command)).map(harness => harness.id),
+  disabledHarnessIds: DEFAULT_HARNESSES.filter(harness => !installed(harness.command) || (connections && !connections[harness.id])).map(harness => harness.id),
 })
+const setupFingerprint = connections && JSON.stringify({ harnesses: connections, defaultHarness: settings.defaultHarness })
+const previousSetup = await server.store.getSetting("local_harness_setup")
+if (setupFingerprint && previousSetup?.value.fingerprint !== setupFingerprint && settings.defaultHarness && connections[settings.defaultHarness]) {
+  const current = await server.store.getSetting("session_defaults")
+  const native = existingHarnesses.includes(settings.defaultHarness)
+  await server.store.putSetting("session_defaults", {
+    ...current?.value, harnessId: settings.defaultHarness,
+    modelId: native ? "native-default" : current?.value.modelId === "native-default" ? null : current?.value.modelId ?? null,
+  })
+  await server.store.putSetting("local_harness_setup", { fingerprint: setupFingerprint })
+}
 server.orchestrator.startIdleReaper()
 await server.scheduler.syncAll()
 await server.app.listen({ port, host: "127.0.0.1" })

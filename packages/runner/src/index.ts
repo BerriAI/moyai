@@ -33,6 +33,7 @@ import {
   automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
+  supportsLocalHarnessAuth,
   CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   toolFirstProgressMessage,
   SessionGitBinding,
@@ -54,6 +55,7 @@ import { registerRunnerPreview } from "./preview.js"
 import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
+import { registerLocalComputer } from "./computer/local.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { harnessSettingsWrites } from "./harness-settings.js"
@@ -316,7 +318,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
-    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app, workspaceDir) : undefined
+    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true")
+      ? localRunner ? (process.platform === "darwin" ? registerLocalComputer(app) : undefined) : registerComputer(app, workspaceDir)
+      : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
@@ -992,6 +996,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/turns", async (request, reply) => {
     const runnerStartedAt = performance.now()
     const parsed = RunnerTurnRequestSchema.parse(request.body)
+    if (parsed.localHarnessAuth && (!localRunner || !supportsLocalHarnessAuth(parsed.harness))) {
+      return reply.code(403).send({ error: "Existing harness authentication is only available for supported local harnesses." })
+    }
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
     assertTurnAdmissionScope(scope, scoped)
@@ -1307,7 +1314,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           // cloned, otherwise the workspace root). Runs even without a
           // document so a cleared one gets unapplied from this workspace.
           const settingsWrites = await harnessSettingsWrites(
-            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.harnessSettings)
+            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.localHarnessAuth ? undefined : parsed.harnessSettings)
           if (settingsWrites.length > 0) await writeWorkspaceFiles(settingsWrites)
           controller.signal.throwIfAborted()
           const preparingResume = resumePreparation && !workspaceLost
@@ -1427,8 +1434,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         })
         if (pending && (adoptedPreparedMcp || preparedMcp === pending)) await dropPreparedMcp(pending)
         attachments.end()
-        await computer?.end().catch(() => {
-          stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
+        await computer?.end().catch(error => {
+          stream.emit({ type: "status", message: localRunner
+            ? error instanceof Error ? error.message : "Could not finish the local computer action."
+            : "Could not finish the screen recording." }, secrets)
         })
         if (controller.signal.aborted) {
           terminal = { type: "interrupted", ...(controller.signal.reason === sandboxShutdown ? { reason: "sandbox_shutdown" } : {}) }
