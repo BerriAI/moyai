@@ -23,7 +23,8 @@ type HandoffOutcome = "confirmed" | "cancelled" | "timed_out"
 const desktopConflicts = {
   "computer.desktop_busy": "A person is using the computer. Wait for control to return.",
   "computer.desktop_observation_required": "Control changed. Inspect the current screen before acting.",
-  "computer.handoff_pending": "A handoff is already in progress.",
+  "computer.handoff_pending": "A handoff is still waiting on the user, so the computer is unavailable until they finish or dismiss it in Moyai. " +
+    "Retrying will not change that. Tell the user what is needed, then continue without the computer or end the turn.",
   "computer.desktop_closed": "The desktop is no longer available.",
 } as const
 
