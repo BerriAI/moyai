@@ -26,7 +26,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, WorkspaceAccessRevoked, WorkspaceError, type WorkspaceContext, type WorkspaceMessages, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, WorkspaceAccessRevoked, WorkspaceError, type SenderProfile, type WorkspaceContext, type WorkspaceMessages, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
 import { AgentChatSurface } from "../agentchat/surface.js"
 import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import { slackDefinition } from "./definition.js"
@@ -1375,6 +1375,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (payload.team_id !== settings.workspaceId) return filter("wrong_team")
     const event = payload.event
     const eventType = event.type
+    if (eventType === "agent_session_stopped" && !managedBotId) return this.stopPressed(event, settings, Boolean(verified), telemetry)
     const channelType = typeof event.channel_type === "string" ? event.channel_type : undefined
     const isMention = eventType === "app_mention"
     const isDirectMessage = eventType === "message" && channelType === "im"
@@ -1418,8 +1419,8 @@ export class SlackWorkspace extends AgentChatSurface {
     const text = stripBotMention(rawText, botUserId)
       || (files.length ? "Shared a file" : shares.length ? "Shared a message link" : isMention && rawText.trim() ? greeting : "")
     const parsed = parseSlackCommand(rawText, botUserId)
-    // An individual bot only answers pins and setting changes, and a DM has no thread to put to sleep. The rest stay prompts.
-    const command = managedBotId ? (changesSettings(parsed) || parsed?.action === "pin" ? parsed : undefined)
+    // An individual bot only answers stops, pins and setting changes, and a DM has no thread to put to sleep. The rest stay prompts.
+    const command = managedBotId ? (changesSettings(parsed) || parsed?.action === "pin" || parsed?.action === "stop" ? parsed : undefined)
       : direct && parsed?.action === "sleep" ? undefined : parsed
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply, telemetry,
@@ -1466,6 +1467,26 @@ export class SlackWorkspace extends AgentChatSurface {
     }
     const waitingForMention = !managedBotId && isChannelReply && await this.steering.ignoresReply(request)
     await this.inbox.receive(request, linkId, waitingForMention)
+  }
+
+  /** Someone pressed Slack's stop button. It takes the same path as `!stop` in that thread. */
+  private async stopPressed(event: Record<string, unknown>, settings: SlackSettings, verified: boolean, telemetry: SlackEventTelemetry) {
+    const { channel, thread_ts: threadTs, event_ts: ts, user: userId } = event
+    if (typeof channel !== "string" || typeof threadTs !== "string" || typeof ts !== "string" || typeof userId !== "string") {
+      return slackDecision(telemetry, "filtered", "invalid_event")
+    }
+    const { installation } = settings
+    const direct = channel.startsWith("D")
+    const request: SlackRequest = {
+      installation, channel, ts, threadTs, userId, direct, isMention: false, isChannelReply: false, telemetry,
+      command: { action: "stop", button: true },
+      message: {
+        id: slackMessageId(channel, ts), text: "!stop",
+        metadata: { team_id: settings.workspaceId, channel_type: direct ? "im" : "channel", channel, ts, thread_ts: threadTs },
+      },
+    }
+    if (!verified) return this.dispatch(request, settings)
+    await this.inbox.receive(request, await this.messages.profileId(installation, userId))
   }
 
   /**
@@ -1620,6 +1641,8 @@ export class SlackWorkspace extends AgentChatSurface {
         return conversationId
       }
       : undefined
+    const stop = async (owner: SenderProfile) =>
+      this.commands.stop(settings.installation, owner, await resolveConversation?.(owner) ?? conversationId)
     const onRouting: WorkspaceContext["onRouting"] = (scope, sessionId, created) => {
       slackRouting(event, scope, typeof message.metadata.thread_ts === "string", sessionId, created)
     }
@@ -1663,6 +1686,7 @@ export class SlackWorkspace extends AgentChatSurface {
             return isChannelReply ? undefined : "Ask the bot’s owner to give you access to it in Moyai."
           }
           const { command } = request
+          if (command?.action === "stop") return stop(owner)
           if (command?.action === "pin") {
             return { owner, configure: async session => session ? this.commands.pin(session, owner, command.pinned) : "Start a session first." }
           }
@@ -1702,7 +1726,8 @@ export class SlackWorkspace extends AgentChatSurface {
       profileLinkRefresh,
       admitted: admission?.admitted,
       onDecision,
-      route: direct ? async sender => ({ owner: sender, ...this.commands.prepare(request, sender, admission?.current) })
+      route: direct ? async sender => request.command?.action === "stop" ? stop(sender)
+        : { owner: sender, ...this.commands.prepare(request, sender, admission?.current) }
         : threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current, onDecision) : undefined,
       anonymousRoute: !direct && threadTs ? () => this.steering.anonymousRoute(request, settings.workspaceId!) : undefined,
       // A command only changes settings, so there is no turn to check.
@@ -1750,6 +1775,10 @@ export class SlackWorkspace extends AgentChatSurface {
       await complete(await this.messages.handle(settings.installation, context, direct), reply)
     } finally {
       await activity?.finish()
+      // Slack keeps its working state after a press until the app sends the thread's current status.
+      if (threadTs && request.command?.action === "stop" && request.command.button) {
+        await this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, undefined).catch(() => {})
+      }
     }
   }
 

@@ -20,7 +20,7 @@ const leaseMs = 60_000
 
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
-  interrupted: "The task was interrupted in Moyai.",
+  interrupted: "The task was interrupted.",
   reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
 }
 

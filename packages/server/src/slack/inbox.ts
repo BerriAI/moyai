@@ -14,6 +14,8 @@ export type SlackCommand =
   | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
   | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
   | { action: "pin"; pinned: boolean }
+  /** `button` marks a press of Slack's own stop button instead of a typed command. */
+  | { action: "stop"; button?: true }
   | { action: "sleep" }
   | { action: "help" }
 

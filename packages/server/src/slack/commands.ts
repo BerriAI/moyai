@@ -17,7 +17,7 @@ import type { SlackThreadEvents } from "./thread.js"
 import type { GoalSummary } from "../runtime/goals.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
-  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals" | "decideApproval">>
+  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals" | "decideApproval" | "interruptSession">>
 export type SlackModelCatalog = (
   userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean; fallback?: boolean },
 ) => ReturnType<LiteLLMGateway["listModels"]>
@@ -35,6 +35,7 @@ export const slackCommandHelp = [
   "• `!effort <level>` — set the reasoning effort from the next turn; `!effort default` returns to the model’s default",
   "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
+  "• `!stop` — stop the running task; anyone who can steer this session can use it",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
   "• `!goal <objective>` — work an objective persistently until it is met; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
   "• `!pin` and `!unpin` — pin this session in your own Moyai sidebar, or remove the pin",
@@ -56,6 +57,8 @@ export function opensSession(command: SlackCommand | undefined): command is Open
 export function changesSettings(command: SlackCommand | undefined) {
   return command?.action === "model" || command?.action === "agent" || command?.action === "effort" || command?.action === "profile"
 }
+
+export const nothingRunning = "Nothing is running here. To stop a task, send `!stop` in its thread."
 
 export const pinnedReply = (pinned: boolean) => pinned
   ? "Pinned in your Moyai sidebar." : "Unpinned. It’s still in your Moyai sidebar."
@@ -108,6 +111,8 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
   if (!prefixed) return
   // `/pin the dependency versions` is a prompt for the agent.
   if (action === "pin" || action === "unpin") return rest.length ? undefined : { action: "pin", pinned: action === "pin" }
+  // So is `/stop the staging server`.
+  if (action === "stop") return rest.length ? undefined : { action: "stop" }
   // Slack may wrap a pasted identifier in code formatting.
   const args = rest.map(arg => {
     let start = 0
@@ -558,6 +563,22 @@ export class SlackSessionCommands {
     return op === "pause" ? "Goal paused; no checks run until `!goal resume`."
       : op === "resume" ? "Goal resumed; it checks again now."
         : "Goal cancelled."
+  }
+
+  /**
+   * Stops the active run, like Stop task in the web app. Callers check that the
+   * sender may steer. They run this while routing, because a follow-up waiting
+   * for the same run would otherwise hold the stop behind it.
+   */
+  async stop(installation: string, owner: SenderProfile, conversationId: string) {
+    const session = await this.messages.conversationSession(installation, owner.senderId, owner.account.userId, conversationId)
+    if (!session || session.teamId !== owner.account.teamId) return nothingRunning
+    try {
+      return await this.sessions.interruptSession?.(session.id) ? "Stopping the task." : nothingRunning
+    } catch {
+      // A later retry could stop a newer task, so the sender decides whether to try again.
+      return "I couldn’t stop the task. Try again, or use Stop task in Moyai."
+    }
   }
 
   /** A pin belongs to the person who sent the command, not to the session's owner. */

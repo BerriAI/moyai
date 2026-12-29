@@ -22,6 +22,10 @@ Linked teammates in the channel can direct your session by default. To keep a se
 
 In a Slack thread, send `!model` or `@Moyai !model` to see the current harness and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!harness <harness> [model-id]` to switch harnesses in the same session and sandbox. If the runtime is incompatible, the thread follows a linked session instead. Only the session owner can change the harness or model. Send `!help` for the full list. Every command also takes `/` when you tag Moyai, for example `@Moyai /model`. Slack intercepts a bare `/model`, so use `!model` there. Other slash text, such as `@Moyai /review`, goes to the harness as a prompt.
 
+To stop a running task, send `!stop` in its thread, or `@Moyai /stop`. It does the same as **Stop task** in Moyai. Anyone who can steer the session can use it. In a DM, reply in the task's thread. Messages already queued behind the task still run.
+
+Slack's own stop button does the same once the app subscribes to [`agent_session_stopped`](https://docs.slack.dev/reference/events/agent_session_stopped/). New apps created through Moyai include it. For an existing app, a Slack app admin opens **Event Subscriptions → Subscribe to bot events** at api.slack.com/apps, adds `agent_session_stopped`, and saves. It needs no new scope. Reinstall the app if Slack asks. Individual bots support `!stop`, but not the button.
+
 In the web composer, type `!help` or `/help` to see the available commands. Both prefixes work for `!model`, `!harness` and `!flag <what you expected>`. Use `!profile`, `!allow` and `!revoke` in Slack.
 
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
