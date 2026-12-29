@@ -54,18 +54,23 @@ if (packaged) process.env.MOYAI_STATIC_DIR = join(here, "web")
 module.enableCompileCache?.(join(home, "compile-cache"))
 process.env.NODE_COMPILE_CACHE = join(home, "compile-cache")
 
-// Harnesses come from the packages installed with Moyai, wherever npm put their commands, then anything already installed.
-const bins = []
-for (let dir = here; dir !== dirname(dir); dir = dirname(dir)) {
-  if (existsSync(join(dir, "node_modules/.bin"))) bins.push(join(dir, "node_modules/.bin"))
-}
-// The catalog still starts the Claude Code adapter under its earlier name.
+// The harnesses installed with Moyai are linked by name, wherever npm put them. Their folders stay off PATH,
+// so a project's other commands never replace yours. Any other harness comes from your own PATH.
 const bin = join(home, "bin")
 mkdirSync(bin, { recursive: true })
-rmSync(join(bin, "claude-code-acp"), { force: true })
-const adapter = bins.map(dir => join(dir, "claude-agent-acp")).find(existsSync)
-if (adapter) symlinkSync(adapter, join(bin, "claude-code-acp"))
-process.env.PATH = [bin, ...bins, process.env.PATH].join(delimiter)
+const installedCommand = name => {
+  for (let dir = here; dir !== dirname(dir); dir = dirname(dir)) {
+    const path = join(dir, "node_modules/.bin", name)
+    if (existsSync(path)) return path
+  }
+}
+// The catalog still starts the Claude Code adapter under its earlier name.
+for (const [name, source] of Object.entries({ "claude-code-acp": "claude-agent-acp", "codex-acp": "codex-acp", codex: "codex" })) {
+  rmSync(join(bin, name), { force: true })
+  const path = installedCommand(source)
+  if (path) symlinkSync(path, join(bin, name))
+}
+process.env.PATH = [bin, process.env.PATH].join(delimiter)
 
 // Settings for a cluster deployment do not apply to one person's machine. Left in
 // place, they send checkpoints over HTTP or make the server refuse to start.

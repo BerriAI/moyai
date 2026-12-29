@@ -1,10 +1,10 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createServer, get } from "node:http"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { createInterface } from "node:readline"
 import { test } from "node:test"
 
@@ -243,4 +243,25 @@ test("npm run moyai explains which key to set", () => {
   const result = spawnSync(process.execPath, [launcher], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: "utf8" })
   assert.equal(result.status, 1)
   assert.match(result.stderr, /ANTHROPIC_API_KEY or OPENAI_API_KEY/)
+})
+
+test("the npm package keeps the runner and its moyai-oidc helper apart", { skip: !process.env.MOYAI_LAUNCHER }, async () => {
+  const dist = dirname(realpathSync(launcher))
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME }
+  const helper = spawnSync(process.execPath, [join(dist, "oidc-cli.js")], { env, encoding: "utf8", timeout: 30_000 })
+  assert.equal(helper.status, 1)
+  assert.match(helper.stderr, /moyai-oidc token/)
+
+  const workspace = mkdtempSync(join(tmpdir(), "moyai-runner-"))
+  const runner = spawn(process.execPath, [join(dist, "runner.mjs")], {
+    env: { ...env, HOST: "127.0.0.1", PORT: String(await freePort()), MOYAI_RUNNER_LOCAL: "true", MOYAI_WORKSPACE_DIR: workspace },
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let errors = ""
+  runner.stderr.setEncoding("utf8").on("data", chunk => { errors += chunk })
+  for await (const line of createInterface({ input: runner.stdout })) if (line.includes("listening")) break
+  runner.kill()
+  await once(runner, "close")
+  rmSync(workspace, { recursive: true, force: true })
+  assert.doesNotMatch(errors, /moyai-oidc token/)
 })

@@ -28,6 +28,8 @@ mkdirSync(dist, { recursive: true })
 if (!existsSync(join(root, "packages/cli/node_modules"))) {
   execFileSync("npm", ["ci", "--no-audit", "--no-fund"], { cwd: join(root, "packages/cli"), stdio: "inherit" })
 }
+// Launching reuses an earlier build. A package must hold the current code, so always compile first.
+execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inherit" })
 const entries = await build(root, true)
 
 // Temporal and Slack avatars are for cluster deployments and bring large native add-ons.
@@ -40,6 +42,8 @@ writeFileSync(nothing, `const nothing = new Proxy(function () {}, {
 module.exports = nothing
 `)
 const leftOut = { name: "left-out", setup: build => build.onResolve({ filter: /^(sharp$|@temporalio\/)/ }, () => ({ path: nothing })) }
+// The runner also puts this helper on PATH as a command, so it has to stay a file of its own.
+const helper = { name: "helper", setup: build => build.onResolve({ filter: /^\.\/oidc-cli\.js$/ }, ({ path }) => ({ path, external: true })) }
 const common = {
   bundle: true, platform: "node", format: "esm", target: "node22", logLevel: "error",
   banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
@@ -47,7 +51,8 @@ const common = {
 await Promise.all([
   bundle({ ...common, entryPoints: [join(root, "packages/server/dist/index.js")], outfile: join(dist, "server.mjs"), plugins: [leftOut], external: ["@1password/sdk", "pg-native"] }),
   // Playwright reads its own files, so it stays a dependency.
-  bundle({ ...common, entryPoints: [entries.runner], outfile: join(dist, "runner.mjs"), external: ["playwright-core"] }),
+  bundle({ ...common, entryPoints: [entries.runner], outfile: join(dist, "runner.mjs"), plugins: [helper], external: ["playwright-core"] }),
+  bundle({ ...common, entryPoints: [join(dirname(entries.runner), "oidc-cli.js")], outfile: join(dist, "oidc-cli.js") }),
   bundle({ ...common, entryPoints: [join(root, "scripts/local/index.mjs")], outfile: join(dist, "moyai.mjs"), external: ["esbuild"], banner: { js: `#!/usr/bin/env node\n${common.banner.js}` } }),
 ])
 rmSync(nothing)
