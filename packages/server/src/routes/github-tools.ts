@@ -83,7 +83,7 @@ const recoveryHints = new Map([
   ["stale_writer", "The session workspace changed. Refresh the Git status and try again."],
   ["push_in_progress", "Another branch push is already in progress. Wait for it to finish and try again."],
   ["run_inactive", "This run is no longer active. Start a fresh turn and try again."],
-  ["desktop_in_use", "The branch cannot be pushed while a person controls the desktop or a handoff is waiting on them. Retrying will not change that. If your own request_handoff call is still running, wait for its result. Otherwise ask the user to finish or dismiss the handoff in Moyai, then open the pull request."],
+  ["desktop_in_use", "The branch cannot be pushed while a person controls the desktop or a handoff is waiting on them. It stays blocked until they release control, or finish or dismiss the handoff, in Moyai, so repeating the call before then will not help. If your own request_handoff call is still running, wait for its result. Otherwise tell the user the pull request is waiting on that, and open it once the desktop is free."],
   ["rebase_dirty_worktree", "The remote branch has newer commits and the checkout has uncommitted changes. Commit or stash your changes, rebase onto the remote branch, and try again."],
   ["rebase_conflict", "The remote branch has newer commits and automatic rebase hit conflicts. Fetch the remote branch, rebase onto it, resolve the conflicts, and try again."],
   ["rebase_failed", "The remote branch has newer commits and automatic rebase failed. Fetch the remote branch, rebase onto it, and try again."],
