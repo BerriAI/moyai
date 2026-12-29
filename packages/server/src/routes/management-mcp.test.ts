@@ -157,7 +157,9 @@ describe("management MCP sign-in", () => {
   })
 
   it("accepts only its own unexpired access tokens, and only at the MCP endpoint", async t => {
-    const { app } = await fixture(t)
+    const { app, store } = await fixture(t)
+    // A linked account's sign-in can carry another team than its directory row, or none.
+    await store.updateUser(await userId(app, "ana"), { teamId: "team-directory" })
     const { access_token, refresh_token } = await signIn(app, "ana")
     const flipped = access_token.slice(0, -4) + (access_token.endsWith("AAAA") ? "BBBB" : "AAAA")
     for (const bad of ["nope", refresh_token, flipped]) {
@@ -198,7 +200,6 @@ describe("management MCP sign-in", () => {
     const moved = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { teamId: "team-other" })
     assert.equal(await works(moved.access_token), false)
-    await store.updateUser(await userId(app, "ana"), { teamId: "team-default" })
     const third = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { disabled: true })
     assert.equal(await works(third.access_token), false)

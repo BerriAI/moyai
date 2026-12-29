@@ -21,7 +21,7 @@ type Identity = Pick<AuthUser, "id" | "email" | "name" | "role" | "teamId" | "su
 interface Client { name: string; redirectUris: string[]; id: string }
 interface Grant {
   user: Identity
-  /** The directory account that approved this. Deleting it, disabling it or changing its password ends the grant. */
+  /** The directory account that approved this. Deleting it, disabling it, moving its team or changing its password ends the grant. */
   account?: string
   clientId: string
   clientName: string
@@ -55,7 +55,7 @@ const Exchange = z.object({
 const Refresh = z.object({ refresh_token: z.string().max(4096), client_id: z.string().max(MCP_CLIENT_ID_CHARS) })
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url")
-const accountKey = (row: DirectoryUser) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch]))
+const accountKey = (row: DirectoryUser) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch, row.teamId]))
 const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
 
 function loopback(value: string): URL | null {
@@ -284,8 +284,7 @@ export class McpOAuth {
   private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null> {
     const row = await this.account(grant.user, store)
     if (row === undefined) return grant.user
-    // An approval belongs to one team. After a move the person connects again from the new one.
-    if (!row || accountKey(row) !== grant.account || row.teamId !== grant.user.teamId) return null
+    if (!row || accountKey(row) !== grant.account) return null
     return { ...grant.user, role: row.role, permissions: await resolveRolePermissions(store, row.role) }
   }
 

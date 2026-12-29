@@ -85,13 +85,14 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
     }, input => attempt(async () => {
       const session = await owned(input.sessionId)
       if (!session) return
-      const [runs, approvals, [last]] = await Promise.all([
+      const [[latest], approvals] = await Promise.all([
         store.listRuns(session.id, { authored: true }), store.listApprovals(session.id),
-        store.conversationPage(session.id, undefined, 1, OUTPUT_CHARS + 1),
       ])
-      const [latest] = runs
-      // A turn that ended without replying must not show the reply to an earlier one.
-      const output = latest?.finishedAt && last?.role === "assistant" && last.at >= latest.startedAt ? last.text : null
+      // Only this turn's own reply: one that ended without replying must not show an earlier turn's.
+      const reply = latest?.finishedAt
+        ? (await store.listEvents(session.id)).findLast(event => event.runId === latest.id && event.kind === "assistant_message")?.payload.text
+        : null
+      const output = typeof reply === "string" ? reply : null
       return {
         session: summary(session), latestTurn: latest ? turn(latest) : null,
         output: output && output.length > OUTPUT_CHARS ? `${output.slice(0, OUTPUT_CHARS)}… [truncated]` : output,
