@@ -1567,7 +1567,7 @@ describe("GitHub tool failure classification", () => {
       new GitHubAccessError(privateDetail, 409, "desktop_in_use"))
     assert.equal(errorClass, "github.open_pull_request_desktop_in_use")
     assert.match(message, /while a person controls the desktop or a handoff is waiting on them\./)
-    assert.match(message, /until they release control, or finish or dismiss the handoff, in Moyai, so repeating the call before then will not help\./)
+    assert.match(message, /until no one has control and no handoff is waiting, so repeating the call before then will not help\./)
     assert.match(message, /open it once the desktop is free\.$/)
     assert.doesNotMatch(message, /try again/i)
   })
