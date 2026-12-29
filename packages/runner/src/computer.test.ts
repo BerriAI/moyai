@@ -158,7 +158,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   let filledPassword = false
   let snapshotTimeouts = 0
   let snapshotFailure: Error | undefined
-  const frame = { isDetached: () => false, locator: () => ({ evaluateAll: async () => filledPassword }) }
+  const frame = { url: () => "https://example.com/login", isDetached: () => false, locator: () => ({ evaluateAll: async () => filledPassword }) }
   const page = {
     context: () => ({ pages: () => [page] }),
     bringToFront: async () => {},
@@ -180,7 +180,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     },
     keyboard: { press: async () => { presses++; throw failure } },
     getByRef: () => ({ click: async () => { clicks++; if (failure) throw failure },
-      getAttribute: async () => "PASSWORD", fill }),
+      getAttribute: async () => "PASSWORD", elementHandle: async () => ({ ownerFrame: async () => frame, fill }) }),
   }
   const displayPage = t.mock.fn(async () => page)
   t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: displayPage }))
@@ -526,7 +526,7 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   const entered = new Promise<void>(resolve => { enter = resolve })
   const hung = new Promise<boolean>(resolve => { release = resolve })
   const frame = (check: () => Promise<boolean>, isDetached = () => false) => ({
-    isDetached, locator: () => ({ evaluateAll: check }),
+    url: () => "about:blank", isDetached, locator: () => ({ evaluateAll: check }),
   })
   const main = frame(async () => false)
   const checked = t.mock.fn(async () => false)
@@ -863,6 +863,80 @@ it("keeps a private handoff protected after the tool stops waiting", async t => 
   }
   assert.deepEqual(endPause.mock.calls.map(call => call.arguments), [["resume"], ["stop"]])
   assert.equal(screenshot.mock.callCount(), 2)
+})
+
+it("types a password only on a sandbox site and only after a person approves that value", async t => {
+  const computer = new Computer()
+  const asked: string[][] = []
+  let answer: "approved" | "denied" | "expired" | "saved_secret" = "denied"
+  const server = computerMcp(computer, new AbortController().signal, async (...[site, password]) => {
+    // The desktop stays free while a person decides.
+    assert.equal(computer.busy, false)
+    asked.push([site, password])
+    return answer
+  })
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+  let url = "http://localhost:4000/login"
+  let typed = ""
+  const frame = { url: () => url, isDetached: () => false, locator: () => ({
+    evaluateAll: async (check: (fields: { value: string }[], approved: readonly string[]) => boolean, approved: readonly string[]) =>
+      check([{ value: typed }], approved),
+  }) }
+  const field = { ownerFrame: async () => frame, fill: async (value: string) => { typed = value } }
+  const page = {
+    context: () => ({ pages: () => [page] }), frames: () => [frame], mainFrame: () => frame, title: async () => "Demo",
+    ariaSnapshot: async () => "- heading Demo",
+    getByRef: () => ({ getAttribute: async () => "password", elementHandle: async () => field }),
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  const fill = async (value: string) => {
+    const { content, isError } = await client.callTool({ name: "browser", arguments: { action: "fill", ref: "e1", value } })
+    return { text: (content as { text: string }[])[0].text, isError }
+  }
+
+  for (const [outcome, message, isError] of [
+    ["denied", /did not approve this password/, true],
+    ["expired", /Nobody answered/, undefined],
+    ["saved_secret", /saved secret.*Request a private sign-in/, undefined],
+  ] as const) {
+    answer = outcome
+    const refused = await fill("fake-1")
+    assert.match(refused.text, message)
+    assert.equal(refused.isError, isError)
+    assert.equal(typed, "")
+  }
+  answer = "approved"
+  asked.length = 0
+  assert.match((await fill("fake-1")).text, /heading Demo/)
+  assert.equal(typed, "fake-1")
+  assert.match((await fill("fake-1")).text, /heading Demo/)
+  assert.deepEqual(asked, [["http://localhost:4000", "fake-1"]], "the same password on the same site is asked once")
+
+  // Another value, or the same value on another site, is a new question.
+  await fill("fake-2")
+  url = "http://127.0.0.1:5000/"
+  await fill("fake-1")
+  assert.deepEqual(asked.slice(1), [["http://localhost:4000", "fake-2"], ["http://127.0.0.1:5000", "fake-1"]])
+
+  // A password someone typed by hand still hides the page.
+  typed = "typed-by-hand"
+  const guarded = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
+  assert.match((guarded.content as { text: string }[])[0].text, /Sign-in is still open/)
+
+  typed = ""
+  asked.length = 0
+  for (url of ["https://example.com/", "http://localhost.example.com/", "http://127.0.0.1.example.com/", "http://localhost@example.com/",
+    "http://10.0.0.5/", "about:srcdoc", "file:///login.html", ""]) {
+    assert.equal((await fill("fake-1")).text, "Request a private sign-in.", url)
+    assert.equal(typed, "")
+  }
+  url = "http://localhost:4000/"
+  assert.equal((await fill("")).text, "Request a private sign-in.")
+  assert.deepEqual(asked, [])
 })
 
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {

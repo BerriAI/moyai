@@ -14,7 +14,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES } from "@moyai/shared"
+import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES, TEST_PASSWORD_TOOL } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -4594,6 +4594,7 @@ describe("stale approval expiry", () => {
 
   it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {
     let approvalId = "ap-always"
+    let toolName = "bash"
     const turns: Array<{ permissionMode?: string }> = []
     const decisions: Array<Record<string, unknown>> = []
     let stream: ServerResponse | undefined
@@ -4612,7 +4613,7 @@ describe("stale approval expiry", () => {
       res.writeHead(200, { "content-type": "application/x-ndjson" })
       if (body.permissionMode !== "ask") return void res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
       stream = res
-      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName: "bash", summary: "execute", input: {} }) + "\n")
+      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName, summary: "execute", input: {} }) + "\n")
     })
     await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
     t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
@@ -4640,6 +4641,20 @@ describe("stale approval expiry", () => {
 
     const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
     assert.equal(patched.statusCode, 200, patched.body)
+
+    // Always allow on a fake password approves that password and nothing else.
+    approvalId = "ap-test-password"
+    toolName = TEST_PASSWORD_TOOL
+    const password = await send("password")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const narrowed = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(narrowed.statusCode, 200, narrowed.body)
+    assert.deepEqual([decisions.at(-1)?.approved, decisions.at(-1)?.always], [true, false])
+    assert.equal((await server.store.getSession(session.id))?.permissionMode, "ask")
+    await settle(password)
+
+    approvalId = "ap-always"
+    toolName = "bash"
     const asking = await send("ask")
     for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
     assert.equal(turns.at(-1)?.permissionMode, "ask")
