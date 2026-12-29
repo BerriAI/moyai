@@ -245,6 +245,8 @@ it("keeps the original clips and removes unfinished output when joining fails", 
 
 it("operates a shared browser and editor, pauses for handoff and discards a recycled desktop", async t => {
   let submissions = 0
+  let answer = "denied"
+  const asked = []
   const page = createServer((req, res) => {
     res.setHeader("content-type", "text/html; charset=utf-8")
     if (req.url.split("?")[0] === "/submit") {
@@ -264,7 +266,10 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
   const computerKey = randomUUID()
   const headers = { "x-moyai-computer": computerKey }
   async function startTurn() {
-    const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal)
+    const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal, {
+      isSecret: () => false,
+      ask: async (site, password) => { asked.push([site, password]); return answer },
+    })
     const client = new Client({ name: "smoke", version: "1" })
     await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {
       requestInit: { headers: { authorization: "Bearer " + local.token } },
@@ -303,6 +308,41 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     await browser("navigate", { url: url + "third" })
     assert.match(await browser("back"), /Demo/)
     assert.equal(submissions, 0)
+  })
+
+  await t.test("signs in to a local app with an approved test password and leaves a framed outside page alone", async t => {
+    const signIns = []
+    const login = createServer((req, res) => {
+      res.setHeader("content-type", "text/html; charset=utf-8")
+      if (req.method !== "POST") {
+        return res.end(`<title>Sign in</title><form method="post"><label>User<input name="user"></label>
+          <label>Password<input name="password" type="password"></label><button>Sign in</button></form>
+          ${req.url === "/framed" ? `<iframe srcdoc="<label>Outside<input type=password></label>"></iframe>` : ""}`)
+      }
+      let body = ""
+      req.on("data", chunk => { body += chunk }).on("end", () => {
+        signIns.push(body)
+        res.end("<title>Dashboard</title><h1>Dashboard</h1>")
+      })
+    }).listen(0, "localhost")
+    await once(login, "listening")
+    t.after(() => login.close())
+    const site = `http://localhost:${login.address().port}`
+    const ref = (tree, name) => tree.match(new RegExp(`${name}.*?\\[ref=((?:f\\d+)?e\\d+)\\]`))?.[1]
+    let tree = await browser("navigate", { url: site + "/framed" })
+    assert.equal(await browser("fill", { ref: ref(tree, 'textbox "Outside"'), value: "made-up" }), "Request a private sign-in.")
+    assert.deepEqual(asked, [])
+
+    tree = await browser("navigate", { url: site })
+    const password = { action: "fill", ref: ref(tree, 'textbox "Password"'), value: "made-up" }
+    assert.match((await call("browser", password)).content[0].text, /did not approve/)
+    answer = "approved"
+    tree = (await call("browser", password)).content[0].text
+    assert.deepEqual(asked, [[site, "made-up"], [site, "made-up"]])
+    await browser("click", { ref: ref(tree, 'button "Sign in"') })
+    assert.match(await browser("snapshot"), /heading "Dashboard"/)
+    assert.deepEqual(signIns, ["user=&password=made-up"])
+    await browser("navigate", { url })
   })
 
   for (const provider of ["claude", "codex"]) {

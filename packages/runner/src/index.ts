@@ -11,6 +11,7 @@ import websocket from "@fastify/websocket"
 import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
+  TEST_PASSWORD_TOOL,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
@@ -131,6 +132,20 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 }
 
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
+
+// Also catches a password copied out of a larger secret, such as a database URL or JSON credentials.
+// Short values are skipped because they turn up inside unrelated secrets by chance.
+function matchesSecret(value: string, secrets: readonly string[]) {
+  const quoted = JSON.stringify(value).slice(1, -1)
+  return secrets.some(secret => {
+    if (!secret) return false
+    if (value.includes(secret)) return true
+    const decoded = secret.replace(/(?:%[0-9a-f]{2})+/gi, part => {
+      try { return decodeURIComponent(part) } catch { return part }
+    })
+    return value.length >= 8 && [secret, decoded].some(text => text.includes(value) || text.includes(quoted))
+  })
+}
 
 function collectTurnSecrets(req: {
   nativeStateKey?: string
@@ -934,6 +949,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    if (!bridge.mayDecide(approvalId, request.headers["x-moyai-computer"])) return reply.status(403).send({ ok: false })
     // A replay must match the whole decision, including Always allow, to be acknowledged.
     const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
@@ -1341,7 +1357,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           delete parsed.publication
           const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
-          const local = computer?.begin(parsed, controller.signal)
+          const local = computer?.begin(parsed, controller.signal, {
+            isSecret: password => matchesSecret(password, secrets),
+            ask: (site, password, signal, timeoutMs) => bridge.askOwner({
+              toolName: TEST_PASSWORD_TOOL,
+              summary: `Type ${JSON.stringify(password)} into the password field on ${site}. Approve it only if this password is fake. ` +
+                "The agent can then use it on this site again without asking.",
+            }, {
+              sessionId: parsed.sessionId, runId: parsed.runId, ownerKey: parsed.computerKey!, signal: controller.signal, emit,
+              onExpiry: approvalId => stream.trackApprovalExpiry(approvalId),
+            }, signal, timeoutMs),
+          })
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
           if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")

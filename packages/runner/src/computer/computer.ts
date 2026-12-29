@@ -56,6 +56,16 @@ export class Computer {
   private observeFirst = false
   private closed = false
   private pending = 0
+  // Passwords a person approved as fake, by the only site each may be typed on.
+  private readonly testPasswords = new Map<string, string[]>()
+
+  allowTestPassword(site: string, password: string) {
+    this.testPasswords.set(site, [...this.testPasswordsFor(site), password])
+  }
+
+  testPasswordsFor(site: string | undefined): readonly string[] {
+    return (site && this.testPasswords.get(site)) || []
+  }
 
   get busy() {
     return !!(this.pending || this.viewers.size || this.handoff || this.capture?.recording)

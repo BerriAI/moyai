@@ -4,7 +4,7 @@ import { StaleWriterError } from "../activity.js"
 import { sendFile } from "../file-response.js"
 import { registerTurnMcp } from "../turn-mcp.js"
 import { Computer } from "./computer.js"
-import { computerMcp } from "./mcp.js"
+import { computerMcp, type TestPasswords } from "./mcp.js"
 
 // The human connection uses a separate capability bound to this session and
 // writer epoch. The adapter receives only the short-lived MCP capability.
@@ -58,7 +58,7 @@ export function registerComputer(app: FastifyInstance, workspaceDir = "/workspac
       await computer.close()
       computer = new Computer(workspaceDir)
     },
-    begin(req: RunnerTurnRequest, signal: AbortSignal) {
+    begin(req: RunnerTurnRequest, signal: AbortSignal, passwords?: TestPasswords) {
       if (!req.computerKey) return
       if (ownerKey && ownerKey !== req.computerKey) throw new StaleWriterError("Desktop binding changed")
       ownerKey = req.computerKey
@@ -66,7 +66,7 @@ export function registerComputer(app: FastifyInstance, workspaceDir = "/workspac
       const endpoint = mcp.begin(signal, (active, reply) => {
         const connection = new AbortController()
         reply.raw.once("close", () => connection.abort())
-        return computerMcp(computer, AbortSignal.any([active, connection.signal]))
+        return computerMcp(computer, AbortSignal.any([active, connection.signal]), passwords)
       })
       if (endpoint) turn = signal
       return endpoint

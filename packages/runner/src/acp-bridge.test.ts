@@ -4498,6 +4498,29 @@ describe("ACP process reuse", () => {
     assert.equal(approval?.status.message, "ACP permission request expired")
   })
 
+  it("asks the owner a runner tool's question and expires it on timeout or a dropped call, but not on a stopped turn", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const ask = (act: (approvalId: string, call: AbortController, turn: AbortController) => void, timeoutMs = 60_000) => {
+      const call = new AbortController(), turn = new AbortController()
+      const seen: string[] = []
+      return bridge.askOwner({ toolName: "Question", summary: "Allow it?" }, {
+        sessionId: "session", runId: "run", ownerKey: "owner-key", signal: turn.signal, onExpiry: () => seen.push("tracked"),
+        emit: event => {
+          seen.push(event.type)
+          if (event.type === "approval_request") act(event.approvalId, call, turn)
+        },
+      }, AbortSignal.any([call.signal, turn.signal]), timeoutMs).then(answer => [answer, ...seen])
+    }
+    assert.deepEqual(await ask(id => bridge.resolveApproval(id, true)), ["approved", "approval_request"])
+    assert.deepEqual(await ask(id => bridge.resolveApproval(id, false)), ["denied", "approval_request"])
+    let expired = ""
+    assert.deepEqual(await ask(id => { expired = id }, 5), ["expired", "approval_request", "tracked", "approval_expired"])
+    assert.equal(bridge.resolveApproval(expired, true), false)
+    assert.deepEqual(await ask((_, call) => call.abort()), ["expired", "approval_request", "tracked", "approval_expired"])
+    assert.deepEqual(await ask((_, _call, turn) => turn.abort()), ["expired", "approval_request"])
+  })
+
   it("holds the next Hermes model request until expiry is acknowledged", async t => {
     const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
     const executable = join(root, hermes.command)

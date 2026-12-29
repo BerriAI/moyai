@@ -19,6 +19,7 @@ import {
   toolFirstProgressMessage,
   joinTextSegments,
   redactRunnerEvent,
+  TEST_PASSWORD_TOOL,
   RunnerStreamEventSchema,
   RunnerGitCheckoutMismatch,
   RunnerGitPushConflictReason,
@@ -1726,6 +1727,11 @@ export class SessionOrchestrator {
     if (!key || !session.sandboxId || !session.sandboxEndpoint || session.status === "checkpointing") return
     const { endpoint, headers } = await this.runner(session)
     return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
+  }
+
+  // The runner accepts some decisions only with the owner's key, which the agent never sees.
+  private async controlTarget(session: Session) {
+    return await this.computerTarget(session) ?? this.runner(session)
   }
 
   private previewKey(session: Session) {
@@ -3486,7 +3492,11 @@ export class SessionOrchestrator {
                     })
                   }
                   await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type,
-                    event.type === "delta" ? { text: event.text } : payload)
+                    event.type === "delta" ? { text: event.text }
+                      // Everyone in a shared session can read this log. Only the owner can read the approval itself.
+                      : event.type === "approval_request" && event.toolName === TEST_PASSWORD_TOOL
+                      ? { ...payload, summary: "The session owner can see the password and site in this request." }
+                      : payload)
                 }
                 if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
               })
@@ -3719,6 +3729,8 @@ export class SessionOrchestrator {
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string, always = false) {
     // "Always allow" only widens an approval; a denial never switches the session to yolo.
     always &&= approved
+    // Allowing one fake password says nothing about running tools without asking.
+    if (always && (await this.store.getApproval(approvalId))?.toolName === TEST_PASSWORD_TOOL) always = false
     if (always && !await readYoloAllowed(this.store)) throw new YoloDisabledError()
     return withSpan(
       "moyai.approval.decide",
@@ -3754,7 +3766,7 @@ export class SessionOrchestrator {
             return updated
           })
         }
-        const { endpoint, headers } = await this.runner(session)
+        const { endpoint, headers } = await this.controlTarget(session)
         const approveUrl = `${endpoint}/approvals/${encodeURIComponent(approvalId)}/decide`
         // ACP can call the relay as soon as it receives either decision, before
         // the runner's HTTP response reaches us. Commit the transition first.
@@ -3820,7 +3832,7 @@ export class SessionOrchestrator {
         "moyai.sandbox.id": run.sandboxId,
       },
       async () => {
-        const { endpoint, headers } = await this.runner(session)
+        const { endpoint, headers } = await this.controlTarget(session)
         const options = {
           method: "POST",
           headers: injectTraceHeaders(headers),

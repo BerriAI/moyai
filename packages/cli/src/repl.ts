@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises"
+import { TEST_PASSWORD_TOOL } from "../../shared/src/test-password"
 import { Client, openInBrowser, type Session } from "./client"
 import { Screen } from "./screen"
 import { truncate, width, type Theme } from "./theme"
@@ -16,6 +18,7 @@ const COMMANDS = [
   { name: "/exit", description: "Quit" },
 ]
 const REPLAY_LINES = 200
+const APPROVAL_RETRY_MS = 1000
 
 export interface ReplOptions {
   prompt?: string
@@ -108,15 +111,37 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     screen.setBusy(transcript.busy ? transcript.activity : null)
     screen.render()
     const [approval] = transcript.approvals.values()
-    if (!approval || asking === approval.id || screen.dialog) return
+    if (!approval || !session || asking === approval.id || screen.dialog) return
     asking = approval.id
-    void screen.ask("Tool use", [theme.bold(approval.toolName), ...approval.summary.split("\n").slice(0, 8)],
-      ["Yes", "Yes, and don’t ask again for this tool", "No"]).then(async choice => {
-      transcript.approvals.delete(approval.id)
-      asking = undefined
-      await client.decide(approval.id, choice === 0 || choice === 1, choice === 1).catch(fail)
-      refresh()
-    })
+    void ask(session.id, approval.id, transcript).catch(fail)
+  }
+
+  /** The agent is waiting on this request, so keep trying until it loads or no longer needs an answer. */
+  async function loadApproval(sessionId: string, id: string, waiting: () => boolean) {
+    for (let failed = false; waiting(); await delay(APPROVAL_RETRY_MS, undefined, { ref: false })) {
+      try { return await client.approval(sessionId, id) } catch (error) {
+        if (!failed) fail(error)
+        failed = true
+      }
+    }
+  }
+
+  async function ask(sessionId: string, id: string, current: Transcript) {
+    // It can be answered elsewhere, or another dialog can open, while the request loads.
+    const waiting = () => transcript === current && current.approvals.has(id)
+    const approval = await loadApproval(sessionId, id, waiting)
+    while (waiting() && screen.dialog) await delay(200, undefined, { ref: false })
+    if (!waiting()) return
+    const pending = approval?.status === "pending" ? approval : undefined
+    const options = ["Yes", ...(pending?.toolName === TEST_PASSWORD_TOOL ? [] : ["Yes, and don’t ask again for this tool"]), "No"]
+    const choice = pending && await screen.ask("Tool use", [theme.bold(pending.toolName), ...pending.summary.split("\n").slice(0, 8)], options)
+    current.approvals.delete(id)
+    asking = undefined
+    if (choice !== undefined) {
+      const approved = choice !== null && choice < options.length - 1
+      await client.decide(id, approved, approved && choice > 0).catch(fail)
+    }
+    refresh()
   }
 
   function follow(id: string) {
@@ -144,6 +169,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     stream?.abort()
     transcript = new Transcript(theme)
     session = undefined
+    asking = undefined
     refresh()
   }
 

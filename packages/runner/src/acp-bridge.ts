@@ -1456,6 +1456,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" 
  */
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
+  private readonly ownerKeys = new Map<string, string>()
   private readonly processes = new Map<string, LiveProcess>()
   private readonly prepared = new Map<string, {
     entry: LiveProcess
@@ -2024,6 +2025,54 @@ export class AcpBridge {
     this.pendingApprovals.delete(approvalId)
     resolve({ approved, always: approved && always, reason })
     return true
+  }
+
+  /** The agent can reach the runner's port, so an owner question needs the key only the control plane holds. */
+  mayDecide(approvalId: string, key: unknown) {
+    const ownerKey = this.ownerKeys.get(approvalId)
+    return ownerKey === undefined || ownerKey === key
+  }
+
+  /** Puts a runner tool's own question to the session owner, whatever the session's permission mode. */
+  async askOwner(
+    request: { toolName: string; summary: string },
+    turn: { sessionId: string; runId: string; ownerKey: string; signal: AbortSignal; emit: (event: RunnerStreamEvent) => void; onExpiry: (approvalId: string) => void },
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<"approved" | "denied" | "expired"> {
+    const approvalId = randomUUID()
+    return withRunnerSpan("moyai.runner.approval", {
+      "moyai.session_id": turn.sessionId, "moyai.run_id": turn.runId,
+      "moyai.approval_id": approvalId, "moyai.tool.name": request.toolName,
+    }, async span => {
+      signal.throwIfAborted()
+      let expire = () => {}
+      let timer: NodeJS.Timeout | undefined
+      try {
+        const answer = await new Promise<"approved" | "denied" | "expired">(resolve => {
+          this.ownerKeys.set(approvalId, turn.ownerKey)
+          this.pendingApprovals.set(approvalId, ({ approved }) => resolve(approved ? "approved" : "denied"))
+          expire = () => {
+            if (!this.pendingApprovals.delete(approvalId)) return
+            // The server expires a stopped turn's approvals itself.
+            if (!turn.signal.aborted) {
+              turn.onExpiry(approvalId)
+              turn.emit({ type: "approval_expired", approvalId })
+            }
+            resolve("expired")
+          }
+          timer = setTimeout(expire, timeoutMs)
+          signal.addEventListener("abort", expire, { once: true })
+          turn.emit({ type: "approval_request", approvalId, ...request, input: {} })
+        })
+        span.setAttribute("moyai.approval.approved", answer === "approved")
+        return answer
+      } finally {
+        this.ownerKeys.delete(approvalId)
+        clearTimeout(timer)
+        signal.removeEventListener("abort", expire)
+      }
+    })
   }
 
   async runTurn(

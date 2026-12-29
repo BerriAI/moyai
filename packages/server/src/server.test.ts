@@ -14,7 +14,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES } from "@moyai/shared"
+import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES, TEST_PASSWORD_TOOL } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -4594,7 +4594,9 @@ describe("stale approval expiry", () => {
 
   it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {
     let approvalId = "ap-always"
-    const turns: Array<{ permissionMode?: string }> = []
+    let toolName = "bash"
+    const turns: Array<{ permissionMode?: string; computerKey?: string }> = []
+    const ownerKeys: unknown[] = []
     const decisions: Array<Record<string, unknown>> = []
     let stream: ServerResponse | undefined
     const runner = createHttpServer(async (req, res) => {
@@ -4603,6 +4605,7 @@ describe("stale approval expiry", () => {
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}
       if (req.url === `/approvals/${approvalId}/decide`) {
         decisions.push(body)
+        ownerKeys.push(req.headers["x-moyai-computer"])
         res.end(JSON.stringify({ ok: true }))
         stream?.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
         return
@@ -4612,7 +4615,7 @@ describe("stale approval expiry", () => {
       res.writeHead(200, { "content-type": "application/x-ndjson" })
       if (body.permissionMode !== "ask") return void res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
       stream = res
-      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName: "bash", summary: "execute", input: {} }) + "\n")
+      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName, summary: "execute made-up", input: {} }) + "\n")
     })
     await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
     t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
@@ -4640,6 +4643,27 @@ describe("stale approval expiry", () => {
 
     const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
     assert.equal(patched.statusCode, 200, patched.body)
+
+    // Always allow on a fake password approves that password and nothing else.
+    approvalId = "ap-test-password"
+    toolName = TEST_PASSWORD_TOOL
+    const password = await send("password")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const narrowed = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(narrowed.statusCode, 200, narrowed.body)
+    assert.deepEqual([decisions.at(-1)?.approved, decisions.at(-1)?.always], [true, false])
+    assert.ok(turns.at(-1)?.computerKey)
+    assert.equal(ownerKeys.at(-1), turns.at(-1)?.computerKey, "the decision proves it came from the control plane")
+    assert.equal((await server.store.getSession(session.id))?.permissionMode, "ask")
+    await settle(password)
+    // Teammates in a shared session can read its events, but not its approvals.
+    assert.match((await server.store.getApproval(approvalId))!.summary, /made-up/)
+    const log = JSON.stringify(await server.store.listEvents(session.id))
+    assert.match(log, /ap-test-password/)
+    assert.doesNotMatch(log, /made-up/)
+
+    approvalId = "ap-always"
+    toolName = "bash"
     const asking = await send("ask")
     for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
     assert.equal(turns.at(-1)?.permissionMode, "ask")
@@ -4666,6 +4690,16 @@ describe("stale approval expiry", () => {
     assert.equal(decisions.at(-1)?.always, false)
     assert.equal((await server.store.getApproval(approvalId))?.always, false, "Allow once never records Always allow")
     await settle(governed)
+
+    // A client that still offers Always allow must not lose the approval of a fake password where YOLO is off.
+    approvalId = "ap-governed-password"
+    toolName = TEST_PASSWORD_TOOL
+    const governedPassword = await send("governed password")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const allowed = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(allowed.statusCode, 200, allowed.body)
+    assert.deepEqual([decisions.at(-1)?.approved, decisions.at(-1)?.always], [true, false])
+    await settle(governedPassword)
   })
 
   for (const race of ["no decision", "late 404", "early 404"]) it(race === "no decision"
