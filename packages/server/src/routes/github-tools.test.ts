@@ -1560,6 +1560,16 @@ describe("GitHub tool failure classification", () => {
       "GitHub operation failed: non_fast_forward. Update your branch before opening a pull request.")
   })
 
+  it("tells the agent a push refused for a desktop handoff cannot be retried past", () => {
+    // A handoff that waits on the user also refuses the push, and the agent has no tool that waits for it.
+    const { errorClass, message } = failureText("open_pull_request",
+      new GitHubAccessError(privateDetail, 409, "desktop_in_use"))
+    assert.equal(errorClass, "github.open_pull_request_desktop_in_use")
+    assert.match(message, /handoff is waiting on them\. Retrying will not change that\./)
+    assert.match(message, /ask the user to finish or dismiss the handoff in Moyai, then open the pull request\.$/)
+    assert.doesNotMatch(message, /try again/i)
+  })
+
   it("keeps a recovery hint for every reason whose plain GitHubAccessError message is withheld", () => {
     // Reasons produced by plain (non-guidance) GitHubAccessError throws on the pull request
     // and session-git paths. Their messages are withheld, so the hint map must cover them.
