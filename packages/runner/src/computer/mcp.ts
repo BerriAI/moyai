@@ -497,7 +497,8 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       return computerFailure(error, request, "computer.handoff_failed", "Could not start the computer handoff.")
     }
     if (outcome === "timed_out") {
-      if (signIn) return text("The handoff timed out. Private sign-in is still active. Wait for the user to finish or dismiss it and end the handoff.")
+      if (signIn) return text("The handoff timed out. Private sign-in is still active, so the computer is unavailable until the user finishes or dismisses it in Moyai. " +
+        "Do not poll the screen or request another handoff. Tell the user what is needed, then continue without the computer or end the turn.")
       return text(computer.hasHumanControl
         ? "The handoff timed out. A person still controls the desktop. Wait for control to return, then inspect the screen before acting."
         : "The handoff timed out. Desktop control returned. Inspect the screen before acting.")

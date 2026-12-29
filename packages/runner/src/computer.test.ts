@@ -729,7 +729,7 @@ it("distinguishes pending handoff, inspect-first, and closed desktop failures", 
   await computer.close()
   const closed = await desktop()
   for (const [result, reason] of [
-    [pending, "computer.handoff_pending\nA handoff is already in progress."],
+    [pending, "computer.handoff_pending\nA handoff is still waiting on the user, so the computer is unavailable until they finish or dismiss it in Moyai. Retrying will not change that. If your own request_handoff call is still running, wait for its result. Otherwise tell the user what is needed and continue without the computer."],
     [inspect, "computer.desktop_observation_required\nControl changed. Inspect the current screen before acting."],
     [closed, "computer.desktop_closed\nThe desktop is no longer available."],
   ] as const) {
@@ -843,7 +843,7 @@ it("keeps a private handoff protected after the tool stops waiting", async t => 
     if (outcome === "timed_out") {
       t.mock.timers.tick(1000)
       assert.deepEqual(await handoff, {
-        content: [{ type: "text", text: "The handoff timed out. Private sign-in is still active. Wait for the user to finish or dismiss it and end the handoff." }],
+        content: [{ type: "text", text: "The handoff timed out. Private sign-in is still active, so the computer is unavailable until the user finishes or dismisses it in Moyai. Do not poll the screen or request another handoff. Tell the user what is needed, then continue without the computer or end the turn." }],
       })
     } else {
       controller.abort(new Error("Test MCP cancellation"))
@@ -851,7 +851,7 @@ it("keeps a private handoff protected after the tool stops waiting", async t => 
     }
     assert.deepEqual(await inspect(), {
       isError: true,
-      content: [{ type: "text", text: "Moyai tool error: computer.handoff_pending\nA handoff is already in progress." }],
+      content: [{ type: "text", text: "Moyai tool error: computer.handoff_pending\nA handoff is still waiting on the user, so the computer is unavailable until they finish or dismiss it in Moyai. Retrying will not change that. If your own request_handoff call is still running, wait for its result. Otherwise tell the user what is needed and continue without the computer." }],
     })
     assert.deepEqual((await computer.state()).request, request)
     assert.equal(screenshot.mock.callCount(), outcome === "timed_out" ? 0 : 1)
