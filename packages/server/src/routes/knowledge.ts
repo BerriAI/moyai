@@ -21,8 +21,8 @@ const destination = { scope: KnowledgeScope.optional(), scope_id: z.string().min
 const query = z.string().trim().max(300).optional()
 const list = z.object({ ...destination, query, page: z.coerce.number().int().positive().max(1000000).optional() }).strict()
 const content = z.string().trim().min(1).max(2000)
-const edit = z.object({ content }).strict()
-const create = edit.extend(destination).required()
+const create = z.object({ content, ...destination }).strict().required()
+const edit = z.object({ content, ...destination }).strict()
 const id = z.string().uuid()
 
 function failure(error: unknown) {
@@ -158,9 +158,9 @@ function tools(knowledge: Knowledge) {
     inputSchema: { content, ...destination },
   }, args => result(knowledge.save(args.content, args.scope, args.scope_id)))
   server.registerTool("update_knowledge", {
-    description: "Replace a saved fact by memory_id without changing who can see it.",
-    inputSchema: { id, content },
-  }, args => result(knowledge.change(args.id, args.content)))
+    description: "Replace a saved fact by memory_id. Set scope only when asked to change who can see it: the fact moves there under a new memory_id.",
+    inputSchema: { id, content, ...destination },
+  }, args => result(knowledge.change(args.id, args.content, args.scope, args.scope_id)))
   server.registerTool("delete_knowledge", {
     description: "Forget a saved fact by memory_id when asked.", inputSchema: { id },
   }, args => result(knowledge.change(args.id)))
@@ -197,7 +197,7 @@ export function registerKnowledge(app: FastifyInstance, config: AppConfig, gatew
           await knowledge.save(data.content, data.scope, data.scope_id)
           return { ok: true }
         }
-        return await knowledge.change(entry!, update?.content)
+        return await knowledge.change(entry!, update?.content, update?.scope, update?.scope_id)
       } catch (error) {
         const problem = failure(error)
         if (params && ((!botId && problem.statusCode === 403) || (botId && problem.statusCode === 503))) {

@@ -183,6 +183,7 @@ const ConfigSchema = z.object({
   teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
+  a2aRegistration: z.enum(["auto", "manual"]).default("auto"),
   a2aSecret: z.string().min(1).optional(),
   a2aAdvertisedBaseUrl: z.string().refine(value => {
     if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return false
@@ -324,6 +325,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : undefined,
     teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
+    a2aRegistration: env.MOYAI_A2A_REGISTRATION,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
