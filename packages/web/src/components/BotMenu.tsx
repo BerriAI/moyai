@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { BotAccessSettings } from "./BotAccess"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
+import { MuteAction, MutedBell } from "./Notifications"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 
 type Panel = "avatar" | "job" | "share" | "archive" | "about"
@@ -65,7 +66,7 @@ export function BotRow({ bot: listed, accountId, state, current, disabled, canSh
           if (event.key === "Escape") { event.stopPropagation(); setRenaming(false) }
         }} /></div>
       : <button className="sidebar-link" disabled={disabled} aria-current={current ? "page" : undefined} onClick={onOpen}>
-        <BotAvatar bot={bot} /><span className="bot-sidebar-copy"><span className="session-title">{bot.name}</span>
+        <BotAvatar bot={bot} /><span className="bot-sidebar-copy"><span className="sidebar-session-heading"><span className="session-title">{bot.name}</span><MutedBell kind="bot" id={bot.id} /></span>
           {(state || paused) && <small>{state && <span data-tone={state === "Needs you" ? "attention" : "working"}>{state}</span>}{state && paused && " · "}{paused && "Schedule paused"}</small>}</span>
       </button>}
     {!renaming && <DropdownMenu.Root modal={false} onOpenChange={open => {
@@ -80,6 +81,7 @@ export function BotRow({ bot: listed, accountId, state, current, disabled, canSh
           <DropdownMenu.Item onSelect={() => show("avatar")}><Palette size={15} />Change avatar</DropdownMenu.Item>
           <DropdownMenu.Item onSelect={() => show("job")}><BriefcaseBusiness size={15} />Edit job</DropdownMenu.Item>
         </>}
+        <MuteAction kind="bot" id={bot.id} />
         {mine && <>
           <DropdownMenu.Item onSelect={() => show("share")}><Users size={15} />Share</DropdownMenu.Item>
           <DropdownMenu.Separator className="bot-menu-line" />

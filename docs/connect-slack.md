@@ -16,7 +16,7 @@ Once they send a message, from Slack or the web, the session appears under **Rec
 
 Send `!pin` or `!unpin` in the thread or the web chat to pin the session in your own sidebar (`/pin` and `/unpin` also work in the web chat, or in Slack when you tag Moyai). Pinning a teammate's session also adds it to your sidebar if you have not messaged it yet.
 
-Their web messages are posted in the Slack thread under their name and handled like a mention there. Settings, approvals, previews, Computer, and stopping or deleting the session stay with the owner. DM sessions and individual bot sessions are never shared this way.
+Their web messages are posted in the Slack thread under their name and handled like a mention there. In Moyai, settings, approvals, previews, Computer, and stopping or deleting the session stay with the owner. In the Slack thread, they can also stop the running task with `!stop`. DM sessions and individual bot sessions are never shared this way.
 
 ## Install an individual bot
 
@@ -80,6 +80,7 @@ Moyai uses the workspace app's user OAuth grant for these app configuration oper
 - `message.im` — Receive direct-message prompts and controls.
 - `message.channels` — Receive public-channel thread activity.
 - `message.groups` — Receive private-channel thread activity.
+- `agent_session_stopped` — Stop the running task when someone presses Slack's stop button. Uses the existing `chat:write` scope.
 
 ### Managed bot events
 

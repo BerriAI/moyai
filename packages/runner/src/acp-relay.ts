@@ -172,7 +172,7 @@ class McpAuthRejected extends Error {
 }
 
 function mcpAuthFailure(endpoint: Endpoint, response: Response): GatewayMcpAuthFailure | undefined {
-  if (!endpoint.url.endsWith(gatewayMcpPath) || response.status !== 401) return
+  if (response.status !== 401 || !(endpoint.url.endsWith(gatewayMcpPath) || endpoint.url.endsWith("/api/internal/gateway/admin/mcp"))) return
   const code = response.headers.get(GATEWAY_MCP_ERROR_HEADER)
   if (code === GATEWAY_MCP_AUTH_EXPIRED.code) return GATEWAY_MCP_AUTH_EXPIRED
   if (code === GATEWAY_MCP_CREDENTIAL_REJECTED.code) return GATEWAY_MCP_CREDENTIAL_REJECTED
@@ -520,9 +520,13 @@ export class AcpRelaySession {
     const mcpSessionLost = response.status === 404 && headers.has("mcp-session-id")
     if (artifact && !mcpSessionLost && response.status >= 400 && (typeof rpcId === "string" || typeof rpcId === "number")) {
       await response.body?.cancel()
+      // Nothing retries a tool call, and a publish that timed out upstream may still have stored the artifact.
+      const unknownPublish = response.status >= 500 && !shareArtifact
+        ? " The publish may or may not have completed, and it was not retried. Check your artifacts with litellm_find_artifacts before publishing again, so you do not create a duplicate."
+        : ""
       reply.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify({
         jsonrpc: "2.0", id: rpcId, result: failedTool(artifactHttpErrorClass(response.status),
-          `LiteLLM could not complete this MCP request (HTTP ${response.status}).`),
+          `LiteLLM could not complete this MCP request (HTTP ${response.status}).${unknownPublish}`),
       }))
       return
     }

@@ -257,6 +257,7 @@ export const SendMessageInputSchema = z.object({
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 
 export const SwitchHarnessInputSchema = z.object({
+  inPlace: z.boolean().optional(),
   harnessId: z.string().min(1),
   modelId: z.string().optional(),
   fallbackModelId: z.string().optional(),

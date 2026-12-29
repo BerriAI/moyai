@@ -10,6 +10,14 @@ export const KnowledgeEntry = KnowledgeSpace.omit({ name: true }).extend({
 export const KnowledgePage = z.object({
   spaces: z.array(KnowledgeSpace), memories: z.array(KnowledgeEntry), total: z.number().int().nonnegative(),
 })
+/** Shared knowledge a person keeps out of the sessions they send messages in: all of their teams', or single entries. */
+export const KnowledgeSkips = z.object({ team: z.boolean(), entries: z.array(z.string().uuid()) })
+export type KnowledgeSkips = z.infer<typeof KnowledgeSkips>
+export const KnowledgeSkip = z.union([
+  z.object({ team: z.boolean() }).strict(),
+  z.object({ entry: z.string().uuid(), skip: z.boolean() }).strict(),
+])
+export type KnowledgeSkip = z.infer<typeof KnowledgeSkip>
 export type KnowledgeSpace = z.infer<typeof KnowledgeSpace>
 export type KnowledgeEntry = z.infer<typeof KnowledgeEntry>
 export type KnowledgePage = z.infer<typeof KnowledgePage>

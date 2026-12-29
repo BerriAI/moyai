@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
-import { approvalReference, profileModelPattern, type Run } from "@moyai/shared"
+import { approvalReference, profileModelPattern, TEST_PASSWORD_TOOL, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
 import { unthreadedDM } from "./sync.js"
@@ -20,7 +20,7 @@ const leaseMs = 60_000
 
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
-  interrupted: "The task was interrupted in Moyai.",
+  interrupted: "The task was interrupted.",
   reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
 }
 
@@ -38,6 +38,9 @@ function failedModelNotice(run: Run, botSession: boolean): string | undefined {
   return `${model} can’t be called: ${reason}. ${recover}`
 }
 
+// Whether a password is fake can only be judged by reading it, and it stays out of Slack.
+const testPasswordNotice = "The agent wants to type a test password. Check the password and site, then approve or deny it in Moyai."
+
 export class SlackNotices {
   constructor(
     private store: Store,
@@ -51,6 +54,7 @@ export class SlackNotices {
     const stale = "This approval is no longer available. Check the session in Moyai."
     const approval = await this.store.getApproval(click.approvalId)
     if (!approval || approval.status !== "pending" || !this.sessions.decideApproval) return stale
+    if (approval.toolName === TEST_PASSWORD_TOOL) return testPasswordNotice
     // Bind the click to the original delivery, not the session currently selected in this thread.
     const key = `slack:turn:${approval.runId}:watch`
     const watch = this.box.open<Watch>(key, await this.store.getGatewayGrant(key))
@@ -178,6 +182,7 @@ export class SlackNotices {
         return this.deliver(watch.installation, { ...watch.target, senderId: followUpSenderId }, followUp, session.id, watch.managedBotId)
       }
       const preface = followUpSenderId ? followUp + " " : ""
+      if (approval.toolName === TEST_PASSWORD_TOOL) return notify(preface + testPasswordNotice, approval.id)
       // ACP supplies toolName from the tool call title, which can include private arguments.
       if (watch.webMessages || watch.managedBotId || !this.sessions.decideApproval || approval.sessionId !== session.id) {
         return notify(preface + "Review the pending approval in Moyai.", approval.id)

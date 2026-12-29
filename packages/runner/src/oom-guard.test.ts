@@ -75,13 +75,13 @@ test("chooseOomVictim picks the largest tool process group and never the runner 
   assert.equal(chooseOomVictim(sandbox.filter(p => p.pid < 800), 30, harness), undefined)
 })
 
-test("chooseOomVictim protects adapter children that lead their own group and the runner UID under isolation", () => {
+test("chooseOomVictim protects adapter children that lead their own group and the runner and browser UIDs under isolation", () => {
   // A harness whose adapter runs tool shells directly: the shell's group is protected, so the guard stands down.
   const direct = sandbox.map(p => p.pid === 800 ? { ...p, ppid: 43 } : p)
   assert.equal(chooseOomVictim(direct, 30, harness)?.pgid, 900)
   const runnerHelper: ProcessInfo = { pid: 950, ppid: 30, pgid: 950, uid: 1000, rssKiB: kiB(5000), comm: "chromium" }
-  const helperChild: ProcessInfo = { pid: 951, ppid: 1, pgid: 951, uid: 1000, rssKiB: kiB(5000), comm: "chromium" }
-  assert.equal(chooseOomVictim([...sandbox, runnerHelper, helperChild], 30, { ...harness, protectUid: 1000 })?.pgid, 800)
+  const helperChild: ProcessInfo = { pid: 951, ppid: 1, pgid: 951, uid: 1003, rssKiB: kiB(5000), comm: "chromium" }
+  assert.equal(chooseOomVictim([...sandbox, runnerHelper, helperChild], 30, { ...harness, protectUids: [1000, 1003] })?.pgid, 800)
   assert.equal(chooseOomVictim([...sandbox, runnerHelper, helperChild], 30, harness)?.pgid, 950)
 })
 

@@ -5,6 +5,7 @@ import type { ChatSurfaceId } from "../agentchat/types.js"
 import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
+import { adminMcpSession } from "../credentials/gateway.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
@@ -18,6 +19,7 @@ import {
   toolFirstProgressMessage,
   joinTextSegments,
   redactRunnerEvent,
+  TEST_PASSWORD_TOOL,
   RunnerStreamEventSchema,
   RunnerGitCheckoutMismatch,
   RunnerGitPushConflictReason,
@@ -86,7 +88,7 @@ import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, ownerFollowupKey, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt } from "../routes/knowledge.js"
-import { responsePreferencePrompt } from "../response-preferences.js"
+import { readKnowledgeSkips, responsePreferencePrompt } from "../response-preferences.js"
 import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
@@ -1229,7 +1231,8 @@ export class SessionOrchestrator {
           // Standalone work follows the bot's setting now, not the chat its result goes to.
           ...(!input.parentSessionId && bot && { incognito: bot.incognito ?? false }),
           harnessId: bot?.harnessId ?? automation?.harnessId,
-          blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
+          blueprintId: bot?.blueprintId ?? automation?.blueprintId,
+          modelId: bot ? bot.modelId : automation?.modelId ?? undefined,
           ...input.child,
         }, store)),
         taskKey: key, automationId: automation?.id ?? null,
@@ -1724,6 +1727,11 @@ export class SessionOrchestrator {
     if (!key || !session.sandboxId || !session.sandboxEndpoint || session.status === "checkpointing") return
     const { endpoint, headers } = await this.runner(session)
     return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
+  }
+
+  // The runner accepts some decisions only with the owner's key, which the agent never sees.
+  private async controlTarget(session: Session) {
+    return await this.computerTarget(session) ?? this.runner(session)
   }
 
   private previewKey(session: Session) {
@@ -2300,7 +2308,7 @@ export class SessionOrchestrator {
       probe: () => Promise<{ activity: RunnerActivity; restoreUrl: string | null }>
     },
     recovery?: Recovery,
-    attachMcp?: (grants: { slackToken?: string; gatewayBaseUrl: string; gatewayMcpToken?: string }) => void,
+    attachMcp?: (grants: { slackToken?: string; gatewayBaseUrl: string; gatewayMcpToken?: string; adminMcp?: boolean }) => void,
   ) {
     const { sessionId } = run
     const automation = run.initiatorSource === "automation"
@@ -2358,7 +2366,8 @@ export class SessionOrchestrator {
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
       !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
-        ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)
+        ? withPreSubmitSpan("build_request.knowledge_access", () =>
+          knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined))
         : undefined,
       // A turn another turn started keeps the owner principal for its grants, but nobody sent it.
       // A participant in someone else's thread gets their own team's instructions, not the owner's.
@@ -2366,19 +2375,21 @@ export class SessionOrchestrator {
         : userId === actor.userId ? teamId ?? null : (await findDirectoryUser(this.store, userId))?.teamId ?? null))(),
       // Rotated every turn to what this turn's sender can read through the gateway.
       // Without a personal sender the files are empty.
-      knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
+      withPreSubmitSpan("build_request.knowledge_files", () =>
+        knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)),
     ])
     const usable = policy ? policy.withholdUnusable(granted) : granted
     const access = session.unpersonalized ? { ...usable, gatewayMcpToken: undefined, skills: undefined } : usable
     const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
     const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
+    const adminMcp = !!gatewayMcpToken && !!access.adminMcp && adminMcpSession(run, session)
     // Bot sessions attach early too. The grants must be the ones the turn will carry:
     // the runner discards the prepared session when the attached servers differ.
     if ((workspace?.slackToken || gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
         run.harnessId === "claude-code") {
       attachMcp?.({
         ...(workspace?.slackToken ? { slackToken: workspace.slackToken } : {}),
-        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken,
+        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken, ...(adminMcp && { adminMcp }),
       })
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
@@ -2524,6 +2535,7 @@ export class SessionOrchestrator {
     const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
       ? internalMcpAccess(this.config, "orchestration", {
         sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        revision: access.gatewayMcpToken ? access.gatewayRevision : undefined,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
@@ -2573,6 +2585,8 @@ export class SessionOrchestrator {
           "If they ask for one of these, say it needs a personalized chat." : undefined,
         knowledge ? "When asked to remember something, save or update it with save_knowledge, not in harness memory files such as ~/.claude/projects/*/memory, which no other session sees. " +
           (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : session.incognito ? "This chat is incognito and the person's other sessions can read saved knowledge, so save only when they ask you to. Saves stay personal by default."
+          : userId && (await readKnowledgeSkips(this.store, userId)).team
+            ? "This person turned team knowledge off, so saves stay personal by default. Save to a team or organization-wide only when asked."
           : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
         // Learn style and feedback only from messages a person typed.
         knowledge ? voicePrompt(Boolean(bot), (Boolean(bot) || !session.incognito) && learnsFromTurn(userId, session.taskKey, run.operationKey, agentStarted)) : undefined,
@@ -2600,7 +2614,7 @@ export class SessionOrchestrator {
       progressDeadline,
       workloadIdentity, workloadIdentityDenial,
       gatewayModelMetadata,
-      gatewayMcpScope, attribution, restoreUrl,
+      ...(adminMcp && { adminMcp }), gatewayMcpScope, attribution, restoreUrl,
       workspaceFiles: { ...memories.files, ...handoff.workspaceFiles, ...bundle.workspaceFiles },
       env: {
         ...blueprint.env,
@@ -2789,11 +2803,17 @@ export class SessionOrchestrator {
       "moyai.release": getServiceVersion(),
       "moyai.user_id": actor.userId,
       "moyai.run.stream_mode": "fresh",
+      // Lets a latency panel separate turns a person is watching from unattended ones.
+      ...(run.initiatorSource ? { "moyai.run.initiator_source": run.initiatorSource } : {}),
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
     }, withHandoff(async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
+      let firstDeltaTtfr: Extract<RunnerStreamEvent, { type: "delta" }>["ttfr"]
+      let firstDeltaAt: number | undefined
+      // An entity still arriving may turn out blank, so it does not count as visible yet.
+      const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
@@ -3265,8 +3285,63 @@ export class SessionOrchestrator {
                 if (tool) armToolFirstProgress(String(tool.payload.name), details?.kind)
               }
             }
+            // A wake is told to stay silent unless it has news, so its first
+            // text is the closing report, not a reply someone is waiting on.
+            // A turn that only streams blank text answered nobody either.
+            const noteFirstToken = (text: string, now: number) => {
+              if (firstTokenRecorded || !hasVisibleText(text) || run.operationKey.startsWith(wakePrefix)) return
+              firstTokenRecorded = true
+              const elapsedMs = now - startedAt
+              if (!resumedStream) {
+                const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
+                const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
+                const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
+                let remaining = runnerMs
+                const take = (ms: unknown) => {
+                  if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
+                  const attributed = Math.min(ms, remaining)
+                  remaining -= attributed
+                  return attributed
+                }
+                const preparationMs = take(firstDeltaTtfr?.preparationMs)
+                const setupMs = take(firstDeltaTtfr?.setupMs)
+                const promptMs = take(firstDeltaTtfr?.promptMs)
+                // Blank text ahead of the answer ends the runner's timings early. The wait
+                // from there to the answer is harness time, not transport.
+                const blankLeadMs = firstDeltaTtfr ? take(now - firstDeltaAt!) : 0
+                const observedModelMs = firstDeltaTtfr?.modelMs
+                const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
+                  ? Math.min(promptMs, observedModelMs) : undefined
+                const attributes = {
+                  "moyai.run.first_token_ms": elapsedMs,
+                  "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
+                  "moyai.run.ttfr.admission_ms": admissionMs,
+                  "moyai.run.ttfr.runner_transport_ms": firstDeltaTtfr ? remaining : 0,
+                  "moyai.run.ttfr.runner_preparation_ms": preparationMs,
+                  "moyai.run.ttfr.harness_setup_ms": setupMs,
+                  ...(firstDeltaTtfr && modelMs === undefined ? {
+                    "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs + blankLeadMs,
+                  } : {
+                    "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
+                    "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
+                    ...(blankLeadMs && { "moyai.run.ttfr.harness_prompt_unobserved_ms": blankLeadMs }),
+                  }),
+                  "moyai.run.ttfr.runner_unresolved_ms": firstDeltaTtfr ? 0 : runnerMs,
+                }
+                for (const target of [span, turnSpan]) {
+                  target.setAttributes(attributes)
+                  target.addEvent("first_token")
+                }
+              }
+              const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
+              const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
+              ttfr.record(elapsedMs, {
+                harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
+              })
+            }
             for await (const event of runnerEvents(response.body, secrets, awaitToolFirstProgress)) {
               signal?.throwIfAborted()
+              const now = Date.now()
               if (resumedStream) pauseToolFirstProgress()
               if ((event.type === "delta" || event.type === "message" || event.type === "complete") && hasVisibleText(event.text)) {
                 visibleReply = true
@@ -3280,14 +3355,23 @@ export class SessionOrchestrator {
                 armToolFirstProgress(event.name, event.details?.kind)
               }
               if (!resumedStream && !firstRunnerOutput && (
-                (event.type === "delta" || event.type === "message" || event.type === "thought_delta" || event.type === "complete")
+                event.type === "delta" ? hasVisibleText(settled(currentSegment + event.text))
+                  : (event.type === "message" || event.type === "thought_delta" || event.type === "complete")
                   ? hasVisibleText(event.text)
                   : event.type === "tool_call" || event.type === "plan" || event.type === "approval_request"
                     || event.type === "generated_image" || (event.type === "status" && event.code === "long_wait")
               )) {
                 firstRunnerOutput = true
                 const elapsed = Math.max(0, Date.now() - Date.parse(run.startedAt))
-                const attributes = { "moyai.run.runner_first_output_ms": elapsed, "moyai.runner.output.kind": event.type }
+                const attributes = {
+                  "moyai.run.runner_first_output_ms": elapsed, "moyai.runner.output.kind": event.type,
+                  // Same clock and same turns as first_token_ms, so the two compare directly:
+                  // the first thing a person can see (thinking, a tool call, a plan, a wait
+                  // notice or text) against the first reply text.
+                  ...(!run.operationKey.startsWith(wakePrefix) && {
+                    "moyai.run.first_activity_ms": Math.max(0, now - startedAt),
+                  }),
+                }
                 span.setAttributes(attributes).addEvent("runner_first_output", attributes)
                 turnSpan.setAttributes(attributes).addEvent("runner_first_output", attributes)
                 getMoyaiMetrics().timeToRunnerFirstOutputMs.record(elapsed, {
@@ -3308,6 +3392,8 @@ export class SessionOrchestrator {
                 // Legacy runners omit blankFinal. A replay after a saved cursor can
                 // start with just the trailing whitespace of a visible answer.
                 const partialReplay = recovery?.submitted && recovery.cursor > 0
+                // The reply ended, so text held as an unfinished entity is what it is.
+                noteFirstToken(currentSegment, now)
                 const blankFinal = event.blankFinal ?? (!partialReplay && Boolean(currentSegment) && !hasVisibleText(currentSegment))
                 if (!segments?.length) {
                   const hasFinalSegment = hasVisibleText(currentSegment)
@@ -3338,59 +3424,16 @@ export class SessionOrchestrator {
               }
               if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
                 seenToolCalls.add(event.callId)
+                noteFirstToken(currentSegment, now)
                 if (currentSegment) streamedSegments.push(currentSegment)
                 currentSegment = ""
               }
               if (event.type === "delta") {
                 currentSegment += event.text
-                // A wake is told to stay silent unless it has news, so its first
-                // text is the closing report, not a reply someone is waiting on.
-                if (!firstTokenRecorded && !run.operationKey.startsWith(wakePrefix)) {
-                  firstTokenRecorded = true
-                  const elapsedMs = Date.now() - startedAt
-                  if (!resumedStream) {
-                    const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
-                    const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
-                    const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
-                    let remaining = runnerMs
-                    const take = (ms: unknown) => {
-                      if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
-                      const attributed = Math.min(ms, remaining)
-                      remaining -= attributed
-                      return attributed
-                    }
-                    const preparationMs = take(event.ttfr?.preparationMs)
-                    const setupMs = take(event.ttfr?.setupMs)
-                    const promptMs = take(event.ttfr?.promptMs)
-                    const observedModelMs = event.ttfr?.modelMs
-                    const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
-                      ? Math.min(promptMs, observedModelMs) : undefined
-                    const attributes = {
-                      "moyai.run.first_token_ms": elapsedMs,
-                      "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
-                      "moyai.run.ttfr.admission_ms": admissionMs,
-                      "moyai.run.ttfr.runner_transport_ms": event.ttfr ? remaining : 0,
-                      "moyai.run.ttfr.runner_preparation_ms": preparationMs,
-                      "moyai.run.ttfr.harness_setup_ms": setupMs,
-                      ...(event.ttfr && modelMs === undefined ? {
-                        "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs,
-                      } : {
-                        "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
-                        "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
-                      }),
-                      "moyai.run.ttfr.runner_unresolved_ms": event.ttfr ? 0 : runnerMs,
-                    }
-                    for (const target of [span, turnSpan]) {
-                      target.setAttributes(attributes)
-                      target.addEvent("first_token")
-                    }
-                  }
-                  const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
-                  const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
-                  ttfr.record(elapsedMs, {
-                    harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
-                  })
-                }
+                // The runner times its first delta, which may be blank.
+                firstDeltaTtfr ??= event.ttfr
+                firstDeltaAt ??= now
+                noteFirstToken(settled(currentSegment), now)
               }
               if (event.type === "approval_expired") {
                 const expired = await this.writeRun(run, recovery, store =>
@@ -3449,7 +3492,11 @@ export class SessionOrchestrator {
                     })
                   }
                   await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type,
-                    event.type === "delta" ? { text: event.text } : payload)
+                    event.type === "delta" ? { text: event.text }
+                      // Everyone in a shared session can read this log. Only the owner can read the approval itself.
+                      : event.type === "approval_request" && event.toolName === TEST_PASSWORD_TOOL
+                      ? { ...payload, summary: "The session owner can see the password and site in this request." }
+                      : payload)
                 }
                 if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
               })
@@ -3682,6 +3729,8 @@ export class SessionOrchestrator {
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string, always = false) {
     // "Always allow" only widens an approval; a denial never switches the session to yolo.
     always &&= approved
+    // Allowing one fake password says nothing about running tools without asking.
+    if (always && (await this.store.getApproval(approvalId))?.toolName === TEST_PASSWORD_TOOL) always = false
     if (always && !await readYoloAllowed(this.store)) throw new YoloDisabledError()
     return withSpan(
       "moyai.approval.decide",
@@ -3717,7 +3766,7 @@ export class SessionOrchestrator {
             return updated
           })
         }
-        const { endpoint, headers } = await this.runner(session)
+        const { endpoint, headers } = await this.controlTarget(session)
         const approveUrl = `${endpoint}/approvals/${encodeURIComponent(approvalId)}/decide`
         // ACP can call the relay as soon as it receives either decision, before
         // the runner's HTTP response reaches us. Commit the transition first.
@@ -3783,7 +3832,7 @@ export class SessionOrchestrator {
         "moyai.sandbox.id": run.sandboxId,
       },
       async () => {
-        const { endpoint, headers } = await this.runner(session)
+        const { endpoint, headers } = await this.controlTarget(session)
         const options = {
           method: "POST",
           headers: injectTraceHeaders(headers),
@@ -4160,10 +4209,7 @@ export class SessionOrchestrator {
     return this.store.withSession(session.id, finish)
   }
 
-  /**
-   * Switching harnesses creates a linked session rather than assuming mid-session
-   * compatibility across different native harness runtimes.
-   */
+  /** Reuse the session when requested and compatible, otherwise create a linked session. */
   async switchHarness(params: {
     sessionId: string
     harnessId: string
@@ -4174,6 +4220,7 @@ export class SessionOrchestrator {
     isAdmin?: boolean
     loginRevision?: string
     preserveBotChat?: boolean
+    inPlace?: boolean
   }): Promise<Session> {
     await this.sandboxRegistry.refreshIfStale()
     const source = await this.store.getSession(params.sessionId)
@@ -4190,8 +4237,9 @@ export class SessionOrchestrator {
       harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
     })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
-    if (params.preserveBotChat && source.isBotChat && source.botId) {
-      return this.switchBotChat(source, params, blueprint)
+    if ((params.preserveBotChat && source.isBotChat && source.botId) ||
+        (params.inPlace && !source.botId && blueprint.id === source.blueprintId && blueprint.runtimeProfile === source.runtimeProfile)) {
+      return this.switchInPlace(source, params, blueprint)
     }
     const linked = this.newSession({
       ...resolved,
@@ -4256,35 +4304,39 @@ export class SessionOrchestrator {
     return (await this.store.getSession(linked.id))!
   }
 
-  private async switchBotChat(source: Session, params: {
-    userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
+  private async switchInPlace(source: Session, params: {
+    userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; inPlace?: boolean
   }, blueprint: Blueprint) {
     const harness = this.getHarness(params.harnessId)
-    const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
+    const changingSandbox = blueprint.id !== source.blueprintId || blueprint.runtimeProfile !== source.runtimeProfile
+    const changingRuntime = harness.id !== source.harnessId || changingSandbox
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
-    const patchFor = (bot: { harnessId: string; modelId: string }) => {
-      const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
+    const patchFor = (bot?: { harnessId: string; modelId: string }) => {
+      const modelId = params.modelId ?? (!bot || source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
         : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId)
       return {
-        harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
+        harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile,
+        ...(bot && { botChatModelOverride }),
         modelId, ...(modelId !== source.modelId && { reasoningEffort: null }),
       }
     }
     const authorize = async (store: Store, current: Session) => {
-      const bot = await store.getBot(source.botId!)
-      if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
+      if (current.userId !== params.userId || current.botId !== source.botId) throw taskError(404, "Session not found")
+      await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
+      if (!source.botId) return
+      const bot = await store.getBot(source.botId)
+      if (!bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
         throw taskError(404, "Bot not found")
       }
       if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
-      await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
       message: `Switched harness from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
       botChatPreviousHarness: current.harnessId,
     })
-    if (changingRuntime && source.sandboxId) {
+    if (changingRuntime && source.sandboxId && (!params.inPlace || changingSandbox)) {
       const patch = patchFor(await authorize(this.store, source))
       await this.checkpointAndRelease(source.id, { source, switchChat: patch, publish: async (store, current) => {
         await authorize(store, current)
@@ -4299,7 +4351,7 @@ export class SessionOrchestrator {
             current.modelId !== source.modelId || current.botChatModelOverride !== source.botChatModelOverride ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (changingRuntime) {
-          if (!current.latestCheckpointKey && current.writerEpoch > 0) {
+          if (!current.sandboxId && !current.latestCheckpointKey && current.writerEpoch > 0) {
             throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
           }
           await publish(store, current)
