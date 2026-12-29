@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
-import { BarChart3, Blocks, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Bell, Blocks, Check, Cpu, ExternalLink, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
@@ -17,15 +17,18 @@ import { SearchSelect } from "./SearchSelect"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
+import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
 import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
+import { currentAppearance, setAppearance, subscribeAppearance, type Appearance } from "../appearance"
+import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
+import { desktop } from "../desktop"
+import { NotificationSettings } from "./NotificationSettings"
 import "./settings.css"
-
-const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
 
@@ -53,9 +56,26 @@ function canAuthorizeRole(roleId: string, roles: RoleView[] | undefined, held: r
   if (!role) return isAdmin || roleId === "member"
   return role.permissions.every(permission => held.includes(permission))
 }
+function UsageSettings({ usageUrl, canManageGateway }: { usageUrl?: string; canManageGateway: boolean }) {
+  return <div className="settings-section">
+    <PanelHeader title="Usage"
+      description="Moyai tags every gateway request with its moyai request tags, so spend and usage live in your AI gateway's dashboard." />
+    {usageUrl
+      ? <div>
+        <Button asChild>
+          <a href={usageUrl} target="_blank" rel="noreferrer">Open usage in the AI gateway <ExternalLink size={14} aria-hidden /></a>
+        </Button>
+      </div>
+      : <EmptyState icon={BarChart3} title="No AI gateway connected"
+        description={canManageGateway
+          ? "Connect a LiteLLM Gateway in Settings > AI Gateway to see usage."
+          : "Ask an admin to connect a LiteLLM Gateway to see usage."} />}
+  </div>
+}
+
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -71,7 +91,6 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   onProfilesChange: (profiles: SessionProfiles) => void
   onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
-  onOpenSession: (sessionId: string) => void
   collapsed: boolean
   section: SettingsSection
   peopleTab?: PeopleAccessTab
@@ -103,6 +122,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     { label: "Personal", items: [
       ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
     ] },
+    ...(desktop ? [{ label: "Desktop App", items: [["notifications", "Notifications", Bell] as SettingsNavItem] }] : []),
     { label: "Workspace", items: workspace },
     ...(administration.length ? [{ label: "Administration", items: administration }] : []),
   ]
@@ -159,11 +179,12 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
       </label>
     </header>
     <div className="management-panel" key={active}>
-      <div className={active === "usage" || (active === "people-and-access" && selectedPeopleTab === "roles") ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+      <div className={active === "people-and-access" && selectedPeopleTab === "roles" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         <header className="settings-location">
           Settings <span aria-hidden="true">/</span> <span aria-current="page">{activeLabel}</span>
         </header>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && <AppearanceSettings />}
         {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
@@ -178,11 +199,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
             onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
         </div>}
-        {active === "usage" && (
-          <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
-            <UsageAnalyticsPanel onOpenSession={onOpenSession} />
-          </React.Suspense>
-        )}
+        {active === "notifications" && <NotificationSettings />}
+        {active === "usage" && <UsageSettings usageUrl={account?.usageUrl} canManageGateway={canDo("gateway.manage")} />}
         {active === "people-and-access" && <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
           onValueChange={value => {
             const tab = peopleTabs.find(({ id }) => id === value)
@@ -212,9 +230,10 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
-                    ? "Configure LiteLLM request tags and static OAuth login registration for this deployment."
-                    : "Configure LiteLLM request tags for this deployment."} />
+                    ? "Configure LiteLLM Admin MCP, request tags and static OAuth login registration for this deployment."
+                    : "Configure LiteLLM Admin MCP and request tags for this deployment."} />
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
+                <A2AGatewayCard />
               </section>
         )}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
@@ -353,6 +372,32 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
       </footer>}
     </form>
     {passwordOpen && <PasswordDialog onClose={() => setPasswordOpen(false)} />}
+  </section>
+}
+
+function AppearanceSettings() {
+  const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
+  return <section className="settings-section">
+    <PanelHeader as="h2" title="Appearance" />
+    <Field label="Theme">
+      <Select aria-label="Theme" value={theme} onChange={event => setAppearance(event.currentTarget.value as Appearance)}>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </Select>
+    </Field>
+    <Field label="Auto-archive sessions after" hint="Quiet sessions and their children leave the list and board for the Archive.">
+      <Select aria-label="Auto-archive sessions after" value={String(archiveAfter)}
+        onChange={event => setArchiveAfterDays(Number(event.currentTarget.value) as ArchiveAfterDays)}>
+        <option value="1">1 day</option>
+        <option value="2">2 days</option>
+        <option value="3">3 days</option>
+        <option value="7">1 week</option>
+        <option value="14">2 weeks</option>
+        <option value="30">30 days</option>
+        <option value="0">Never</option>
+      </Select>
+    </Field>
   </section>
 }
 
@@ -870,7 +915,7 @@ function TelemetrySettings() {
 
   return <section className="settings-section">
     <PanelHeader as="h2" title="Telemetry"
-      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
+      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills, and how often each page is opened. It never says who opened a page. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading telemetry settings…</p>}
     {data && <div className="settings-card">
@@ -1005,6 +1050,7 @@ function GatewaySettings({ onSave, signedInWithSso }: {
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
     <GatewayOptionsCard showLoginRegistration={false} />
+    <A2AGatewayCard />
   </section>
 }
 

@@ -1,7 +1,7 @@
 # Custom Moyai Sandbox Plugin Dockerfile
 # Extend the maintained Moyai Ubuntu Dev sandbox and add your team's toolchain.
-# Pin your base image by digest so every rebuild starts from the same bytes. Build and publish
-# sandboxes/ubuntu-dev from the Moyai repository (or another base that meets the runner contract
+# Pin your base image by digest so every rebuild starts from the same bytes. Use the main
+# ghcr.io/berriai/moyai image (or another base that meets the runner contract
 # in hooks/verify.sh), then replace the placeholder below or pass
 # --build-arg SANDBOX_BASE_IMAGE=<registry>/<image>:<tag>@sha256:<digest>.
 # supply-chain-allow: template placeholder; users must replace it with their own image digest before building

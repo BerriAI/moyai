@@ -191,9 +191,9 @@ export function modelDisplay(id: string): { name: string; provider: string } {
   const base = id.slice(slash + 1)
   const title = (word: string) => word[0].toUpperCase() + word.slice(1)
   const claude = /^claude-([a-z]+)-(latest|\d{1,2}(?:-\d{1,2})?)$/.exec(base)
-  if (claude) return { provider, name: claude[2] === "latest" ? title(claude[1]) : `${title(claude[1])} ${claude[2].replace("-", ".")}` }
+  if (claude) return { provider, name: `${title(claude[1])} ${title(claude[2]).replace("-", ".")}` }
   const latest = /^gpt-([a-z]+)-latest$/.exec(base)
-  if (latest) return { provider, name: `GPT ${title(latest[1])}` }
+  if (latest) return { provider, name: `GPT ${title(latest[1])} Latest` }
   const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-([a-z]+))?$/.exec(base)
   if (gpt) return { provider, name: `GPT ${gpt[1]}${gpt[2] ? ` ${title(gpt[2])}` : ""}` }
   return { provider, name: base }
@@ -217,7 +217,7 @@ export function matchingProfile(
 
 /** An unused, valid profile name for these choices. */
 export function suggestProfileName(profiles: SessionProfiles, choice: SessionDefaults): string {
-  const base = `${choice.harnessId}-${modelDisplay(choice.modelId).name}`.toLowerCase()
+  const base = `${choice.harnessId}-${modelDisplay(choice.modelId).name.replace(/ Latest$/, "")}`.toLowerCase()
     .replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 21).replace(/-+$/, "") || "profile"
   let name = base
   for (let next = 2; Object.hasOwn(profiles, name); next++) name = `${base}-${next}`

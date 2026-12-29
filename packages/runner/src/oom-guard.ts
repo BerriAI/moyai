@@ -70,8 +70,8 @@ export type VictimFilter = {
   harnessPids?: Iterable<number>
   /** Live runner services whose process groups must be kept. */
   protectedPids?: Iterable<number>
-  /** Keep every process running as this UID. */
-  protectUid?: number
+  /** Keep every process running as these UIDs. */
+  protectUids?: readonly number[]
   /** Groups still cooling down after a failed signal. */
   skipGroups?: ReadonlySet<number>
 }
@@ -82,7 +82,7 @@ export type VictimFilter = {
  * adapter's direct children. Other runner children, such as workspace preparation, stay eligible.
  */
 export function chooseOomVictim(
-  processes: ProcessInfo[], runnerPid: number, { harnessPids = [], protectedPids = [], protectUid, skipGroups }: VictimFilter = {},
+  processes: ProcessInfo[], runnerPid: number, { harnessPids = [], protectedPids = [], protectUids = [], skipGroups }: VictimFilter = {},
 ): OomVictim | undefined {
   const byPid = new Map(processes.map(p => [p.pid, p]))
   const keepPids = new Set([1, runnerPid])
@@ -109,7 +109,7 @@ export function chooseOomVictim(
   let victim: { pgid: number; rssKiB: number; uids: Set<number>; top: ProcessInfo } | undefined
   for (const [pgid, group] of groups) {
     // One signal reaches the whole group only when every member shares a UID.
-    if (group.uids.size !== 1 || (protectUid !== undefined && group.uids.has(protectUid))) continue
+    if (group.uids.size !== 1 || protectUids.some(uid => group.uids.has(uid))) continue
     if (!victim || group.rssKiB > victim.rssKiB || (group.rssKiB === victim.rssKiB && pgid < victim.pgid)) {
       victim = { pgid, ...group }
     }
@@ -125,7 +125,7 @@ type OomGuardOptions = {
   /** Returns false (or throws) when the group could not be signalled. */
   kill(victim: OomVictim): boolean
   runnerPid?: number
-  protectUid?: number
+  protectUids?: readonly number[]
   harnessPids?: () => Iterable<number>
   protectedPids?: () => Iterable<number>
   /** Fraction of memory.max that unreclaimable memory may reach before the guard acts. */
@@ -138,7 +138,7 @@ type OomGuardOptions = {
 }
 
 export function startOomGuard({
-  logger, kill, runnerPid = process.pid, protectUid, harnessPids = () => [], protectedPids = () => [],
+  logger, kill, runnerPid = process.pid, protectUids, harnessPids = () => [], protectedPids = () => [],
   ratio = 0.9, intervalMs = 1_000, settleMs = 3_000, cgroupDir, procDir,
 }: OomGuardOptions) {
   const retryDelayMs = Math.max(3_000, 2 * intervalMs)
@@ -153,7 +153,7 @@ export function startOomGuard({
     const live = new Set(processes.map(p => p.pgid))
     for (const [pgid, deadline] of retryAfter) if (now >= deadline || !live.has(pgid)) retryAfter.delete(pgid)
     const skipGroups = new Set(retryAfter.keys())
-    const victim = chooseOomVictim(processes, runnerPid, { harnessPids: harnessPids(), protectedPids: protectedPids(), protectUid, skipGroups })
+    const victim = chooseOomVictim(processes, runnerPid, { harnessPids: harnessPids(), protectedPids: protectedPids(), protectUids, skipGroups })
     if (!victim) return
     const fields = { unreclaimableMiB: memory.unreclaimable / MiB, limitMiB: memory.max / MiB, ...victim }
     let killed = false

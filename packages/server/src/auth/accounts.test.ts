@@ -11,6 +11,7 @@ import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 import { desktopKeyPair, openSignIn } from "@moyai/shared/desktop-sign-in"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { GatewayCredentials } from "../credentials/gateway.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import { ProfileStore } from "../profiles.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -112,8 +113,10 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("PUT", "/api/profiles/review", member, { harnessId: "codex", modelId: "openai/gpt-5" })).statusCode, 200)
     assert.equal((await save(profile, adminId)).statusCode, 409)
     assert.equal((await save({ kind: "pair", harnessId: "unknown", modelId: "openai/gpt-5" })).statusCode, 400)
-    for (const choice of [{ kind: "harness", id: "codex" }, { kind: "model", id: "openai/gpt-5" },
-      { kind: "pair", harnessId: "claude-code", modelId: "openai/gpt-5" }, profile]) {
+    // An effort goes with a default that names its model; a harness default resolves its model per surface.
+    assert.equal((await save({ kind: "harness", id: "codex", reasoningEffort: "high" })).statusCode, 400)
+    for (const choice of [{ kind: "harness", id: "codex" }, { kind: "model", id: "openai/gpt-5", reasoningEffort: "high" },
+      { kind: "pair", harnessId: "claude-code", modelId: "openai/gpt-5", reasoningEffort: "high" }, profile]) {
       assert.equal((await save(choice)).statusCode, 200)
       assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
       assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)
@@ -138,6 +141,24 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
     assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
     assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    const skip = (change: unknown, id = accountId) => call("PUT", "/api/me/knowledge-skips", member, { accountId: id, change })
+    const skips = async (user = member) => (await call("GET", "/api/me", user)).json().knowledgeSkips
+    const [one, two] = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
+    const none = { team: false, entries: [] }
+    assert.deepEqual(await skips(), none)
+    assert.equal((await skip({ team: true }, adminId)).statusCode, 409)
+    for (const bad of [{}, { team: "yes" }, { entry: one }, { entry: "one", skip: true }, { team: true, entry: one, skip: true }]) {
+      assert.equal((await skip(bad)).statusCode, 400)
+    }
+    assert.deepEqual((await skip({ team: true })).json(), { knowledgeSkips: { team: true, entries: [] } })
+    await Promise.all([skip({ entry: one, skip: true }), skip({ entry: two, skip: true }), skip({ entry: one, skip: true })])
+    assert.deepEqual({ ...await skips(), entries: (await skips()).entries.sort() }, { team: true, entries: [one, two] })
+    assert.deepEqual(await skips(admin), none)
+    await skip({ team: false })
+    await skip({ entry: one, skip: false })
+    assert.deepEqual(await skips(), { team: false, entries: [two] })
+    await skip({ entry: two, skip: false })
+    assert.deepEqual(await skips(), none)
     assert.deepEqual((await save("  ")).json(), { responsePreference: null })
     assert.equal((await call("GET", "/api/me", member)).json().responsePreference, null)
 
@@ -649,6 +670,9 @@ describe("accounts, roles and settings", () => {
     let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      if (String(url).endsWith("/v1/agents")) return Response.json([{
+        agent_id: "reviewer", agent_name: "Reviewer", litellm_params: { api_key: "private" },
+      }])
       lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
@@ -706,7 +730,18 @@ describe("accounts, roles and settings", () => {
     assert.equal((await login.request(user.id, "/v1/models", {}, turn.revision, onUpstreamRequest)).status, 200)
     assert.equal(lastSignal, signal)
     assert.deepEqual(events, ["start", "finish"])
-    const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
+    const client = new LiteLLMGateway(config, login, gateway)
+    const access = await client.runnerAccess(user.id, "turn", "", true)
+    const credentials = new GatewayCredentials(store, client)
+    assert.ok(access.gatewayRevision)
+    const delegate = credentials.delegationRequest(user.id, access.gatewayRevision)!
+    last = ""
+    await delegate("/a2a/moyai-worker", { method: "POST" })
+    assert.equal(last, "Bearer " + first)
+    last = ""
+    const catalog = await call("GET", "/api/integrations/agents", member)
+    assert.deepEqual(catalog.json(), { agents: [{ id: "reviewer", name: "Reviewer", description: "", skills: [] }] })
+    assert.equal(last, "Bearer " + first)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
     const discover = () => call("POST", "/api/management", member, { group: "discover" })
@@ -722,6 +757,9 @@ describe("accounts, roles and settings", () => {
     assert.equal((await save(first)).statusCode, 409)
     revision = await currentRevision()
     assert.equal(await login.hasActiveGrant(user.id, turn.revision), false)
+    last = ""
+    await assert.rejects(delegate("/a2a/moyai-worker", { method: "POST" }))
+    assert.equal(last, "", "an old turn must not use the replacement key or deployment credential")
     assert.equal((await call("GET", "/api/models", member)).statusCode, 200)
     assert.ok(String(last) === "Bearer " + second)
     beforeValidation = async () => {

@@ -660,7 +660,7 @@ export class GitLabProvider implements GitProvider {
     }
     const status = parsed.data.detailed_merge_status ?? parsed.data.merge_status ?? "unknown"
     return {
-      state: parsed.data.state === "opened" ? "open" : "closed",
+      state: parsed.data.state === "opened" ? "open" : parsed.data.state === "merged" ? "merged" : "closed",
       mergeable: status === "mergeable" || status === "can_be_merged" ? true
         : ["checking", "unchecked", "preparing", "approvals_syncing", "unknown"].includes(status) ? null : false,
       mergeableState: status,

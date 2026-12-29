@@ -26,9 +26,10 @@ import {
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
+import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
-import { sessionCheckIn } from "../runtime/session-wakes.js"
+import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -36,7 +37,8 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
+import { WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
+import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
@@ -66,6 +68,7 @@ const SessionGitPatchQuery = z.object({
   // The pre-rename path: pairs both sides so a staged rename diffs as edits, not a full addition.
   from: z.string().min(1).max(1024).optional(),
 })
+const unpersonalizedMentions = "This chat is unpersonalized, so skills and connectors are off. Start a personalized chat to use them."
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
@@ -84,6 +87,7 @@ const participantRoutes = new Set([
   "GET /api/sessions/:id/workspace/files",
   "GET /api/sessions/:id/workspace/file",
   "GET /api/sessions/:id/workspace/image",
+  "GET /api/sessions/:id/workspace/media",
   // Only their own pin; the handler refuses every other change.
   "PATCH /api/sessions/:id",
   "POST /api/sessions/:id/messages",
@@ -114,21 +118,39 @@ export function registerSessionRoutes(
       return goal ? { ...session, goal: goalSummary(goal) } : session
     })
   }
-  // A quiet session with a timer or a pull request watch says when it will pick its work back up.
+  // A quiet session with a timer says when it will pick its work back up.
   // A list without check-ins is still worth sending.
   async function attachCheckIns(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
     const wakes = await Promise.resolve().then(() => store.sessionWakes({ userId: user.id })).catch(() => [])
     if (!wakes.length) return sessions
     return sessions.map(session => {
-      const checkIn = session.userId === user.id && sessionCheckIn(wakes.filter(wake => wake.sessionId === session.id))
-      return checkIn ? { ...session, checkIn } : session
+      const checkInAt = session.userId === user.id && nextCheckIn(wakes.filter(wake => wake.sessionId === session.id))
+      return checkInAt ? { ...session, checkInAt } : session
     })
+  }
+  // A working child says whether its parent is waiting on it: only a turn whose result wakes the parent counts.
+  // Only children that can report are looked up: a task by its one admitted turn, a plain child by its
+  // unfinished turns. A list without this is still worth sending.
+  async function attachReports(sessions: Session[]): Promise<Session[]> {
+    return Promise.all(sessions.map(async session => {
+      if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
+      if (session.botId && !session.taskKey) return session
+      const wakes = await Promise.resolve().then(async () => {
+        const admitted = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
+        const runs = session.taskKey ? (admitted && !admitted.finishedAt ? [admitted] : []) : await store.listRuns(session.id, { unfinishedOnly: true })
+        for (const run of runs) {
+          if (await runWakesParent(store, session, run)) return true
+        }
+        return false
+      }).catch(() => false)
+      return wakes ? { ...session, wakesParent: true } : session
+    }))
   }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -161,6 +183,10 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
+    // An agent acting as the owner uses the session tools, which know which session is asking.
+    if (session && session.incognito && (actingUser(request) || session.userId !== user.id)) {
+      return reply.status(404).send({ error: "Session not found" })
+    }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
       && await isParticipant(user, session)) return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
@@ -230,6 +256,7 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ acknowledge: z.string().min(1) }).strict(),
       z.object({ permissionMode: PermissionModeSchema }).strict(),
       z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
@@ -241,9 +268,12 @@ export function registerSessionRoutes(
       if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
         return reply.code(403).send({ error: new YoloDisabledError().message })
       }
-      const session = await store.updateSession(id, input)
+      // Placing a card by hand answers whatever it was waiting on.
+      const session = await store.updateSession(id, "boardStage" in input ? { ...input, needsYou: null } : input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
+    } else if ("acknowledge" in input) {
+      await store.acknowledgeAsk(id, input.acknowledge)
     } else if (!await store.moveSession(user.id, id, input.folderId)) {
       return reply.code(404).send({ error: "Session or project not found" })
     }
@@ -256,7 +286,8 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]))
+    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
+      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -324,8 +355,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          // A snapshot without goals or check-ins is still worth sending.
-          sendSse({ sessions: await attachCheckIns(user, await attachGoals(next).catch(() => next)) })
+          // A snapshot without goals, check-ins or report-back flags is still worth sending.
+          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
         }
       } finally {
         flushing = false
@@ -371,6 +402,10 @@ export function registerSessionRoutes(
     if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
       return reply.code(404).send({ error: "Bot not found" })
     }
+    const parent = input.parentSessionId ? await store.getSession(input.parentSessionId) : undefined
+    if (parent && parent.userId !== user.id) {
+      return reply.code(404).send({ error: "Parent session not found" })
+    }
     const uploads = input.uploadIds
     // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
     if (uploads && !(input.prompt?.trim() && input.operationKey)) return reply.code(400).send({ error: "Expected a message and an operation key." })
@@ -385,6 +420,13 @@ export function registerSessionRoutes(
     }
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
+    if (input.unpersonalized && !input.incognito) return reply.code(400).send({ error: "Only an incognito chat can be unpersonalized." })
+    // A bot brings its own memory, and a personalized parent would open the past sessions this setting leaves out.
+    if (input.unpersonalized && (input.botId || (parent && !parent.unpersonalized))) {
+      return reply.code(400).send({ error: "An unpersonalized chat can't use a bot or start from a personalized chat." })
+    }
+    const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
+    if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
@@ -404,6 +446,9 @@ export function registerSessionRoutes(
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
       parentSessionId: input.parentSessionId,
       botId: input.botId,
+      incognito: input.incognito || undefined,
+      unpersonalized: input.unpersonalized || undefined,
+      acting: Boolean(actingUser(request)),
     })
 
     const started = !backlog && input.prompt?.trim()
@@ -596,7 +641,8 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.code(404).send()
     const query = WorkspaceFileQuery.parse(request.query)
-    const file = await orchestrator.workspaceFile(session, query.file)
+    // Screenshots are often larger than the text preview limit.
+    const file = await orchestrator.sharedWorkspaceFile(session, query.file)
     if (file.truncated) return reply.code(404).send()
     const bytes = Buffer.from(file.content, "base64")
     const mediaType = imageType(bytes)
@@ -605,10 +651,23 @@ export function registerSessionRoutes(
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
-  // Owner only: these act on the Git host as the caller, and only for pull requests this session opened.
+  app.route<{ Params: { id: string } }>({
+    method: ["GET", "HEAD"], url: "/api/sessions/:id/workspace/media",
+    async handler(request, reply) {
+      const session = await store.getSession(request.params.id)
+      if (!session || request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+      const { file } = WorkspaceFileQuery.parse(request.query)
+      reply.header("cache-control", "private, no-store").header("cross-origin-resource-policy", "same-origin")
+      return proxyMedia(request, reply, WORKSPACE_MEDIA_TYPES, (signal, range) =>
+        orchestrator.workspaceMedia(session, file, { method: request.method, signal, range }))
+    },
+  })
+
+  // Owner only: these act on the Git host as the caller, and only for pull requests this session published,
+  // including one a follow-up session has since taken over.
   const trackedChange = async (id: string, ref: PullRequestRef) => {
     const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
-    if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
+    if (!tracked || (tracked.sessionId !== id && !tracked.sessionIds.includes(id))) throw new GitHubAccessError("This session has no such pull request.", 404)
     const { provider, repo } = await orchestrator.git.registry.route(ref.repository)
     return { provider, ref: { repo, number: ref.number } }
   }
@@ -658,6 +717,7 @@ export function registerSessionRoutes(
       return reply.status(202).send({ ok: true })
     }
 
+    if (target?.unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const selection = await skills.select(user.id, input.content, input.mentions)
     const shared = await chats?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
@@ -745,6 +805,7 @@ export function registerSessionRoutes(
       userId: user.id,
       isAdmin: user.role === "admin",
       preserveBotChat: true,
+      inPlace: input.inPlace,
     })
     return reply.status(session.id === id ? 200 : 201).send({ session })
   })
@@ -830,7 +891,9 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    const owned = new Set((await store.listSessions(user.id)).map((session) => session.id))
+    const acting = actingUser(request)
+    const owned = new Set((await store.listSessions(user.id))
+      .filter((session) => !acting || !session.incognito).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

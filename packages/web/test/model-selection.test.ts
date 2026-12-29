@@ -281,8 +281,8 @@ test("prefers direct family models over auto routers with family tokens in their
 
 test("model names shorten only well-known IDs and never collide within a provider", () => {
   const names = {
-    "anthropic/claude-opus-latest": "Opus", "anthropic/claude-opus-5-6": "Opus 5.6", "anthropic/claude-sonnet-5": "Sonnet 5",
-    "anthropic/claude-opus-4-5-20251101": "claude-opus-4-5-20251101", "openai/gpt-astra-latest": "GPT Astra",
+    "anthropic/claude-opus-latest": "Opus Latest", "anthropic/claude-opus-5-6": "Opus 5.6", "anthropic/claude-sonnet-5": "Sonnet 5",
+    "anthropic/claude-opus-4-5-20251101": "claude-opus-4-5-20251101", "openai/gpt-astra-latest": "GPT Astra Latest",
     "openai/gpt-6.2-sol": "GPT 6.2 Sol", "openai/gpt-5.3-chat-latest": "gpt-5.3-chat-latest",
     "bedrock/us.anthropic.claude-opus-5": "us.anthropic.claude-opus-5", "openrouter/x/y": "x/y", "test-model": "test-model",
   }
