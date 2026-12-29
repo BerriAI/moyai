@@ -22,6 +22,10 @@
       "types": "./dist/skill-archive.d.ts",
       "import": "./dist/skill-archive.js"
     },
+    "./tunnel": {
+      "types": "./dist/tunnel.d.ts",
+      "import": "./dist/tunnel.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
