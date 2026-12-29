@@ -872,7 +872,7 @@ export class LiteLLMGateway {
         for (const item of raw) {
           if (!item || typeof item !== "object" || Array.isArray(item)) continue
           const rec = item as Record<string, unknown>
-          if (typeof rec.expires_at === "string" && Date.parse(rec.expires_at) <= Date.now()) continue
+          // An expired access token still counts: the gateway renews it on use.
           if (typeof rec.server_id === "string" && rec.has_credential !== false) ids.add(rec.server_id)
         }
         return ids
