@@ -194,7 +194,7 @@ test("npm run moyai signs in at a saved gateway without a key", { timeout: 60_00
   assert.equal(readFileSync(join(home, "settings.json"), "utf8").includes("apiKey"), false)
 })
 
-test("npm run moyai signs in before a piped terminal command", { timeout: 60_000 }, async (t) => {
+test("npm run moyai signs in for a piped terminal command", { timeout: 60_000 }, async (t) => {
   const gateway = createServer((req, res) => {
     const issuer = `http://127.0.0.1:${gateway.address().port}`
     const reply = body => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body))
@@ -229,7 +229,7 @@ test("npm run moyai signs in before a piped terminal command", { timeout: 60_000
   // Sign-in messages stay off the output a pipe reads.
   assert.equal(output, "")
 
-  // Commands that need no server access run without asking for a sign-in.
+  // The terminal app decides when to sign in, so commands that need no server run without one.
   const version = spawnSync(process.execPath, [launcher, "--version"], {
     env: { PATH: "/nonexistent", HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) }, encoding: "utf8", timeout: 30_000,
   })

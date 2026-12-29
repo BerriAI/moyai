@@ -49,7 +49,8 @@ async function signedIn(address?: string, force = false): Promise<Me> {
   }
   if (!force) {
     try { return await client.me() } catch (error) { if (!(error instanceof SignedOut)) throw error }
-    if (!interactive) throw new SignedOut()
+    // Local Moyai forgets sign-ins when it stops, so it asks for one even when output is piped.
+    if (!interactive && process.env.MOYAI_SIGN_IN_PIPED !== "true") throw new SignedOut()
   }
   const done = await client.signIn(url => process.stderr.write(`Opening your browser to sign in to ${client.host}.\nIf it doesn’t open, visit:\n\n  ${theme.accent(url)}\n\nWaiting for you to approve…\n`))
   if (!done) throw new Error("Sign-in timed out. Run `moyai login` to try again.")

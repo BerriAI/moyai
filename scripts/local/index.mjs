@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process"
-import { once } from "node:events"
 import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
 import module from "node:module"
 import { homedir } from "node:os"
@@ -109,23 +108,12 @@ for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => stop(0))
 if (cli) {
   // The terminal app owns the keyboard, including Ctrl+C. Moyai stops when it exits.
   process.on("SIGINT", () => {})
-  const forwarded = args.filter(arg => arg !== "--setup")
-  // Help, the version, and signing in or out need no sign-in first.
-  const offline = forwarded.some(arg => ["--help", "-h", "--version", "-v"].includes(arg)) || ["login", "logout"].includes(forwarded[0])
-  const run = (argv, stdio) => spawn(process.execPath, [entries.cli, ...argv], {
-    stdio, env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli") },
+  // A gateway sign-in lasts for one launch, so the terminal app may sign in even when its output is piped.
+  terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
+    stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli"), ...(sso && { MOYAI_SIGN_IN_PIPED: "true" }) },
   })
-  // A sign-in lasts for one launch and a piped command cannot open the browser, so sign in before it runs.
-  if (sso && !offline && !(process.stdin.isTTY && process.stdout.isTTY)) {
-    terminal = run(["login"], ["ignore", 2, 2])
-    const [code] = await once(terminal, "exit")
-    if (code !== 0 && !stopping) await stop(code ?? 1)
-  }
-  if (!stopping) {
-    terminal = run(forwarded, "inherit")
-    // When Moyai is already stopping it ended the terminal app itself, so let that stop finish.
-    terminal.once("exit", code => { if (!stopping) void stop(code ?? 1) })
-  }
+  // When Moyai is already stopping it ended the terminal app itself, so let that stop finish.
+  terminal.once("exit", code => { if (!stopping) void stop(code ?? 1) })
 } else {
   process.on("SIGINT", () => stop(0))
   console.log(`Open ${origin}`)
