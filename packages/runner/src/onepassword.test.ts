@@ -19,9 +19,9 @@ test("MCP returns metadata and a turn-local path, redacts the field and removes 
   const runner = Fastify()
   const token = randomUUID()
   const value = randomUUID()
-  app.post<{ Body: { field?: string; query?: string } }>("/api/internal/onepassword", async request => {
+  app.post<{ Body: { field?: string; query?: string; vault?: string } }>("/api/internal/onepassword", async request => {
     assert.equal(request.headers.authorization, `Bearer ${token}`)
-    if (request.body.query) return { entries: [] }
+    if (request.body.query || request.body.vault === "empty") return { entries: [] }
     return request.body.field ? { value } : { entries: [{ id: "v", title: "Test", value }] }
   })
   const url = await app.listen({ host: "localhost", port: 0 })
@@ -45,6 +45,11 @@ test("MCP returns metadata and a turn-local path, redacts the field and removes 
   const none = await client.callTool({ name: "list_onepassword", arguments: { query: "none" } })
   assert.equal(none.isError, false)
   assert.match(JSON.stringify(none), /\\"entries\\":\[\].*Nothing matched/)
+  // Without a filter there is nothing to drop, so the note says the container is empty.
+  const empty = await client.callTool({ name: "list_onepassword", arguments: { vault: "empty" } })
+  assert.equal(empty.isError, false)
+  assert.match(JSON.stringify(empty), /That vault has no items/)
+  assert.ok(!JSON.stringify(empty).includes("Drop the query"))
   const result = await client.callTool({ name: "use_onepassword_field", arguments: { vault: "v", item: "item", field: "key" } })
   assert.ok(!JSON.stringify(result).includes(value))
   assert.ok(!JSON.stringify(result).includes(token))

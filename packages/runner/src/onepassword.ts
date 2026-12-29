@@ -70,8 +70,12 @@ export function registerOnePassword(app: FastifyInstance, serverUrl?: string) {
           active.throwIfAborted()
           if (!("field" in input)) {
             const listing = Listing.parse(data)
+            if (listing.entries.length) return text(JSON.stringify(listing))
             // An empty page is a valid answer. Say so, so the agent does not read it as a failure.
-            return text(JSON.stringify(listing.entries.length ? listing : { ...listing, note: "Nothing matched. Drop the query or offset to see every name." }))
+            const filtered = input.query !== undefined || !!input.offset
+            const note = filtered ? "Nothing matched. Drop the query or offset to see every name."
+              : `${input.item ? "That item has no fields" : input.vault ? "That vault has no items" : "No vaults are visible"}. There is nothing to list here.`
+            return text(JSON.stringify({ ...listing, note }))
           }
           const { value } = Field.parse(data)
           redact(value)
