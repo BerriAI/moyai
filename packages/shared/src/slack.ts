@@ -72,9 +72,10 @@ export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:r
 export const slackManagedBotScopes = [
   ...messageScopes, ...channelScopes, "channels:join", "files:read", "files:write", slackCustomizeScope,
 ] as const
-export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
+export const slackManagedBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
+// Slack shows its stop button only while a subscribed app has a thread status. Managed bots set none.
+export const slackBotEvents = [...slackManagedBotEvents, "agent_session_stopped"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
-export const slackManagedBotEvents = slackBotEvents
 export const slackEventsPath = "/hooks/slack/events"
 
 export function slackManagedEventsUrl(publicUrl: string, botId: string) {
@@ -295,7 +296,7 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal", "pin", "unpin"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal", "pin", "unpin", "stop"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack commands work in a thread or a DM with Moyai, sent bare (`!model`) or tagged (`@Moyai !model`); every command also takes `/` when tagged (`@Moyai /model`), but Slack intercepts a bare `/model`, so use `!` there, and other `/`-prefixed text such as `/review` goes to the coding harness as a prompt: " +
@@ -307,6 +308,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
+  "`!stop` (stop the running task; anyone who can steer the session can use it), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
   "`!goal <objective>` (work an objective persistently until it is met), with `!goal` or `!goal status`, `!goal pause`, `!goal resume`, and `!goal cancel` to inspect or control it, " +
   "`!pin` and `!unpin` (pin this session in the sender’s own Moyai sidebar), " +
