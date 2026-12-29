@@ -1317,19 +1317,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             message => stream.emit({ type: "status", message }, secrets))
           if (slack) {
             additionalServers.slack = slack
-            if (parsed.slackScope !== "wake") {
-              let files
-              if (reuseFiles && pending?.files && !pending.cancel.signal.aborted) {
-                files = pending.files
-                adoptedPreparedMcp = true
-                if (preparedMcp === pending) preparedMcp = undefined
-              }
-              controller.signal.throwIfAborted()
-              files ??= attachments.begin(slack, controller.signal)
-              if (files) {
-                attachments.setOrigin(parsed.slackOrigin)
-                additionalServers.slack_files = files
-              }
+            let files
+            if (reuseFiles && pending?.files && !pending.cancel.signal.aborted) {
+              files = pending.files
+              adoptedPreparedMcp = true
+              if (preparedMcp === pending) preparedMcp = undefined
+            }
+            controller.signal.throwIfAborted()
+            files ??= attachments.begin(slack, controller.signal)
+            if (files) {
+              attachments.setTurn({ origin: parsed.slackOrigin, sendOnly: parsed.slackScope === "wake" })
+              additionalServers.slack_files = files
             }
           }
           controller.signal.throwIfAborted()

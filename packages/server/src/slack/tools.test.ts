@@ -3441,6 +3441,70 @@ test("Slack connector consent resumes with fresh, scoped tools without another m
   assert.equal(turns.length, 2)
 })
 
+test("a turn resumed by connector consent posts proof files in its own Slack thread only", async t => {
+  const { app, store, sessions, turns, complete, start, controls, files } = await fixture(t, undefined, "channel", {
+    hasActiveGrant: async id => id === actor.userId,
+    account: async id => ({
+      user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
+    }),
+  }, true)
+  const { sessionId, runId: originRunId } = await start()
+  const source = (await store.turnStart(sessionId, originRunId))!.source as Record<string, string>
+  await complete()
+  let finish!: () => void
+  controls.body = new ReadableStream({ start(controller) {
+    finish = () => {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+      controller.close()
+    }
+  } })
+  await store.saveWake({
+    id: "consent", sessionId, originRunId, ...actor, connectorId: "linear",
+    slack: { linkId: source.linkId, senderId: source.senderId },
+    prompt: "Continue the waiting task.", dueAt: new Date().toISOString(),
+  })
+  await sessions.wakes.tick()
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  const wake = turns[1]
+  assert.equal(wake.slackScope, "wake")
+  const runnerFetch = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (url: string | URL, init: RequestInit) => {
+    if (new URL(url).hostname !== "files.slack.com") return runnerFetch(url, init)
+    await new Request(url, init).text()
+    return new Response("ok")
+  })
+  const post = (path: string, payload: Buffer | object, headers: Record<string, string>) => app.inject({
+    method: "POST", url: "/api/internal/slack/" + path, payload, headers: { authorization: "Bearer " + wake.slackToken, ...headers },
+  })
+  const upload = (requestId: number, target: object = {}) => {
+    const metadata = Buffer.from(JSON.stringify({ requestId, filename: "demo.mp4", text: "<!channel> Proof", ...target }))
+    const payload = Buffer.concat([metadata, Buffer.from("clip")])
+    return post("upload", payload, {
+      "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    })
+  }
+  const sent = await upload(1)
+  assert.equal(sent.statusCode, 200, sent.body)
+  assert.match(wake.prompt, /upload it to this thread with send_file/)
+  assert.deepEqual(sent.json(), { channel: "C1", fileId: "F2" })
+  assert.equal(files.posts.length, 1)
+  assert.equal(files.posts[0].channel_id, "C1")
+  assert.equal(files.posts[0].thread_ts, "1700.123")
+  assert.match(String(files.posts[0].initial_comment), /^&lt;!channel&gt; Proof/, "an automatic turn never broadcasts")
+  for (const [i, target] of [{ topLevel: true }, { channel: "C5" }, { threadTs: "1600.1" }].entries()) {
+    const refused = await upload(i + 2, target)
+    assert.equal(refused.statusCode, 403)
+    assert.deepEqual(refused.json(), { reason: "destination_mismatch" })
+  }
+  assert.equal(files.posts.length, 1)
+  assert.equal((await post("download", { fileId: "F1" }, {})).statusCode, 403)
+  assert.equal((await post("avatar", { user: "U3" }, {})).statusCode, 403)
+  finish()
+  await complete(wake)
+  assert.equal((await upload(9)).statusCode, 403, "the grant ends with the turn")
+})
+
 for (const origin of ["channel", "dm"] as const) {
   test(`an owner-scheduled ${origin} timer retains the linked sender's tools`, async t => {
     const { store, sessions, turns, complete, start, controls, rpc, sends } = await fixture(t, undefined, origin, {
