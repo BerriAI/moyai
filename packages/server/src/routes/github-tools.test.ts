@@ -542,6 +542,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       ["Pull Request is a draft", "draft", "Mark the pull request ready for review"],
       ["Pull Request has merge conflicts", "conflicts", "Resolve the merge conflicts"],
       ['Required status check "Private upstream detail" is expected', "required_checks", "Wait for required checks"],
+      ['Required status check "draft" is expected', "required_checks", "Wait for required checks"],
       ["At least 1 approving review is required", "required_reviews", "Get the required approvals"],
       ["Changes must be made through the merge queue", "merge_queue", "Add the pull request to the merge queue"],
       ["Base branch policy prohibits the merge", "branch_policy", "Check the base branch rules"],

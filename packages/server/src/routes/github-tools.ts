@@ -174,10 +174,10 @@ const mergeBlockerHints = {
 type MergeBlocker = keyof typeof mergeBlockerHints
 
 const directMergeRefusals: Array<[RegExp, MergeBlocker]> = [
-  [/\bdraft\b/i, "draft"],
+  [/\brequired (?:status )?checks?\b|\bstatus checks? (?:is|are|must be) required\b/i, "required_checks"],
+  [/\bdraft pull request\b|\bpull request is (?:still )?a draft\b|\b(?:merge|merged) (?:a )?draft\b/i, "draft"],
   [/\b(?:merge conflicts?|cannot be merged without conflicts|conflicts? (?:must be resolved|with the base branch))\b/i, "conflicts"],
   [/\b(?:not up[ -]to[ -]date|out[ -]of[ -]date|behind (?:the )?base branch)\b/i, "behind_base"],
-  [/\brequired (?:status )?checks?\b|\bstatus checks? (?:is|are|must be) required\b/i, "required_checks"],
   [/\brequired (?:approving )?reviews?\b|\bapproving reviews? (?:is|are) required\b|\breview(?:s| approval)? (?:is|are) required\b/i, "required_reviews"],
   [/\bmerge queue\b/i, "merge_queue"],
   [/\b(?:base branch policy|protected branch|branch protection|repository rule(?:s|set)?)\b/i, "branch_policy"],
