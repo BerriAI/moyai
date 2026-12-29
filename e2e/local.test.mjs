@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, get } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -54,8 +54,10 @@ test("npm run moyai runs a real harness turn in a local sandbox", { timeout: 180
     stdio: ["ignore", "pipe", "inherit"],
   })
   t.after(async () => {
-    child.kill()
-    await once(child, "exit")
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill()
+      await once(child, "exit")
+    }
     // A stopping runner may still be writing its compile cache.
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   })
@@ -97,6 +99,25 @@ test("npm run moyai runs a real harness turn in a local sandbox", { timeout: 180
   assert.equal(detail.runs[0].status, "completed", detail.runs[0].error)
   assert.equal(detail.runs[0].harnessId, "claude-code")
   assert.match(detail.events.findLast(({ kind }) => kind === "assistant_message").payload.text, /pong/)
+
+  // Pausing saves a checkpoint and stops the runner. The session folder stays and is
+  // the workspace, so resuming must not replace it with the older checkpoint.
+  const kept = join(home, "sessions", session.id, "after-pause.txt")
+  const paused = await fetch(`${origin}/api/sessions/${session.id}/checkpoint`, { method: "POST" })
+  assert.equal(paused.status, 200, await paused.clone().text())
+  writeFileSync(kept, "only on this machine")
+  const resumed = await fetch(`${origin}/api/sessions/${session.id}/messages`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: "ping again", operationKey: "op-e2e-2" }),
+  })
+  assert.ok(resumed.ok, await resumed.clone().text())
+  for (;;) {
+    detail = await (await fetch(`${origin}/api/sessions/${session.id}`)).json()
+    if (detail.runs.length === 2 && detail.runs.every(run => ["completed", "failed", "interrupted"].includes(run.status))) break
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  assert.deepEqual(detail.runs.map(run => run.status), ["completed", "completed"], JSON.stringify(detail.runs.map(run => run.error)))
+  assert.equal(readFileSync(kept, "utf8"), "only on this machine")
   // The harness only ever held the launcher's per-run token; the provider saw the real key.
   assert.deepEqual([...model.keys], ["provider-key"])
 })

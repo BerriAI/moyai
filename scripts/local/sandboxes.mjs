@@ -20,6 +20,7 @@ function freePort() {
  */
 export class LocalSandboxes {
   #runners = new Map()
+  #children = new Set()
 
   constructor(runner, home) {
     this.runner = runner
@@ -33,21 +34,29 @@ export class LocalSandboxes {
       const port = await freePort()
       const endpoint = `http://127.0.0.1:${port}`
       const child = spawn(process.execPath, [this.runner], {
-        env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir },
+        env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true" },
         stdio: ["ignore", "ignore", "inherit"],
       })
-      const exited = new Promise((_, reject) => child.once("exit", code => {
+      this.#children.add(child)
+      child.once("exit", () => {
+        this.#children.delete(child)
         if (this.#runners.get(sandboxId) === starting) this.#runners.delete(sandboxId)
-        reject(new Error(`Sandbox runner exited (${code})`))
-      }))
-      exited.catch(() => {})
-      const ready = async () => {
-        while (!await fetch(`${endpoint}/health`).then(response => response.ok, () => false)) {
+      })
+      const ready = (async () => {
+        const deadline = Date.now() + 30_000
+        const healthy = () => fetch(`${endpoint}/health`, { signal: AbortSignal.timeout(1000) }).then(response => response.ok, () => false)
+        while (!await healthy()) {
+          if (!this.#children.has(child)) throw new Error(`Sandbox runner exited (${child.exitCode ?? child.signalCode})`)
+          if (Date.now() > deadline) {
+            child.kill("SIGKILL")
+            throw new Error("Sandbox runner did not start within 30 seconds")
+          }
           await new Promise(resolve => setTimeout(resolve, 25))
         }
         return { endpoint, child }
-      }
-      return { child, ready: Promise.race([ready(), exited]) }
+      })()
+      ready.catch(() => {})
+      return { child, ready }
     })()
     this.#runners.set(sandboxId, starting)
     return starting.then(({ ready }) => ready)
@@ -80,6 +89,11 @@ export class LocalSandboxes {
   status() {
     const boundActive = this.#runners.size
     return { provider: "warm-endpoints", profile: "portable", warmAvailable: 0, boundActive, totalCapacity: boundActive }
+  }
+
+  /** Signals every runner at once, for when the process is already exiting. */
+  kill() {
+    for (const child of this.#children) child.kill()
   }
 
   /** Stops every runner and waits for each to exit. */

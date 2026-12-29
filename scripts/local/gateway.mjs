@@ -27,12 +27,17 @@ export async function startGateway(env) {
   async function models() {
     const lists = await Promise.all(Object.entries(providers).map(async ([owner, provider]) => {
       if (!provider) return []
-      const response = await fetch(`${provider.root}/v1/models?limit=1000`, { headers: provider.headers, signal: AbortSignal.timeout(10_000) })
-      if (!response.ok) return []
-      const { data = [] } = await response.json()
-      return data
-        .filter(({ id }) => owner === "anthropic" || /^(gpt-|o\d|codex)/.test(id) && !/audio|realtime|image|tts|transcribe|instruct|search/.test(id))
-        .map(({ id }) => ({ id, object: "model", owned_by: owner }))
+      // One provider being down must not hide the other's models.
+      try {
+        const response = await fetch(`${provider.root}/v1/models?limit=1000`, { headers: provider.headers, signal: AbortSignal.timeout(10_000) })
+        if (!response.ok) return []
+        const { data = [] } = await response.json()
+        return data
+          .filter(({ id }) => owner === "anthropic" || /^(gpt-|o\d|codex)/.test(id) && !/audio|realtime|image|tts|transcribe|instruct|search/.test(id))
+          .map(({ id }) => ({ id, object: "model", owned_by: owner }))
+      } catch {
+        return []
+      }
     }))
     return { object: "list", data: lists.flat() }
   }

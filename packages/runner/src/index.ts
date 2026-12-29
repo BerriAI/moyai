@@ -109,6 +109,11 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  /**
+   * The runner serves a person's own machine instead of a sandbox: it only answers
+   * loopback requests, and the workspace folder outlives it. Defaults to MOYAI_RUNNER_LOCAL.
+   */
+  local?: boolean
   /** Test seam: replaces fs.rm for restore workspace cleanup. */
   removeWorkspaceEntry?: typeof rm
   preparationTimeoutMs?: number
@@ -221,6 +226,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
+  const localRunner = options.local ?? process.env.MOYAI_RUNNER_LOCAL === "true"
+  // No network boundary surrounds a local runner, so a web page could otherwise reach it
+  // directly or by pointing its own hostname at loopback.
+  if (localRunner) app.addHook("onRequest", async (request, reply) => {
+    const loopback = (value?: string) => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(value ?? "")
+    const { host, origin } = request.headers
+    if (!loopback(host) || (origin !== undefined && !loopback(origin.replace(/^https?:\/\//, "")))) {
+      return reply.status(403).send({ error: "Forbidden" })
+    }
+  })
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url
     const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
@@ -1139,7 +1154,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           previousPrincipal = parsed.initiatorUserId ?? null
           nativeStateKey = parsed.nativeStateKey
           if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
-          if (parsed.restoreUrl) {
+          // A local session folder outlives its runner and holds files no checkpoint has,
+          // so it is the workspace. Only an empty or half-restored folder is restored.
+          const keepFolder = localRunner && !isRestorePending() &&
+            (await readdir(workspaceDir).catch(() => [])).length > 0
+          if (parsed.restoreUrl && !keepFolder) {
             if (!principalChanged) await resetAgent()
             await bridge.clear()
             let nativeRestored = false

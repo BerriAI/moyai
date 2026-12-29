@@ -1957,6 +1957,40 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(checkpoint.statusCode, 200, checkpoint.body)
   })
 
+  it("keeps a local session folder instead of restoring over it, and restores an empty one", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-local-ws-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-local-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    await writeFile(join(workspaceDir, ".env.local"), "newer than the checkpoint")
+    const app = createRunnerApp({ workspaceDir, local: true })
+    t.after(() => app.close())
+    const headers = { host: "127.0.0.1:8080" }
+    const kept = await app.inject({ method: "POST", url: "/turns", headers, payload: restoreTurnPayload("kept-run", restoreUrl) })
+    assert.equal(kept.statusCode, 200)
+    assert.match(kept.body, /"type":"complete"/)
+    assert.deepEqual(await readdir(workspaceDir), [".env.local"])
+
+    await rm(join(workspaceDir, ".env.local"))
+    const restored = await app.inject({ method: "POST", url: "/turns", headers, payload: restoreTurnPayload("restored-run", restoreUrl) })
+    assert.equal(restored.statusCode, 200)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
+  })
+
+  it("answers only loopback requests that no other website sent when local", async t => {
+    const app = createRunnerApp({ local: true })
+    t.after(() => app.close())
+    const status = async (headers: Record<string, string>) => (await app.inject({ url: "/health", headers })).statusCode
+    assert.equal(await status({ host: "127.0.0.1:4100" }), 200)
+    assert.equal(await status({ host: "localhost:4100", origin: "http://127.0.0.1:8787" }), 200)
+    assert.equal(await status({ host: "rebound.example:4100" }), 403)
+    assert.equal(await status({ host: "127.0.0.1:4100", origin: "https://other.example" }), 403)
+  })
+
   it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {
     await installReportingAdapter(t)
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-"))

@@ -33,6 +33,9 @@ rmSync(join(bin, "claude-code-acp"), { force: true })
 symlinkSync(join(root, "node_modules/.bin/claude-agent-acp"), join(bin, "claude-code-acp"))
 process.env.PATH = [bin, join(root, "node_modules/.bin"), process.env.PATH].join(delimiter)
 
+// Settings for a cluster deployment do not apply to one person's machine. Left in
+// place, they send checkpoints over HTTP or make the server refuse to start.
+for (const name of ["OPENSANDBOX_DOMAIN", "MOYAI_SANDBOX_ENDPOINTS", "GITHUB_ORGANIZATION"]) delete process.env[name]
 const port = Number(process.env.PORT || 8787)
 const origin = `http://127.0.0.1:${port}`
 Object.assign(process.env, {
@@ -70,9 +73,9 @@ await server.app.listen({ port, host: "127.0.0.1" })
 console.log(`Open ${origin}`)
 
 // Runners must never outlive this process, whichever way it ends.
-process.on("exit", () => void sandboxes.close())
+process.on("exit", () => sandboxes.kill())
 let stopping = false
-for (const signal of ["SIGINT", "SIGTERM"]) {
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(signal, async () => {
     if (stopping) process.exit(1)
     stopping = true
