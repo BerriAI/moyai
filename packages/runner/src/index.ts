@@ -344,7 +344,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
-    : projectDir ? process.env.MOYAI_LOCAL_COMPUTER ? registerLocalComputer(app, process.env.MOYAI_LOCAL_COMPUTER) : undefined
+    : projectDir ? process.env.MOYAI_LOCAL_COMPUTER ? registerLocalComputer(app, process.env.MOYAI_LOCAL_COMPUTER, { project: projectDir, output: join(resolve(workspaceDir), "chrome") }) : undefined
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app, workspaceDir) : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture, projectDir)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia, projectDir)
