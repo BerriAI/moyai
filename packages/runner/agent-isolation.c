@@ -20,6 +20,9 @@
 #define SUBSCRIPTION_UID 1002
 #define SUBSCRIPTION_HOME "/home/moyai-subscription"
 
+#define BROWSER_UID 1003
+#define BROWSER_HOME "/home/moyai-browser"
+
 static int live_agent_processes(uid_t uid) {
     DIR *proc = opendir("/proc");
     if (!proc) return -1;
@@ -58,15 +61,17 @@ int main(int argc, char **argv) {
     // A personal subscription CLI gets its own UID and home. It can edit the
     // workspace, but neither it nor the agent can read the other's home.
     int subscription = strcmp(argv[1], "subscription") == 0;
-    if (subscription) {
+    // The agent desktop's browser outlives agent resets, so it has its own UID too.
+    int browser = strcmp(argv[1], "browser") == 0;
+    if (subscription || browser) {
         argv++;
         argc--;
         if (argc < 2 || (strcmp(argv[1], "exec") && strcmp(argv[1], "stop") && strcmp(argv[1], "reset"))) return 1;
     }
-    uid_t uid = subscription ? SUBSCRIPTION_UID : AGENT_UID;
-    gid_t gid = subscription ? SUBSCRIPTION_UID : AGENT_GID;
-    const char *home = subscription ? SUBSCRIPTION_HOME : AGENT_HOME;
-    const char *user = subscription ? "moyai-subscription" : "moyai-agent";
+    uid_t uid = subscription ? SUBSCRIPTION_UID : browser ? BROWSER_UID : AGENT_UID;
+    gid_t gid = subscription ? SUBSCRIPTION_UID : browser ? BROWSER_UID : AGENT_GID;
+    const char *home = subscription ? SUBSCRIPTION_HOME : browser ? BROWSER_HOME : AGENT_HOME;
+    const char *user = subscription ? "moyai-subscription" : browser ? "moyai-browser" : "moyai-agent";
     int reset = argc == 2 && strcmp(argv[1], "reset") == 0;
     int stop = argc == 2 && strcmp(argv[1], "stop") == 0;
     int signal_group = argc == 4 && strcmp(argv[1], "signal") == 0;
@@ -76,7 +81,7 @@ int main(int argc, char **argv) {
     if (setgroups(1, groups) || setresgid(gid, gid, gid) ||
         setresuid(uid, uid, uid) ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return 1;
-    umask(0002);
+    umask(browser ? 0077 : 0002);
     if (signal_group) {
         char *end;
         long group = strtol(argv[2], &end, 10);

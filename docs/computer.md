@@ -32,7 +32,7 @@ Use **Cancel request** to end the request without confirming it. If the browser 
 
 When the harness asks you to sign in, take control and enter the details in the sandbox browser. Close any password prompts before choosing **I’m signed in**. Keep credentials out of chat.
 
-Computer blocks harness desktop actions and pauses screen capture during a handoff or while you have control. A confirmed handoff resumes recording. Cancelling finishes the existing clip. Anything still visible after you return control can appear in the next observation or recording. The browser and the harness share a sandbox, including its operating system account. Use a trusted workspace and a test account with limited permissions.
+Computer blocks harness desktop actions and pauses screen capture during a handoff or while you have control. A confirmed handoff resumes recording. Cancelling finishes the existing clip. Anything still visible after you return control can appear in the next observation or recording. The browser and the harness share a sandbox. In the Moyai image the browser runs under its own operating system account, so it cannot read files private to the runner or the harness, but the harness still drives it. Use a trusted workspace and a test account with limited permissions.
 
 Use **Screenshot** or **Record** in view-only mode. Choose **Stop recording** to finish the video, then open a capture to preview or download it. Saved captures stay on the active desktop until you or the harness remove them, or until you release the sandbox. Download any you need before choosing **Pause**. Checkpointing preserves workspace files and native conversation state. A released sandbox loses its browser profile, open programs and captures.
 

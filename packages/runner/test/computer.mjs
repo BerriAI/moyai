@@ -107,21 +107,40 @@ it("never starts a program from desktop input to the window manager", async () =
   }
 })
 
-it("runs the agent desktop's browser as the agent", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async () => {
-  const { control } = await import("../dist/agent-isolation.js")
+it("keeps the desktop browser off the runner account and open across agent resets", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async t => {
+  const exec = promisify(execFile)
+  const { control, resetAgent } = await import("../dist/agent-isolation.js")
+  const upload = `/workspace/upload-${randomUUID()}.txt`
+  t.after(() => rm(upload, { force: true }))
+  await writeFile(upload, "from the workspace", { mode: 0o640 })
   const display = await Display.start()
   try {
     const page = await display.page()
-    await page.goto("data:text/html,<title>ready</title>")
-    assert.equal(await page.title(), "ready")
+    await page.goto(`data:text/html,<title>ready</title><input id="draft"><input id="file" type="file">
+      <a download="report.txt" href="data:text/plain,downloaded">Download</a>`)
+    await page.fill("#draft", "unsent text")
+    await page.setInputFiles("#file", upload)
+    assert.equal(await page.evaluate("document.querySelector('#file').files[0].text()"), "from the workspace")
+    const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")])
+    assert.equal(await download.failure(), null)
+    for (const preserveHome of [false, true]) {
+      await resetAgent({ preserveHome })
+      assert.equal(await display.page(), page)
+      assert.equal(await page.inputValue("#draft"), "unsent text")
+    }
     // The agent drives this browser, so none of it may hold the runner's access to files.
-    const owners = (await promisify(execFile)("ps", ["-eo", "uid=,comm="])).stdout.split("\n")
-      .map(line => line.trim().split(/\s+/)).filter(([, name]) => name === "chromium").map(([uid]) => uid)
+    const processes = async () => (await exec("ps", ["-eo", "uid=,comm="])).stdout.split("\n")
+      .map(line => line.trim().split(/\s+/))
+    const owners = (await processes()).filter(([, name]) => name === "chromium").map(([uid]) => uid)
     assert.ok(owners.length > 0)
-    assert.deepEqual([...new Set(owners)], ["1001"])
+    assert.deepEqual([...new Set(owners)], ["1003"])
+    await exec(control, ["exec", "/usr/bin/test", "!", "-r", "/home/moyai-browser/profile"], { env: {} })
+    await display.close()
+    assert.deepEqual((await processes()).filter(([uid, name]) => uid === "1003" && name !== ""), [])
+    await assert.rejects(stat("/home/moyai-browser/profile"), { code: "ENOENT" })
   } finally {
     await display.close()
-    await promisify(execFile)(control, ["reset"], { env: {} })
+    await resetAgent()
   }
 })
 

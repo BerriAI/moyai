@@ -40,7 +40,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
+import { agentIsolation, browserUid, isolatedHarness, resetAgent, resetBrowser, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -241,6 +241,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
+    if (agentIsolation) await resetBrowser()
     memoryMonitor = startMemoryMonitor({
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
@@ -248,8 +249,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     })
     const runnerUid = process.getuid?.()
     oomGuard = startOomGuard({
-      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
-      protectUid: agentIsolation ? runnerUid : undefined,
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers and the desktop browser alone.
+      protectUids: agentIsolation && runnerUid !== undefined ? [runnerUid, browserUid] : [],
       harnessPids: () => bridge.harnessPids(),
       protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
