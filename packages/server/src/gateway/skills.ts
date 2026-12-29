@@ -110,14 +110,17 @@ export class SkillsHub {
       async (span) => {
         let upstream = false
         let responseStatus: number | undefined
-        const signal = AbortSignal.timeout(15_000)
         try {
-          const send = () => login.request(auth.userId, root + path, {
-            headers: injectTraceHeaders(), signal,
-          }, auth.revision, () => {
-            signal.throwIfAborted()
-            upstream = true
-          })
+          // Each attempt gets its own deadline, so a slow 404 can't starve the retry.
+          const send = () => {
+            const signal = AbortSignal.timeout(15_000)
+            return login.request(auth.userId, root + path, {
+              headers: injectTraceHeaders(), signal,
+            }, auth.revision, () => {
+              signal.throwIfAborted()
+              upstream = true
+            })
+          }
           let response = await send()
           // A gateway replica that just started can answer 404 before its
           // Skills Hub routes are ready. Ask once more before believing it.

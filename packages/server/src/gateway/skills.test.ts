@@ -87,10 +87,12 @@ describe("SkillsHub diagnostics", () => {
       { statuses: [200], calls: 1 },
     ]) {
       let calls = 0
+      const signals = new Set<unknown>()
       const login = {
         account: async (id: string) => catalogAccount(id),
-        request: async (_userId: string, _path: string, _init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) => {
+        request: async (_userId: string, _path: string, init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) => {
           onUpstreamRequest?.()
+          signals.add(init.signal)
           const status = scenario.statuses[calls++]
           return status === 200 ? Response.json(listing) : new Response("Not Found", { status })
         },
@@ -99,6 +101,7 @@ describe("SkillsHub diagnostics", () => {
       if (scenario.statuses.at(-1) === 200) assert.deepEqual(await result, { skills: [], nextOffset: null })
       else await assert.rejects(result, { message: "Skills Hub is unavailable on this gateway.", statusCode: 404 })
       assert.equal(calls, scenario.calls)
+      assert.equal(signals.size, scenario.calls, "each attempt has its own deadline")
       const span = exporter.getFinishedSpans().at(-1)
       assert.equal(span?.attributes["moyai.skills.action"], "search")
       assert.equal(span.attributes["moyai.gateway.retried_status"], scenario.calls === 2 ? 404 : undefined)
