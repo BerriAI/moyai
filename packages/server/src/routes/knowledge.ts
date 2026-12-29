@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import { KnowledgeScope, toolErrorContent, type KnowledgeEntry, type KnowledgeToolErrorClass, type Run, type Session } from "@moyai/shared"
+import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { AccountError } from "../auth/accounts.js"
@@ -61,11 +62,21 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
 // request timeout. The turn then starts as it does when gateway memory is unavailable.
 const TURN_KNOWLEDGE_BUDGET_MS = 3_000
 
-function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T> {
+// On expiry the signal stops the lookup from sending further gateway requests, and the
+// enclosing span records the outcome so a stalled read is not mistaken for an empty one.
+function withinBudget<T>(read: (budget: AbortSignal) => Promise<T>, budgetMs: number): Promise<T> {
+  const span = trace.getActiveSpan()
+  const budget = new AbortController()
   let timer: ReturnType<typeof setTimeout>
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Knowledge lookup exceeded the turn budget")), budgetMs)
+    timer = setTimeout(() => {
+      span?.setAttribute("moyai.knowledge.outcome", "budget_exceeded")
+      const error = new Error("Knowledge lookup exceeded the turn budget")
+      budget.abort(error)
+      reject(error)
+    }, budgetMs)
   })
+  const work = read(budget.signal)
   void work.catch(() => {})
   return Promise.race([work, expired]).finally(() => clearTimeout(timer))
 }
@@ -76,13 +87,14 @@ export async function knowledgeAccess(config: AppConfig, store: Store, gateway: 
   const userId = run.initiatorUserId
   if (!sandboxId || !userId || !gateway.login?.connectorRequest) return
   try {
-    const access = await withinBudget((async () => {
+    const access = await withinBudget(async budget => {
       const access = await forRun(store, gateway, session, run, revision)
       if (!access) return
+      budget.throwIfAborted()
       const page = await access.knowledge.search({ scope: access.knowledge.defaultScope, page_size: 1 })
       if ("setup" in page || !page.spaces.some(s => s.scope === access.knowledge.defaultScope)) return
       return access
-    })(), budgetMs)
+    }, budgetMs)
     if (!access) return
     return internalMcpAccess(config, "knowledge", {
       sessionId: session.id, runId: run.id, userId, sandboxId,
@@ -116,13 +128,14 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
   let unread = 0
   if (senderId) {
     try {
-      ({ memories, unread } = await withinBudget((async () => {
+      ({ memories, unread } = await withinBudget(async budget => {
         const knowledge = await knowledgeFor(store, gateway, senderId, session.botId ?? undefined, revision, false,
           await readKnowledgeSkips(store, senderId))
         const memories: KnowledgeEntry[] = []
         let unread = 0
         let read = 0
         for (let page = 1; page <= knowledgePageLimit; page++) {
+          budget.throwIfAborted()
           const result = await knowledge.search({ page, page_size: knowledgePageSize })
           if ("setup" in result) break
           read += result.memories.length
@@ -131,7 +144,7 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
           if (!result.memories.length || page * knowledgePageSize >= result.total) break
         }
         return { memories, unread }
-      })(), budgetMs))
+      }, budgetMs))
     } catch {
       // A sender without gateway memory, a failed later page, or a read past the turn
       // budget still rotates out the previous sender's files instead of writing a partial view.
