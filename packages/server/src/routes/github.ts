@@ -178,6 +178,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
 export function registerGitHubHook(
   app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections,
   onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+  onMention?: (body: unknown) => Promise<boolean>,
   onAutomationEvent?: (event: string, body: Record<string, unknown>) => Promise<string[]>,
 ): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
@@ -210,6 +211,7 @@ export function registerGitHubHook(
       }
       try {
         const result = event === "issues" && onIssue ? { handled: await onIssue(body, deliveryId) }
+          : secret && event === "issue_comment" && onMention && await onMention(body) ? { handled: true }
           : await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
         // GitHub event automations start only from signed deliveries. A failure here
         // must not release the claim: redelivery would repeat the handling above.
