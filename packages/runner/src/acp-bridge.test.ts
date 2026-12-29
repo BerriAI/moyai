@@ -4135,6 +4135,14 @@ describe("ACP process reuse", () => {
       ["tool_failed", textResult("cursor expired. " + "try another cursor ".repeat(25)), /cursor expired/],
       ["tool_failed", textResult(""), /\S/],
       ["tool_failed", structured({ code: "tool_failed", message: "Bearer " + secret }), /safe error detail/],
+      // Claude Code appends the input schema when the tool was called before its schema was loaded.
+      ["invalid_arguments", textResult("```\n" + JSON.stringify({ error: { code: "invalid_arguments", status: 400,
+        message: "Unable to fetch issue!", retryable: false } }) + "\n\nThis tool's input schema was not in your prompt when you called it. " +
+        'The input schema is: {"type":"object","properties":{"issue_id":{"type":["string","integer"]}},"required":["issue_id"]}\n' +
+        "If your input does not match this schema, correct it and call the tool again.\n```"), /^Unable to fetch issue!$/],
+      ["rate_limited", structured({ code: "rate_limited", retryable: true, retry_after_seconds: 1,
+        message: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." }),
+        /Wait 1 second before retrying/],
     ] as const
     const outcomes = cases.map(([, rawOutput]) => ({
       name: "mcp__litellm__pylon-search_issues", terminal: { status: "failed", rawOutput },
