@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Readable } from "node:stream"
@@ -62,6 +62,25 @@ test("send_file streams workspace images and videos to the run's chat, and leave
   t.after(() => client.close())
   assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["attach_file", "send_file"])
   const call = (args: object) => client.callTool({ name: "send_file", arguments: { ...args } })
+  // Each tool's schema states the accepted path form, so the model knows before its first call.
+  for (const tool of (await client.listTools()).tools) {
+    const described = (tool.inputSchema.properties?.path as { description?: string }).description ?? ""
+    assert.match(described, /^Absolute path, or a path relative to the workspace root \(not the shell's current directory\)\..*chmod a\+r/)
+    assert.equal(/desktop capture path/.test(described), tool.name === "send_file")
+  }
+  // attach_file names the path it tried, for a file that is missing and for one only its owner can read.
+  const attach = async (path: string) =>
+    ((await client.callTool({ name: "attach_file", arguments: { path } })).content as { text: string }[])[0].text
+  const root = await realpath(workspace)
+  assert.equal(await attach("qa/report.md"), `Moyai tool error: publication.unreadable\nFile not found at ${join(root, "qa", "report.md")}. ` +
+    `Relative paths resolve against the workspace root (${root}), not the shell's current directory. Check that the file is saved there, then try again.`)
+  if (process.getuid?.() !== 0) {
+    await writeFile(join(workspace, "proxy.log"), "log")
+    await chmod(join(workspace, "proxy.log"), 0)
+    assert.equal(await attach(join(workspace, "proxy.log")), `Moyai tool error: publication.unreadable\nMoyai cannot read ${join(root, "proxy.log")}: ` +
+      "the file or one of its directories is readable only by its owner. " +
+      "Run chmod a+r on the file (and chmod a+rx on any private parent directory inside the workspace), then try again.")
+  }
   const shown = await call({ path: "chart.png", text: "Weekly signups" })
   assert.equal(shown.isError, false, JSON.stringify(shown))
   assert.match(JSON.stringify(shown), /inline in the Moyai chat as an image/)

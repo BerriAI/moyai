@@ -12,6 +12,9 @@ import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
 const text = (value: string): CallToolResult => ({ content: [{ type: "text", text: value }] })
+// Capture paths sit outside the workspace and do not survive a sandbox restart. Say so with each path:
+// a model that reuses one in a later turn fails send_file on a file that is gone.
+const captureLifetime = "\nCapture paths are temporary and are lost when the sandbox restarts. Copy the file into the workspace to use it in a later turn."
 const BROWSER_TIMEOUT_MS = 25_000
 const BROWSER_TIMEOUT_MESSAGE = "Browser operation timed out."
 const PASSWORD_CHECK_TIMEOUT_MS = 3_000
@@ -469,11 +472,11 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
     if (action === "stop_recording") {
       const paths = await capture.stop()
       const message = capture.recordingError ?? "Video ready in Computer."
-      return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")))
+      return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")) + captureLifetime)
     }
     const { data, path } = await capture.screenshot(action === "screenshot")
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
-    if (path) result.content.push({ type: "text", text: "Screenshot ready in Computer. Saved in the sandbox at " + path })
+    if (path) result.content.push({ type: "text", text: "Screenshot ready in Computer. Saved in the sandbox at " + path + captureLifetime })
     return result
   }, "computer.capture_failed", "Could not capture the desktop.", action))
 
