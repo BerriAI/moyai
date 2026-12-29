@@ -3887,6 +3887,12 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
+      { name: "mcp__wait__wait_for_task", reason: "wait.watch_file_rejected", errorClass: "wait.watch_file_rejected",
+        detail: "status_file: unreadable",
+        terminal: { content: content(output("Moyai tool error: wait.watch_file_rejected\nWatch regular, non-hidden files inside the workspace. " +
+          "Rejected status_file: the file is not readable. Create the log and status files inside the Moyai workspace (/workspace).")) } },
+      { name: "wait: wait_for_task", reason: "wait.watch_file_rejected", errorClass: "wait.watch_file_rejected",
+        terminal: { content: content(output("Moyai tool error: wait.watch_file_rejected\nWatch regular, non-hidden files inside the workspace.")) } },
       { name: "mcp__onepassword__list_onepassword", reason: "onepassword.no_match", errorClass: "onepassword.no_match", httpStatus: 404,
         terminal: { content: content(output("Moyai tool error: onepassword.no_match\nNo unique match. List names and use the exact IDs.")) } },
       { name: "onepassword: use_onepassword_field", reason: "onepassword.access_denied", errorClass: "onepassword.access_denied", httpStatus: 403,
