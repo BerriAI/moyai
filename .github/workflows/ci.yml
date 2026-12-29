@@ -36,9 +36,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:e2e
+  # The desktop app ships only for macOS. Its tests start the real app, server, Claude Code and Codex.
   desktop:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: packages/desktop
@@ -48,8 +49,14 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: packages/desktop/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            packages/desktop/package-lock.json
+            packages/desktop/runtime/package-lock.json
+      - run: npm ci --no-audit --no-fund && npm exec -- tsc -b packages/shared
+        working-directory: .
       - run: npm ci --no-audit --no-fund
+      - run: node runtime/prepare.mjs
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:e2e

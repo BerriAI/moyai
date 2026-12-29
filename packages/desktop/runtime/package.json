@@ -1,0 +1,36 @@
+{
+  "name": "@moyai/desktop-runtime",
+  "private": true,
+  "description": "What the desktop app needs to run sessions on this computer: the runner, its harnesses and Node.js.",
+  "type": "module",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.118.0",
+    "@agentclientprotocol/codex-acp": "2.16.1",
+    "@agentclientprotocol/sdk": "^2.15.0",
+    "@aws-sdk/client-s3": "^3.758.0",
+    "@fastify/rate-limit": "^11.3.0",
+    "@fastify/websocket": "11.3.8",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/core": "^1.30.1",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.57.2",
+    "@opentelemetry/resources": "^1.30.1",
+    "@opentelemetry/sdk-node": "^0.57.2",
+    "@opentelemetry/semantic-conventions": "^1.30.0",
+    "crc-32": "1.2.2",
+    "eventsource-parser": "^3.1.1",
+    "fastify": "^5.2.1",
+    "playwright-core": "1.66.0",
+    "undici": "^7.30.1",
+    "ws": "8.23.2",
+    "yaml": "^2.9.1",
+    "yauzl": "3.4.0",
+    "zod": "^3.24.2"
+  },
+  "optionalDependencies": {
+    "node-bin-darwin-arm64": "22.24.0",
+    "node-darwin-x64": "22.24.0",
+    "node-linux-arm64": "22.24.0",
+    "node-linux-x64": "22.24.0"
+  }
+}

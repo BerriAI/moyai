@@ -6,6 +6,9 @@ export type DesktopCommand =
   | { type: "session"; index: number }
   | { type: "open"; path: string }
 
+/** `ok: false` without an error means the person said no. */
+export type LocalSessionsResult = { ok: true; computerId: string } | { ok: false; error?: string }
+
 /** What the desktop app exposes to the web UI as `window.moyaiDesktop`. Absent in a browser. */
 export interface DesktopBridge {
   /** Node's `process.platform`, for example "darwin". */
@@ -15,6 +18,13 @@ export interface DesktopBridge {
   notify(notification: { title: string; body: string; path: string }): void
   setBadge(count: number): void
   onCommand(listener: (command: DesktopCommand) => void): () => void
+  /** Absent in versions of the app that cannot run sessions on the computer. */
+  localSessions?: {
+    /** Asks the person once, then connects this computer. Resolves when Moyai can use it. */
+    enable(): Promise<LocalSessionsResult>
+    /** Null when the person closed the picker. */
+    chooseFolder(): Promise<string | null>
+  }
 }
 
 export const DESKTOP_SIGN_IN_PATH = "/desktop/sign-in"

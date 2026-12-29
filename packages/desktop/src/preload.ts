@@ -25,6 +25,10 @@ if (location.protocol === "file:") {
         ipcRenderer.send("commands-ready", false)
       }
     },
+    ...(process.argv.includes("--moyai-local-sessions") && { localSessions: {
+      enable: () => ipcRenderer.invoke("local-sessions:enable"),
+      chooseFolder: () => ipcRenderer.invoke("local-sessions:choose-folder"),
+    } }),
   }
   contextBridge.exposeInMainWorld("moyaiDesktop", bridge)
 }

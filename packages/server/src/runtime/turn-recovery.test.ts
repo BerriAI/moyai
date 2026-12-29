@@ -205,6 +205,10 @@ it("records one live connection per computer and keeps it with its owner", { ski
   assert.deepEqual(await store.listLocalStops(computer.id), [stop])
   await store.completeLocalStop("run-1")
   assert.equal(await store.hasLocalStop("run-1"), false)
+  const cleanup = (id: string) => ({ runId: `local-${id}`, sandboxId: `local-${id}`, computerId: computer.id })
+  await store.requestLocalStop(cleanup(session.id))
+  await store.requestLocalStop(cleanup("deleted"))
+  assert.deepEqual(await store.listLocalStops(computer.id), [cleanup("deleted")])
 })
 
 it("hands off a turn interrupted mid-stream by worker shutdown and resumes after its saved cursor", { skip: !databaseUrl }, async t => {
