@@ -844,6 +844,10 @@ it("returns safe connector failure causes and retryability in tool results and r
       code: "rate_limited", retryable: true, retryAfter: 1,
       detail: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." },
     { body: textError("Too many requests, try again in 2 minutes"), code: "rate_limited", retryable: true, retryAfter: 120 },
+    { body: textError("Rate limit exceeded. Please retry after 2 hours."), code: "rate_limited", retryable: true, retryAfter: 3600 },
+    { body: textError("Rate limit exceeded, retry after 3 fortnights"), code: "rate_limited", retryable: true },
+    { body: textError("login failed validation: password: hunter2"), code: "invalid_arguments", retryable: false,
+      detail: "Invalid connector arguments" },
     { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
     { body: { result: { isError: true, content: [
       { type: "text", text: "Search failed" }, { type: "text", text: "HTTP 503 Service Unavailable" },
@@ -1364,6 +1368,8 @@ it("retries a rate-limited read-only connector call after the connector's retry 
     "pylon-update_issue": [failure(limited), messages],
     "pylon-unlisted_read": [failure(limited), messages],
     "pylon-relisted_write": [failure(limited), messages],
+    "pylon-other_scope_read": [failure(limited), messages],
+    "pylon-session_read": [failure(limited), 404],
   }
   const attempts: Record<string, number[]> = {}
   const listed = (name: string, readOnlyHint: boolean) => ({ name, inputSchema: { type: "object" }, annotations: { readOnlyHint } })
@@ -1373,7 +1379,9 @@ it("retries a rate-limited read-only connector call after the connector's retry 
     if (url === issuer + "/model/info") return Response.json({ data: [] })
     if (url !== issuer + "/mcp") return new Response(null, { status: 404 })
     const { id, method, params } = JSON.parse(String(init?.body))
+    if (method === "initialize") return Response.json({ ...initializeResult, id }, { headers: { "mcp-session-id": "live-session" } })
     if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id, result: { tools: [
+      listed("pylon-other_scope_read", true), listed("pylon-session_read", true),
       listed("pylon-get_issue_messages", true), listed("pylon-get_issue", true), listed("pylon-search_issues", true),
       listed("pylon-get_issue_slas", true), listed("pylon-update_issue", false), listed("pylon-relisted_write", relisted),
     ] } })
@@ -1385,14 +1393,14 @@ it("retries a rate-limited read-only connector call after the connector's retry 
       ? new Response(": ping\n\nevent: message\ndata: " + message + "\n\n", { headers: { "content-type": "text/event-stream" } })
       : new Response(message, { headers: { "content-type": "application/json" } })
   })
-  const { send } = await mcpRelay(t)
+  const { send, caller } = await mcpRelay(t)
   const exporter = new InMemorySpanExporter()
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   provider.register()
   t.after(async () => { await provider.shutdown(); trace.disable() })
-  const call = async (name: string, id: number) => {
+  const call = async (name: string, id: number, from = send, headers: Record<string, string> = {}) => {
     exporter.reset()
-    const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } })
+    const response = await from({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } }, headers)
     assert.equal(response.statusCode, 200)
     const data = response.body.split(/\r?\n/).find(line => line.startsWith("data: "))
     const { result } = data ? JSON.parse(data.slice(6)) : response.json()
@@ -1442,6 +1450,19 @@ it("retries a rate-limited read-only connector call after the connector's retry 
     assert.equal(error.retry_after_seconds, 1)
     assert.equal(span.attributes["moyai.gateway.mcp_rate_limit_retries"], undefined)
   }
+
+  // A listing vouches only for its own connector scope: the same tool name
+  // called through another scope that never listed it is not repeated.
+  const other = await call("pylon-other_scope_read", 50, await caller("mcp-other-scope-run", "pylon"))
+  assert.equal(attempts["pylon-other_scope_read"].length, 1)
+  assert.equal(other.error.code, "rate_limited")
+
+  // A retry that finds the MCP session gone reports the limit, not a missing tool.
+  const session = String((await send(initializeRequest)).headers["mcp-session-id"])
+  const expired = await call("pylon-session_read", 60, send, { "mcp-session-id": session })
+  assert.equal(attempts["pylon-session_read"].length, 2)
+  assert.equal(expired.error.code, "rate_limited")
+  assert.equal(expired.error.retry_after_seconds, 1)
 })
 
 it("never retries an MCP tool call or a session-bound request", async t => {

@@ -11,7 +11,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { createParser } from "eventsource-parser"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, mcpCredentialMarker, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -85,33 +85,43 @@ type McpToolCode = keyof typeof mcpToolCauses
 
 // A rate-limited read is repeated here, where the connector's retry time is
 // known, instead of costing the model a failed call and another turn. A tool
-// counts as a read only when every tools/list this process relayed marked it
-// readOnlyHint. A write is never repeated: the limit may have been hit after
-// part of it ran.
+// counts as a read only when every tools/list this process relayed for the
+// same user, endpoint and connector scope marked it readOnlyHint, so one
+// caller's listing never vouches for another caller's tool of the same name.
+// A write is never repeated: the limit may have been hit after part of it ran.
 const MCP_RATE_LIMIT_RETRIES = 2
 const MCP_RATE_LIMIT_MAX_WAIT_MS = 10_000
-const MCP_READ_ONLY_TOOL_LIMIT = 10_000
-const readOnlyTools = new Map<string, boolean>()
+const MCP_READ_ONLY_SCOPE_LIMIT = 1000
+const readOnlyTools = new Map<string, Map<string, boolean>>()
 
-function recordReadOnlyTools(tools: unknown) {
+function recordReadOnlyTools(scope: string, tools: unknown) {
   if (!Array.isArray(tools)) return
+  let known = readOnlyTools.get(scope)
+  if (!known) {
+    // Forgetting the oldest scope only costs it the retry.
+    if (readOnlyTools.size >= MCP_READ_ONLY_SCOPE_LIMIT) readOnlyTools.delete(readOnlyTools.keys().next().value!)
+    readOnlyTools.set(scope, known = new Map())
+  }
   for (const tool of tools as { name?: unknown; annotations?: { readOnlyHint?: unknown } }[]) {
     if (typeof tool?.name !== "string") continue
-    const known = readOnlyTools.get(tool.name)
-    if (known === undefined && readOnlyTools.size >= MCP_READ_ONLY_TOOL_LIMIT) continue
-    readOnlyTools.set(tool.name, known !== false && tool.annotations?.readOnlyHint === true)
+    known.set(tool.name, known.get(tool.name) !== false && tool.annotations?.readOnlyHint === true)
   }
 }
 
 // How long the connector asked the caller to wait, in whole seconds, from a
-// Retry-After value or wording such as "Please retry after 1 seconds".
-const mcpRetryAfterSignal = /\bretry[-_ ]after\b["']?\s*[:=]?\s*["']?(\d{1,5}(?:\.\d{1,3})?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)?\b|\b(?:retry|try again|wait)\s+(?:in|for)\s+(\d{1,5}(?:\.\d{1,3})?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)\b/i
+// Retry-After value or wording such as "Please retry after 1 seconds". A
+// number followed by a unit this does not know is not read as seconds.
+const mcpRetryUnit = "ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?"
+const mcpRetryAfterSignal = new RegExp(
+  `\\bretry[-_ ]after\\b["']?\\s*[:=]?\\s*["']?(\\d{1,5}(?:\\.\\d{1,3})?)(?:\\s*(${mcpRetryUnit})\\b|(?!\\s*[a-z]|\\d|\\.\\d))` +
+  `|\\b(?:retry|try again|wait)\\s+(?:in|for)\\s+(\\d{1,5}(?:\\.\\d{1,3})?)\\s*(${mcpRetryUnit})\\b`, "i")
 
 function mcpRetryAfterSeconds(signal: string | null | undefined) {
   const match = signal ? mcpRetryAfterSignal.exec(signal) : undefined
   if (!match) return
   const unit = (match[2] ?? match[4] ?? "s").toLowerCase()
-  const seconds = Number(match[1] ?? match[3]) * (unit.startsWith("ms") || unit.startsWith("milli") ? 0.001 : unit.startsWith("m") ? 60 : 1)
+  const seconds = Number(match[1] ?? match[3]) * (unit.startsWith("ms") || unit.startsWith("milli") ? 0.001
+    : unit.startsWith("m") ? 60 : unit.startsWith("h") ? 3600 : unit.startsWith("d") ? 86_400 : 1)
   return Math.min(Math.max(Math.ceil(seconds), 1), 3600)
 }
 
@@ -187,11 +197,14 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
 
 // A rejection worded as a chain, such as "filter_json failed validation:
 // Invalid attribute for issue property number", names what to change. It is
-// kept only when every link is safe on its own, so a quoted body never leaks.
+// kept only when every link is safe on its own, so a quoted body never leaks,
+// and never when the line labels a credential such as "password: ...".
 function invalidArgumentsDetail(signal: string) {
   const line = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
+  if (mcpCredentialMarker.test(line)) return
+  const names = line
     .replace(/\[((?:"[A-Za-z_]\w{0,63}"(?:,\s*)?){1,5})\]/g, (_list, names: string) => names.replace(/"/g, ""))
-  const links = line.split(/:\s+/, 5).map(link => safeMcpErrorDetail(link))
+  const links = names.split(/:\s+/, 5).map(link => safeMcpErrorDetail(link))
   if (links.length < 2 || links.some(link => !link)) return
   return safeMcpErrorDetail(links.join(". "))
 }
@@ -860,12 +873,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const mcpToolFailure = (failure: McpToolFailure) =>
           reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(failure))
         let redispatch: ((signal: AbortSignal) => Promise<Response>) | undefined
+        let readOnlyScope: string | undefined
         let rateLimitRetries = 0
         // Returns the retried call's JSON-RPC reply, or the failure to report.
         const retryRateLimited = async (failure: McpToolFailure): Promise<{ failure: McpToolFailure } | { message: object }> => {
           const tool = rpc?.params?.name
           while (failure.code === "rate_limited" && redispatch && mcpToolCallId !== undefined &&
-              rateLimitRetries < MCP_RATE_LIMIT_RETRIES && typeof tool === "string" && readOnlyTools.get(tool)) {
+              rateLimitRetries < MCP_RATE_LIMIT_RETRIES && typeof tool === "string" && readOnlyScope !== undefined &&
+              readOnlyTools.get(readOnlyScope)?.get(tool)) {
             const wait = failure.retryAfter === undefined ? 1000 * 2 ** rateLimitRetries : failure.retryAfter * 1000
             if (wait > MCP_RATE_LIMIT_MAX_WAIT_MS) break
             // Jitter keeps calls that were limited together from retrying together.
@@ -882,6 +897,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             relaySpan.setAttribute("http.response.status_code", retried.status)
             if (!retried.ok) {
               void retried.body?.cancel().catch(() => {})
+              // A 404 can also mean the upstream MCP session expired. The limit
+              // is reported, and the caller's next call gets that 404 itself.
+              if (retried.status === 404 && request.headers["mcp-session-id"] !== undefined) break
               failure = mcpToolHttpFailure(retried)
               continue
             }
@@ -1132,6 +1150,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body), signal,
               }, revision))
             redispatch = dispatch
+            readOnlyScope = JSON.stringify([access.userId, path, headers.get("x-mcp-servers")])
             const closeUpstreamSession = (id: string) => {
               const sessionHeaders = new Headers(headers)
               sessionHeaders.set("mcp-session-id", id)
@@ -1322,7 +1341,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               throw error
             })
-            if (!("error" in message)) recordReadOnlyTools(message.result.tools)
+            if (!("error" in message)) recordReadOnlyTools(readOnlyScope!, message.result.tools)
             if (toolListKey && response.status === 200 && !response.headers.has("mcp-session-id") &&
                 !("error" in message) && !("nextCursor" in message.result)) {
               storeToolList(toolListKey, message)
