@@ -92,6 +92,36 @@ it("limits a metadata waiter to one second without canceling the background warm
   assert.equal(fetch.mock.callCount(), 1)
 })
 
+it("keeps a slow lookup alive past a waiter's budget and lets an effort picker wait for it", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const gateway = new LiteLLMGateway(config)
+  const deadline = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  const fetch = t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+    assert.equal(init.signal, deadline.signal)
+    return pending
+  })
+  // A turn starts the lookup and gives up after a second; the lookup keeps its own deadline.
+  const policy = gateway.modelPolicy("chat", null)
+  await setImmediate()
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]])
+  let settled = false
+  const efforts = gateway.supportedEfforts("chat", null).finally(() => { settled = true })
+  await setImmediate()
+  t.mock.timers.tick(1000)
+  assert.equal(await policy, undefined)
+  assert.equal(deadline.signal.aborted, false)
+  t.mock.timers.tick(1500)
+  await setImmediate()
+  assert.equal(settled, false)
+  resolve(Response.json({ data: [{ model_name: "chat", model_info: { mode: "chat", supports_reasoning: true } }] }))
+  assert.deepEqual(await efforts, ["low", "medium", "high"])
+  assert.equal((await gateway.modelPolicy("chat", null))?.reasoningEffort, "medium")
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
 describe("gateway request identity", () => {
   it("adds deployment tags to the model catalog request without a harness tag", async t => {
     const tags: (string | null)[] = []

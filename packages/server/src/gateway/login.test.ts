@@ -238,7 +238,7 @@ describe("delegated LiteLLM sign-in", () => {
     let metadataDeadline: AbortController | undefined
     const timeout = AbortSignal.timeout
     t.mock.method(AbortSignal, "timeout", (ms: number) => {
-      if (ms !== 1000) return timeout(ms)
+      if (ms !== 5_000) return timeout(ms)
       metadataDeadline = new AbortController()
       return metadataDeadline.signal
     })
