@@ -89,10 +89,7 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
         store.listRuns(session.id, { authored: true }), store.listApprovals(session.id),
       ])
       // Only this turn's own reply: one that ended without replying must not show an earlier turn's.
-      const reply = latest?.finishedAt
-        ? (await store.listEvents(session.id)).findLast(event => event.runId === latest.id && event.kind === "assistant_message")?.payload.text
-        : null
-      const output = typeof reply === "string" ? reply : null
+      const output = latest?.finishedAt ? await store.runReply(session.id, latest.id, OUTPUT_CHARS + 1) : null
       return {
         session: summary(session), latestTurn: latest ? turn(latest) : null,
         output: output && output.length > OUTPUT_CHARS ? `${output.slice(0, OUTPUT_CHARS)}… [truncated]` : output,

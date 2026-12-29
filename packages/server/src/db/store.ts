@@ -243,6 +243,8 @@ export interface Store {
   hideBotSessions(botId: string, userId: string): Promise<void>
   /** Newest first, excluding non-conversation events. */
   conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
+  /** The last assistant message one run wrote, cut to `maxChars`, or null when it wrote none. */
+  runReply(sessionId: string, runId: string, maxChars: number): Promise<string | null>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   /** Clears what the agent asked for, unless it has since asked for something else. */
   acknowledgeAsk(id: string, ask: string): Promise<void>
@@ -1409,6 +1411,15 @@ export class PostgresStore implements Store {
     return result.rows.map(row => ({
       seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
     }))
+  }
+
+  async runReply(sessionId: string, runId: string, maxChars: number) {
+    const result = await this.db.execute(sql`
+      SELECT left(payload->>'text', ${maxChars}) AS text FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId}
+        AND kind = 'assistant_message' AND jsonb_typeof(payload->'text') = 'string'
+      ORDER BY seq DESC LIMIT 1`)
+    return result.rows.length ? String(result.rows[0].text) : null
   }
 
   async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
@@ -2942,6 +2953,12 @@ export class MemoryStore implements Store {
       page.push({ seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt })
     }
     return page
+  }
+
+  async runReply(sessionId: string, runId: string, maxChars: number) {
+    const text = this.events.get(sessionId)?.findLast(event => event.runId === runId && event.kind === "assistant_message"
+      && typeof event.payload.text === "string")?.payload.text
+    return typeof text === "string" ? text.slice(0, maxChars) : null
   }
 
   async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {

@@ -5,6 +5,7 @@ import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js"
+import { SessionSchema } from "@moyai/shared"
 import pg from "pg"
 import { injectAsUser } from "../auth/auth.js"
 import { MCP_PATH, McpOAuth } from "../auth/mcp-oauth.js"
@@ -260,6 +261,15 @@ describe("management MCP sign-in", () => {
       // The first refresh token is long used, so its return ends everything.
       await assert.rejects(refresh(issued.refresh_token), { code: "invalid_grant" })
       assert.equal(await oauth.authenticate(fresh.access_token), null)
+
+      const sessionId = `sess-${randomBytes(4).toString("hex")}`
+      const at = new Date().toISOString()
+      await store.createSession(SessionSchema.parse({ id: sessionId, userId: user.id, title: "Reply", harnessId: "codex", blueprintId: "b", modelId: "m",
+        createdAt: at, updatedAt: at, lastActiveAt: at }))
+      await store.appendEvent(sessionId, "run-a", "assistant_message", { text: "first" })
+      await store.appendEvent(sessionId, "run-a", "assistant_message", { text: "second reply" })
+      await store.appendEvent(sessionId, "run-b", "tool_call", { text: "not a reply" })
+      assert.deepEqual([await store.runReply(sessionId, "run-a", 6), await store.runReply(sessionId, "run-b", 6)], ["second", null])
 
       const idle = await start()
       now += 31 * 24 * 60 * 60_000
