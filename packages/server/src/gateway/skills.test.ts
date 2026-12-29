@@ -79,6 +79,33 @@ describe("SkillsHub diagnostics", () => {
     assert.equal(span.attributes["moyai.gateway.error_status"], 503)
   })
 
+  it("asks again when the gateway answers 404 once, and reports a 404 that repeats", async () => {
+    const listing = { skills: [], next_offset: null }
+    for (const scenario of [
+      { statuses: [404, 200], calls: 2 },
+      { statuses: [404, 404], calls: 2 },
+      { statuses: [200], calls: 1 },
+    ]) {
+      let calls = 0
+      const login = {
+        account: async (id: string) => catalogAccount(id),
+        request: async (_userId: string, _path: string, _init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) => {
+          onUpstreamRequest?.()
+          const status = scenario.statuses[calls++]
+          return status === 200 ? Response.json(listing) : new Response("Not Found", { status })
+        },
+      } as unknown as DelegatedGatewayLogin
+      const result = new SkillsHub(login).list("user-1", "botloop", 0, "rev-1")
+      if (scenario.statuses.at(-1) === 200) assert.deepEqual(await result, { skills: [], nextOffset: null })
+      else await assert.rejects(result, { message: "Skills Hub is unavailable on this gateway.", statusCode: 404 })
+      assert.equal(calls, scenario.calls)
+      const span = exporter.getFinishedSpans().at(-1)
+      assert.equal(span?.attributes["moyai.skills.action"], "search")
+      assert.equal(span.attributes["moyai.gateway.retried_status"], scenario.calls === 2 ? 404 : undefined)
+      assert.equal(span.attributes["http.response.status_code"], scenario.statuses.at(-1))
+    }
+  })
+
   it("records SkillNotPortable on non-portable catalog lookups", async () => {
     const login = {
       account: async (id: string) => catalogAccount(id),

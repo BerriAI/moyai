@@ -112,12 +112,20 @@ export class SkillsHub {
         let responseStatus: number | undefined
         const signal = AbortSignal.timeout(15_000)
         try {
-          const response = await login.request(auth.userId, root + path, {
+          const send = () => login.request(auth.userId, root + path, {
             headers: injectTraceHeaders(), signal,
           }, auth.revision, () => {
             signal.throwIfAborted()
             upstream = true
           })
+          let response = await send()
+          // A gateway replica that just started can answer 404 before its
+          // Skills Hub routes are ready. Ask once more before believing it.
+          if (response.status === 404) {
+            await response.body?.cancel()
+            span.setAttribute("moyai.gateway.retried_status", 404)
+            response = await send()
+          }
           upstream = true
           span.setAttribute("http.response.status_code", response.status)
           if (response.ok) return await read(response, span)
