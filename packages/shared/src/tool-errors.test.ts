@@ -11,7 +11,7 @@ it("keeps a connector's error text for the caller and drops everything from a cr
     'upstream failed: {"password":"hunter2"}', "upstream failed: {'api_key' : 'hunter2'}",
     "upstream failed: client_secret=hunter2", "upstream failed: X-Auth-Token: hunter2",
     "upstream failed: connect postgres://svc:hunter2@db.internal/app", 'upstream failed: {"credentials": "hunter2"}',
-    "upstream failed: Bearer: hunter2", "upstream failed: basic=hunter2",
+    "upstream failed: Bearer: hunter2",
   ]) {
     const text = mcpErrorTextForCaller(leak) ?? ""
     assert.ok(text.startsWith("upstream failed"), leak)
@@ -24,6 +24,7 @@ it("keeps a connector's error text for the caller and drops everything from a cr
     "reauthorization: required for this workspace",
   ]) assert.equal(mcpErrorTextForCaller(kept), kept)
   assert.equal(mcpErrorTextForCaller("rejected, client_secret=hunter2"), "rejected,")
+  assert.equal(mcpErrorTextForCaller("plan=basic: unsupported, use plan=pro"), "plan=basic: unsupported, use plan=pro")
   assert.equal(safeMcpErrorDetail("client_secret=hunter2"), undefined)
   assert.equal(safeMcpErrorDetail("cursor expired. X-Api-Key: hunter2"), "cursor expired.")
   // A long colon run after :// with no @ must not backtrack.

@@ -102,7 +102,11 @@ function mcpRetryAfterSeconds(signal: string | null | undefined) {
 }
 
 // The result is all the model sees of a limit, so it says how long to wait.
-function mcpRateLimitMessage(detail: string | undefined, retryAfter: number | undefined) {
+function mcpRateLimitMessage(detail: string | undefined, retryAfter: number | undefined, text?: string) {
+  // A limit whose wait could not be read keeps the connector's own words, which may state it.
+  if (retryAfter === undefined && text) {
+    return `${text.replace(/[.\s]+$/, "")}. Follow any wait stated above; otherwise wait at least 10 seconds before retrying, and send calls to this connector one at a time.`
+  }
   const advice = retryAfter === undefined
     ? "The connector gave no retry time, so wait at least 10 seconds before retrying, and send its calls one at a time."
     : `Wait ${retryAfter} second${retryAfter === 1 ? "" : "s"} before retrying, and send calls to this connector one at a time.`
@@ -171,10 +175,10 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
   const retryAfter = code === "rate_limited" ? signals.map(mcpRetryAfterSeconds).find(Boolean) : undefined
   // The reconnect guidance replaces an authorization failure's own text.
   // A parsed error gives only its detail or message. Its other fields, such as
-  // data, stay upstream, so the raw blocks are used only when nothing parsed.
+  // data, stay upstream, so beside one only blocks that are not JSON are used.
   const text = code === "upstream_auth" ? undefined : mcpErrorTextForCaller(
     [fields?.detail, fields?.message, error].find(value => typeof value === "string" && value.trim()) ??
-    (fields ? undefined : blocks.join("\n")))
+    blocks.filter(block => !fields || typeof parseMcpJson(block) !== "object").join("\n"))
   return { code, status, detail, text, retryAfter }
 }
 
@@ -839,8 +843,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         // The span keeps the safe detail. The model gets the connector's own words.
         const mcpToolFailurePayload = ({ code, status, detail, text, retryAfter }: McpToolFailure) => {
           const safe = code === "rate_limited" ? mcpRateLimitMessage(detail, retryAfter) : detail ?? mcpToolCauses[code]
-          // A limit keeps its wait hint as the whole message.
-          const message = code === "rate_limited" ? safe : text ?? safe
+          const message = code === "rate_limited" ? mcpRateLimitMessage(detail, retryAfter, text) : text ?? safe
           relaySpan.setAttributes({
             "moyai.tool.error.type": "mcp." + code,
             "moyai.tool.error.detail": safe,

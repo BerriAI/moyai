@@ -860,6 +860,13 @@ it("returns safe connector failure causes and retryability in tool results and r
     // The first two are production failures verbatim. The class names the outcome and the model reads the connector's own words.
     { body: textError("This workspace reached its Query Data Source usage limit, which everyone in the workspace and every connected app share. It resets in about 3 minutes."),
       code: "rate_limited", retryable: true, retryAfter: 180, text: /Wait 180 seconds before retrying/ },
+    // A wait the relay cannot read still reaches the model in the connector's words.
+    { body: textError("Rate limit exceeded\nTry again after 15 minutes."), code: "rate_limited", retryable: true, text: /Try again after 15 minutes\. Follow any wait stated above/ },
+    // Plain text beside a parsed error still reaches the model. The error's data does not.
+    { body: { result: { isError: true, content: [
+      { type: "text", text: JSON.stringify({ error: { code: -32000, data: { debug: "private upstream context" } } }) },
+      { type: "text", text: "board 42 is archived" },
+    ] } }, code: "tool_failed", retryable: false, text: /^board 42 is archived$/ },
     // A parsed error without a detail or message keeps its other fields upstream.
     { body: textError(JSON.stringify({ error: { code: -32000, data: { debug: "private upstream context" } } })),
       code: "tool_failed", retryable: false, text: /^Connector did not provide a safe error detail$/ },
