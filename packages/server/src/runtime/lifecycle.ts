@@ -1351,15 +1351,15 @@ export class SessionOrchestrator {
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     modelId = localHarnessModel(this.config, session.harnessId, modelId)
-    // An earlier turn already chose the gateway model for this native default.
-    if (modelId === NATIVE_DEFAULT_MODEL && !usesExistingHarness(this.config, session.harnessId)) modelId = session.modelId
+    // The turn chooses this model when it runs, so the chat's effort still applies.
+    const gatewayChooses = modelId === NATIVE_DEFAULT_MODEL && !usesExistingHarness(this.config, session.harnessId)
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
     // Once the opening message names the files they stay claimed, as a PostgreSQL commit would keep them.
     let runId: string | undefined
     try {
       // A web model switch and its new effort arrive together on the first message.
       const pickedEffort = modelId === (params.modelId ?? session.modelId) ? params.reasoningEffort : undefined
-      const reasoningEffort = pickedEffort ?? (modelId === session.modelId ? session.reasoningEffort ?? null : null)
+      const reasoningEffort = pickedEffort ?? (modelId === session.modelId || gatewayChooses ? session.reasoningEffort ?? null : null)
       const settingsChanged = modelId !== session.modelId || reasoningEffort !== (session.reasoningEffort ?? null)
       const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
       if (settingsChanged || clearStage || session.backlogDraft) {
@@ -2791,10 +2791,11 @@ export class SessionOrchestrator {
   }
 
   /**
-   * A native default on a gateway agent runs a model that gateway offers. Every turn starts here, after its
+   * A native default on a gateway agent runs a model that gateway offers. Every turn passes here, after its
    * session is locked and saved, so the agent is settled and a slow gateway holds up nothing but this turn.
+   * Returns nothing when the chat was deleted meanwhile.
    */
-  private async resolveRunModel(run: Run, actor: TurnActor): Promise<Run> {
+  private async resolveRunModel(run: Run, actor: TurnActor): Promise<Run | undefined> {
     if (run.modelId !== NATIVE_DEFAULT_MODEL || usesExistingHarness(this.config, run.harnessId)) return run
     const userId = actor.userId ?? (await this.store.getSession(run.sessionId))?.userId ?? undefined
     // Without a list the configured default runs, and the turn reports the gateway's own error.
@@ -2802,12 +2803,15 @@ export class SessionOrchestrator {
     const modelId = gatewayDefaultModel(this.config, run.harnessId, models)
     return this.store.withSession(run.sessionId, async (tx, session) => {
       if (session.modelId === run.modelId && session.harnessId === run.harnessId) await tx.updateSession(session.id, { modelId })
-      return await tx.updateRun(run.id, { modelId }) ?? run
+      await tx.updateRun(run.id, { modelId })
+      return { ...run, modelId }
+    }).catch(error => {
+      if (!(error instanceof SessionNotFound) || error.sessionId !== run.sessionId) throw error
+      return undefined
     })
   }
 
   private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery, followupStore?: PostgresStore): Promise<void> {
-    run = await this.resolveRunModel(run, actor)
     const { sessionId } = run
     const parentContext = recovery?.traceparent
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
@@ -3107,6 +3111,10 @@ export class SessionOrchestrator {
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
       try {
+        const resolved = await this.resolveRunModel(run, actor)
+        if (!resolved) return
+        run = resolved
+        span.setAttribute("moyai.model_id", run.modelId)
         const admissionStartedAt = Date.now()
         const admission = await withSpan("moyai.session.admission", {
           "moyai.session_id": sessionId, "moyai.run_id": run.id,

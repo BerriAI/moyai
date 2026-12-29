@@ -60,7 +60,7 @@ async function fixture(t: TestContext, { gatewayEnabled = false, local = true, g
     assert.ok(request, "turn must reach the runner")
     return { request, session }
   }
-  return { app, store, sessions, requests, turn, gatewayRequests, nativeEnv }
+  return { app, store, gateway, sessions, requests, turn, gatewayRequests, nativeEnv }
 }
 
 test("existing local agent starts without gateway discovery or provider configuration", async t => {
@@ -121,6 +121,43 @@ test("a scheduled bot turn and its follow-up keep the model the gateway offers",
     assert.equal(requests.get(run.id)?.modelId, "anthropic/claude-opus-5")
   }
   assert.equal((await store.getSession(chat.id))?.modelId, "anthropic/claude-opus-5")
+})
+
+test("a bot moved back to the native default stops using its previous model", async t => {
+  const { sessions, store, requests } = await fixture(t, { gatewayEnabled: true, gatewayModels: ["anthropic/claude-opus-5"] })
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({ id: "bot", ownerId: "owner", teamId: null, name: "Bot", description: "", systemPrompt: "",
+    harnessId: "claude-code", modelId: "anthropic/claude-old", blueprintId: "blueprint-default", enabled: true, createdAt: now, updatedAt: now }))
+  const chat = await sessions.createSession({ userId: "owner", botId: bot.id, isBotChat: true, harnessId: bot.harnessId, modelId: bot.modelId })
+  await store.upsertBot({ ...bot, modelId: NATIVE_DEFAULT_MODEL })
+  const { run } = await sessions.startTurn({ sessionId: chat.id, userId: "owner", prompt: "hello", followup: true })
+  for (let attempt = 0; attempt < 400 && !(await store.getRun(run.id))?.finishedAt; attempt++) await delay(5)
+  assert.equal(requests.get(run.id)?.modelId, "anthropic/claude-opus-5")
+})
+
+test("deleting a chat, or a store failure, while its model is chosen does not escape the turn", async t => {
+  const { sessions, store, gateway, requests } = await fixture(t, { gatewayEnabled: true })
+  const start = async () => {
+    let choose!: () => void
+    const chosen = new Promise<void>(resolve => { choose = resolve })
+    const listing = t.mock.method(gateway, "listModels", async () => { await chosen; return [{ id: "gateway-model", provider: "test" }] })
+    const chat = await sessions.createSession({ userId: "owner", harnessId: "claude-code", modelId: NATIVE_DEFAULT_MODEL })
+    const { run } = await sessions.startTurn({ sessionId: chat.id, userId: "owner", prompt: "hello" })
+    while (!listing.mock.callCount()) await delay(5)
+    return { chat, run, choose }
+  }
+  // An escaped rejection fails this test: its callers do not wait for the turn.
+  const deleted = await start()
+  await store.deleteSession(deleted.chat.id)
+  deleted.choose()
+  await delay(50)
+  assert.equal(requests.has(deleted.run.id), false)
+
+  const failed = await start()
+  const update = t.mock.method(store, "updateRun", async () => { update.mock.restore(); throw new Error("disk full") })
+  failed.choose()
+  for (let attempt = 0; attempt < 400 && !(await store.getRun(failed.run.id))?.finishedAt; attempt++) await delay(5)
+  assert.equal((await store.getRun(failed.run.id))?.status, "failed")
 })
 
 test("a native agent starts without asking the gateway for models", async t => {
