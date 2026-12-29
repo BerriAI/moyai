@@ -1777,6 +1777,30 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.ok(!JSON.stringify(attrs).includes("marker"))
   })
 
+  it("saves a running workspace without stopping the agent, and refuses an archive over the limit", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-live-checkpoint-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    await writeFile(join(workspaceDir, "notes.md"), "notes")
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const clear = t.mock.method(AcpBridge.prototype, "clear", async () => {})
+    const save = (name: string, options: object) => app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(root, name)).href, ...options,
+    } })
+    assert.equal((await app.inject("/activity")).json().supportsLiveCheckpoint, true)
+    const live = await save("live", { keepRunning: true, maxBytes: 1024 * 1024 })
+    assert.equal(live.statusCode, 200, live.body)
+    await access(join(root, "live"))
+    const oversized = await save("oversized", { keepRunning: true, maxBytes: 1 })
+    assert.equal(oversized.statusCode, 413, oversized.body)
+    await assert.rejects(access(join(root, "oversized")), { code: "ENOENT" })
+    assert.equal(clear.mock.callCount(), 0)
+    assert.equal((await save("release", {})).statusCode, 200)
+    assert.equal(clear.mock.callCount(), 1)
+  })
+
   it("reports a retryable busy admission while a checkpoint is in flight and keeps scope fencing", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-busy-"))
     t.after(() => rm(root, { recursive: true, force: true }))

@@ -231,6 +231,9 @@ export const RunnerCheckpointRequestSchema = z.object({
   uploadUrl: z.string(),
   nativeStatePaths: z.array(z.string()).default([]),
   archiveBudgetMs: z.number().int().nonnegative().optional(),
+  // Save between turns: leave the agent's processes running, and give up on an archive over maxBytes.
+  keepRunning: z.boolean().optional(),
+  maxBytes: z.number().int().positive().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
 export const CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED = "archive_deadline_exceeded"
@@ -258,6 +261,7 @@ export const RunnerActivitySchema = z.object({
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsConditionScripts: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
+  supportsLiveCheckpoint: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 
