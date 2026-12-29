@@ -23,6 +23,12 @@
     }
   },
   "properties": {
+    "mcp": {
+      "type": "object",
+      "properties": {
+        "redirectUris": { "type": "array", "items": { "type": "string", "pattern": "^https://" } }
+      }
+    },
     "a2a": {
       "type": "object",
       "properties": {

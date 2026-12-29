@@ -2,6 +2,10 @@ import { JSONRPCRequestSchema, JSONRPCResponseSchema, ToolSchema, type Request, 
 import { GATEWAY_REQUEST_BYTES, type BotMcpAccess } from "@moyai/shared"
 import { EventSourceParserStream } from "eventsource-parser/stream"
 
+// Agents already have session tools bound to their own turn's access. Moyai's external
+// server, registered on the gateway as `moyai`, would act with all of its owner's.
+export const isManagementTool = (name: unknown) => typeof name === "string" && name.startsWith("moyai-")
+
 type Selection = Exclude<BotMcpAccess, "all">
 // Notifications omit the request ID.
 export const mcpRequest = JSONRPCRequestSchema.partial({ id: true })
@@ -71,7 +75,7 @@ export async function selectedToolList(response: Response, selection: Selection 
     // LiteLLM's unbound copy, including when the gateway offers all built-ins.
     const tools = listedTools.parse(data.result.tools).filter(tool => {
       const schema = tool.inputSchema as { properties?: { litellm_tool_target?: { const?: string } } }
-      return schema?.properties?.litellm_tool_target?.const !== "litellm_memory" && (!allowed || allowed.has(tool.name))
+      return schema?.properties?.litellm_tool_target?.const !== "litellm_memory" && !isManagementTool(tool.name) && (!allowed || allowed.has(tool.name))
     })
     return { ...data, result: { ...data.result, tools } }
   })

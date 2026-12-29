@@ -1,0 +1,317 @@
+import { createHash, randomUUID } from "node:crypto"
+import { McpAuthorizationRequest, type McpConnection, type McpConsent } from "@moyai/shared"
+import { z } from "zod"
+import type { AppConfig } from "../config.js"
+import type { DirectoryUser, Store } from "../db/store.js"
+import { SecretBox } from "../workspace/messages.js"
+import { directoryId, findDirectoryUser } from "./accounts.js"
+import { applicationOrigin, usesDirectory, type AuthUser } from "./auth.js"
+import { resolveRolePermissions } from "./roles.js"
+
+export const MCP_PATH = "/api/mcp"
+export const ACCESS_SECONDS = 60 * 60
+const CODE_MS = 60_000
+const IDLE_MS = 30 * 24 * 60 * 60_000
+// Two gateway replicas can refresh with the same token at once, and a response can get lost.
+const ROTATION_GRACE_MS = 60_000
+
+type Identity = Pick<AuthUser, "id" | "email" | "name" | "role" | "teamId" | "subject" | "emailVerified">
+interface Client { name: string; redirectUris: string[]; id: string }
+interface Grant {
+  user: Identity
+  /** The directory account that approved this. Deleting it, disabling it or changing its password ends the grant. */
+  account?: string
+  clientId: string
+  clientName: string
+  /** Present until the client exchanges its authorization code. */
+  code?: { redirectUri: string; challenge: string }
+  /** Counts refresh-token rotations. A token from an earlier generation was already used. */
+  generation: number
+  rotatedAt: number
+  createdAt: number
+  expiresAt: number
+}
+/** Names one grant. Codes and tokens are sealed references, so nothing usable is stored. */
+interface Reference { owner: string; id: string; generation: number; expiresAt: number }
+type TokenKind = "code" | "access" | "refresh"
+
+export class McpOAuthError extends Error {
+  readonly statusCode = 400
+  constructor(readonly code: string, message: string) { super(message) }
+}
+
+const Registration = z.object({
+  client_name: z.string().optional(),
+  redirect_uris: z.array(z.string().max(2048)).min(1).max(5),
+  // LiteLLM relays an empty value when its own caller left this out.
+  token_endpoint_auth_method: z.enum(["none", ""]).optional(),
+})
+const Exchange = z.object({
+  code: z.string().max(4096), client_id: z.string().max(2048), redirect_uri: z.string().max(2048),
+  code_verifier: z.string().regex(/^[\w.~-]{43,128}$/),
+})
+const Refresh = z.object({ refresh_token: z.string().max(4096), client_id: z.string().max(2048) })
+
+const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url")
+const accountKey = (row: DirectoryUser) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch]))
+const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
+
+function loopback(value: string): URL | null {
+  if (!URL.canParse(value)) return null
+  const url = new URL(value)
+  return url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+    && !url.username && !url.password && !url.hash ? url : null
+}
+
+/** Exact match, except that a local client may listen on another port each time (RFC 8252, section 7.3). */
+function sameRedirect(registered: string, requested: string) {
+  if (registered === requested) return true
+  const [a, b] = [loopback(registered), loopback(requested)]
+  return Boolean(a && b && a.hostname === b.hostname && a.pathname === b.pathname && a.search === b.search)
+}
+
+/**
+ * The OAuth authorization server for Moyai's MCP endpoint. A person approves each client in the browser,
+ * and every token resolves to that person's current account and role.
+ */
+export class McpOAuth {
+  readonly origin: string
+  readonly resource: string
+  private readonly box: SecretBox
+
+  constructor(
+    private readonly config: AppConfig, private readonly store: Store,
+    /** Callbacks allowed besides loopback addresses, such as the AI gateway's. */
+    private readonly callbacks: () => Promise<string[]>,
+    private readonly now = Date.now,
+  ) {
+    this.origin = applicationOrigin(config)
+    this.resource = this.origin + MCP_PATH
+    this.box = new SecretBox(config.sessionSecret, "moyai-mcp-oauth-v1")
+  }
+
+  /** Clients are public and carry their own sealed registration, so anonymous requests store nothing. */
+  async register(body: unknown) {
+    const parsed = Registration.safeParse(body)
+    if (!parsed.success) throw new McpOAuthError("invalid_client_metadata", "Register as a public client with one to five callbacks.")
+    const redirectUris = parsed.data.redirect_uris
+    for (const uri of redirectUris) await this.assertCallback(uri)
+    const name = parsed.data.client_name?.replace(/[^\p{L}\p{N}\p{P}\p{S} ]/gu, "").trim().slice(0, 80) || "MCP client"
+    const client: Client = { name, redirectUris, id: randomUUID() }
+    return {
+      client_id: this.box.seal("client", client), client_name: name, redirect_uris: redirectUris,
+      grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }
+  }
+
+  /** What the consent page shows. Fails instead of redirecting, so an unknown callback never receives anything. */
+  async review(request: McpAuthorizationRequest): Promise<McpConsent> {
+    const client = await this.client(request)
+    return { clientName: client.name, redirectUri: request.redirect_uri }
+  }
+
+  async decide(user: AuthUser, request: McpAuthorizationRequest, approved: boolean): Promise<string> {
+    const client = await this.client(request)
+    const url = new URL(request.redirect_uri)
+    if (request.state !== undefined) url.searchParams.set("state", request.state)
+    if (!approved) {
+      url.searchParams.set("error", "access_denied")
+      return url.href
+    }
+    const { id, email, name, role, teamId, subject, emailVerified } = user
+    const account = await this.account(user)
+    if (account === null) throw new McpOAuthError("access_denied", "Your Moyai account is unavailable.")
+    const owner = this.owner(user)
+    await this.removeExpired(owner)
+    const now = this.now()
+    const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
+    await this.save(ref, {
+      user: { id, email, name, role, teamId, subject, emailVerified }, account: account && accountKey(account),
+      clientId: client.id, clientName: client.name,
+      code: { redirectUri: request.redirect_uri, challenge: request.code_challenge },
+      generation: 0, rotatedAt: now, createdAt: now, expiresAt: ref.expiresAt,
+    })
+    url.searchParams.set("code", this.seal("code", ref))
+    return url.href
+  }
+
+  async token(body: unknown) {
+    const form = z.object({ grant_type: z.string(), resource: z.string().optional() }).passthrough().safeParse(body)
+    if (!form.success) throw new McpOAuthError("invalid_request", "Expected a form with a grant type.")
+    if (form.data.resource && form.data.resource !== this.resource) throw new McpOAuthError("invalid_target", "Unknown resource.")
+    if (form.data.grant_type === "authorization_code") return this.exchange(form.data)
+    if (form.data.grant_type === "refresh_token") return this.refresh(form.data)
+    throw new McpOAuthError("unsupported_grant_type", "Use an authorization code or a refresh token.")
+  }
+
+  /** The current account behind an access token, or null. */
+  async authenticate(token: string): Promise<AuthUser | null> {
+    const ref = this.open("access", token)
+    if (!ref || ref.expiresAt <= this.now()) return null
+    const grant = await this.load(ref)
+    return grant && !grant.code && grant.expiresAt > this.now() ? this.currentUser(grant) : null
+  }
+
+  async revoke(token: string): Promise<void> {
+    const ref = this.open("refresh", token) ?? this.open("access", token)
+    if (ref) await this.update(ref, () => null)
+  }
+
+  async connections(user: AuthUser): Promise<McpConnection[]> {
+    return (await this.grants(this.owner(user))).filter(({ grant }) => !grant.code && grant.expiresAt > this.now())
+      .sort((a, b) => b.grant.createdAt - a.grant.createdAt)
+      .map(({ id, grant }) => ({
+        id, clientName: grant.clientName, createdAt: new Date(grant.createdAt).toISOString(),
+        lastRefreshedAt: new Date(grant.rotatedAt).toISOString(),
+      }))
+  }
+
+  async disconnect(user: AuthUser, id: string): Promise<boolean> {
+    let found = false
+    await this.update({ owner: this.owner(user), id }, grant => {
+      found = Boolean(grant)
+      return null
+    })
+    return found
+  }
+
+  private async exchange(body: unknown) {
+    const parsed = Exchange.safeParse(body)
+    if (!parsed.success) throw new McpOAuthError("invalid_request", "Expected a code, client, callback and PKCE verifier.")
+    const input = parsed.data
+    const ref = this.open("code", input.code)
+    const client = this.box.open<Client>("client", input.client_id)
+    if (!ref || !client) throw invalidGrant()
+    const now = this.now()
+    let issued = false
+    await this.update(ref, async (grant, store) => {
+      if (!grant) return null
+      // A second exchange means the code leaked, so the tokens from the first one stop working too.
+      if (!grant.code || ref.expiresAt <= now) return null
+      if (grant.clientId !== client.id || grant.code.redirectUri !== input.redirect_uri
+        || grant.code.challenge !== sha256(input.code_verifier) || !await this.currentUser(grant, store)) return grant
+      issued = true
+      const { code: _code, ...rest } = grant
+      return { ...rest, generation: 1, rotatedAt: now, expiresAt: now + IDLE_MS }
+    })
+    if (!issued) throw invalidGrant()
+    // One live approval per client: connecting again replaces the earlier one.
+    for (const other of await this.grants(ref.owner)) {
+      if (other.id !== ref.id && other.grant.clientId === client.id && !other.grant.code) {
+        await this.update({ owner: ref.owner, id: other.id }, () => null)
+      }
+    }
+    return this.issue(ref, 1)
+  }
+
+  private async refresh(body: unknown) {
+    const parsed = Refresh.safeParse(body)
+    if (!parsed.success) throw new McpOAuthError("invalid_request", "Expected a refresh token and client.")
+    const ref = this.open("refresh", parsed.data.refresh_token)
+    const client = this.box.open<Client>("client", parsed.data.client_id)
+    if (!ref || !client) throw invalidGrant()
+    const now = this.now()
+    let generation = 0
+    await this.update(ref, async (grant, store) => {
+      if (!grant || grant.expiresAt <= now) return null
+      if (grant.clientId !== client.id) return grant
+      if (!await this.currentUser(grant, store)) return null
+      if (ref.generation === grant.generation) {
+        generation = grant.generation + 1
+        return { ...grant, generation, rotatedAt: now, expiresAt: now + IDLE_MS }
+      }
+      if (ref.generation === grant.generation - 1 && now - grant.rotatedAt < ROTATION_GRACE_MS) {
+        generation = grant.generation
+        return grant
+      }
+      // An old refresh token came back: someone else may hold it.
+      return null
+    })
+    if (!generation) throw invalidGrant()
+    return this.issue(ref, generation)
+  }
+
+  private issue({ owner, id }: Pick<Reference, "owner" | "id">, generation: number) {
+    const now = this.now()
+    return {
+      access_token: this.seal("access", { owner, id, generation, expiresAt: now + ACCESS_SECONDS * 1000 }),
+      refresh_token: this.seal("refresh", { owner, id, generation, expiresAt: now + IDLE_MS }),
+      token_type: "Bearer", expires_in: ACCESS_SECONDS,
+    }
+  }
+
+  private async client(request: McpAuthorizationRequest): Promise<Client> {
+    const client = this.box.open<Client>("client", request.client_id)
+    if (!client || !client.redirectUris.some(uri => sameRedirect(uri, request.redirect_uri))) {
+      throw new McpOAuthError("invalid_request", "This app isn’t registered with Moyai. Connect again from the app.")
+    }
+    // An admin may have changed the gateway since the client registered.
+    await this.assertCallback(request.redirect_uri)
+    if (request.resource && request.resource !== this.resource) throw new McpOAuthError("invalid_target", "This request is for another server.")
+    return client
+  }
+
+  private async assertCallback(uri: string) {
+    if (loopback(uri) || (await this.callbacks()).includes(uri)) return
+    throw new McpOAuthError("invalid_redirect_uri",
+      "Moyai only accepts callbacks on this computer or on its AI gateway. An admin can allow others with MOYAI_MCP_REDIRECT_URIS.")
+  }
+
+  private owner(user: AuthUser) { return sha256(directoryId(user)) }
+
+  /** The person's directory row, undefined when this deployment has no directory, or null when it is gone or disabled. */
+  private async account(user: Identity, store = this.store): Promise<DirectoryUser | null | undefined> {
+    if (!usesDirectory(this.config)) return undefined
+    const row = await findDirectoryUser(store, user.subject ?? user.id)
+    return row && !row.disabled ? row : null
+  }
+
+  private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null> {
+    const row = await this.account(grant.user, store)
+    if (row === undefined) return grant.user
+    if (!row || accountKey(row) !== grant.account) return null
+    return { ...grant.user, role: row.role, permissions: await resolveRolePermissions(store, row.role) }
+  }
+
+  private seal(kind: TokenKind, ref: Reference) { return `moyai_mcp_${kind}_${this.box.seal(kind, ref)}` }
+
+  private open(kind: TokenKind, token: string): Reference | null {
+    const prefix = `moyai_mcp_${kind}_`
+    return token.startsWith(prefix) ? this.box.open<Reference>(kind, token.slice(prefix.length)) : null
+  }
+
+  private key({ owner, id }: Pick<Reference, "owner" | "id">) { return `mcp-oauth:${owner}:${id}` }
+
+  private async load(ref: Pick<Reference, "owner" | "id">) {
+    const key = this.key(ref)
+    return this.box.open<Grant>(key, await this.store.getGatewayGrant(key))
+  }
+
+  private async save(ref: Pick<Reference, "owner" | "id">, grant: Grant) { await this.update(ref, () => grant) }
+
+  private async update(
+    ref: Pick<Reference, "owner" | "id">,
+    change: (grant: Grant | null, store: Store) => Grant | null | Promise<Grant | null>,
+  ) {
+    const key = this.key(ref)
+    await this.store.updateGatewayGrant(key, async (raw, store) => {
+      const current = this.box.open<Grant>(key, raw)
+      const next = await change(current, store)
+      return next === current ? raw : next && this.box.seal(key, next)
+    })
+  }
+
+  private async grants(owner: string) {
+    const prefix = `mcp-oauth:${owner}:`
+    return (await this.store.listGatewayGrants(prefix)).flatMap(({ key, encrypted }) => {
+      const grant = this.box.open<Grant>(key, encrypted)
+      return grant ? [{ id: key.slice(prefix.length), grant }] : []
+    })
+  }
+
+  private async removeExpired(owner: string) {
+    for (const { id, grant } of await this.grants(owner)) {
+      if (grant.expiresAt <= this.now()) await this.update({ owner, id }, () => null)
+    }
+  }
+}

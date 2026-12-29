@@ -156,6 +156,10 @@ spec:
             - name: MOYAI_A2A_ADVERTISED_BASE_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with (.Values.mcp | default dict).redirectUris }}
+            - name: MOYAI_MCP_REDIRECT_URIS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.runnerBind.existingSecret }}
             - name: MOYAI_RUNNER_BIND_PRIVATE_KEY
               valueFrom:

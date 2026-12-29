@@ -1,0 +1,368 @@
+import assert from "node:assert/strict"
+import { createHash, randomBytes } from "node:crypto"
+import { describe, it, type TestContext } from "node:test"
+import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js"
+import pg from "pg"
+import { injectAsUser } from "../auth/auth.js"
+import { MCP_PATH, McpOAuth } from "../auth/mcp-oauth.js"
+import { loadConfig } from "../config.js"
+import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
+import { createServer } from "../index.js"
+import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+
+const secret = "test-only-management-mcp-proxy-secret"
+const publicUrl = "https://moyai.example.test"
+const gatewayCallback = "https://gateway.example.test/callback"
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+async function fixture(t: TestContext, env: Record<string, string> = {}, store?: Store) {
+  const server = await createServer({
+    config: loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_BASE: "https://gateway.example.test/v1", ...env,
+    }),
+    sandboxes: new WarmEndpointPoolProvider([]), store,
+  })
+  t.after(server.close)
+  return server
+}
+type Server = Awaited<ReturnType<typeof fixture>>
+
+const as = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.test` })
+const s256 = (value: string) => createHash("sha256").update(value).digest("base64url")
+
+async function register(app: Server["app"], redirectUri = gatewayCallback, metadata: object = {}) {
+  return app.inject({ method: "POST", url: `${MCP_PATH}/oauth/register`, payload: {
+    client_name: "LiteLLM Proxy", redirect_uris: [redirectUri], grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"], token_endpoint_auth_method: "none", ...metadata,
+  } })
+}
+function consent(app: Server["app"], name: string, request: object, approved?: boolean) {
+  return app.inject({ method: "POST", url: `${MCP_PATH}/oauth/consent`, headers: as(name), payload: { request, approved } })
+}
+/** The gateway posts forms without the optional resource. */
+function token(app: Server["app"], form: Record<string, string>) {
+  return app.inject({ method: "POST", url: `${MCP_PATH}/oauth/token`,
+    headers: { "content-type": "application/x-www-form-urlencoded" }, payload: new URLSearchParams(form).toString() })
+}
+async function approve(app: Server["app"], name: string, clientId?: string) {
+  const client_id = clientId ?? (await register(app)).json().client_id as string
+  const verifier = randomBytes(32).toString("base64url")
+  const request = { response_type: "code", client_id, redirect_uri: gatewayCallback, state: "abc",
+    code_challenge: s256(verifier), code_challenge_method: "S256" }
+  const response = await consent(app, name, request, true)
+  assert.equal(response.statusCode, 200, response.body)
+  const url = new URL(response.json().url)
+  assert.equal(url.origin + url.pathname, gatewayCallback)
+  assert.equal(url.searchParams.get("state"), "abc")
+  return { client_id, form: { grant_type: "authorization_code", code: url.searchParams.get("code")!, client_id, redirect_uri: gatewayCallback, code_verifier: verifier } }
+}
+async function signIn(app: Server["app"], name: string) {
+  const { client_id, form } = await approve(app, name)
+  const response = await token(app, form)
+  assert.equal(response.statusCode, 200, response.body)
+  return { client_id, ...response.json() as { access_token: string; refresh_token: string; expires_in: number } }
+}
+function rpc(app: Server["app"], access: string | undefined, method: string, params: object = {}, headers: Record<string, string> = {}) {
+  return app.inject({ method: "POST", url: MCP_PATH, headers: {
+    ...(access && { authorization: `Bearer ${access}` }), accept: "application/json, text/event-stream", ...headers,
+  }, payload: { jsonrpc: "2.0", id: 1, method, params } })
+}
+async function tool(app: Server["app"], access: string, name: string, args: object = {}) {
+  const response = await rpc(app, access, "tools/call", { name, arguments: args })
+  assert.equal(response.statusCode, 200, response.body)
+  const { isError, content } = response.json().result as { isError?: boolean; content: { text: string }[] }
+  let data
+  try { data = JSON.parse(content[0].text) } catch { data = content[0].text }
+  return { isError: isError === true, data }
+}
+const userId = async (app: Server["app"], name: string) => (await app.inject({ url: "/api/me", headers: as(name) })).json().user.id as string
+
+describe("management MCP sign-in", () => {
+  it("describes itself so a client can find the sign-in from a 401", async t => {
+    const { app } = await fixture(t)
+    for (const method of ["GET", "POST"] as const) {
+      const denied = await app.inject({ method, url: MCP_PATH, ...(method === "POST" && { payload: {} }) })
+      assert.equal(denied.statusCode, 401)
+      const metadataUrl = /resource_metadata="([^"]+)"/.exec(String(denied.headers["www-authenticate"]))![1]
+      const resource = (await app.inject(new URL(metadataUrl).pathname)).json()
+      assert.deepEqual([resource.resource, resource.authorization_servers], [publicUrl + MCP_PATH, [publicUrl]])
+    }
+    const metadata = (await app.inject("/.well-known/oauth-authorization-server")).json()
+    assert.equal(metadata.issuer, publicUrl)
+    assert.equal(metadata.authorization_endpoint, `${publicUrl}/connect/mcp`)
+    assert.deepEqual(metadata.code_challenge_methods_supported, ["S256"])
+  })
+
+  it("registers loopback, gateway and configured callbacks only", async t => {
+    const { app } = await fixture(t, { MOYAI_MCP_REDIRECT_URIS: "https://claude.example.test/cb" })
+    for (const uri of [gatewayCallback, "http://localhost:4312/callback", "http://127.0.0.1:9/cb", "https://claude.example.test/cb"]) {
+      assert.equal((await register(app, uri)).statusCode, 201, uri)
+    }
+    // The gateway sends empty values for what its own caller left out.
+    assert.equal((await register(app, gatewayCallback, { token_endpoint_auth_method: "", scope: "" })).statusCode, 201)
+    for (const uri of ["https://evil.test/callback", `${gatewayCallback}/../x`, "http://localhost.evil.test/cb", "javascript:alert(1)", "http://user@localhost/cb"]) {
+      const refused = await register(app, uri)
+      assert.deepEqual([refused.statusCode, refused.json().error], [400, "invalid_redirect_uri"], uri)
+    }
+    assert.equal((await register(app, gatewayCallback, { token_endpoint_auth_method: "client_secret_basic" })).statusCode, 400)
+  })
+
+  it("asks the signed-in person and never redirects an unregistered callback", async t => {
+    const { app } = await fixture(t)
+    const client_id = (await register(app)).json().client_id
+    const request = { response_type: "code", client_id, redirect_uri: gatewayCallback, state: "s", code_challenge: s256("x"), code_challenge_method: "S256" }
+    assert.deepEqual((await consent(app, "ana", request)).json(), { clientName: "LiteLLM Proxy", redirectUri: gatewayCallback })
+    assert.equal((await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/consent`, payload: { request, approved: true } })).statusCode, 401)
+    assert.equal(new URL((await consent(app, "ana", request, false)).json().url).searchParams.get("error"), "access_denied")
+    for (const change of [{ redirect_uri: "https://evil.test/cb" }, { redirect_uri: "http://localhost:1/callback" }, { client_id: "made-up" },
+      { code_challenge_method: "plain" }, { response_type: "token" }, { resource: "https://other.test/mcp" }]) {
+      const refused = await consent(app, "ana", { ...request, ...change }, true)
+      assert.equal(refused.statusCode, 400, JSON.stringify(change))
+      assert.equal(refused.json().url, undefined)
+    }
+    // An agent acting for the person must not mint lasting access.
+    const user = { id: await userId(app, "ana"), email: "ana@example.test", name: "ana", role: "member" as const, teamId: null }
+    const agent = await injectAsUser(user, headers => app.inject({ method: "POST", url: `${MCP_PATH}/oauth/consent`, headers, payload: { request, approved: true } }))
+    assert.equal(agent.statusCode, 401)
+  })
+
+  it("exchanges a code once, with its verifier, client and callback", async t => {
+    const { app } = await fixture(t)
+    const { form } = await approve(app, "ana")
+    const other = (await register(app)).json().client_id
+    for (const change of [{ code_verifier: "v".repeat(43) }, { client_id: other }, { redirect_uri: "http://localhost:1/callback" }, { code: "moyai_mcp_code_x" }]) {
+      const refused = await token(app, { ...form, ...change })
+      assert.deepEqual([refused.statusCode, refused.json().error], [400, "invalid_grant"], JSON.stringify(change))
+    }
+    const granted = await token(app, form)
+    assert.equal(granted.statusCode, 200, granted.body)
+    assert.equal(granted.headers["cache-control"], "no-store")
+    const access = granted.json().access_token
+    assert.equal((await rpc(app, access, "tools/list")).statusCode, 200)
+    // A replayed code ends the tokens from the first exchange too.
+    assert.equal((await token(app, form)).json().error, "invalid_grant")
+    assert.equal((await rpc(app, access, "tools/list")).statusCode, 401)
+  })
+
+  it("accepts only its own unexpired access tokens, and only at the MCP endpoint", async t => {
+    const { app } = await fixture(t)
+    const { access_token, refresh_token } = await signIn(app, "ana")
+    const flipped = access_token.slice(0, -4) + (access_token.endsWith("AAAA") ? "BBBB" : "AAAA")
+    for (const bad of ["nope", refresh_token, flipped]) {
+      const denied = await rpc(app, bad, "tools/list")
+      assert.equal(denied.statusCode, 401)
+      assert.match(String(denied.headers["www-authenticate"]), /error="invalid_token"/)
+    }
+    assert.equal((await app.inject({ url: "/api/sessions", headers: { authorization: `Bearer ${access_token}` } })).statusCode, 401)
+    assert.equal((await app.inject({ url: MCP_PATH, headers: { authorization: `Bearer ${access_token}` } })).statusCode, 405)
+    assert.equal((await rpc(app, access_token, "tools/list", {}, { "x-moyai-session-id": "sess-1" })).statusCode, 403)
+  })
+
+  it("follows account changes: disabling, revoking and disconnecting stop access at once", async t => {
+    const { app, store } = await fixture(t)
+    const first = await signIn(app, "ana")
+    const second = await signIn(app, "ana")
+    const works = async (access: string) => (await rpc(app, access, "tools/list")).statusCode === 200
+    await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/revoke`, headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: new URLSearchParams({ token: first.refresh_token }).toString() })
+    assert.deepEqual([await works(first.access_token), await works(second.access_token)], [false, true])
+
+    const [connection] = (await app.inject({ url: `${MCP_PATH}/connections`, headers: as("ana") })).json().connections
+    assert.equal(connection.clientName, "LiteLLM Proxy")
+    const remove = (name: string) => app.inject({ method: "DELETE", url: `${MCP_PATH}/connections/${connection.id}`, headers: as(name) })
+    assert.equal((await remove("ben")).statusCode, 404)
+    assert.equal(await works(second.access_token), true)
+    assert.equal((await remove("ana")).statusCode, 200)
+    assert.equal(await works(second.access_token), false)
+
+    const third = await signIn(app, "ana")
+    await store.updateUser(await userId(app, "ana"), { disabled: true })
+    assert.equal(await works(third.access_token), false)
+    assert.equal((await token(app, { grant_type: "refresh_token", refresh_token: third.refresh_token, client_id: third.client_id })).statusCode, 400)
+  })
+
+  it("replaces a client's earlier approval when the person connects again", async t => {
+    const { app } = await fixture(t)
+    const first = await signIn(app, "ana")
+    const again = await token(app, (await approve(app, "ana", first.client_id)).form)
+    // The gateway shares one client between everyone, so another person's approval is untouched.
+    const ben = await token(app, (await approve(app, "ben", first.client_id)).form)
+    assert.deepEqual(await Promise.all([first.access_token, again.json().access_token, ben.json().access_token]
+      .map(async access => (await rpc(app, access, "tools/list")).statusCode)), [401, 200, 200])
+  })
+
+  for (const kind of ["memory", ...(databaseUrl ? ["postgres"] : [])]) {
+    it(`rotates refresh tokens, tolerates a racing refresh and ends a replayed grant (${kind})`, async t => {
+      let store: Store = new MemoryStore()
+      if (kind === "postgres") {
+        const pool = new pg.Pool({ connectionString: databaseUrl })
+        t.after(() => pool.end())
+        store = new PostgresStore(pool)
+        await store.init()
+      }
+      let now = Date.now()
+      const oauth = new McpOAuth(loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: publicUrl }), store, async () => [gatewayCallback], () => now)
+      const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
+      const verifier = "v".repeat(43)
+      const user = { id: `user-${randomBytes(4).toString("hex")}`, email: "", name: "", role: "member" as const, teamId: null }
+      const start = async () => {
+        const url = new URL(await oauth.decide(user, { response_type: "code", client_id, redirect_uri: gatewayCallback,
+          code_challenge: s256(verifier), code_challenge_method: "S256" }, true))
+        return oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code: url.searchParams.get("code")! })
+      }
+      const refresh = (refresh_token: string, client = client_id) => oauth.token({ grant_type: "refresh_token", refresh_token, client_id: client })
+      const issued = await start()
+      const stranger = (await oauth.register({ redirect_uris: [gatewayCallback] })).client_id
+      await assert.rejects(refresh(issued.refresh_token, stranger), { code: "invalid_grant" })
+      const [a, b] = await Promise.all([refresh(issued.refresh_token), refresh(issued.refresh_token)])
+      const next = await refresh(a.refresh_token)
+      assert.ok(await refresh(b.refresh_token))
+      assert.equal((await oauth.authenticate(next.access_token))?.id, user.id)
+      now += 61 * 60_000
+      assert.equal(await oauth.authenticate(next.access_token), null)
+      const fresh = await refresh(next.refresh_token)
+      // The first refresh token is long used, so its return ends everything.
+      await assert.rejects(refresh(issued.refresh_token), { code: "invalid_grant" })
+      assert.equal(await oauth.authenticate(fresh.access_token), null)
+
+      const idle = await start()
+      now += 31 * 24 * 60 * 60_000
+      await assert.rejects(refresh(idle.refresh_token), { code: "invalid_grant" })
+      assert.deepEqual(await oauth.connections(user), [])
+    })
+  }
+
+  it("connects the MCP SDK client that Claude Code builds on, from discovery to a tool call", async t => {
+    const port = 20_000 + Math.floor(Math.random() * 20_000)
+    const origin = `http://127.0.0.1:${port}`
+    const { app } = await fixture(t, { MOYAI_PUBLIC_URL: origin })
+    await app.listen({ host: "127.0.0.1", port })
+    const saved: { client?: OAuthClientInformationMixed; tokens?: OAuthTokens; verifier?: string; url?: URL } = {}
+    const provider: OAuthClientProvider = {
+      redirectUrl: "http://localhost:3118/callback",
+      clientMetadata: { client_name: "Claude Code", redirect_uris: ["http://localhost:3118/callback"], token_endpoint_auth_method: "none" },
+      clientInformation: () => saved.client, saveClientInformation: client => { saved.client = client },
+      tokens: () => saved.tokens, saveTokens: tokens => { saved.tokens = tokens },
+      saveCodeVerifier: verifier => { saved.verifier = verifier }, codeVerifier: () => saved.verifier!,
+      redirectToAuthorization: url => { saved.url = url },
+    }
+    const serverUrl = origin + MCP_PATH
+    assert.equal(await auth(provider, { serverUrl }), "REDIRECT")
+    assert.equal(saved.url!.pathname, "/connect/mcp")
+    const approved = await consent(app, "ana", Object.fromEntries(saved.url!.searchParams), true)
+    assert.equal(approved.statusCode, 200, approved.body)
+    const authorizationCode = new URL(approved.json().url).searchParams.get("code")!
+    assert.equal(await auth(provider, { serverUrl, authorizationCode }), "AUTHORIZED")
+    const client = new Client({ name: "claude-code", version: "1" })
+    await client.connect(new StreamableHTTPClientTransport(new URL(serverUrl), { authProvider: provider }))
+    t.after(() => client.close())
+    assert.deepEqual((await client.listTools()).tools.map(({ name }) => name), [
+      "create_session", "get_session", "search_sessions", "read_session", "send_message", "set_session_model",
+      "list_models", "list_automations", "create_automation", "update_automation",
+    ])
+    const found = await client.callTool({ name: "search_sessions", arguments: {} }) as { content: { text: string }[] }
+    assert.deepEqual(JSON.parse(found.content[0].text), { sessions: [] })
+  })
+})
+
+describe("management MCP tools", () => {
+  const missing = { code: "not_found_or_inaccessible", retryable: false, message: "Session not found or inaccessible. Do not retry or poll this session ID." }
+
+  it("starts a standalone session, then reports its status, failure and output", async t => {
+    const { app, store } = await fixture(t)
+    const { access_token } = await signIn(app, "ana")
+    const created = await tool(app, access_token, "create_session", { prompt: "Fix the flaky test", title: "Flaky test" })
+    assert.equal(created.isError, false, JSON.stringify(created.data))
+    const { id, url } = created.data.session
+    assert.equal(url, `${publicUrl}/sessions/${id}`)
+    assert.ok(created.data.turn.id)
+    const session = (await store.getSession(id))!
+    assert.deepEqual([session.userId, session.parentSessionId ?? null], [await userId(app, "ana"), null])
+
+    // No sandbox is configured here, so the turn itself fails soon after the call returned.
+    const check = async () => (await tool(app, access_token, "get_session", { sessionId: id })).data
+    let failed = await check()
+    for (let i = 0; i < 100 && !failed.latestTurn.finishedAt; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+      failed = await check()
+    }
+    assert.equal(failed.latestTurn.status, "failed")
+    assert.ok(failed.latestTurn.error)
+    assert.equal(failed.output, null)
+
+    await store.appendEvent(id, created.data.turn.id, "assistant_message", { text: "Pinned the clock." })
+    await store.updateRun(created.data.turn.id, { status: "completed", error: null })
+    assert.equal((await check()).output, "Pinned the clock.")
+
+    const waiting = { ...(await store.getRun(created.data.turn.id))!, id: "run-waiting", operationKey: "op-waiting", status: "running" as const, finishedAt: null }
+    await store.createRun(waiting)
+    await store.createApproval({ id: "appr-1", sessionId: id, runId: waiting.id, toolName: "Bash", summary: "git push", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
+    const paused = await check()
+    assert.deepEqual([paused.session.status, paused.latestTurn.id, paused.output], ["waiting_approval", waiting.id, null])
+    assert.deepEqual(paused.pendingApprovals.map((approval: { summary: string }) => approval.summary), ["git push"])
+    const transcript = (await tool(app, access_token, "read_session", { sessionId: id })).data
+    assert.deepEqual(transcript.messages.map((message: { text: string }) => message.text), ["Fix the flaky test", "Pinned the clock."])
+  })
+
+  it("denies a second person every session tool, and hides incognito sessions from their owner's client", async t => {
+    const { app, store, orchestrator } = await fixture(t)
+    const [ana, ben] = [await signIn(app, "ana"), await signIn(app, "ben")]
+    const session = await orchestrator.createSession({ userId: await userId(app, "ana"), title: "Quarterly numbers" })
+    const secretChat = await store.createSession({ ...session, id: "sess-incognito", title: "Quarterly secret", incognito: true })
+    const before = (await store.listRuns(session.id)).length
+    for (const [access, sessionId] of [[ben.access_token, session.id], [ana.access_token, secretChat.id], [ana.access_token, "sess-none"]]) {
+      for (const [name, args] of [["get_session", {}], ["read_session", {}], ["send_message", { message: "hi" }], ["set_session_model", { harnessId: "codex" }]] as const) {
+        assert.deepEqual((await tool(app, access, name, { sessionId, ...args })).data, missing, `${name} ${sessionId}`)
+      }
+    }
+    assert.equal((await store.listRuns(session.id)).length, before)
+    const ids = async (access: string, args: object) => (await tool(app, access, "search_sessions", args)).data.sessions.map((found: { id: string }) => found.id)
+    assert.deepEqual(await ids(ana.access_token, { query: "quarterly" }), [session.id])
+    assert.deepEqual(await ids(ana.access_token, {}), [session.id])
+    assert.deepEqual(await ids(ben.access_token, { query: "quarterly" }), [])
+  })
+
+  it("sends a message once and changes the model and harness", async t => {
+    const { app, store, orchestrator } = await fixture(t)
+    const { access_token } = await signIn(app, "ana")
+    const { id, harnessId } = await orchestrator.createSession({ userId: await userId(app, "ana"), title: "Work" })
+    const options = (await tool(app, access_token, "list_models")).data
+    const target = options.harnesses.find((harness: { id: string }) => harness.id !== harnessId).id
+    const model = await tool(app, access_token, "set_session_model", { sessionId: id, modelId: "example/other" })
+    assert.deepEqual([model.data.session.id, model.data.session.modelId, model.data.session.harnessId], [id, "example/other", harnessId])
+    const harness = await tool(app, access_token, "set_session_model", { sessionId: id, harnessId: target })
+    assert.equal(harness.data.session.harnessId, target, JSON.stringify(harness.data))
+    assert.equal((await tool(app, access_token, "get_session", { sessionId: id })).data.session.harnessId, target)
+    assert.equal((await tool(app, access_token, "set_session_model", { sessionId: id })).isError, true)
+
+    const message = { sessionId: id, message: "Carry on", operationKey: "once" }
+    const sent = await tool(app, access_token, "send_message", message)
+    assert.equal(sent.isError, false, JSON.stringify(sent.data))
+    await tool(app, access_token, "send_message", message)
+    assert.equal((await store.listRuns(id)).length, 1)
+  })
+
+  it("creates, lists and updates only the person's own automations, without exposing webhook tokens", async t => {
+    const { app } = await fixture(t)
+    const [ana, ben] = [await signIn(app, "ana"), await signIn(app, "ben")]
+    const { automation } = (await tool(app, ana.access_token, "create_automation", {
+      name: "Triage", prompt: "Triage new issues", cronExpression: "0 9 * * 1-5", timezone: "Europe/Madrid",
+    })).data
+    const hook = await tool(app, ana.access_token, "create_automation", { name: "Hook", prompt: "Run", triggerType: "webhook", webhookProvider: "webhook" })
+    assert.equal("webhookToken" in hook.data.automation, false)
+    const listed = (await tool(app, ana.access_token, "list_automations")).data.automations
+    assert.deepEqual(new Set(listed.map(({ name }: { name: string }) => name)), new Set(["Triage", "Hook"]))
+    assert.ok(listed.find(({ id }: { id: string }) => id === automation.id).nextRunAt)
+    assert.equal((await tool(app, ana.access_token, "update_automation", { id: automation.id, enabled: false })).data.automation.enabled, false)
+    assert.equal((await tool(app, ana.access_token, "create_automation", { name: "Bad", prompt: "x", cronExpression: "never" })).isError, true)
+
+    assert.deepEqual((await tool(app, ben.access_token, "list_automations")).data.automations, [])
+    assert.equal((await tool(app, ben.access_token, "update_automation", { id: automation.id, enabled: true })).isError, true)
+    assert.equal((await tool(app, ana.access_token, "list_automations")).data.automations.find(({ id }: { id: string }) => id === automation.id).enabled, false)
+  })
+})

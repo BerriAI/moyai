@@ -135,6 +135,8 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
+    // External MCP clients sign in with OAuth: the endpoint checks its own access tokens.
+    if (["/api/mcp", "/api/mcp/oauth/register", "/api/mcp/oauth/token", "/api/mcp/oauth/revoke"].includes(path)) return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
     // The gh CLI relay authenticates the turn's sealed run grant; its handler rejects a missing or unknown one.
     if (path === "/api/internal/github/api/*") return

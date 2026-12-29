@@ -8,6 +8,7 @@ import { ConnectionOverview, connectionNames, type ConnectionStatus } from "./Co
 import { GitHubAccess } from "./GitHubAccess"
 import { GitProviderAccess, gitProviders } from "./GitProviderAccess"
 import { PanelHeader, useLoad } from "./ManagementUI"
+import { McpConnections } from "./McpConnections"
 import { OnePasswordConnection } from "./OnePasswordConnection"
 import { SlackAccess } from "./SlackAccount"
 import { TeamsLogo } from "./TeamsSetup"
@@ -41,6 +42,7 @@ export function Connections({ provider, workspace, workspaceApps, allowOnePasswo
     : <div className="settings-section connections-overview">
       <PanelHeader title="Connections" description={admin ? "Link your accounts or manage workspace apps." : "Link your accounts to use them with Moyai."} />
       <ConnectionList onSelect={provider => onSelect(provider)} />
+      <McpConnections />
       {admin && <ConnectionList workspace visible={provider => canManageWorkspaceApp(workspaceApps, provider)}
         allowOnePassword={allowOnePassword && canManageWorkspaceApp(workspaceApps, "onepassword")} onSelect={provider => onSelect(provider, true)} />}
     </div>

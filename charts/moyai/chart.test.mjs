@@ -37,6 +37,12 @@ it("renders the advertised A2A base URL only when configured", () => {
     /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
 })
 
+it("renders extra MCP callbacks only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_MCP_REDIRECT_URIS/)
+  assert.match(renderDeployment(["mcp.redirectUris[0]=https://a.example/cb", "mcp.redirectUris[1]=https://b.example/cb"]),
+    /name: MOYAI_MCP_REDIRECT_URIS\n\s+value: "https:\/\/a\.example\/cb,https:\/\/b\.example\/cb"/)
+})
+
 it("keeps app-level settings out of the Deployment env so the admin UI owns them", () => {
   const deployment = renderDeployment(["auth.mode=accounts"])
   for (const name of [

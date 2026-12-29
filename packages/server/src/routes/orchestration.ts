@@ -28,6 +28,7 @@ import { SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
+import { createAutomationInput, updateAutomationInput } from "./automation-inputs.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const MAX_LIST_LIMIT = 50
@@ -179,6 +180,8 @@ function apiDenialKey(runId: string, method: string, url: string, body?: Record<
 const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
   { pattern: /^\/api\/internal(\/|$)/ },
   { pattern: /^\/api\/auth(\/|$)/ },
+  // Approving an MCP client gives it lasting access, so only the owner can do it.
+  { pattern: /^\/api\/mcp(\/|$)/ },
   { pattern: /^\/api\/github\/(oauth|install)\// },
   { pattern: /^\/api\/integrations\/connectors\/[^/]+\/oauth\// },
   { method: "PUT", pattern: /^\/api\/integrations\/mcps\/[^/]+\/(credential|oauth-client)$/ },
@@ -448,26 +451,7 @@ export function registerOrchestration(
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone), webhook, Slack or GitHub event automation that spawns a fresh session on each run.",
-        inputSchema: {
-          name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
-          prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
-          conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Optional bash script run in the sandbox before the agent starts. Exit 0 runs the agent; any other exit skips the run without an LLM call."),
-          triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
-          cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
-          timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
-          webhookProvider: z.enum(["slack", "webhook", "github"]).optional().describe("Required when triggerType is 'webhook'. 'github' runs on Moyai GitHub App events for triggerFilter.repository."),
-          triggerFilter: z.object({
-            channelId: z.string().trim().min(1).optional().describe("Optional Slack channel ID to scope this trigger."),
-            eventType: z.string().trim().min(1).optional().describe("Optional event type filter. For GitHub, a comma-separated list of event or event.action names, e.g. 'pull_request.opened, pull_request_review.submitted, check_suite.completed'."),
-            textContains: z.string().trim().min(1).optional().describe("Optional case-insensitive text substring filter."),
-            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional().describe("GitHub owner/name repository. Required for GitHub triggers."),
-          }).nullable().optional().describe("Optional filter to scope Slack, webhook or GitHub events instead of matching all events."),
-          botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
-          harnessId: z.string().trim().min(1).optional().describe("Harness for each run, e.g. 'claude-code' or 'codex' (default: this session's harness). Ignored with botId, since a bot brings its own."),
-          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run (default: the workspace default model). Ignored with botId, since a bot brings its own."),
-          maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
-          enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
-        },
+        inputSchema: createAutomationInput,
       }, async ({ botId, ...args }) => scheduled(async () => {
         // Here "no bot" can only mean this one.
         await assertBotReach(ownBotChat ? botId ?? undefined : botId)
@@ -485,27 +469,7 @@ export function registerOrchestration(
       registerTool("update_automation", {
         title: "Update automation",
         description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it.",
-        inputSchema: {
-          id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
-          name: z.string().trim().min(1).max(160).optional(),
-          prompt: z.string().trim().min(1).optional(),
-          conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Bash script run in the sandbox before the agent starts; exit 0 runs the agent, any other exit skips the run. Null removes it."),
-          triggerType: z.enum(["cron", "webhook"]).optional(),
-          cronExpression: z.string().trim().min(1).nullable().optional(),
-          timezone: z.string().trim().min(1).optional(),
-          webhookProvider: z.enum(["slack", "webhook", "github"]).nullable().optional(),
-          triggerFilter: z.object({
-            channelId: z.string().trim().min(1).optional(),
-            eventType: z.string().trim().min(1).optional(),
-            textContains: z.string().trim().min(1).optional(),
-            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
-          }).nullable().optional(),
-          botId: z.string().trim().min(1).nullable().optional(),
-          harnessId: z.string().trim().min(1).optional().describe("Harness for each run. Ignored while a bot is set."),
-          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
-          maxConcurrency: z.number().int().min(1).optional(),
-          enabled: z.boolean().optional(),
-        },
+        inputSchema: updateAutomationInput,
       }, async ({ id, ...patch }) => scheduled(async () => {
         await assertAutomation(id)
         await assertBotReach(patch.botId)

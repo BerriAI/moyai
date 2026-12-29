@@ -192,6 +192,9 @@ const ConfigSchema = z.object({
   }, "MOYAI_A2A_ADVERTISED_BASE_URL must be an HTTP or HTTPS URL without credentials, query or fragment.")
     .optional(),
 
+  /** OAuth callbacks MCP clients may use, besides loopback addresses and the AI gateway's own. */
+  mcpRedirectUris: z.array(z.string().url().startsWith("https://", "MOYAI_MCP_REDIRECT_URIS must list HTTPS URLs.")).default([]),
+
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
   s3Region: z.string().default("us-west-1"),
@@ -333,6 +336,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     a2aRegistration: env.MOYAI_A2A_REGISTRATION,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,
+    mcpRedirectUris: parseIdList(env.MOYAI_MCP_REDIRECT_URIS),
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,

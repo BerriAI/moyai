@@ -5,7 +5,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
-import { botMcpServers, hasInlineMcp, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
+import { botMcpServers, hasInlineMcp, isManagementTool, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { createParser } from "eventsource-parser"
@@ -710,6 +710,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
         if (rpc?.method === "tools/call" && (rpc.params?.arguments as { litellm_tool_target?: string } | undefined)?.litellm_tool_target === "litellm_memory") {
           return reply.code(403).send({ error: "Use the knowledge tools for this session." })
+        }
+        if (rpc?.method === "tools/call" && isManagementTool(rpc.params?.name)) {
+          return reply.code(403).send({ error: "Use this session's own Moyai tools instead." })
         }
         const selection = policy?.mcpSelection
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined

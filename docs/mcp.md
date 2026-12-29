@@ -1,0 +1,85 @@
+# Use Moyai from Claude Code and Claude Desktop
+
+Moyai serves an MCP endpoint at `<MOYAI_PUBLIC_URL>/api/mcp` (Streamable HTTP). A person signs in with their own Moyai account through OAuth 2.0 authorization code with PKCE, and every tool then acts as that person: their sessions, their automations, their permissions. Start work from Claude, close the laptop, and read the result later.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `create_session` | Starts an agent on a task in its own sandbox. Returns the session ID and URL at once, before the work finishes. |
+| `get_session` | Status, latest turn, failure reason, final reply once the turn ends, and pending approvals. Poll this, waiting at least 30 seconds between checks. |
+| `search_sessions`, `read_session` | Find sessions by title or conversation text and read their transcripts. |
+| `send_message` | Follow up on, or steer, a session. Pass `operationKey` when retrying so the message arrives once. |
+| `set_session_model` | Change a session's model, harness or both. |
+| `list_models` | The harnesses and models the person may choose. |
+| `list_automations`, `create_automation`, `update_automation` | Manage the person's automations. Update `enabled` to pause or resume. Webhook tokens are never returned. |
+
+Rules the tools keep:
+
+- **Permissions.** Writes replay through the same web routes the app uses, so roles, harness policy and rate limits apply. A disabled account, a changed password or a removed approval ends access on the next call. A role change applies on the next call.
+- **Approvals.** A tool approval stays with the person. `get_session` lists `pendingApprovals` and the session URL, and nothing in this server can decide one.
+- **Incognito.** Incognito sessions and bots are invisible here, as they are to any agent acting for a person.
+- **Other people.** A session that belongs to someone else reads as `not_found_or_inaccessible`, exactly like one that does not exist.
+- **No recursion.** A Moyai agent that reaches this server through the gateway is refused. It has its own session tools.
+
+## Connect through the LiteLLM gateway (recommended)
+
+This is how LiteCS is set up: the gateway holds each user's Moyai approval and forwards it, so people sign in once and the gateway applies its own access rules.
+
+1. Deploy Moyai and make `<MOYAI_PUBLIC_URL>/api/mcp` reachable by the gateway. Behind an access proxy, allow the gateway's requests to `/api/mcp`, `/api/mcp/oauth/*` and `/.well-known/*` without a browser login. Moyai authenticates them itself.
+2. As a gateway admin, register the server (`POST /v1/mcp/server`, or MCP Servers in the dashboard):
+
+   ```json
+   {
+     "server_name": "moyai", "alias": "moyai", "transport": "http",
+     "url": "https://moyai.example.com/api/mcp",
+     "auth_type": "oauth2", "oauth2_flow": "authorization_code",
+     "authorization_url": "https://moyai.example.com/connect/mcp",
+     "token_url": "https://moyai.example.com/api/mcp/oauth/token",
+     "registration_url": "https://moyai.example.com/api/mcp/oauth/register",
+     "allow_all_keys": false, "mcp_access_groups": ["<group that may start Moyai work>"]
+   }
+   ```
+
+   Keep the alias `moyai`: the gateway prefixes tools as `moyai-create_session`, and Moyai refuses `moyai-` tools from its own agents. Leaving the three URLs out also works when the gateway can reach Moyai's discovery documents. Explicit URLs avoid that dependency.
+3. The gateway registers itself with Moyai on first use and sends `<gateway>/callback`. Moyai accepts that callback for the AI gateway configured in **Settings → AI Gateway** (or `LITELLM_API_BASE`). Allow other HTTPS callbacks with `MOYAI_MCP_REDIRECT_URIS` or Helm `mcp.redirectUris`.
+4. Each person opens the gateway's **My Connections**, connects **moyai**, and approves on Moyai's consent page. The gateway refreshes their token and forwards it as `Authorization: Bearer`.
+
+### Claude Code
+
+```sh
+claude mcp add --transport http moyai https://<gateway>/moyai/mcp
+claude mcp login moyai     # signs in to the gateway, then Moyai's consent page opens
+```
+
+Then ask: "Use moyai to start a session that fixes the flaky test in repo X, and tell me the session URL."
+
+### Claude Desktop
+
+Open **Settings → Connectors → Add custom connector**, enter `https://<gateway>/moyai/mcp`, then **Connect**. Claude Desktop signs in to the gateway itself; the person still approves Moyai once in My Connections.
+
+## Connect directly (no gateway)
+
+Both clients can use Moyai as its own authorization server:
+
+```sh
+claude mcp add --transport http moyai https://moyai.example.com/api/mcp
+claude mcp login moyai
+```
+
+Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-known/oauth-authorization-server`. Clients register themselves (RFC 7591) as public clients and use S256 PKCE. Loopback callbacks (`http://localhost:<port>/…`) are accepted for any port. Claude Desktop's hosted callback (for example `https://claude.ai/api/mcp/auth_callback`) needs an entry in `MOYAI_MCP_REDIRECT_URIS`.
+
+## Sign-in, tokens and revoking
+
+- The consent page asks the signed-in person to confirm the app name and callback. An agent acting for a person cannot approve.
+- Access tokens last 60 minutes. A refresh token lasts 30 days and rotates on each use. Using an older token a minute after its replacement ends the whole approval, and so does replaying an authorization code. Two near-simultaneous refreshes from one client are tolerated.
+- A person can end any approval under **Settings → Connections → Connected apps**. Connecting the same client again replaces its earlier approval.
+- Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`. Changing it signs every client out. Approvals are stored in the existing encrypted `gateway_grants` table, so there is no migration.
+- Deployments with a user directory (accounts, LiteLLM or proxy sign-in) check the person's directory row on every call. In dev mode the identity stays fixed.
+
+## Verify
+
+1. `curl -i https://moyai.example.com/api/mcp` returns `401` with a `WWW-Authenticate` header naming the resource metadata.
+2. `claude mcp login moyai`, approve, then `claude mcp list` shows **Connected**.
+3. Ask Claude to start a session, then to check it. Confirm the session appears in Moyai under the same person.
+4. Connect as a second person: their `search_sessions` does not list the first person's sessions, and `get_session` on one of those IDs returns `not_found_or_inaccessible`.
