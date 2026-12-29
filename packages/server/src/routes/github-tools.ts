@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { trace } from "@opentelemetry/api"
 import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRejectedFields, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRejectedFields, githubUpstreamErrors, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
 import type { Store } from "../db/store.js"
 import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 
@@ -141,8 +141,22 @@ const autoMergeRefusals: Array<[RegExp, string]> = [
 ]
 
 function autoMergeRefusal(error: unknown) {
+  return knownRefusal(autoMergeRefusals, error)
+}
+
+// GitHub refuses a review for a few ordinary reasons and names them only as free text in the
+// 422 body. Without the reason the caller repeats the same review, so each known refusal
+// maps to fixed guidance; anything else keeps the generic hint.
+const reviewRefusals: Array<[RegExp, string]> = [
+  [/\bapprove your own pull request\b/i, "GitHub does not let an account approve its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT with a body, or have a different account approve."],
+  [/\brequest changes on your own pull request\b/i, "GitHub does not let an account request changes on its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT with a body instead."],
+  [/\bmust be part of the diff\b|\b(?:path|line|position) could not be resolved\b/i, "An inline comment points at a path or line that is not in this pull request's diff. Read the changed lines with pr_events kind files, then fix or drop that comment and submit again."],
+]
+
+function knownRefusal(refusals: Array<[RegExp, string]>, error: unknown) {
   if (!(error instanceof GitHubApiError) || error.failureStatus !== 422) return
-  const hint = autoMergeRefusals.find(([pattern]) => pattern.test(error.message))?.[1]
+  const texts = [error.message, ...(error.upstreamErrors ?? [])]
+  const hint = refusals.find(([pattern]) => texts.some(text => pattern.test(text)))?.[1]
   return hint && new GitHubToolGuidanceError(hint, 422, "validation_failed", error.upstream)
 }
 
@@ -186,7 +200,10 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       ? githubAppPermissionError(formatAcceptedPermissions(accepted) ?? requiredPermission, { errorClass: "http", statusCode: 403 })
       : new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
         response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
-    if (error instanceof GitHubApiError) error.rejectedFields = githubRejectedFields(parsed)
+    if (error instanceof GitHubApiError) {
+      error.rejectedFields = githubRejectedFields(parsed)
+      error.upstreamErrors = githubUpstreamErrors(parsed)
+    }
     if (response.status === 403) upstreamDenials.set(error, { detail, accepted })
     throw error
   }
@@ -1035,6 +1052,7 @@ export async function registerGitHubTools(
       }),
     })
     const review = await readApiJson<{ id: number; state: string; html_url: string }>(res)
+      .catch(error => { throw knownRefusal(reviewRefusals, error) ?? error })
     return { id: review.id, state: review.state, htmlUrl: review.html_url }
   })
 
