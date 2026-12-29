@@ -1,11 +1,13 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdtemp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Readable } from "node:stream"
+import { PassThrough, Readable } from "node:stream"
 import { it, type TestContext } from "node:test"
+import { createHash } from "node:crypto"
+import { serialize } from "node:v8"
 import { RunSchema, SessionSchema } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
@@ -227,4 +229,88 @@ it("recovers a lock directory left empty by interrupted cleanup", async t => {
   await f.restart()
   assert.deepEqual((await f.store.getSetting("kept"))?.value, { value: true })
   await assert.rejects(LocalStore.open(f.path), /already open/)
+})
+
+it("a slow upload does not hold up other chats", { timeout: 10000 }, async t => {
+  const f = await fixture(t)
+  await f.store.createSession(session())
+  const owner = { id: "owner", teamId: null }
+  const uploads = [new PassThrough(), new PassThrough(), new PassThrough()]
+  const slow = (body: PassThrough) => ({ size: 4, signal: new AbortController().signal, read: async () => body })
+  const saving = Promise.all([
+    f.store.attachments.draft(owner, { id: "slow", name: "slow.txt", size: 4 }, slow(uploads[0]!)),
+    f.store.attachments.open({ sessionId: "chat", reference: "slow", ...slow(uploads[1]!) }),
+    f.store.media.save({ sessionId: "chat", requestKey: "slow", name: "slow.png", mimeType: "image/png", ...slow(uploads[2]!) }),
+  ])
+  await f.store.updateSession("chat", { title: "Still working" })
+  assert.equal((await f.store.getSession("chat"))?.title, "Still working")
+  for (const upload of uploads) upload.end("done")
+  await saving
+  await f.store.attachments.claim(session(), ["slow"])
+  assert.equal(await collect((await f.store.attachments.read("chat", "slow"))!.body), "done")
+  assert.equal(await collect((await f.store.attachments.readImport("chat", "slow"))!.body), "done")
+  assert.equal((await f.store.media.get("chat", "slow.png"))?.size, 4)
+})
+
+it("does not keep a file whose chat was deleted while it arrived", async t => {
+  const f = await fixture(t)
+  await f.store.createSession(session())
+  const body = new PassThrough()
+  const saving = f.store.attachments.open({ sessionId: "chat", reference: "late", size: 4, signal: new AbortController().signal, read: async () => body })
+  await f.store.deleteSession("chat")
+  body.end("late")
+  await assert.rejects(saving, /expired/)
+  assert.equal(await f.store.attachments.readImport("chat", "late"), undefined)
+})
+
+it("chat updates leave saved files alone, and deleting a chat removes them", async t => {
+  const f = await fixture(t)
+  await f.store.createSession(session())
+  const large = "x".repeat(3 * 1024 * 1024)
+  await f.store.media.save({ sessionId: "chat", requestKey: "large", name: "large.png", mimeType: "image/png", ...bytes(large) })
+  const folder = f.path + ".files"
+  const [name, ...others] = await readdir(folder)
+  assert.deepEqual(others, [])
+  const before = await stat(join(folder, name!))
+  assert.equal(before.mode & 0o777, 0o600)
+  await f.store.appendEvent("chat", null, "assistant_delta", { text: "reply" })
+  const after = await stat(join(folder, name!))
+  assert.deepEqual([after.ino, after.mtimeMs], [before.ino, before.mtimeMs])
+  assert.ok((await stat(f.path)).size < 100_000, "the records must not contain file bytes")
+  await assert.rejects(f.store.withSession("chat", async tx => { await tx.deleteSession("chat"); throw new Error("abort") }), /abort/)
+  assert.equal(await collect((await f.store.media.read("chat", "large.png", 0, 3))!), "xxxx")
+  await writeFile(join(folder, "leftover.tmp"), "interrupted")
+  await f.restart()
+  assert.deepEqual(await readdir(folder), [name])
+  assert.equal((await collect((await f.store.media.read("chat", "large.png", 0, large.length - 1))!)).length, large.length)
+  await f.store.deleteSession("chat")
+  assert.deepEqual(await readdir(folder), [])
+})
+
+it("refuses to open when a saved file is missing", async t => {
+  const f = await fixture(t)
+  await f.store.createSession(session())
+  await f.store.saveImage("chat", "image.png", Buffer.from("image bytes"))
+  await f.store.close()
+  const saved = await readFile(f.path)
+  await rename(f.path + ".files", f.path + ".moved")
+  await assert.rejects(LocalStore.open(f.path), /Existing data was left unchanged/)
+  assert.deepEqual(await readFile(f.path), saved)
+  await rename(f.path + ".moved", f.path + ".files")
+  await f.restart()
+  assert.equal((await f.store.getImage("chat", "image.png"))?.toString(), "image bytes")
+})
+
+it("opens a store that kept file bytes inline", async t => {
+  const f = await fixture(t)
+  await f.store.close()
+  const old = new MemoryStore()
+  await old.createSession(session())
+  await old.saveImage("chat", "image.png", Buffer.from("image bytes"))
+  const body = serialize(old.snapshot())
+  await writeFile(f.path, Buffer.concat([Buffer.from("moyai-local-store-v1\n"), createHash("sha256").update(body).digest(), body]))
+  await f.restart()
+  await f.restart()
+  assert.equal((await f.store.getImage("chat", "image.png"))?.toString(), "image bytes")
+  assert.equal((await readdir(f.path + ".files")).length, 1)
 })

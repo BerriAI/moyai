@@ -1,5 +1,5 @@
 import React from "react"
-import { modelAvailableForHarness, type Automation, type Bot, type HarnessEntry } from "@moyai/shared"
+import { modelAvailableForHarness, workspaceDefaultModel, type Automation, type Bot, type HarnessEntry } from "@moyai/shared"
 import { useMutation } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
@@ -96,7 +96,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
 
   const offered = listsReady ? models.filter(model => modelAvailableForHarness(model, harnessId)) : []
   const suggested = suggestedModels(offered, harnessId)
-  const defaultModel = defaults && modelAfterHarnessChange(models, harnessId, defaults.modelId)
+  const defaultModel = defaults && workspaceDefaultModel(defaults.modelId, harnessId, models)
   const modelOptions = [
     { value: "", label: defaultModel ? `Workspace default (${modelLabel(defaultModel)})` : "Workspace default" },
     ...[...new Set([modelId, editing?.modelId ?? ""])].filter(id => id && !models.some(model => model.id === id)).map(id => ({ value: id, label: modelLabel(id) })),

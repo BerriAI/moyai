@@ -3,9 +3,10 @@ import { z } from "zod"
 import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
-import { DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, NATIVE_DEFAULT_MODEL, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, NATIVE_DEFAULT_MODEL, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import { scopeGatewayModels } from "../local-harnesses.js"
 import type { FastifyInstance } from "fastify"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
@@ -54,7 +55,7 @@ export function registerCatalogRoutes(
     return {
       models: existing.length ? [
         { id: NATIVE_DEFAULT_MODEL, name: "Agent’s configured model", provider: "local", harnessIds: existing },
-        ...models.map(model => ({ ...model, harnessIds: DEFAULT_HARNESSES.map(harness => harness.id).filter(id => !existing.includes(id)) })),
+        ...scopeGatewayModels(existing, models),
       ] : models,
     }
   })

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { resolveSessionPreference } from "./session-preference.js"
+import { resolveSessionPreference, workspaceDefaultModel } from "./session-preference.js"
 
 const defaults = { harnessId: "claude-code", modelId: "claude-opus" }
 const models = [{ id: "claude-opus" }, { id: "openai/gpt-5" }]
@@ -112,4 +112,16 @@ test("mixed local model catalogs keep native and gateway preferences within thei
   assert.equal(resolveSessionPreference({ kind: "profile", id: "wrong" }, defaults, () => true, mixed,
     { wrong: { harnessId: "claude-code", modelId: "openai/gpt-5" } }), undefined)
   assert.equal(resolveSessionPreference({ kind: "harness", id: "hermes" }, defaults, () => true, mixed), undefined)
+})
+
+test("a workspace default resolves the same way for any catalog order", () => {
+  const codex = ["openai/gpt-5", "openai/gpt-6.2-sol", "anthropic/claude-opus-5"].map(id => ({ id, harnessIds: ["codex", "hermes"] }))
+  const models = [{ id: "native-default", harnessIds: ["claude-code"] }, ...codex]
+  assert.equal(workspaceDefaultModel("native-default", "claude-code", models), "native-default")
+  assert.equal(workspaceDefaultModel("native-default", "codex", models), "openai/gpt-6.2-sol")
+  assert.equal(workspaceDefaultModel("native-default", "codex", models.toReversed()), "openai/gpt-6.2-sol")
+  assert.ok(workspaceDefaultModel("native-default", "hermes", models))
+  assert.equal(workspaceDefaultModel("native-default", "codex", []), undefined)
+  // Hosted workspaces run their configured model on every harness.
+  assert.equal(workspaceDefaultModel("anthropic/claude-opus-5", "codex", [{ id: "openai/gpt-5" }]), "anthropic/claude-opus-5")
 })

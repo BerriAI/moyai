@@ -3,16 +3,17 @@ import { randomUUID } from "node:crypto"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
-import { NATIVE_DEFAULT_MODEL, type RunnerTurnRequest } from "@moyai/shared"
+import { NATIVE_DEFAULT_MODEL, workspaceDefaultModel, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerCatalogRoutes } from "../routes/catalog.js"
+import { SESSION_DEFAULTS_KEY } from "../session-defaults.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 
-async function fixture(t: TestContext, { gatewayEnabled = false, local = true } = {}) {
+async function fixture(t: TestContext, { gatewayEnabled = false, local = true, gatewayModels = ["gateway-model"] } = {}) {
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_SESSION_SECRET: randomUUID(), MOYAI_LOCAL_WORKSPACE: String(local),
@@ -29,10 +30,10 @@ async function fixture(t: TestContext, { gatewayEnabled = false, local = true } 
   const gatewayRequests: string[] = []
   t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
     const url = String(input)
-    if (url.startsWith("http://gateway.test")) {
+    if (new URL(url).origin === "http://gateway.test") {
       gatewayRequests.push(url)
       assert.ok(gatewayEnabled || !local, "native-only mode must not contact a gateway")
-      return Response.json({ data: url.endsWith("/models") ? [{ id: "gateway-model" }] : [] })
+      return Response.json({ data: url.endsWith("/models") ? gatewayModels.map(id => ({ id })) : [] })
     }
     if (url.endsWith("/activity")) return Response.json({ canRelease: true })
     if (url.endsWith("/checkpoint") || url.endsWith("/reset")) return Response.json({ ok: true })
@@ -48,7 +49,7 @@ async function fixture(t: TestContext, { gatewayEnabled = false, local = true } 
   const app = Fastify()
   registerCatalogRoutes(app, sessions, sandboxes, gateway, config, store)
   t.after(() => app.close())
-  async function turn(harnessId: string, modelId: string) {
+  async function turn(harnessId: string, modelId?: string) {
     const session = await sessions.createSession({ userId: "owner", harnessId, modelId })
     const { run } = await sessions.startTurn({ sessionId: session.id, userId: "owner", prompt: "hello", interactive: true,
       initiator: { source: "web", userId: "owner" } })
@@ -59,7 +60,7 @@ async function fixture(t: TestContext, { gatewayEnabled = false, local = true } 
     assert.ok(request, "turn must reach the runner")
     return { request, session }
   }
-  return { app, turn, gatewayRequests, nativeEnv }
+  return { app, store, turn, gatewayRequests, nativeEnv }
 }
 
 test("existing local agent starts without gateway discovery or provider configuration", async t => {
@@ -92,6 +93,16 @@ test("a mixed workspace scopes gateway models and original credentials to the ch
   assert.equal(connected.request.modelId, "gateway-model")
   assert.equal(connected.request.gatewayApiKey, "gateway-test-key")
   for (const key of Object.keys(nativeEnv)) assert.equal(connected.request.env?.[key], undefined)
+})
+
+test("a native workspace default runs a model the gateway offers on a gateway harness", async t => {
+  const { app, store, turn } = await fixture(t, { gatewayEnabled: true, gatewayModels: ["openai/gpt-5.1", "anthropic/claude-opus-5"] })
+  await store.putSetting(SESSION_DEFAULTS_KEY, { harnessId: "codex", modelId: NATIVE_DEFAULT_MODEL })
+  const { models } = (await app.inject("/api/models")).json()
+  const { request } = await turn("claude-code")
+  assert.equal(request.modelId, "anthropic/claude-opus-5")
+  assert.equal(request.modelId, workspaceDefaultModel(NATIVE_DEFAULT_MODEL, "claude-code", models), "the editor shows the model the server runs")
+  assert.equal((await turn("codex")).request.modelId, NATIVE_DEFAULT_MODEL)
 })
 
 test("hosted deployments ignore local connection settings", async t => {

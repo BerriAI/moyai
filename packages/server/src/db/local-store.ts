@@ -2,8 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { createHash, randomUUID } from "node:crypto"
 import { chmodSync, closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { deserialize, serialize } from "node:v8"
-import type { AttachmentStore } from "./attachments.js"
+import { Readable } from "node:stream"
+import { DefaultDeserializer, DefaultSerializer, deserialize } from "node:v8"
+import { exact, type AttachmentStore, type Bytes } from "./attachments.js"
 import type { MediaStore } from "./media.js"
 import { MemoryStore, type Store } from "./store.js"
 
@@ -149,22 +150,67 @@ const operations = {
 } as const satisfies Record<keyof Store, Operation>
 const attachmentOperations = { open: "write", draft: "write", discard: "write", claim: "write", read: "read", readImport: "read" } as const satisfies Record<keyof AttachmentStore, Operation>
 const mediaOperations = { save: "write", markPublished: "write", get: "read", read: "read" } as const satisfies Record<keyof MediaStore, Operation>
-const magic = Buffer.from("moyai-local-store-v1\n")
+const magic = Buffer.from("moyai-local-store-v2\n")
+// Written before file bytes moved out of the snapshot. Opening one rewrites it in the current format.
+const inlineMagic = Buffer.from("moyai-local-store-v1\n")
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest()
 
-function encode(snapshot: unknown) {
-  const body = serialize(snapshot)
-  return Buffer.concat([magic, digest(body), body])
-}
-function decode(bytes: Buffer): unknown {
-  const body = bytes.subarray(magic.length + 32)
-  if (!bytes.subarray(0, magic.length).equals(magic) || !bytes.subarray(magic.length, magic.length + 32).equals(digest(body))) {
-    throw new Error("The local store has an unsupported format or is damaged.")
-  }
-  return deserialize(body)
+type Blobs = Map<string, Buffer>
+// Stored buffers are never changed in place, so each is hashed once.
+const names = new WeakMap<Buffer, string>()
+function blobName(bytes: Buffer) {
+  let name = names.get(bytes)
+  if (!name) names.set(bytes, name = digest(bytes).toString("hex"))
+  return name
 }
 
-interface Transaction { active: boolean; before?: Buffer }
+/** Serializes records with each file's bytes replaced by its hash, so a chat update never rewrites files. */
+class RecordSerializer extends DefaultSerializer {
+  readonly blobs: Blobs = new Map()
+  _writeHostObject(value: Buffer) {
+    if (!Buffer.isBuffer(value)) throw new Error("The local store only saves file bytes as buffers.")
+    const name = blobName(value)
+    this.blobs.set(name, value)
+    this.writeRawBytes(Buffer.from(name, "hex"))
+  }
+}
+class RecordDeserializer extends DefaultDeserializer {
+  constructor(body: Buffer, private readonly blob: (name: string) => Buffer) { super(body) }
+  _readHostObject() { return this.blob(Buffer.from(this.readRawBytes(32)).toString("hex")) }
+}
+function pack(snapshot: unknown) {
+  const serializer = new RecordSerializer()
+  serializer.writeHeader()
+  serializer.writeValue(snapshot)
+  return { body: serializer.releaseBuffer(), blobs: serializer.blobs }
+}
+function unpack(body: Buffer, blob: (name: string) => Buffer): unknown {
+  const deserializer = new RecordDeserializer(body, blob)
+  deserializer.readHeader()
+  return deserializer.readValue()
+}
+function checkedBody(bytes: Buffer) {
+  const body = bytes.subarray(magic.length + 32)
+  const inline = bytes.subarray(0, magic.length).equals(inlineMagic)
+  if ((!inline && !bytes.subarray(0, magic.length).equals(magic)) || !bytes.subarray(magic.length, magic.length + 32).equals(digest(body))) {
+    throw new Error("The local store has an unsupported format or is damaged.")
+  }
+  return { body, inline }
+}
+function syncDirectory(path: string) {
+  const directory = openSync(path, constants.O_RDONLY)
+  try { fsyncSync(directory) } finally { closeSync(directory) }
+}
+
+/** Read a file before its transaction: a slow upload must not hold the store. */
+async function received<T extends Bytes>(source: T): Promise<T> {
+  const pieces: Buffer[] = []
+  for await (const piece of exact(source)) pieces.push(piece)
+  source.signal.throwIfAborted()
+  return { ...source, read: async () => Readable.from(pieces) }
+}
+
+interface Transaction { active: boolean; writes: boolean }
 
 /** A single local workspace. A successful mutation is on disk before its caller continues. */
 export class LocalStore extends MemoryStore {
@@ -176,13 +222,42 @@ export class LocalStore extends MemoryStore {
   private readonly token = randomUUID()
   private readonly lockPath: string
   private locked = false
+  private readonly blobDir: string
+  // The last committed records and the files they name, which a failed transaction returns to.
+  private saved: { body: Buffer; blobs: Blobs } = { body: Buffer.alloc(0), blobs: new Map() }
 
   private constructor(private readonly path: string) {
     super()
     this.lockPath = path + ".lock"
+    this.blobDir = path + ".files"
     this.wrap(this, operations)
     this.wrap(this.attachments, attachmentOperations)
     this.wrap(this.media, mediaOperations)
+    this.receiveFirst()
+  }
+
+  private receiveFirst() {
+    const { attachments, media } = this
+    const draft = attachments.draft.bind(attachments), open = attachments.open.bind(attachments), save = media.save.bind(media)
+    attachments.draft = async (owner, file, bytes, options) => draft(owner, file, await received(bytes), options)
+    attachments.open = async source => {
+      // A file imported earlier is served without downloading it again.
+      if (await attachments.readImport(source.sessionId, source.reference)) return open(source)
+      const file = await received(source)
+      return this.forSession(source.sessionId, () => open(file))
+    }
+    media.save = async source => {
+      const file = await received(source)
+      return this.forSession(source.sessionId, () => save(file))
+    }
+  }
+
+  /** The chat may be deleted while its file arrives. Nothing would remove a file saved after that. */
+  private forSession<T>(sessionId: string, work: () => Promise<T>) {
+    return this.run("write", async () => {
+      if (!await this.sessionExists(sessionId)) throw new Error("Attachment expired.")
+      return work()
+    })
   }
 
   static async open(path: string): Promise<LocalStore> {
@@ -200,11 +275,26 @@ export class LocalStore extends MemoryStore {
       let fd: number | undefined
       try {
         fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW)
-        this.restore(decode(readFileSync(fd)))
+        const { body, inline } = checkedBody(readFileSync(fd))
         chmodSync(this.path, 0o600)
+        if (inline) {
+          this.restore(deserialize(body))
+          this.commit()
+        } else {
+          const blobs: Blobs = new Map()
+          this.restore(unpack(body, name => {
+            let bytes = blobs.get(name)
+            if (!bytes) blobs.set(name, bytes = this.readBlob(name))
+            return bytes
+          }))
+          this.saved = { body, blobs }
+        }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        // Only a missing store is a new workspace. A missing file inside one is damage.
+        if (fd !== undefined || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        this.saved = pack(this.snapshot())
       } finally { if (fd !== undefined) closeSync(fd) }
+      this.sweepBlobs()
       this.initialized = true
     } catch (error) {
       this.releaseLock()
@@ -287,19 +377,18 @@ export class LocalStore extends MemoryStore {
   private run<T>(kind: "read" | "write", work: () => Promise<T>): Promise<T> {
     const nested = this.context.getStore()
     if (nested?.active) {
-      if (kind === "write" && !nested.before) nested.before = serialize(this.snapshot())
+      if (kind === "write") nested.writes = true
       return work()
     }
     if (this.closing) return Promise.reject(new Error("The local Moyai store is closed."))
     const result = this.queue.then(async () => {
       if (!this.initialized) throw new Error("The local Moyai store is not initialized.")
       if (this.failure) throw this.failure
-      const transaction: Transaction = { active: true }
+      const transaction: Transaction = { active: true, writes: kind === "write" }
       return this.context.run(transaction, async () => {
         try {
-          if (kind === "write") transaction.before = serialize(this.snapshot())
           const result = await work()
-          if (transaction.before) {
+          if (transaction.writes) {
             try { this.commit() } catch (error) {
               this.failure = new Error("Could not save local Moyai data. Stop Moyai and check the data directory before restarting.", { cause: error })
               throw this.failure
@@ -307,7 +396,7 @@ export class LocalStore extends MemoryStore {
           }
           return result
         } catch (error) {
-          if (transaction.before) this.restore(deserialize(transaction.before))
+          if (transaction.writes) this.restore(unpack(this.saved.body, name => this.saved.blobs.get(name)!))
           throw error
         } finally { transaction.active = false }
       })
@@ -318,21 +407,60 @@ export class LocalStore extends MemoryStore {
 
   private commit() {
     if (JSON.parse(readFileSync(join(this.lockPath, this.ownerFile()), "utf8")).token !== this.token) throw new Error("The local workspace lock changed.")
-    const temporary = `${this.path}.${randomUUID()}.tmp`
+    const next = pack(this.snapshot())
+    // Files land before the records that name them, so a crash between the two leaves only unused files.
+    const added = [...next.blobs].filter(([name]) => !this.saved.blobs.has(name))
+    if (added.length) {
+      mkdirSync(this.blobDir, { recursive: true, mode: 0o700 })
+      for (const [name, bytes] of added) this.replaceFile(join(this.blobDir, name), [bytes])
+      syncDirectory(this.blobDir)
+    }
+    this.replaceFile(this.path, [magic, digest(next.body), next.body])
+    syncDirectory(dirname(this.path))
+    const removed = [...this.saved.blobs.keys()].filter(name => !next.blobs.has(name))
+    this.saved = next
+    for (const name of removed) this.removeBlob(name)
+  }
+
+  private replaceFile(path: string, parts: Buffer[]) {
+    const temporary = `${path}.${randomUUID()}.tmp`
     let fd: number | undefined
     try {
       fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
-      writeFileSync(fd, encode(this.snapshot()))
+      for (const part of parts) writeFileSync(fd, part)
       fsyncSync(fd)
       closeSync(fd)
       fd = undefined
-      renameSync(temporary, this.path)
-      const directory = openSync(dirname(this.path), constants.O_RDONLY)
-      try { fsyncSync(directory) } finally { closeSync(directory) }
+      renameSync(temporary, path)
     } finally {
       if (fd !== undefined) closeSync(fd)
       rmSync(temporary, { force: true })
     }
+  }
+
+  private readBlob(name: string) {
+    const fd = openSync(join(this.blobDir, name), constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      const bytes = readFileSync(fd)
+      if (blobName(bytes) !== name) throw new Error("A saved file is damaged.")
+      return bytes
+    } finally { closeSync(fd) }
+  }
+
+  // The records no longer name this file, so failing to remove it loses nothing. The next start tries again.
+  private removeBlob(name: string) {
+    try { unlinkSync(join(this.blobDir, name)) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("An unused local file was not removed:", name, error)
+    }
+  }
+
+  private sweepBlobs() {
+    let files: string[]
+    try { files = readdirSync(this.blobDir) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return
+      throw error
+    }
+    for (const name of files) if (!this.saved.blobs.has(name)) this.removeBlob(name)
   }
 
   override async close() {
