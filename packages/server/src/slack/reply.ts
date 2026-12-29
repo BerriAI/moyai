@@ -3,7 +3,7 @@ import { WebAPIPlatformError, WebAPIRateLimitedError, type WebClient } from "@sl
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
-import { DeliveryError, deliverOnce, UnpublishedDeliveryError, type Receipt } from "./delivery.js"
+import { DeliveryError, deliverOnce, UnpublishedDeliveryError, type Receipt, updateSentKey } from "./delivery.js"
 import { SlackAccessDenied } from "./denial.js"
 import { postWebFiles } from "./files.js"
 import { canSyncTo, postWebMessage, slackConversationId, webFilesComment } from "./sync.js"
@@ -164,8 +164,6 @@ export async function replyInPlace(
     pending <= (watch.through ?? watch.cursor) && !watch.replyPosted && !run.finishedAt
     ? [...await store.listEvents(session.id, pending - 1, 1, pending), ...events]
     : events
-  // The agent's own update says more than the generic wait notice.
-  const updated = events.some(event => event.kind === "tool_call" && /(?:^|\W|__)send_update$/.test(String(event.payload.name)))
   for (const event of statusEvents) {
     if (event.runId === run.id && event.kind === "status" && event.payload.code === "long_wait" &&
       event.seq > (watch.longWaitThrough ?? 0) && typeof event.payload.message === "string") {
@@ -174,7 +172,8 @@ export async function replyInPlace(
   }
   for (const { seq, index, text, status } of outgoing.sort((a, b) => a.seq - b.seq)) {
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
-    if (status && (watch.replyPosted || updated || (watch.longWaitRetry === seq && run.finishedAt))) {
+    // The agent's own update says more than the generic wait notice, but only once it has reached Slack.
+    if (status && (watch.replyPosted || await store.getGatewayGrant(updateSentKey(run.id)) || (watch.longWaitRetry === seq && run.finishedAt))) {
       watch.longWaitThrough = seq
       continue
     }

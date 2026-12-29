@@ -39,6 +39,10 @@ function connectorAuthBlocks(name: string, url: string) {
   ]
 }
 
+/** Shows broadcast and group mentions as text, so a message cannot ping a channel. */
+const withoutBroadcasts = (formatted: string) =>
+  formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
+
 function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const server = new McpServer({ name: "slack", version: "1.0.0" })
   if (!access.wake) {
@@ -104,9 +108,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
         ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
-      const safe = (formatted: string) => access.wake
-        ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
-        : formatted
+      const safe = (formatted: string) => access.wake ? withoutBroadcasts(formatted) : formatted
       const safeText = safe(formatSlackReply(body))
       const tables = slackTableBlocks(body, part => safe(formatSlackPart(part)))
       const sent = await withSlackAuthorship(publisher.author, author => postWithTables(tables, blocks => publisher.client.chat.postMessage({
@@ -142,14 +144,17 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
     }, ({ text }, extra) => result(async () => {
       const { channel, threadTs } = await access.resolve()
       const publisher = await access.publisher(channel)
-      return access.once(extra.requestId, { channel, threadTs, text }, async () => {
+      const receipt = await access.once(extra.requestId, { channel, threadTs, text }, async () => {
         const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
           ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
-          channel, ...(threadTs && { thread_ts: threadTs }), text: formatSlackReply(text), unfurl_links: false, unfurl_media: false,
+          channel, ...(threadTs && { thread_ts: threadTs }), text: withoutBroadcasts(formatSlackReply(text)), unfurl_links: false, unfurl_media: false,
         }))
         if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
         return { channel, ts: sent.ts }
       }, publisher.check)
+      // The update is already posted. Losing the note only lets the generic wait notice through.
+      await access.noteUpdate().catch(() => {})
+      return receipt
     }))
   }
   if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {

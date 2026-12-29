@@ -1,4 +1,4 @@
-import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
+import { definitelyRejected, deliverOnce, digestOf, type Receipt, updateSentKey } from "./delivery.js"
 import { SlackAccessDenied, SlackUploadBadRequest, type SlackRoomDenial } from "./denial.js"
 import { WebAPIPlatformError, type ConversationsInfoResponse, type UsersConversationsResponse, type WebClient } from "@slack/web-api"
 import type { Run, Session } from "@moyai/shared"
@@ -642,6 +642,11 @@ export class SlackToolAccess {
 
   private deliveryKey(requestId: string | number) {
     return `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
+  }
+
+  async noteUpdate() {
+    const key = updateSentKey(this.runId)
+    await this.store.updateGatewayGrant(key, async raw => raw ?? this.box.seal(key, { sent: true }))
   }
 
   // Commit the attempt before crossing the network. If Slack accepts a post

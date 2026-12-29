@@ -2332,13 +2332,22 @@ test("send_update stops when the requester leaves the channel", async t => {
   assert.deepEqual(sends, [])
 })
 
-test("the agent's own update replaces the generic wait notice", async t => {
-  const { store, controls, start, complete, workspace, notices } = await fixture(t)
+test("send_update cannot ping the channel", async t => {
+  const { start, call, sends } = await fixture(t)
+  await start()
+  await call(1, "send_update", { text: "<!channel> <!here> <!subteam^S1> Tests pass." })
+  assert.equal(sends[0].text, "&lt;!channel&gt; &lt;!here&gt; &lt;!subteam^S1&gt; Tests pass.")
+})
+
+for (const delivered of [true, false]) test(`${delivered ? "a delivered update replaces" : "a rejected update keeps"} the generic wait notice`, async t => {
+  const { store, controls, start, call, complete, workspace, notices } = await fixture(t)
   let stream!: ReadableStreamDefaultController<Uint8Array>
   controls.body = new ReadableStream({ start(controller) { stream = controller } })
   const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
   const { sessionId } = await start()
   emit({ type: "tool_call", callId: "update", name: "mcp__slack__send_update", input: {} })
+  const update = await call(1, "send_update", { text: delivered ? "Tests are running." : "x".repeat(301) })
+  assert.equal(Boolean(update.isError), !delivered)
   emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
   emit({ type: "status", code: "long_wait", message: "I’m waiting for the background task to finish." })
   for (let i = 0; i < 100; i++) {
@@ -2346,13 +2355,15 @@ test("the agent's own update replaces the generic wait notice", async t => {
     await delay(5)
   }
   await workspace.recover()
-  assert.deepEqual(notices, [])
+  const wait = delivered ? [] : ["I’m waiting for the background task to finish."]
+  assert.deepEqual(notices, wait)
   emit({ type: "message", text: "Done." })
   emit({ type: "complete", text: "Done." })
   stream.close()
   await complete()
   await workspace.recover()
-  assert.deepEqual(notices, ["Done."])
+  assert.deepEqual(notices, [...wait, "Done."])
+  assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
 })
 
 test("the runner can resolve 'above' without a keyword, including after a live follow-up", async t => {
