@@ -152,7 +152,7 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   // Playwright messages and stacks can include browser inputs and process logs.
   if (error instanceof BrowserActionError) return error.message
   if (signal.aborted && error === signal.reason) return "Browser call cancelled."
-  if (error instanceof PasswordCheckTimeoutError) return "Could not verify the page was clear of private sign-in fields. Take a fresh snapshot."
+  if (error instanceof PasswordCheckTimeoutError) return "The page did not respond, so it could not be checked for private sign-in fields. Take a fresh snapshot, or navigate away if it stays unresponsive."
   if (isBrowserTimeout(error)) return BROWSER_TIMEOUT_MESSAGE
   if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") {
     return "Invalid browser URL. Use a full http:// or https:// web address (or about:blank)."
@@ -193,6 +193,20 @@ function browserNavigationFailure(error: unknown, operation: string) {
 function browserLocatorFailure(error: unknown, operation: string) {
   if (!operation.startsWith("locator.")) return
   if (error instanceof errors.TimeoutError) {
+    // Playwright's call log says why the wait ran out. Read only its fixed phrases: it also quotes page markup.
+    const log = error.message
+    if (/^\s*- waiting for locator\(/m.test(log) && !/^\s*- locator resolved to /m.test(log)) {
+      return { errorClass: "computer.browser_locator_not_found",
+        reason: "No element on the active tab matches that ref. A ref only works on the tab and snapshot that returned it. Take a fresh snapshot and use a ref from it." } as const
+    }
+    // Playwright retries until the deadline, so only the last reason it logged is why the wait ran out.
+    const last = log.match(/^\s*- (?:.* intercepts pointer events|element is not (?:enabled|visible|stable))$/gm)?.at(-1)
+    const blocker = !last ? undefined
+      : last.endsWith("intercepts pointer events") ? "Another element covers it and takes the click. Take a fresh snapshot and dismiss or use that element first."
+      : last.endsWith("not enabled") ? "It is disabled. Take a fresh snapshot and check what enables it."
+      : last.endsWith("not visible") ? "It is not visible. Take a fresh snapshot and reveal it first."
+      : undefined
+    if (blocker) return { errorClass: "computer.browser_element_not_actionable", reason: "The element was found but stayed unready for that action. " + blocker } as const
     return { errorClass: "computer.browser_locator_timeout",
       reason: "Browser operation timed out waiting for the element. Take a fresh snapshot before retrying." } as const
   }
@@ -345,7 +359,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     }
     const snapshotFailure = !cancelled && actionCompleted && !(error instanceof BrowserActionError)
     const locator = !cancelled && !snapshotFailure ? browserLocatorFailure(error, operation) : undefined
-    const network = !cancelled && locator?.errorClass !== "computer.browser_locator_timeout" && isNetworkError(error)
+    const network = !cancelled && !(locator && error instanceof errors.TimeoutError) && isNetworkError(error)
     const classified = network
       ? operation === "page.goto" ? "computer.browser_navigation_network_error" : "computer.browser_network_error"
       : snapshotFailure
@@ -388,22 +402,38 @@ const desktopInput = z.object({
   text: z.string().optional(),
   key: z.string().optional(),
   element_index: z.string().optional(),
-  x: z.number().int().nonnegative().optional(), y: z.number().int().nonnegative().optional(),
+  x: z.number().int().nonnegative().optional().describe("Window coordinate from the element frames in get_app_state. Same for y and the drag points"),
+  y: z.number().int().nonnegative().optional(),
   from_x: z.number().int().nonnegative().optional(), from_y: z.number().int().nonnegative().optional(),
   to_x: z.number().int().nonnegative().optional(), to_y: z.number().int().nonnegative().optional(),
   direction: z.enum(["up", "down"]).optional(),
 })
+
+// OCU answers these before it touches the app. Its own text follows in the result.
+function desktopRejection(reply: string) {
+  if (/^appNotFound\(|\bnot on the accessibility bus\b/.test(reply)) {
+    return failedTool("computer.desktop_app_unavailable", "That app is not available to the desktop tool. Use a name from list_apps. Drive the browser with the browser tool.")
+  }
+  if (/^(?:No app state is available\b|unknown element_index\b|Screenshot omitted\b)/.test(reply)) {
+    return failedTool("computer.desktop_state_required", "Run get_app_state for this app, then act on what it returns.")
+  }
+  if (/^Missing required argument: /.test(reply)) {
+    return failedTool("computer.desktop_invalid_arguments", "The desktop action is missing an argument.")
+  }
+  return failedTool("computer.desktop_action_failed", "Desktop operation failed.")
+}
 
 async function native(display: Display, { action, ...args }: z.infer<typeof desktopInput>) {
   if (action === "open_editor") {
     await display.launchAgentApp("mousepad", ["--disable-server"])
     return text("Opened Mousepad. Inspect it with get_app_state before editing.")
   }
-  const result = await display.native(action, action === "get_app_state" ? { ...args, include_screenshot: false } : args)
+  // OCU refuses every x/y click and drag until it has taken its own window screenshot.
+  const result = await display.native(action, action === "get_app_state" ? { ...args, include_screenshot: true } : args)
   // OCU can attach a screenshot to every tree. Keep screen capture explicit.
   const content = (result.content as CallToolResult["content"]).filter(item => item.type === "text")
   if (result.isError) {
-    const failure = failedTool("computer.desktop_action_failed", "Desktop operation failed.")
+    const failure = desktopRejection(content[0]?.type === "text" ? content[0].text : "")
     return { ...failure, content: [...failure.content, ...content] }
   }
   return { content, isError: !!result.isError }
