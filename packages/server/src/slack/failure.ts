@@ -4,19 +4,21 @@ const maxReasonChars = 300
 const secrets = [
   // The words that follow a scheme's name in prose, as in "Bearer token is missing", are not its credential.
   /\b(?:Bearer|Basic)\s+(?:token\s+)?(?!(?:auth(?:entication|orization)?|tokens?|credentials?|scheme|header|is|was|not|required|missing|invalid|expired)(?![\w~+/=-]|\.\w))[\w.~+/=-]+/gi,
-  // Labeled values, including quoted JSON keys and longer names such as client_secret. Counts such as "tokens: 210000" stay.
-  /(?!tokens["')]*\s*[:=]\s*\d[\d,.]*(?!\S))(?:api[_ -]?key|token|secret|password|passwd|credential|authorization|cookie|signature)s?["')]*(?:\s+(?:provided|received|used))?\s*[:=]\s*(?:\[redacted\]|"[^"]*"?|'[^']*'?|\S+)/gi,
+  // A labeled value can hold spaces or a scheme, so the rest of the line goes too. Counts such as "tokens: 210000" stay.
+  /(?!tokens["')]*\s*[:=]\s*\d[\d,.]*(?![\w~+/=-]))(?:api[_ -]?key|token|secret|password|passwd|credential|authorization|cookie|signature)s?["')]*(?:\s+(?:provided|received|used))?\s*[:=].*/gi,
   /\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|A[KS]IA|AIza)[\w.-]+/gi,
   // Long opaque values, such as key hashes.
   /\b(?=\w*\d)\w{24,}\b/g,
 ]
-const urls = /\b[a-z][a-z\d+.-]*:\/\/\S+/gi
+// Slack also links bare www addresses and emails.
+const links = /\b(?:[a-z][a-z\d+.-]*:\/\/|www\.)\S+|[^\s<>()"']+@[\w-]+\.[\w.-]+/gi
 const internalFailure = /^\s*(?:Runner error \(|Checkpoint failed \(|Could not switch harnesses: )/
 // Hosts, addresses, file paths, database errors and stack frames describe our own systems, not the turn.
 const internals = [
   /\bE(?:CONN[A-Z]+|HOST[A-Z]+|NET[A-Z]+|ADDR[A-Z]+|NOTFOUND|AI_AGAIN|TIMEDOUT|PIPE|NOENT|ACCES|PERM|EXIST|NOTDIR|ISDIR|MFILE|NOSPC|ROFS|BUSY|IO)\b/,
   /\b(?:\d{1,3}\.){3}\d{1,3}\b|\blocalhost\b|\b[\w-]+\.(?:internal|local|svc|cluster)\b/i,
-  /(?:^|[\s'"`(=:])(?:~|\.{1,2})?\/[\w.@-]+\/[\w.@-]/,
+  // API routes such as /v1/chat/completions are not file paths.
+  /(?:^|[\s'"`(=:])(?:(?:~|\.{1,2})\/[\w.@-]|\/(?:home|root|workspace|tmp|var|etc|usr|opt|app|run|proc|srv|mnt|dev|lib|bin|data|Users|private)\/)/,
   /\bviolates [\w-]+ (?:\w+ )?constraint\b|\brelation "|\bsyntax error at or near\b|\bSQLSTATE\b|\bdeadlock detected\b/i,
   /\.(?:[cm]?[jt]sx?|py):\d+/,
 ]
@@ -39,7 +41,7 @@ export function failureReason(error: string): string | undefined {
   // Format characters can hide text.
   let line = innermostMessage(error).trim().replace(wrappers, "").split(/[\r\n]/, 1)[0].replace(/[\p{C}\s]+/gu, " ").trim()
   if (internalFailure.test(error) || internals.some(pattern => pattern.test(line))) return
-  line = line.replace(urls, "[link]")
+  line = line.replace(links, "[link]")
   for (const secret of secrets) line = line.replace(secret, "[redacted]")
   // Angle brackets start Slack mentions and links, and "](" joins a Markdown link.
   line = line.replace(/[<>]/g, "").replace(/\](?=\()/g, "] ").trim()

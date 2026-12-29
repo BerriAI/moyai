@@ -33,23 +33,26 @@ test("a reason cannot ping anyone, leak a credential or run on", () => {
 
 test("labeled credentials are redacted while ordinary words and counts stay", () => {
   for (const [error, reason] of [
-    ["Rejected password=hunter2 now", "Rejected [redacted] now"],
-    ['Rejected {"client_secret": "a b c"}', 'Rejected {"client_[redacted]}'],
+    ["Rejected password=correct horse battery", "Rejected [redacted]"],
     ["Rejected password: 123456", "Rejected [redacted]"],
-    ["Rejected api_key: abc and access_token=def", "Rejected [redacted] and access_[redacted]"],
+    ['Rejected {"client_secret": "a b c"}', 'Rejected {"client_[redacted]'],
     ["Rejected Authorization: Bearer abc", "Rejected [redacted]"],
-    ["Incorrect API key provided: abc.", "Incorrect [redacted]"],
+    ["Rejected Authorization: Token abc def", "Rejected [redacted]"],
     ["Rejected Bearer token abc", "Rejected [redacted]"],
-    [`Invalid key. Key Hash (Token) =${"88dc28d0".repeat(8)}. Unable to find it`, "Invalid key. Key Hash ([redacted] Unable to find it"],
+    ["Incorrect API key provided: abc.", "Incorrect [redacted]"],
+    [`Invalid key. Key Hash (Token) =${"88dc28d0".repeat(8)}. Unable to find it`, "Invalid key. Key Hash ([redacted]"],
     [`Unknown key ${"88dc28d0".repeat(8)}`, "Unknown key [redacted]"],
     ["Basic authentication required", "Basic authentication required"],
     ["Bearer token is missing.", "Bearer token is missing."],
     ["Too many tokens: 210000", "Too many tokens: 210000"],
+    ["Too long (max_tokens=4096)", "Too long (max_tokens=4096)"],
+    ["POST /v1/chat/completions is not supported", "POST /v1/chat/completions is not supported"],
   ]) assert.equal(notice(error), `The task failed: ${reason}`)
 })
 
 test("a posted reason has no links", () => {
-  for (const error of ["Please [sign in](https://evil.example/x?sig=1)", "Please [sign in](evil.example)", "See https://evil.example/x"]) {
+  for (const error of ["Please [sign in](https://evil.example/x?sig=1)", "Please [sign in](evil.example)", "See https://evil.example/x",
+    "See www.evil.example/x", "Ask me@evil.example/x"]) {
     assert.doesNotMatch(formatSlackReply(notice(error)!), /[<>]|evil\.example\/x/)
   }
 })
