@@ -8,6 +8,7 @@ import {
   type PlatformFeatureId,
   type PlatformToolCatalog,
   type ResolvedPlatformFeatures,
+  type Session,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
@@ -44,18 +45,25 @@ export class PlatformToolRegistry {
   }
 }
 
+/** These resume the session later without its owner, which a session on the owner's computer never does. */
+const WAKING_TOOLS = [
+  "schedule_task", "watch", "list_scheduled_tasks", "cancel_scheduled_task", "goal_create", "goal_update", "goal_status",
+  "create_session", "delegate_to_bot",
+]
+
 /** Whether some connected Git provider can deliver watch events. */
 type WebhookAvailability = { webhookConfigured(): Promise<boolean> }
 
-export async function platformToolCatalog(webhooks: WebhookAvailability): Promise<PlatformToolCatalog> {
-  if (await webhooks.webhookConfigured()) return PLATFORM_TOOLS_CATALOG
-  const { features } = PLATFORM_TOOLS_CATALOG
+export async function platformToolCatalog(webhooks: WebhookAvailability, session?: Pick<Session, "computerId">): Promise<PlatformToolCatalog> {
+  const hidden = new Set([
+    ...(await webhooks.webhookConfigured() ? [] : ["watch"]),
+    ...(session?.computerId ? WAKING_TOOLS : []),
+  ])
+  if (!hidden.size) return PLATFORM_TOOLS_CATALOG
   return {
     ...PLATFORM_TOOLS_CATALOG,
-    features: {
-      ...features,
-      schedules: { ...features.schedules, tools: features.schedules.tools.filter(tool => tool.name !== "watch") },
-    },
+    features: Object.fromEntries(Object.entries(PLATFORM_TOOLS_CATALOG.features)
+      .map(([id, feature]) => [id, { ...feature, tools: feature.tools.filter(tool => !hidden.has(tool.name)) }])) as PlatformToolCatalog["features"],
   }
 }
 

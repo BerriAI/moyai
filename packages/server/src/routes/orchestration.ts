@@ -29,6 +29,7 @@ import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
+import { OWNER_ONLY } from "../runtime/local-sessions.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -351,12 +352,13 @@ export function registerOrchestration(
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
-    const catalog = await platformToolCatalog(orchestrator.git)
+    const catalog = await platformToolCatalog(orchestrator.git, caller)
     const registry = new PlatformToolRegistry(callerRole, undefined, catalog)
     const server = alwaysLoadTools(new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: [
         ORCHESTRATION_INSTRUCTIONS,
+        caller.computerId ? "This session runs on its owner's computer. It works only when the owner writes to it, so it has no tools for timers, goals, watches, child sessions or bots." : "",
         registry.allows("watch") ? "Use watch for GitHub events." : "",
         canCallApi && registry.allows("moyai_api")
           ? "For anything else the owner can do in the Moyai web app, such as creating or editing bots, profiles or admin settings, call moyai_api_routes and then moyai_api."
@@ -956,6 +958,7 @@ export function registerOrchestration(
           message: "Do not retry this session ID. Call list_sessions to find a session in your scope.",
         }, "orchestration.not_found_or_inaccessible")
       }
+      if (target.computerId) return textResult({ error: OWNER_ONLY }, "orchestration.scope_denied")
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
         const inSubtree = collectDescendantIds(caller.id, owned).has(target.id)
@@ -1132,6 +1135,7 @@ export function registerOrchestration(
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
+      if (target.computerId) return textResult({ error: OWNER_ONLY }, "orchestration.scope_denied")
       const interrupted = await orchestrator.interruptSession(target.id)
       return textResult({ sessionId: target.id, interrupted })
     })
@@ -1151,6 +1155,7 @@ export function registerOrchestration(
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
+      if (target.computerId) return textResult({ error: OWNER_ONLY }, "orchestration.scope_denied")
       try {
         const deleted = await orchestrator.deleteSession(target.id)
         return textResult({ sessionId: target.id, deleted })

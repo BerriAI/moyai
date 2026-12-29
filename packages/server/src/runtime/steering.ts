@@ -49,6 +49,8 @@ export async function steer(
   const { sessionId, operationKey, message, prompt } = input
   const session = await store.getSession(sessionId)
   if (!session || session.userId !== input.userId) return "uncertain"
+  // Admission then explains the refusal. See enqueueTurn.
+  if (session.computerId && !(input.webFollowup && input.userAuthored)) return input.webFollowup ? "pending" : "uncertain"
   const hash = (value: string) => createHash("sha256").update(value).digest("hex")
   const id = steeringOperationId(sessionId, operationKey)
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
