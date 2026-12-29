@@ -9,7 +9,10 @@ import { promisify } from "node:util"
 import { chromium, type BrowserContext, type Page } from "playwright-core"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
-import { agentIsolation, control, isolatedHarness, resetSubscription, signalIsolatedHarness } from "../agent-isolation.js"
+import {
+  agentIsolation, browserDownloads, browserExecutable, browserProfile, control, isolatedHarness, prepareBrowser,
+  resetBrowser, resetSubscription, signalIsolatedHarness,
+} from "../agent-isolation.js"
 
 const exec = promisify(execFile)
 const terminalArgs = [
@@ -51,6 +54,7 @@ export class Display {
   private terminal?: ChildProcess
   private isolatedTerminal = false
   private accessDir?: string
+  private isolatedBrowser = false
   readonly env: Record<string, string>
 
   private constructor(readonly dir: string, private readonly helpers: Set<number>, screenId: string) {
@@ -85,15 +89,19 @@ export class Display {
         const config = join(display.dir, "a11y.conf")
         await writeFile(config, `<busconfig>
           <include>/usr/share/defaults/at-spi2/accessibility.conf</include>
-          <policy context="default"><allow user="moyai-agent"/></policy>
+          <policy context="default"><allow user="moyai-agent"/><allow user="moyai-browser"/></policy>
         </busconfig>`)
         await display.launch("dbus-daemon", ["--nofork", `--config-file=${config}`, `--address=${env.AT_SPI_BUS_ADDRESS}`])
       }
       await display.waitForXvfb(xvfb)
       await display.launch("openbox", ["--sm-disable"])
-      // Name the one account allowed on each desktop. A shared cookie would let
-      // the subscription CLI drive the agent's desktop and its runner-owned browser.
-      if (agentIsolation && !subscription) await display.run("xhost", "+si:localuser:moyai-agent")
+      // Name the accounts allowed on each desktop. A shared cookie would let
+      // the subscription CLI drive the agent's desktop and its browser.
+      if (agentIsolation && !subscription) {
+        await display.run("xhost", "+si:localuser:moyai-agent", "+si:localuser:moyai-browser")
+        display.isolatedBrowser = true
+        await resetBrowser()
+      }
       if (subscription && agentIsolation) {
         // The CLI runs model-driven commands. Give it its own UID and home so it
         // cannot read the runner, and the agent cannot read its sign-in.
@@ -215,8 +223,12 @@ export class Display {
     signal?.throwIfAborted()
     if (!this.browser) {
       // Playwright owns a private pipe to the visible Chromium. No debug port.
-      const context = await chromium.launchPersistentContext(join(this.dir, "chromium"), {
-        executablePath: "/usr/bin/chromium", chromiumSandbox: true,
+      // The agent drives this browser. Run it under its own UID, so a page it
+      // opens never reads the runner's files or starts a program as the runner.
+      if (this.isolatedBrowser) await prepareBrowser()
+      const context = await chromium.launchPersistentContext(this.isolatedBrowser ? browserProfile : join(this.dir, "chromium"), {
+        executablePath: this.isolatedBrowser ? browserExecutable : "/usr/bin/chromium", chromiumSandbox: true,
+        ...(this.isolatedBrowser && { downloadsPath: browserDownloads }),
         headless: false, viewport: null, env: this.env,
         args: ["--start-maximized", "--disable-dev-shm-usage", "--disable-background-networking"],
         timeout: 15000,
@@ -275,7 +287,12 @@ export class Display {
       await stopped
     }
     await this.ocu?.close().catch(() => {})
-    await this.browser?.close().catch(() => {})
+    const browserClosed = this.browser?.close().catch(() => {})
+    if (this.isolatedBrowser) {
+      // The runner cannot signal the browser's UID. Give it a moment to exit, then stop everything it started.
+      await Promise.race([browserClosed, sleep(5000, undefined, { ref: false })])
+      await resetBrowser().catch(error => { failure ??= error })
+    } else await browserClosed
     await Promise.all([...this.children].map(async ([child, isolated]) => {
       const pid = child.pid
       if (!pid || child.exitCode !== null || child.signalCode) return

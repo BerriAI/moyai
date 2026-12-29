@@ -107,6 +107,49 @@ it("never starts a program from desktop input to the window manager", async () =
   }
 })
 
+it("keeps the desktop browser off the runner account and open across agent resets", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async t => {
+  const exec = promisify(execFile)
+  const { control, resetAgent } = await import("../dist/agent-isolation.js")
+  const upload = `/workspace/upload-${randomUUID()}.txt`
+  const saved = `/workspace/saved-${randomUUID()}.txt`
+  t.after(() => Promise.all([upload, saved].map(path => rm(path, { force: true }))))
+  await writeFile(upload, "from the workspace", { mode: 0o640 })
+  const display = await Display.start()
+  try {
+    const page = await display.page()
+    await page.goto(`data:text/html,<title>ready</title><input id="draft"><input id="file" type="file">
+      <a download="report.txt" href="data:text/plain,downloaded">Download</a>`)
+    await page.fill("#draft", "unsent text")
+    await page.setInputFiles("#file", upload)
+    assert.equal(await page.evaluate("document.querySelector('#file').files[0].text()"), "from the workspace")
+    const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")])
+    assert.equal(await download.failure(), null)
+    for (const preserveHome of [false, true]) {
+      await resetAgent({ preserveHome })
+      assert.equal(await display.page(), page)
+      assert.equal(await page.inputValue("#draft"), "unsent text")
+    }
+    // The agent drives this browser, so none of it may hold the runner's access to files.
+    const processes = async () => (await exec("ps", ["-eo", "uid=,comm="])).stdout.split("\n")
+      .map(line => line.trim().split(/\s+/))
+    const owners = (await processes()).filter(([, name]) => name === "chromium").map(([uid]) => uid)
+    assert.ok(owners.length > 0)
+    assert.deepEqual([...new Set(owners)], ["1003"])
+    for (const name of ["home", "profile", "downloads"]) {
+      await exec(control, ["exec", "/usr/bin/test", "!", "-r", "/home/moyai-browser/" + name], { env: {} })
+    }
+    // A file saved from the browser into the workspace is for the agent too.
+    await exec(control, ["browser", "exec", "/usr/bin/touch", saved], { env: {} })
+    await exec(control, ["exec", "/usr/bin/test", "-w", saved], { env: {} })
+    await display.close()
+    assert.deepEqual((await processes()).filter(([uid, name]) => uid === "1003" && name !== ""), [])
+    await assert.rejects(stat("/home/moyai-browser/profile"), { code: "ENOENT" })
+  } finally {
+    await display.close()
+    await resetAgent()
+  }
+})
+
 it("keeps the subscription account off the agent desktop", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async () => {
   const { control } = await import("../dist/agent-isolation.js")
   const display = await Display.start()
@@ -117,7 +160,7 @@ it("keeps the subscription account off the agent desktop", { skip: process.env.M
     const open = (...account) => promisify(execFile)(control,
       [...account, "exec", "/usr/bin/env", cookie, "/usr/bin/xdpyinfo", "-display", ":99"], { env: {} })
     assert.match((await open()).stdout, /name of display:\s+:99/)
-    // Its browser runs as the runner and can open the runner's private files.
+    // The agent's desktop is not the subscription account's to drive.
     await assert.rejects(open("subscription"), /unable to open display/)
   } finally {
     await display.close()
