@@ -3,7 +3,6 @@ import { adminMcpSession } from "../credentials/gateway.js"
 import { manageGateway } from "../gateway/management.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { setTimeout as sleep } from "node:timers/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { botMcpServers, hasInlineMcp, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
@@ -82,31 +81,6 @@ const mcpToolCauses = {
   tool_failed: "Connector did not provide a safe error detail",
 }
 type McpToolCode = keyof typeof mcpToolCauses
-
-// A rate-limited read is repeated here, where the connector's retry time is
-// known, instead of costing the model a failed call and another turn. A tool
-// counts as a read only when every tools/list this process relayed for the
-// same user, endpoint and connector scope marked it readOnlyHint, so one
-// caller's listing never vouches for another caller's tool of the same name.
-// A write is never repeated: the limit may have been hit after part of it ran.
-const MCP_RATE_LIMIT_RETRIES = 2
-const MCP_RATE_LIMIT_MAX_WAIT_MS = 10_000
-const MCP_READ_ONLY_SCOPE_LIMIT = 1000
-const readOnlyTools = new Map<string, Map<string, boolean>>()
-
-function recordReadOnlyTools(scope: string, tools: unknown) {
-  if (!Array.isArray(tools)) return
-  let known = readOnlyTools.get(scope)
-  if (!known) {
-    // Forgetting the oldest scope only costs it the retry.
-    if (readOnlyTools.size >= MCP_READ_ONLY_SCOPE_LIMIT) readOnlyTools.delete(readOnlyTools.keys().next().value!)
-    readOnlyTools.set(scope, known = new Map())
-  }
-  for (const tool of tools as { name?: unknown; annotations?: { readOnlyHint?: unknown } }[]) {
-    if (typeof tool?.name !== "string") continue
-    known.set(tool.name, known.get(tool.name) !== false && tool.annotations?.readOnlyHint === true)
-  }
-}
 
 // How long the connector asked the caller to wait, in whole seconds, from a
 // Retry-After value or wording such as "Please retry after 1 seconds". A
@@ -276,7 +250,7 @@ async function inspectMcpToolReply(source: Readable, id: string | number) {
   })(), { objectMode: false }) }
 }
 
-function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: McpToolFailure) => Promise<object>) {
+function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: McpToolFailure) => object) {
   async function* events() {
     let pending = ""
     let record: string[] = []
@@ -309,7 +283,7 @@ function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (f
           failure = undefined
           parser.feed(record.join("").replace(/\r\n?/g, "\n"))
           if (failure) {
-            const payload = "data: " + JSON.stringify(await rewrite(failure)) + ending
+            const payload = "data: " + JSON.stringify(rewrite(failure)) + ending
             const data = record.findIndex(field => dataField.test(field))
             for (const [index, field] of record.entries()) {
               if (index === data) yield payload
@@ -872,59 +846,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
         const mcpToolFailure = (failure: McpToolFailure) =>
           reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(failure))
-        let redispatch: ((signal: AbortSignal) => Promise<Response>) | undefined
-        let readOnlyScope: string | undefined
-        let rateLimitRetries = 0
-        // Returns the retried call's JSON-RPC reply, or the failure to report.
-        const retryRateLimited = async (failure: McpToolFailure): Promise<{ failure: McpToolFailure } | { message: object }> => {
-          const tool = rpc?.params?.name
-          while (failure.code === "rate_limited" && redispatch && mcpToolCallId !== undefined &&
-              rateLimitRetries < MCP_RATE_LIMIT_RETRIES && typeof tool === "string" && readOnlyScope !== undefined &&
-              readOnlyTools.get(readOnlyScope)?.get(tool)) {
-            const wait = failure.retryAfter === undefined ? 1000 * 2 ** rateLimitRetries : failure.retryAfter * 1000
-            if (wait > MCP_RATE_LIMIT_MAX_WAIT_MS) break
-            // Jitter keeps calls that were limited together from retrying together.
-            try { await sleep(wait + Math.random() * 250, undefined, { signal: abort.signal }) } catch { break }
-            relaySpan.setAttribute("moyai.gateway.mcp_rate_limit_retries", ++rateLimitRetries)
-            let retried: Response
-            try {
-              retried = await redispatch(abort.signal)
-            } catch (error) {
-              const code = abort.signal.aborted ? undefined : mcpConnectionErrorCode(error)
-              if (!code) throw error
-              return { failure: { code } }
-            }
-            relaySpan.setAttribute("http.response.status_code", retried.status)
-            if (!retried.ok) {
-              void retried.body?.cancel().catch(() => {})
-              // A 404 can also mean the upstream MCP session expired. The limit
-              // is reported, and the caller's next call gets that 404 itself.
-              if (retried.status === 404 && request.headers["mcp-session-id"] !== undefined) break
-              failure = mcpToolHttpFailure(retried)
-              continue
-            }
-            let message: object
-            try {
-              message = await jsonRpcReply(retried, mcpToolCallId)
-            } catch {
-              return { failure: { code: "upstream_error" } }
-            }
-            const next = mcpToolError(message, mcpToolCallId)
-            if (!next) return { message }
-            failure = next
-          }
-          return { failure }
-        }
-        const mcpToolOutcome = async (failure: McpToolFailure) => {
-          const outcome = await retryRateLimited(failure)
-          return "message" in outcome ? outcome.message : mcpToolFailurePayload(outcome.failure)
-        }
-        const sendMcpToolOutcome = async (failure: McpToolFailure) => {
-          const payload = await mcpToolOutcome(failure)
-          if (!spanEnded) relaySpan.setStatus({ code: SpanStatusCode.OK })
-          endSpan()
-          return reply.code(200).header("cache-control", "no-store").send(payload)
-        }
         const mcpFailure = (status: number, code: string | undefined, cause: string, retryable: boolean) => {
           relaySpan.setAttribute("http.response.status_code", status)
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
@@ -1149,8 +1070,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               sendMcp(access.userId, path, {
                 method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body), signal,
               }, revision))
-            redispatch = dispatch
-            readOnlyScope = JSON.stringify([access.userId, path, headers.get("x-mcp-servers")])
             const closeUpstreamSession = (id: string) => {
               const sessionHeaders = new Headers(headers)
               sessionHeaders.set("mcp-session-id", id)
@@ -1259,7 +1178,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           if (mcpToolCallId !== undefined && response.status >= 400 && response.status <= 599 &&
             !(response.status === 404 && mcpSession !== undefined)) {
             void response.body?.cancel().catch(() => {})
-            return sendMcpToolOutcome(mcpToolHttpFailure(response))
+            return mcpToolFailure(mcpToolHttpFailure(response))
           }
           if (!response.ok || (!mcp && !script && !response.body)) {
             stopKeepAlive()
@@ -1341,7 +1260,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               throw error
             })
-            if (!("error" in message)) recordReadOnlyTools(readOnlyScope!, message.result.tools)
             if (toolListKey && response.status === 200 && !response.headers.has("mcp-session-id") &&
                 !("error" in message) && !("nextCursor" in message.result)) {
               storeToolList(toolListKey, message)
@@ -1354,10 +1272,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           let source = Readable.fromWeb(response.body)
           if (mcpToolCallId !== undefined && response.status === 200) {
             if (isEventStream) {
-              source = rewriteMcpToolEvents(source, mcpToolCallId, mcpToolOutcome)
+              source = rewriteMcpToolEvents(source, mcpToolCallId, mcpToolFailurePayload)
             } else {
               const inspected = await inspectMcpToolReply(source, mcpToolCallId)
-              if (inspected.failure) return sendMcpToolOutcome(inspected.failure)
+              if (inspected.failure) return mcpToolFailure(inspected.failure)
               source = inspected.source
             }
           }
