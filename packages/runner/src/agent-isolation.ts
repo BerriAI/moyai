@@ -51,7 +51,7 @@ export const browserDownloads = "/home/moyai-browser/downloads"
 
 export async function prepareBrowser() {
   await exec(control, ["browser", "stop"], { timeout: 10_000, env: {} })
-  await exec(control, ["browser", "exec", "/bin/mkdir", "-p", browserProfile, browserDownloads], { timeout: 10_000, env: {} })
+  await exec(control, ["browser", "exec", "/bin/mkdir", "-p", "-m", "700", browserProfile, browserDownloads], { timeout: 10_000, env: {} })
 }
 
 export async function resetBrowser() {

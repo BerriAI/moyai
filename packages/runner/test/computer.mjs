@@ -111,7 +111,8 @@ it("keeps the desktop browser off the runner account and open across agent reset
   const exec = promisify(execFile)
   const { control, resetAgent } = await import("../dist/agent-isolation.js")
   const upload = `/workspace/upload-${randomUUID()}.txt`
-  t.after(() => rm(upload, { force: true }))
+  const saved = `/workspace/saved-${randomUUID()}.txt`
+  t.after(() => Promise.all([upload, saved].map(path => rm(path, { force: true }))))
   await writeFile(upload, "from the workspace", { mode: 0o640 })
   const display = await Display.start()
   try {
@@ -134,7 +135,12 @@ it("keeps the desktop browser off the runner account and open across agent reset
     const owners = (await processes()).filter(([, name]) => name === "chromium").map(([uid]) => uid)
     assert.ok(owners.length > 0)
     assert.deepEqual([...new Set(owners)], ["1003"])
-    await exec(control, ["exec", "/usr/bin/test", "!", "-r", "/home/moyai-browser/profile"], { env: {} })
+    for (const name of ["home", "profile", "downloads"]) {
+      await exec(control, ["exec", "/usr/bin/test", "!", "-r", "/home/moyai-browser/" + name], { env: {} })
+    }
+    // A file saved from the browser into the workspace is for the agent too.
+    await exec(control, ["browser", "exec", "/usr/bin/touch", saved], { env: {} })
+    await exec(control, ["exec", "/usr/bin/test", "-w", saved], { env: {} })
     await display.close()
     assert.deepEqual((await processes()).filter(([uid, name]) => uid === "1003" && name !== ""), [])
     await assert.rejects(stat("/home/moyai-browser/profile"), { code: "ENOENT" })

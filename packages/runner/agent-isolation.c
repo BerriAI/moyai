@@ -81,7 +81,7 @@ int main(int argc, char **argv) {
     if (setgroups(1, groups) || setresgid(gid, gid, gid) ||
         setresuid(uid, uid, uid) ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return 1;
-    umask(browser ? 0077 : 0002);
+    umask(0002);
     if (signal_group) {
         char *end;
         long group = strtol(argv[2], &end, 10);
@@ -105,6 +105,12 @@ int main(int argc, char **argv) {
             nanosleep(&delay, NULL);
         }
         return 1;
+    }
+    // The runner needs to reach the browser's profile by path, so only the
+    // directories inside that home are private.
+    if (browser) {
+        home = BROWSER_HOME "/home";
+        if (mkdir(home, 0700) && errno != EEXIST) return 1;
     }
     char config[64], data[64], cache[64], state[64];
     snprintf(config, sizeof config, "%s/.config", home);
