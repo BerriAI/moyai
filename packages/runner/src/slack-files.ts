@@ -14,13 +14,16 @@ const result = (text: string, isError = false) => ({ content: [{ type: "text" as
 const deliveryUnconfirmed = "File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically."
 // A second send_file call is a new request, so it posts a second copy. Both results say when resending is right.
 // The upload ran, but Slack had not listed the share when the server stopped polling for it.
+// The file goes to the thread by default, but topLevel or an explicit channel posts it elsewhere.
+const checkDestination = "First read the place this call posted to: the channel itself if you set topLevel or passed a channel without threadTs, " +
+  "otherwise the thread. Resend only if the file is missing there."
 const shareUnverified = "The upload ran, but Moyai could not confirm that Slack posted the file in the conversation before it stopped checking. " +
   "It may already be there or appear shortly. Do not call send_file again for this file yet: a new call posts a duplicate. " +
-  "Read the Slack thread first and resend only if the file is missing."
+  checkDestination
 // The request itself broke, so nothing is known about the upload.
 const deliveryUnknown = "The connection to Moyai dropped before the upload was confirmed, so the file may or may not have been posted. " +
   "Do not call send_file again for this file yet: a new call can post a duplicate. " +
-  "Read the Slack thread first and resend only if the file is missing."
+  checkDestination
 
 const uploadDenial = z.object({ reason: SlackUploadDenial })
 const uploadInvalid = z.object({ reason: SlackUploadInvalid })
