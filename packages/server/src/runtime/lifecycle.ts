@@ -3361,7 +3361,7 @@ export class SessionOrchestrator {
                   // the first thing a person can see (thinking, a tool call, a plan, a wait
                   // notice or text) against the first reply text.
                   ...(!run.operationKey.startsWith(wakePrefix) && {
-                    "moyai.run.first_activity_ms": Math.max(0, Date.now() - startedAt),
+                    "moyai.run.first_activity_ms": Math.max(0, now - startedAt),
                   }),
                 }
                 span.setAttributes(attributes).addEvent("runner_first_output", attributes)
