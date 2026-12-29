@@ -191,9 +191,10 @@ type MergeState = {
   reviewDecision?: string
   isInMergeQueue?: boolean
   isMergeQueueEnabled?: boolean
-  statusCheckRollup?: { contexts?: { nodes?: Array<{
-    isRequired?: boolean; status?: string; conclusion?: string; state?: string
-  } | null> } }
+  statusCheckRollup?: { contexts?: {
+    nodes?: Array<{ isRequired?: boolean; status?: string; conclusion?: string; state?: string } | null>
+    pageInfo?: { hasPreviousPage?: boolean }
+  } }
 }
 
 const pendingCheckRuns = new Set(["REQUESTED", "QUEUED", "IN_PROGRESS", "WAITING", "PENDING"])
@@ -209,11 +210,12 @@ function mergeStateBlocker(pr: MergeState | null | undefined): { blocker: MergeB
     return { blocker: "required_reviews", hint: "Address the requested changes and get the required approvals before merging." }
   }
   if (pr.reviewDecision === "REVIEW_REQUIRED") return { blocker: "required_reviews" }
-  if (pr.statusCheckRollup?.contexts?.nodes?.some(check => check?.isRequired === true &&
+  const contexts = pr.statusCheckRollup?.contexts
+  if (contexts?.nodes?.some(check => check?.isRequired === true &&
     (blockingCommitStatuses.has(check.state ?? "") || pendingCheckRuns.has(check.status ?? "") ||
       (check.status === "COMPLETED" && failedCheckRuns.has(check.conclusion ?? ""))))) return { blocker: "required_checks" }
   if (pr.isInMergeQueue === true) return { blocker: "merge_queue", hint: "Wait for the merge queue instead of merging directly." }
-  if (pr.isMergeQueueEnabled === true) return { blocker: "merge_queue" }
+  if (pr.isMergeQueueEnabled === true && contexts?.pageInfo?.hasPreviousPage !== true) return { blocker: "merge_queue" }
 }
 
 async function readMergeState(github: GitHubAccess, userId: string, repository: string, prNumber: number, signal: AbortSignal) {
@@ -227,6 +229,7 @@ async function readMergeState(github: GitHubAccess, userId: string, repository: 
             state isDraft mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue
             statusCheckRollup {
               contexts(last:100) {
+                pageInfo { hasPreviousPage }
                 nodes {
                   ... on CheckRun { isRequired(pullRequestNumber:$number) status conclusion }
                   ... on StatusContext { isRequired(pullRequestNumber:$number) state }
@@ -239,16 +242,18 @@ async function readMergeState(github: GitHubAccess, userId: string, repository: 
       variables: { owner, name, number: prNumber },
     }),
   })
-  const payload = await readApiJson<{ data?: { repository?: { pullRequest?: MergeState | null } } }>(response)
+  const payload = await readApiJson<{ errors?: unknown[]; data?: { repository?: { pullRequest?: MergeState | null } } }>(response)
+  if (payload?.errors?.length) return
   return payload?.data?.repository?.pullRequest
 }
 
 async function directMergeRefusal(error: unknown, github: GitHubAccess, userId: string, repository: string, prNumber: number) {
   if (!(error instanceof GitHubApiError) || error.upstream?.statusCode !== 405) return
-  const texts = [error.message, ...(error.upstreamErrors ?? [])]
+  const texts = [error.message.replace(/^GitHub API error \(405\): /, ""), ...(error.upstreamErrors ?? [])]
   const explicit = directMergeRefusals.find(([pattern]) => texts.some(text => pattern.test(text)))?.[1]
   let diagnosis: ReturnType<typeof mergeStateBlocker> = explicit ? { blocker: explicit } : undefined
   if (!diagnosis) {
+    if (texts.some(text => !/^\s*(?:pull request is not mergeable\.?|HTTP 405)?\s*$/i.test(text))) return
     const signal = AbortSignal.timeout(MERGE_STATE_TIMEOUT_MS)
     const lookup = readMergeState(github, userId, repository, prNumber, signal)
     try {

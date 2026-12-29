@@ -564,6 +564,28 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     }
   })
 
+  it("does not look up merge state for an unrecognized specific refusal", async t => {
+    const reason = "Squash merges are not allowed on this repository."
+    let refusal: unknown
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+      if (path.endsWith("/pulls/10/merge")) return json(refusal, 405)
+      if (path === "/graphql") return json({ data: { repository: { pullRequest: { state: "OPEN", isDraft: true } } } })
+    })
+    t.after(() => app.close())
+    for (const body of [
+      { message: reason },
+      { message: "Pull Request is not mergeable", errors: [{ message: reason }] },
+    ]) {
+      refusal = body
+      const start = requests.length
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10 },
+        /^Moyai tool error: github\.merge_pr_http_405_not_mergeable\nGitHub HTTP 405: not_mergeable\. The pull request cannot be merged\. Resolve conflicts or failing merge requirements first\.$/)
+      assert.deepEqual(requests.slice(start).filter(r => r.path.includes("/pulls/10") || r.path === "/graphql")
+        .map(r => [r.method, r.path]), [["PUT", "/repos/Example/repo-1/pulls/10/merge"]])
+    }
+  })
+
   it("looks up a direct merge blocker once after a generic refusal and keeps the 405 if inconclusive", async t => {
     const exporter = new InMemorySpanExporter()
     const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -571,21 +593,26 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     let span = tracer.getTracer("test").startSpan("tool")
     t.mock.method(trace, "getActiveSpan", () => span)
     let lookup: Record<string, unknown> | null = null
+    let lookupErrors: Array<{ message: string }> | undefined
+    let refusalMessage = ""
     const { app, run, mcpToken, requests } = await createLiveFixture((path, body, init) => {
       if (path.endsWith("/pulls/10/merge")) {
-        return json({ message: "Pull Request is not mergeable: Private upstream detail" }, 405)
+        return json({ message: refusalMessage }, 405)
       }
       if (path !== "/graphql") return
       assert.deepEqual(body.variables, { owner: "Example", name: "repo-1", number: 10 })
       assert.ok(init?.signal)
       assert.match(body.query ?? "", /isRequired\(pullRequestNumber:\s*\$number\)/)
+      assert.match(body.query ?? "", /pageInfo\s*\{\s*hasPreviousPage\s*\}/)
       if (!lookup) return json({ errors: [{ message: "Private lookup detail" }] }, 502)
-      return json({ data: { repository: { pullRequest: { state: "OPEN", mergeStateStatus: "BLOCKED", ...lookup } } } })
+      return json({ data: { repository: { pullRequest: { state: "OPEN", mergeStateStatus: "BLOCKED", ...lookup } } },
+        errors: lookupErrors })
     })
     t.after(() => app.close())
     const checks = (...nodes: unknown[]) => ({ statusCheckRollup: { contexts: { nodes } } })
-    for (const [snapshot, blocker, hint] of [
+    for (const [snapshot, blocker, hint, errors, message] of [
       [{ isDraft: true }, "draft", "Mark the pull request ready for review"],
+      [{ isDraft: true }, "draft", "Mark the pull request ready for review", undefined, ""],
       [{ mergeable: "CONFLICTING" }, "conflicts", "Resolve the merge conflicts"],
       [{ mergeStateStatus: "DIRTY" }, "conflicts", "Resolve the merge conflicts"],
       [{ mergeStateStatus: "BEHIND" }, "behind_base", "Update the pull request branch"],
@@ -595,13 +622,18 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         "required_checks", "Wait for required checks"],
       [checks({ isRequired: true, state: "PENDING" }), "required_checks", "Wait for required checks"],
       [{ isMergeQueueEnabled: true }, "merge_queue", "Add the pull request to the merge queue"],
+      [{ isMergeQueueEnabled: true, statusCheckRollup: { contexts: { nodes: [], pageInfo: { hasPreviousPage: true } } } },
+        undefined, undefined],
       [{ isInMergeQueue: true, isMergeQueueEnabled: true }, "merge_queue", "Wait for the merge queue"],
       [checks({ isRequired: false, status: "COMPLETED", conclusion: "FAILURE" },
         { isRequired: true, status: "COMPLETED", conclusion: "SKIPPED" }), undefined, undefined],
       [{}, undefined, undefined],
+      [{ isDraft: true }, undefined, undefined, [{ message: "Private lookup detail" }]],
       [null, undefined, undefined],
     ] as const) {
       lookup = snapshot
+      lookupErrors = errors ? [...errors] : undefined
+      refusalMessage = message ?? "Pull Request is not mergeable."
       span = tracer.getTracer("test").startSpan("tool")
       const start = requests.length
       await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
