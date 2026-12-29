@@ -1,18 +1,16 @@
 import { homedir } from "node:os"
 import { emitKeypressEvents } from "node:readline"
 
-// The terminal app's colors and mascot (packages/cli/src/theme.ts and repl.ts). Setup runs before anything is built, so it keeps its own copy.
+// The terminal app's colors and logo (packages/cli/src/theme.ts and repl.ts). Setup runs before anything is built, so it keeps its own copy.
 const PALETTE = {
   dark: { accent: "#8794ff", muted: "#9a9eab", danger: "#f87171", success: "#4ade80", warning: "#fbbf24" },
   light: { accent: "#0117be", muted: "#6b7080", danger: "#b91c1c", success: "#15803d", warning: "#b45309" },
 }
-const MO = [
-  "....lllll....", "..lllllllll..", ".lllllllllll.", ".bbbbbbbbbbb.", ".bbiwbbbiwbb.", ".bbiibbbiibb.",
-  ".bppbbbbbppb.", ".bbbibbbibbb.", ".bbbbiiibbbb.", "..bbbbbbbbb..", "...bbbbbbb...", "...bb...bb...",
+const LOGO = [
+  ".....#######....", "....#########...", "....##########..", ".##.###########.", ".##.###.....###.", ".##.####.##.....",
+  ".##.####.###....", ".##.####.####...", ".##.####.#####..", ".##.#####.......", "....##########..", "....######......",
+  "....#########...", "....#.#######...", "..###.########..", ".####.#########.",
 ]
-const INK = { l: "#8794ff", b: "#3a4cff", i: "#0b1033", w: "#ffffff", p: "#ff9ecb" }
-const SPARKLES = [["✦ ", "  "], ["  ", " ✧"], ["  ", "  "], ["· ", "  "], ["  ", " ✦"], ["  ", "  "]]
-const PLAIN_MO = ["  ✦ ╭───────╮  ", "    │ ◕   ◕ │ ✧", "  · │   ‿   │  ", "    ╰─┬───┬─╯ ✦"]
 
 const rgb = hex => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)).join(";")
 const visible = text => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").length
@@ -22,15 +20,13 @@ function createTheme(color, light) {
   const palette = PALETTE[light ? "light" : "dark"]
   const wrap = (open, close) => text => color && text ? `\x1b[${open}m${text}\x1b[${close}m` : text
   const paint = name => wrap(`38;2;${rgb(palette[name])}`, "39")
-  const pixels = (top, bottom) => !top && !bottom ? " "
-    : !top ? `\x1b[38;2;${rgb(bottom)}m▄\x1b[39m`
-    : `\x1b[38;2;${rgb(top)}${bottom ? `;48;2;${rgb(bottom)}` : ""}m▀\x1b[39;49m`
   return {
     accent: paint("accent"), muted: paint("muted"), danger: paint("danger"), success: paint("success"), warning: paint("warning"),
     bold: wrap("1", "22"), inverse: wrap("7", "27"),
-    mascot: () => !color ? PLAIN_MO : SPARKLES.map(([before, after], row) => paint("warning")(before)
-      + [...MO[row * 2]].map((top, column) => pixels(INK[top] ?? "", INK[MO[row * 2 + 1][column]] ?? "")).join("")
-      + paint("warning")(after)),
+    mascot: () => Array.from({ length: LOGO.length / 2 }, (_, row) => [...LOGO[row * 2]].map((top, column) => {
+      const bottom = LOGO[row * 2 + 1][column]
+      return top === "#" ? (bottom === "#" ? "█" : "▀") : bottom === "#" ? "▄" : " "
+    }).join("")),
   }
 }
 
@@ -135,12 +131,12 @@ export async function setup({ input, output, env, file, saved }) {
   const total = Math.min(columns(), 72)
   const side = theme.accent("│")
   const heading = ` ${theme.bold(theme.accent("Moyai"))} ${theme.muted("setup")} `
-  // The mascot is taller than the text in color and shorter without, so each is padded to the other.
+  // The logo is taller than the text, which sits beside its middle.
   const height = Math.max(mascot.length, about.length)
   const blank = " ".repeat(visible(mascot[0]))
   const body = total >= 60
     ? Array.from({ length: height }, (_, index) => {
-      const [text, style] = about[index - (height - about.length)] ?? ["", theme.muted]
+      const [text, style] = about[index - ((height - about.length) >> 1)] ?? ["", theme.muted]
       return `  ${mascot[index - ((height - mascot.length) >> 1)] ?? blank}   ${style(clip(text, total - 9 - blank.length))}`
     })
     : about.map(([text, style]) => ` ${style(clip(text, total - 4))}`)

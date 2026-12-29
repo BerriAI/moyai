@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs"
 import module from "node:module"
 import { homedir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
@@ -108,9 +108,11 @@ for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => stop(0))
 if (cli) {
   // The terminal app owns the keyboard, including Ctrl+C. Moyai stops when it exits.
   process.on("SIGINT", () => {})
+  // The terminal app has its own package version. Here it is part of this checkout, so it shows Moyai's.
+  const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
   // A gateway sign-in lasts for one launch, so the terminal app may sign in even when its output is piped.
   terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
-    stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli"), ...(sso && { MOYAI_SIGN_IN_PIPED: "true" }) },
+    stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli"), MOYAI_VERSION: version, ...(sso && { MOYAI_SIGN_IN_PIPED: "true" }) },
   })
   // When Moyai is already stopping it ended the terminal app itself, so let that stop finish.
   terminal.once("exit", code => { if (!stopping) void stop(code ?? 1) })
