@@ -17,7 +17,10 @@
 #define AGENT_GID 1001
 #define AGENT_HOME "/home/moyai-agent"
 
-static int live_agent_processes(void) {
+#define SUBSCRIPTION_UID 1002
+#define SUBSCRIPTION_HOME "/home/moyai-subscription"
+
+static int live_agent_processes(uid_t uid) {
     DIR *proc = opendir("/proc");
     if (!proc) return -1;
     struct dirent *entry;
@@ -40,7 +43,7 @@ static int live_agent_processes(void) {
             if (sscanf(line, "Uid: %u %u %u", &real, &effective, &saved) == 3) break;
         }
         fclose(status);
-        if ((real == AGENT_UID || effective == AGENT_UID || saved == AGENT_UID) &&
+        if ((real == uid || effective == uid || saved == uid) &&
             state != 'Z' && state != 'X') {
             result = 1;
             break;
@@ -52,14 +55,26 @@ static int live_agent_processes(void) {
 
 int main(int argc, char **argv) {
     if (getuid() != RUNNER_UID || geteuid() != 0 || argc < 2) return 1;
+    // A personal subscription CLI gets its own UID and home. It can edit the
+    // workspace, but neither it nor the agent can read the other's home.
+    int subscription = strcmp(argv[1], "subscription") == 0;
+    if (subscription) {
+        argv++;
+        argc--;
+        if (argc < 2 || (strcmp(argv[1], "exec") && strcmp(argv[1], "stop") && strcmp(argv[1], "reset"))) return 1;
+    }
+    uid_t uid = subscription ? SUBSCRIPTION_UID : AGENT_UID;
+    gid_t gid = subscription ? SUBSCRIPTION_UID : AGENT_GID;
+    const char *home = subscription ? SUBSCRIPTION_HOME : AGENT_HOME;
+    const char *user = subscription ? "moyai-subscription" : "moyai-agent";
     int reset = argc == 2 && strcmp(argv[1], "reset") == 0;
     int stop = argc == 2 && strcmp(argv[1], "stop") == 0;
     int signal_group = argc == 4 && strcmp(argv[1], "signal") == 0;
     int git = argc >= 3 && strcmp(argv[1], "workspace-git") == 0;
     if (!reset && !stop && !signal_group && !git && (argc < 3 || strcmp(argv[1], "exec") != 0 || argv[2][0] != '/')) return 1;
     gid_t groups[] = { WORKSPACE_GID };
-    if (setgroups(1, groups) || setresgid(AGENT_GID, AGENT_GID, AGENT_GID) ||
-        setresuid(AGENT_UID, AGENT_UID, AGENT_UID) ||
+    if (setgroups(1, groups) || setresgid(gid, gid, gid) ||
+        setresuid(uid, uid, uid) ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return 1;
     umask(0002);
     if (signal_group) {
@@ -73,11 +88,11 @@ int main(int argc, char **argv) {
         const struct timespec delay = { .tv_nsec = 20 * 1000 * 1000 };
         for (int attempts = 0; attempts < 250; attempts++) {
             if (kill(-1, SIGKILL) && errno != ESRCH) return 1;
-            int live = live_agent_processes();
+            int live = live_agent_processes(uid);
             if (live < 0) return 1;
             if (!live) {
                 if (stop) return 0;
-                char *args[] = { "/usr/bin/find", AGENT_HOME, "-xdev", "-mindepth", "1", "-delete", NULL };
+                char *args[] = { "/usr/bin/find", (char *)home, "-xdev", "-mindepth", "1", "-delete", NULL };
                 char *env[] = { "PATH=/usr/bin:/bin", NULL };
                 execve(args[0], args, env);
                 return 1;
@@ -86,10 +101,20 @@ int main(int argc, char **argv) {
         }
         return 1;
     }
-    if (setenv("HOME", AGENT_HOME, 1) || setenv("USER", "moyai-agent", 1) ||
-        setenv("LOGNAME", "moyai-agent", 1) || setenv("XDG_CONFIG_HOME", AGENT_HOME "/.config", 1) ||
-        setenv("XDG_DATA_HOME", AGENT_HOME "/.local/share", 1) || setenv("XDG_CACHE_HOME", AGENT_HOME "/.cache", 1) ||
-        setenv("XDG_STATE_HOME", AGENT_HOME "/.local/state", 1)) return 1;
+    char config[64], data[64], cache[64], state[64];
+    snprintf(config, sizeof config, "%s/.config", home);
+    snprintf(data, sizeof data, "%s/.local/share", home);
+    snprintf(cache, sizeof cache, "%s/.cache", home);
+    snprintf(state, sizeof state, "%s/.local/state", home);
+    if (setenv("HOME", home, 1) || setenv("USER", user, 1) ||
+        setenv("LOGNAME", user, 1) || setenv("XDG_CONFIG_HOME", config, 1) ||
+        setenv("XDG_DATA_HOME", data, 1) || setenv("XDG_CACHE_HOME", cache, 1) ||
+        setenv("XDG_STATE_HOME", state, 1)) return 1;
+    if (subscription) {
+        // Codex needs a temporary directory that the CLI itself owns.
+        if ((mkdir(SUBSCRIPTION_HOME "/tmp", 0700) && errno != EEXIST) ||
+            setenv("TMPDIR", SUBSCRIPTION_HOME "/tmp", 1)) return 1;
+    }
     unsetenv("XDG_RUNTIME_DIR");
     if (git) {
         char *cwd = getcwd(NULL, 0);

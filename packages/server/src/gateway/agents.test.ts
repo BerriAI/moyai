@@ -22,6 +22,7 @@ test("sync manages only its own active bot registrations, independent of memory"
   const id = randomUUID()
   const calls: string[] = []
   t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    if (init.method === "GET") return Response.json([])
     calls.push(`${init.method} ${url.pathname}`)
     if (init.body) {
       const body = JSON.parse(String(init.body))
@@ -77,4 +78,64 @@ test("gateway agents use caller-scoped discovery, redact configuration and reche
   allowed = false
   await assert.rejects(sendAgentMessage(request, "review", "Review this"), /not accessible/)
   assert.equal(sends, 1)
+})
+
+
+test("manual mode uses the routing name even with a deployment token and rejects unsigned local calls", async t => {
+  const manual = { ...config, a2aRegistration: "manual" as const }
+  const store = new MemoryStore()
+  const settings = new GatewaySettings(manual, store)
+  const options = new A2AGatewayOptions(manual, store, settings)
+  await store.upsertBot(bot)
+  await options.save({ enabled: true, agentTemplate: "team-{botId}" })
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json([]))
+  await syncBotAgents(manual, store, settings, options)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal(await options.target(bot.id), undefined)
+  await options.save({ agentTemplate: "new-{botId}" })
+  await options.reset()
+  const local = await options.localAgents()
+  assert.equal(local("new-id", "new-bot-1"), bot.id)
+  const request = async (path: string) => {
+    assert.equal(path, "/v1/agents")
+    return Response.json([{ agent_id: "manual", agent_name: "team-bot-1", agent_card_params: { name: "Reviewer" } }])
+  }
+  assert.equal((await listGatewayAgents(request, local))[0].botId, bot.id)
+  await assert.rejects(sendAgentMessage(request, "manual", "hello", "msg", local), /not accessible/)
+})
+
+test("a lost create reply recovers only the marked registration and never posts twice", async t => {
+  const store = new MemoryStore()
+  const settings = new GatewaySettings(config, store)
+  const options = new A2AGatewayOptions(config, store, settings)
+  await store.upsertBot(bot)
+  await options.save({ enabled: true })
+  const id = randomUUID()
+  let created: object | undefined
+  let conflict = false
+  const writes: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    if (init.method === "GET") return Response.json(conflict
+      ? [{ agent_id: randomUUID(), agent_name: "moyai-bot-1" }] : created ? [created] : [])
+    writes.push(`${init.method} ${url.pathname}`)
+    if (init.method === "POST") {
+      created = { ...JSON.parse(String(init.body)), agent_id: id }
+      throw new Error("reply lost")
+    }
+    return Response.json({})
+  })
+  const sync = () => syncBotAgents(config, store, settings, options)
+  await assert.rejects(sync())
+  assert.deepEqual(await store.listGatewayGrants("a2a-registration:"), [])
+  assert.equal((await store.listGatewayGrants("a2a-pending:")).length, 1)
+  conflict = true
+  await assert.rejects(sync())
+  assert.equal((await options.registeredBots()).size, 0)
+  conflict = false
+  await sync()
+  assert.equal(await options.target(bot.id), id)
+  assert.deepEqual(await store.listGatewayGrants("a2a-pending:"), [])
+  await options.reset()
+  await sync()
+  assert.deepEqual(writes, ["POST /v1/agents", `DELETE /v1/agents/${id}`])
 })
