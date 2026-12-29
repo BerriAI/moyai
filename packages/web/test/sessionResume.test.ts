@@ -265,11 +265,15 @@ test("the session choice initializes once per session and survives same-session 
   apply(snapshot("C", "model-c", true))
   assert.deepEqual(choices.at(-1), { harnessId: "codex", modelId: "model-c" })
   assert.equal(choices.length, 4)
-  assert.equal(initialized.current, "C")
 
   apply({ ...snapshot("C", "model-d", true), harnessId: "claude-code" })
   assert.deepEqual(choices.at(-1), { harnessId: "claude-code", modelId: "model-d" })
   assert.equal(choices.length, 5)
+
+  apply(snapshot("A", "model-a"))
+  apply({ ...snapshot("A", "test/astra"), harnessId: "codex" })
+  assert.deepEqual(choices.at(-1), { harnessId: "codex", modelId: "test/astra" })
+  assert.equal(choices.length, 7)
 })
 
 test("a completed bot chat switch supersedes an in-flight snapshot", () => {

@@ -23,7 +23,7 @@ import {
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
-import { backgroundWaitInstructions } from "./background-wait.js"
+import { backgroundWaitInstructions, watchRejectionRule } from "./background-wait.js"
 import { claudeRoute, projectInstructions } from "./local-project.js"
 import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./acp-relay.js"
@@ -31,7 +31,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -407,7 +407,11 @@ function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
     if (fence) body = fence[1].trim()
     if (!body.startsWith("{")) continue
     let parsed: unknown
-    try { parsed = JSON.parse(body) } catch { continue }
+    try { parsed = JSON.parse(body) } catch {
+      // Claude Code appends a tool's input schema to a failed call made
+      // before that schema was loaded, after the error's own line.
+      try { parsed = JSON.parse(body.split(/\r?\n/, 1)[0]) } catch { continue }
+    }
     const failure = structuredMcpError(parsed)
     if (failure) return failure
   }
@@ -476,6 +480,15 @@ function mcpClientRejectionFailure(httpStatus: number, text: string) {
   }
 }
 
+// The Claude ACP adapter closes a tool call the harness never finished with one
+// of these lines. The tool did not fail: it never ran, or its result never came
+// back, usually because the model response that made the call was cut off.
+const HARNESS_UNFINISHED_CALLS = new Map([
+  ["Claude stopped this tool call before it ran.", "harness.tool_not_run"],
+  ["Claude Code replaced the response that made this tool call, and stopped the call. If it had started, some of its effects may have happened.", "harness.tool_retracted"],
+  ["Claude ended the turn without returning a result for this tool.", "harness.tool_no_result"],
+])
+
 function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
   const attributes: Record<string, string> = {}
   const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
@@ -497,12 +510,12 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  if (name === "Read" || name === "WebSearch") {
+  if (name === "Read" || name === "WebSearch" || name === "TaskStop") {
     for (const text of signals) {
       const errorClass = readBuiltinToolErrorClass(name, text)
       if (errorClass) return errorClass
     }
-    return name === "Read" ? "read.failed" : "web_search.failed"
+    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : "task_stop.failed"
   }
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
@@ -552,6 +565,10 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   }
   // The tool's own error text. Buffered stderr, stdout and earlier output are added below for classification only.
   const errorSignals = signals.filter((signal): signal is string => !!signal)
+  for (const signal of errorSignals) {
+    const unfinished = HARNESS_UNFINISHED_CALLS.get(signal.trim())
+    if (unfinished) return { reason: unfinished, type: unfinished }
+  }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   const nonemptySignals = signals.filter((signal): signal is string => !!signal)
   const boundedSignals = nonemptySignals.map(signal =>
@@ -570,6 +587,11 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     }
     // An oversized read only recovers through a narrower request.
     if (errorClass === "read.too_large") return { reason: errorClass, type: errorClass, detail: "retry with a bounded read (offset and limit)" }
+    // Which argument was refused and why, so a bad path can be told from a task file that could not be read.
+    if (errorClass === "wait.watch_file_rejected") {
+      const detail = boundedSignals.map(watchRejectionRule).find(rule => rule !== undefined)
+      return { reason: errorClass, type: errorClass, detail }
+    }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
     if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
     if (errorClass === "onepassword.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
@@ -827,7 +849,7 @@ export function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): U
 }
 
 export function gatewayMcpServers(
-  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl">,
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -842,12 +864,9 @@ export function gatewayMcpServers(
       headers.push({ name, value })
     }
   }
-  return [{
-    type: "http",
-    name: "litellm",
-    url: new URL("mcp", base).href,
-    headers,
-  }]
+  const servers: McpServer[] = [{ type: "http", name: "litellm", url: new URL("mcp", base).href, headers }]
+  if (req.adminMcp) servers.push({ type: "http", name: "litellm_admin", url: new URL("admin/mcp", base).href, headers })
+  return servers
 }
 
 // Only the runner can supply these endpoints, after parsing the wire request.
@@ -945,13 +964,16 @@ function spawnEnvironment(
 const DEFAULT_MCP_STARTUP_WAIT_MS = "500"
 
 // The early attach is a serial gateway MCP handshake that often takes longer than 3s.
-// Disposing the prepared process mid-handshake makes the turn start a cold process and
-// repeat the whole handshake, which costs more than waiting for the one in flight.
-// Only a hung adapter should hit this deadline.
+// It runs to completion while no turn is waiting, so a turn that arrives after it
+// claims a connected process. Only a hung adapter should hit this deadline.
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
-// A turn arriving mid-attach gets a fresh adapter (initialize + session/new,
-// ~1-2s) sooner than a wedged attach reaches its 10s disposal deadline.
-const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 2_500
+// A turn arriving mid-attach starts a fresh adapter (initialize + session/new, about 1.2s)
+// instead of waiting: Claude Code holds its first model request only
+// DEFAULT_MCP_STARTUP_WAIT_MS for a gateway that is still connecting. In production the
+// handshake in flight at turn start needed 0.7-2.5s more plus about 0.5s to finalize, and
+// two of three outlasted a 2.5s wait and then paid for the fresh adapter as well.
+// Set MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS to wait.
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 0
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
@@ -1160,7 +1182,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -1437,6 +1459,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" 
  */
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
+  private readonly ownerKeys = new Map<string, string>()
   private readonly processes = new Map<string, LiveProcess>()
   private readonly prepared = new Map<string, {
     entry: LiveProcess
@@ -1527,6 +1550,7 @@ export class AcpBridge {
     writerEpoch: number
     gatewayBaseUrl: string
     gatewayMcpToken?: string
+    adminMcp?: boolean
     slack?: { url: string; token: string }
     slackFiles?: { url: string; token: string }
   }): Promise<{ attached: boolean; servers: string[] }> {
@@ -2016,6 +2040,54 @@ export class AcpBridge {
     this.pendingApprovals.delete(approvalId)
     resolve({ approved, always: approved && always, reason })
     return true
+  }
+
+  /** The agent can reach the runner's port, so an owner question needs the key only the control plane holds. */
+  mayDecide(approvalId: string, key: unknown) {
+    const ownerKey = this.ownerKeys.get(approvalId)
+    return ownerKey === undefined || ownerKey === key
+  }
+
+  /** Puts a runner tool's own question to the session owner, whatever the session's permission mode. */
+  async askOwner(
+    request: { toolName: string; summary: string },
+    turn: { sessionId: string; runId: string; ownerKey: string; signal: AbortSignal; emit: (event: RunnerStreamEvent) => void; onExpiry: (approvalId: string) => void },
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<"approved" | "denied" | "expired"> {
+    const approvalId = randomUUID()
+    return withRunnerSpan("moyai.runner.approval", {
+      "moyai.session_id": turn.sessionId, "moyai.run_id": turn.runId,
+      "moyai.approval_id": approvalId, "moyai.tool.name": request.toolName,
+    }, async span => {
+      signal.throwIfAborted()
+      let expire = () => {}
+      let timer: NodeJS.Timeout | undefined
+      try {
+        const answer = await new Promise<"approved" | "denied" | "expired">(resolve => {
+          this.ownerKeys.set(approvalId, turn.ownerKey)
+          this.pendingApprovals.set(approvalId, ({ approved }) => resolve(approved ? "approved" : "denied"))
+          expire = () => {
+            if (!this.pendingApprovals.delete(approvalId)) return
+            // The server expires a stopped turn's approvals itself.
+            if (!turn.signal.aborted) {
+              turn.onExpiry(approvalId)
+              turn.emit({ type: "approval_expired", approvalId })
+            }
+            resolve("expired")
+          }
+          timer = setTimeout(expire, timeoutMs)
+          signal.addEventListener("abort", expire, { once: true })
+          turn.emit({ type: "approval_request", approvalId, ...request, input: {} })
+        })
+        span.setAttribute("moyai.approval.approved", answer === "approved")
+        return answer
+      } finally {
+        this.ownerKeys.delete(approvalId)
+        clearTimeout(timer)
+        signal.removeEventListener("abort", expire)
+      }
+    })
   }
 
   async runTurn(
@@ -2577,8 +2649,13 @@ export class AcpBridge {
                     "moyai.tool.error.reason": browser.cause,
                   })
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
-                  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
-                  tool.span.recordException({ message: reason })
+                  if (isCancelledToolClass(type)) {
+                    // Not a tool failure, and not a success either: leave the status unset and name the outcome.
+                    tool.span.setAttribute("moyai.tool.outcome", "cancelled")
+                  } else {
+                    tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+                    tool.span.recordException({ message: reason })
+                  }
                   if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
                     deferSpanEnd = true
                     if (pendingDenialSpans.size === MAX_ACTIVE_TOOLS) endDenialSpan(pendingDenialSpans.keys().next().value!)

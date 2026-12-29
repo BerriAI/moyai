@@ -108,6 +108,8 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal(missing.isError, true)
   assert.doesNotMatch(JSON.stringify(missing), /upstream detail|example-skills/)
   assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
+  // A 404 also covers a private skill, so the agent is told sharing is the way out, not another load.
+  assert.match((missing.content as { text: string }[])[0].text, /private and not shared with this account[^]*owner has to share it/)
   const classified = async (name: string, pattern: RegExp) => {
     const failure = await client.callTool({ name: "load_skill", arguments: { name } })
     assert.equal(failure.isError, true)
@@ -162,7 +164,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const warnings: string[] = []
   const failed = await skills.begin(selected, new AbortController().signal, message => warnings.push(message))
   assert.deepEqual(warnings, ["Couldn’t load /handoff. Select it again or send without it."])
-  assert.match(failed!.prompt, /skill \/handoff failed to load.*\n\nUser request:\nPrepare a handoff/s)
+  assert.match(failed!.prompt, /skill \/handoff failed to load.*Say so to the user in text before your next tool call\.\n\nUser request:\nPrepare a handoff/s)
   assert.doesNotMatch(failed!.prompt + warnings.join(" "), /upstream detail|example-skills/)
   assert.ok(failed?.skillServer)
   await skills.end()

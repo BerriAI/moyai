@@ -478,6 +478,9 @@ test("Teams app package: manifest and icons for the bot", () => {
   const manifest = JSON.parse(strFromU8(files["manifest.json"]))
   assert.equal(manifest.webApplicationInfo.id, botAppId)
   assert.equal(manifest.developer.privacyUrl, publicUrl)
+  // Teams rejects the upload ("UnableToParseTeamsAppManifest") when channel message access comes without this.
+  assert.equal(manifest.supportsChannelFeatures, "tier1")
+  assert.equal(manifest.manifestVersion, "1.25")
   // PNG signature.
   assert.deepEqual([...files["color.png"].subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47])
 })

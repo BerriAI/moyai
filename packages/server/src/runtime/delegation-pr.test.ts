@@ -304,6 +304,7 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   const [legacyPr] = (await call(legacy, true)).tools
   assert.match(legacyPr.description, /^Open a ready-for-review pull request/)
   assert.match(legacyPr.inputSchema.properties.baseBranch.description, /Required when asOriginalRequester is true/)
+  assert.match(legacyPr.inputSchema.properties.branch.description, /checked out at path.*once per branch, not in parallel/)
   const emptyGrantPr = (await call(current.token, true)).tools.find((tool: { name: string }) => tool.name === "open_pull_request")
   assert.ok(emptyGrantPr)
   assert.match(emptyGrantPr.description, /No GitHub repositories are granted on this turn.*will be rejected/)

@@ -1,4 +1,5 @@
 import React from "react"
+import { useQuery } from "@tanstack/react-query"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
   Bot, CalendarClock, Columns3, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
@@ -227,6 +228,11 @@ export function Sidebar({
   const [allBotSessions, setAllBotSessions] = React.useState(false)
   const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
   const results = filterHistoryRows(rows, term)
+  // Shares the Automations page's cache, so a rename there shows here.
+  const automations = useQuery({
+    queryKey: ["automations"], queryFn: ({ signal }) => api.listAutomations(signal), enabled: rows.some(row => row.session.automationId),
+  })
+  const automationNames = React.useMemo(() => new Map(automations.data?.automations.map(item => [item.id, item.name])), [automations.data])
   const filterable = React.useMemo(() => filterableRows(rows, folders), [rows, folders])
   const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias }, folders)
 
@@ -312,7 +318,7 @@ export function Sidebar({
       })() && <p role="status">Nothing matches this filter.{" "}
         <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
       {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
-      <SessionHistory folders={running ? [] : filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={running ?? results} flat={Boolean(term)}
+      <SessionHistory folders={running ? [] : filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={running ?? results} flat={Boolean(term)} automationNames={automationNames}
         matches={filter?.label ? filter.matches : undefined}
         inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
         selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}

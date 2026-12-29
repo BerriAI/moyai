@@ -112,23 +112,36 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       git gh jq curl ca-certificates tar gzip zstd unzip rsync ripgrep \
       openssh-client build-essential python3-pip python3-venv \
-      xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
+      xvfb xauth x11-utils x11-xserver-utils x11vnc openbox chromium ffmpeg \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
-      xdotool xclip mousepad
+      xdotool xclip mousepad xterm xfonts-base xdg-utils
+# The window manager runs as the runner. The agent and the subscription CLI can
+# send input to its desktop, so it must never start a program for them.
+RUN printf '%s\n' '<openbox_menu xmlns="http://openbox.org/"><menu id="root-menu" label="Moyai"/></openbox_menu>' \
+      > /etc/xdg/openbox/menu.xml && \
+    perl -0pi -e 's{<keybind key="[^"]*">\s*<action name="Execute">.*?</keybind>}{}gs' /etc/xdg/openbox/rc.xml && \
+    ! grep -q Execute /etc/xdg/openbox/rc.xml /etc/xdg/openbox/menu.xml
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \
     > /etc/chromium/policies/managed/moyai.json
 
+# The agent drives this browser, so it never runs as the runner.
+RUN printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/moyai-agent-isolation browser exec /usr/bin/chromium "$@"' \
+      > /usr/local/bin/moyai-agent-chromium && chmod 755 /usr/local/bin/moyai-agent-chromium
+
 WORKDIR /app
 COPY packages/runner/agent-isolation.c /tmp/agent-isolation.c
 RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \
-    chmod 0700 /home/moyai-agent && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
+    groupadd -g 1002 moyai-subscription && useradd -u 1002 -g 1002 -m moyai-subscription && \
+    groupadd -g 1003 moyai-browser && useradd -u 1003 -g 1003 -m moyai-browser && \
+    chmod 0700 /home/moyai-agent /home/moyai-subscription && chmod 0711 /home/moyai-browser && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
     cc -std=c11 -O2 -Wall -Wextra -Werror /tmp/agent-isolation.c -o /usr/local/bin/moyai-agent-isolation && \
     chown 0:1000 /usr/local/bin/moyai-agent-isolation && chmod 4750 /usr/local/bin/moyai-agent-isolation && \
     rm /tmp/agent-isolation.c
 ENV MOYAI_ISOLATE_HARNESS=true
+COPY packages/runner/src/computer/terminal.py /usr/local/lib/moyai-terminal.py
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
