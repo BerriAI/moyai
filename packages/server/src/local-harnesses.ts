@@ -11,9 +11,12 @@ export function scopeGatewayModels<T extends HarnessModel>(existing: readonly st
   return models.map(model => ({ ...model, harnessIds }))
 }
 
-/** Existing CLIs own their model configuration; gateway harnesses must select a model their gateway offers. */
-export function localHarnessModel(config: AppConfig, harnessId: string, modelId: string, gatewayModels: readonly HarnessModel[]) {
+/** Existing CLIs own their model configuration. A native default elsewhere waits for the turn to choose a gateway model. */
+export function localHarnessModel(config: AppConfig, harnessId: string, modelId: string) {
   if (usesExistingHarness(config, harnessId)) return NATIVE_DEFAULT_MODEL
-  if (modelId !== NATIVE_DEFAULT_MODEL) return modelId
-  return workspaceDefaultModel(modelId, harnessId, gatewayModels) ?? config.defaultModel
+  return modelId === NATIVE_DEFAULT_MODEL && !config.localWorkspace ? config.defaultModel : modelId
+}
+
+export function gatewayDefaultModel(config: AppConfig, harnessId: string, gatewayModels: readonly HarnessModel[]) {
+  return workspaceDefaultModel(NATIVE_DEFAULT_MODEL, harnessId, gatewayModels) ?? config.defaultModel
 }

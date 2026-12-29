@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
-import { NATIVE_DEFAULT_MODEL, workspaceDefaultModel, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, NATIVE_DEFAULT_MODEL, workspaceDefaultModel, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -49,7 +49,7 @@ async function fixture(t: TestContext, { gatewayEnabled = false, local = true, g
   const app = Fastify()
   registerCatalogRoutes(app, sessions, sandboxes, gateway, config, store)
   t.after(() => app.close())
-  async function turn(harnessId: string, modelId?: string) {
+  async function turn(harnessId?: string, modelId?: string) {
     const session = await sessions.createSession({ userId: "owner", harnessId, modelId })
     const { run } = await sessions.startTurn({ sessionId: session.id, userId: "owner", prompt: "hello", interactive: true,
       initiator: { source: "web", userId: "owner" } })
@@ -60,7 +60,7 @@ async function fixture(t: TestContext, { gatewayEnabled = false, local = true, g
     assert.ok(request, "turn must reach the runner")
     return { request, session }
   }
-  return { app, store, turn, gatewayRequests, nativeEnv }
+  return { app, store, sessions, requests, turn, gatewayRequests, nativeEnv }
 }
 
 test("existing local agent starts without gateway discovery or provider configuration", async t => {
@@ -99,10 +99,28 @@ test("a native workspace default runs a model the gateway offers on a gateway ha
   const { app, store, turn } = await fixture(t, { gatewayEnabled: true, gatewayModels: ["openai/gpt-5.1", "anthropic/claude-opus-5"] })
   await store.putSetting(SESSION_DEFAULTS_KEY, { harnessId: "codex", modelId: NATIVE_DEFAULT_MODEL })
   const { models } = (await app.inject("/api/models")).json()
-  const { request } = await turn("claude-code")
+  const { request, session } = await turn("claude-code")
   assert.equal(request.modelId, "anthropic/claude-opus-5")
+  assert.equal((await store.getSession(session.id))?.modelId, "anthropic/claude-opus-5", "the chat shows the model it ran")
   assert.equal(request.modelId, workspaceDefaultModel(NATIVE_DEFAULT_MODEL, "claude-code", models), "the editor shows the model the server runs")
   assert.equal((await turn("codex")).request.modelId, NATIVE_DEFAULT_MODEL)
+  // The workspace default can also name the gateway agent itself.
+  await store.putSetting(SESSION_DEFAULTS_KEY, { harnessId: "claude-code", modelId: NATIVE_DEFAULT_MODEL })
+  assert.equal((await turn()).request.modelId, "anthropic/claude-opus-5")
+})
+
+test("a scheduled bot turn and its follow-up keep the model the gateway offers", async t => {
+  const { sessions, store, requests } = await fixture(t, { gatewayEnabled: true, gatewayModels: ["anthropic/claude-opus-5"] })
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({ id: "bot", ownerId: "owner", teamId: null, name: "Bot", description: "", systemPrompt: "",
+    harnessId: "claude-code", modelId: NATIVE_DEFAULT_MODEL, blueprintId: "blueprint-default", enabled: true, createdAt: now, updatedAt: now }))
+  const chat = await sessions.createSession({ userId: "owner", botId: bot.id, isBotChat: true, harnessId: bot.harnessId, modelId: bot.modelId })
+  for (const prompt of ["first", "second"]) {
+    const { run } = await sessions.startTurn({ sessionId: chat.id, userId: "owner", prompt, followup: true })
+    for (let attempt = 0; attempt < 400 && !(await store.getRun(run.id))?.finishedAt; attempt++) await delay(5)
+    assert.equal(requests.get(run.id)?.modelId, "anthropic/claude-opus-5")
+  }
+  assert.equal((await store.getSession(chat.id))?.modelId, "anthropic/claude-opus-5")
 })
 
 test("a native agent starts without asking the gateway for models", async t => {

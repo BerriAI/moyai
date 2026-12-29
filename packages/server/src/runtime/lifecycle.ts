@@ -62,11 +62,11 @@ import {
   NATIVE_DEFAULT_MODEL, currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
-import { localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
+import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
 import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
-import type { LiteLLMGateway, ModelEntry } from "../gateway/litellm.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
@@ -1008,11 +1008,10 @@ export class SessionOrchestrator {
     const { conversation } = params
     await this.sandboxRegistry.refreshIfStale()
     const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
-    const models = await this.fallbackModels(params.userId, account?.revision, params.harnessId, params.modelId)
     const effectiveTeamId = (account ? account.user.teamId : params.teamId) ?? null
     const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
     const create = async (store: Store) => {
-      const resolved = await this.resolveNewSession({ ...params, teamId: effectiveTeamId }, store, models)
+      const resolved = await this.resolveNewSession({ ...params, teamId: effectiveTeamId }, store)
       this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId, isAdmin: effectiveIsAdmin })
       return store.createSession(this.newSession(resolved))
     }
@@ -1078,28 +1077,7 @@ export class SessionOrchestrator {
     return subject
   }
 
-  /** Whether some agents of this local workspace keep their own models while others use the gateway's. */
-  private get mixedLocalModels() {
-    return this.config.localWorkspace && this.config.localHarnessAuthIds.length > 0 && this.gateway.enabled
-  }
-
-  /**
-   * The owner's models, for a native default that must run on a gateway agent. Nothing else needs them, so nothing
-   * else waits for the gateway. Call it before opening a store transaction, which a slow gateway must not hold.
-   */
-  private async fallbackModels(userId: string, revision?: string, harnessId?: string, modelId?: string): Promise<ModelEntry[]> {
-    if (!this.mixedLocalModels) return []
-    if (harnessId === undefined || modelId === undefined) {
-      const defaults = await resolveSessionDefaults(this.store, this.config)
-      harnessId ??= defaults.harnessId
-      modelId ??= defaults.modelId
-    }
-    if (usesExistingHarness(this.config, harnessId) || modelId !== NATIVE_DEFAULT_MODEL) return []
-    // Without a list the configured default runs, and the turn reports the gateway's own error.
-    return this.gateway.listModels(userId, revision).catch(() => [])
-  }
-
-  private async resolveNewSession(params: NewSession, store = this.store, models: readonly ModelEntry[] = []) {
+  private async resolveNewSession(params: NewSession, store = this.store) {
     const parent = params.parentSessionId ? await store.getSession(params.parentSessionId) : undefined
     if (!params.permissionMode && parent?.permissionMode === "ask") {
       // A child must not auto-approve what its asking parent would have to ask for.
@@ -1115,11 +1093,11 @@ export class SessionOrchestrator {
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
     if (harnessId !== undefined) assertHarnessAllowed(policy, harnessId)
-    if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId: localHarnessModel(this.config, harnessId, modelId, models) }
+    if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId: localHarnessModel(this.config, harnessId, modelId) }
     const defaults = await resolveSessionDefaults(store, this.config, policy.disabled)
     if (harnessId === undefined) assertHarnessAllowed(policy, defaults.harnessId)
     const resolvedHarness = harnessId ?? defaults.harnessId
-    return { ...params, harnessId: resolvedHarness, modelId: localHarnessModel(this.config, resolvedHarness, modelId ?? defaults.modelId, models) }
+    return { ...params, harnessId: resolvedHarness, modelId: localHarnessModel(this.config, resolvedHarness, modelId ?? defaults.modelId) }
   }
 
   private newSession(params: NewSession & { harnessId: string; modelId: string }): Session {
@@ -1164,7 +1142,6 @@ export class SessionOrchestrator {
   // Promptless children reserve a session, not a running task slot. The
   // first message goes through startTask under the same bot lock as immediate work.
   async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>, operationKey?: string) {
-    const models = await this.fallbackModels(parent.userId, undefined, child.harnessId, child.modelId)
     return this.store.withTaskLock(bot.id, null, async tx => {
       const current = await tx.getBot(bot.id)
       if (current?.ownerId !== parent.userId) throw taskError(404, "Bot not found")
@@ -1180,7 +1157,7 @@ export class SessionOrchestrator {
         return prior
       }
       const params = { ...child, userId: parent.userId, teamId: parent.teamId, parentSessionId: parent.id, botId: bot.id }
-      return tx.createSession({ ...this.newSession(await this.resolveNewSession(params, tx, models)), taskKey: key })
+      return tx.createSession({ ...this.newSession(await this.resolveNewSession(params, tx)), taskKey: key })
     })
   }
 
@@ -1189,9 +1166,6 @@ export class SessionOrchestrator {
   async startTask(input: TaskRequest) {
     const { bot, automation: requestedAutomation } = input
     const account = requestedAutomation ? undefined : await this.gateway.login?.account(input.userId, input.loginRevision, "task")
-    const target = { ...requestedAutomation, ...bot, ...input.child }
-    const models = await this.fallbackModels(requestedAutomation?.ownerId ?? input.userId, account?.revision,
-      target.harnessId ?? undefined, target.modelId ?? undefined)
     let notification: SessionEvent | undefined
     const task = await this.store.withTaskLock(bot?.id ?? null, requestedAutomation?.id ?? null, async store => {
       const automation = requestedAutomation ? await store.getAutomation(requestedAutomation.id) : null
@@ -1249,7 +1223,7 @@ export class SessionOrchestrator {
       if (!parentSessionId && bot) {
         const settings = chatSettings(bot)
         const chat = await store.reuseBotChat(userId, bot.id, settings.title.trim() || "New session")
-          ?? await store.createSession(this.newSession(await this.resolveNewSession({ ...settings, userId, teamId }, store, models)))
+          ?? await store.createSession(this.newSession(await this.resolveNewSession({ ...settings, userId, teamId }, store)))
         parentSessionId = chat.id
       }
       const summary = readableTitle(input.prompt, 48) || "Task"
@@ -1263,7 +1237,7 @@ export class SessionOrchestrator {
           blueprintId: bot?.blueprintId ?? automation?.blueprintId,
           modelId: bot ? bot.modelId : automation?.modelId ?? undefined,
           ...input.child,
-        }, store, models)),
+        }, store)),
         taskKey: key, automationId: automation?.id ?? null,
       }
       const session = previous ?? await withSpan(
@@ -1307,7 +1281,7 @@ export class SessionOrchestrator {
         // records who created it (verified against bot.ownerId above), so
         // owner-checked grants like the Moyai GitHub App identity can attach to
         // its task turn. Issue, A2A and other background tasks stay unprivileged.
-        : bot && !initiator && input.ownerDelegated === true ? { source: "delegation", userId } : undefined, models).catch(async error => {
+        : bot && !initiator && input.ownerDelegated === true ? { source: "delegation", userId } : undefined).catch(async error => {
         // A failed first send must release the new task key so the same upload can be retried.
         if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
         throw error
@@ -1344,7 +1318,6 @@ export class SessionOrchestrator {
   private async enqueueTurn(
     store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[], queuedLoginRevision?: string,
     backgroundPrincipal?: { source: "automation" | "connector" | "delegation"; userId: string },
-    models: readonly ModelEntry[] = [],
   ) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
@@ -1377,7 +1350,9 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
-    modelId = localHarnessModel(this.config, session.harnessId, modelId, models)
+    modelId = localHarnessModel(this.config, session.harnessId, modelId)
+    // An earlier turn already chose the gateway model for this native default.
+    if (modelId === NATIVE_DEFAULT_MODEL && !usesExistingHarness(this.config, session.harnessId)) modelId = session.modelId
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
     // Once the opening message names the files they stay claimed, as a PostgreSQL commit would keep them.
     let runId: string | undefined
@@ -1506,13 +1481,9 @@ export class SessionOrchestrator {
         params = { ...params, loginRevision: revision }
       }
     }
-    const current = this.mixedLocalModels ? await this.store.getSession(params.sessionId) : undefined
-    // A bot chat takes its model from the bot, which may have changed since the last turn.
-    const models = current ? await this.fallbackModels(principal ?? current.userId, params.loginRevision, current.harnessId,
-      current.isBotChat ? NATIVE_DEFAULT_MODEL : params.modelId ?? current.modelId) : []
     const recoveredFollowups: QueuedFollowup[] = []
     const enqueue = (store: Store) => store.withSession(params.sessionId,
-      (tx, session) => this.enqueueTurn(tx, session, params, recoveredFollowups, queuedLoginRevision, undefined, models))
+      (tx, session) => this.enqueueTurn(tx, session, params, recoveredFollowups, queuedLoginRevision))
     let result: Awaited<ReturnType<typeof enqueue>> | undefined
     const deadline = Date.now() + checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
     for (;;) {
@@ -2819,7 +2790,24 @@ export class SessionOrchestrator {
     return { report, followup }
   }
 
+  /**
+   * A native default on a gateway agent runs a model that gateway offers. Every turn starts here, after its
+   * session is locked and saved, so the agent is settled and a slow gateway holds up nothing but this turn.
+   */
+  private async resolveRunModel(run: Run, actor: TurnActor): Promise<Run> {
+    if (run.modelId !== NATIVE_DEFAULT_MODEL || usesExistingHarness(this.config, run.harnessId)) return run
+    const userId = actor.userId ?? (await this.store.getSession(run.sessionId))?.userId ?? undefined
+    // Without a list the configured default runs, and the turn reports the gateway's own error.
+    const models = await this.gateway.listModels(userId, actor.loginRevision ?? undefined).catch(() => [])
+    const modelId = gatewayDefaultModel(this.config, run.harnessId, models)
+    return this.store.withSession(run.sessionId, async (tx, session) => {
+      if (session.modelId === run.modelId && session.harnessId === run.harnessId) await tx.updateSession(session.id, { modelId })
+      return await tx.updateRun(run.id, { modelId }) ?? run
+    })
+  }
+
   private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery, followupStore?: PostgresStore): Promise<void> {
+    run = await this.resolveRunModel(run, actor)
     const { sessionId } = run
     const parentContext = recovery?.traceparent
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
@@ -4270,18 +4258,17 @@ export class SessionOrchestrator {
       throw new SessionBusy()
     }
     const account = await this.gateway.login?.account(params.userId, params.loginRevision)
-    const models = await this.fallbackModels(params.userId, account?.revision, params.harnessId, NATIVE_DEFAULT_MODEL)
     const effectiveTeamId = account ? account.user.teamId : source.teamId
     const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
     const targetBlueprintId = params.blueprintId ?? source.blueprintId
     const resolved = await this.resolveNewSession({
       userId: params.userId, teamId: effectiveTeamId, isAdmin: params.isAdmin,
       harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
-    }, this.store, models)
+    })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
     if ((params.preserveBotChat && source.isBotChat && source.botId) ||
         (params.inPlace && !source.botId && blueprint.id === source.blueprintId && blueprint.runtimeProfile === source.runtimeProfile)) {
-      return this.switchInPlace(source, params, blueprint, models)
+      return this.switchInPlace(source, params, blueprint)
     }
     const linked = this.newSession({
       ...resolved,
@@ -4348,7 +4335,7 @@ export class SessionOrchestrator {
 
   private async switchInPlace(source: Session, params: {
     userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; inPlace?: boolean
-  }, blueprint: Blueprint, models: readonly ModelEntry[]) {
+  }, blueprint: Blueprint) {
     const harness = this.getHarness(params.harnessId)
     const changingSandbox = blueprint.id !== source.blueprintId || blueprint.runtimeProfile !== source.runtimeProfile
     const changingRuntime = harness.id !== source.harnessId || changingSandbox
@@ -4356,7 +4343,7 @@ export class SessionOrchestrator {
     const patchFor = (bot?: { harnessId: string; modelId: string }) => {
       const modelId = localHarnessModel(this.config, harness.id, params.modelId ?? (!bot || source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
-        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId), models)
+        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId))
       return {
         harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile,
         ...(bot && { botChatModelOverride }),
