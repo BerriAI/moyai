@@ -1808,7 +1808,8 @@ describe("ACP process reuse", () => {
       t.diagnostic(`${rejection}: harness setup ${setupMs} ms; MCP DELETE finished at prompt: ${cleanupFinishedAtPrompt}`)
       assert.ok(native && native !== `native-${prepared.pid}`, "a fresh process must receive the prompt")
       assert.equal(cleanupFinishedAtPrompt, false, "the prompt must not wait for MCP DELETE")
-      assert.ok(setupMs !== undefined && setupMs < (rejection === "early_attach_timeout" ? 4_500 : 2_000))
+      // Neither fallback waits on the stalled attach: a fresh adapter is ready sooner.
+      assert.ok(setupMs !== undefined && setupMs < 2_000)
       const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
       assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], rejection)
       await cleanupStarted

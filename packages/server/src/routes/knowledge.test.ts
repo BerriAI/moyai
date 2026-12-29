@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
+import { setTimeout as sleep } from "node:timers/promises"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -187,6 +190,13 @@ it("withholds the knowledge connector from delegated bot task runs", async () =>
     writerEpoch: 0, prompt: "", operationKey: "task-2", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
   }))
   assert.ok(await knowledgeAccess(config, store, gateway, session, human))
+  // A stalled gateway read starts the turn without the connector at the turn budget.
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: () => new Promise<Response>(() => {}),
+  }) } as unknown as BotKnowledge
+  const stalledAt = performance.now()
+  assert.equal(await knowledgeAccess(config, store, gateway, session, human, undefined, 50), undefined)
+  assert.ok(performance.now() - stalledAt < 2_000)
 })
 
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {
@@ -271,7 +281,12 @@ it("saves to the person's team by default and personal when the gateway lists no
   assert.deepEqual(saved.map(s => s.scope), ["team", "personal", "personal", "personal"])
 })
 
-it("writes the sender's readable memories as files that rotate with every turn", async () => {
+it("writes the sender's readable memories as files that rotate with every turn", async t => {
+  const exporter = new InMemorySpanExporter()
+  const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  t.after(() => tracer.shutdown())
+  const span = tracer.getTracer("test").startSpan("knowledge_files")
+  t.mock.method(trace, "getActiveSpan", () => span)
   const store = new MemoryStore()
   const org = { ...team, scope: "org", scope_id: "org" }
   const readable: Record<string, object[]> = {
@@ -316,6 +331,29 @@ it("writes the sender's readable memories as files that rotate with every turn",
   assert.equal(knowledgeFilesPrompt(none), undefined)
   login.connectorRequest = async () => { throw new Error("down") }
   assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
+
+  // A stalled gateway read gives up at the turn budget instead of holding admission,
+  // and says so on the span around it. Reads that answer leave the span unmarked.
+  login.connectorRequest = () => new Promise<Response>(() => {})
+  const stalledAt = performance.now()
+  const stalled = await knowledgeFiles(store, gateway, session, "owner", undefined, 50)
+  assert.ok(performance.now() - stalledAt < 2_000)
+  assert.deepEqual(Object.keys(stalled.files).sort(), ["agent", "org", "personal", "team"].map(s => `${KNOWLEDGE_DIR}/${s}.md`))
+  assert.ok(Object.values(stalled.files).every(text => text === ""))
+  assert.deepEqual(exporter.getFinishedSpans().map(s => s.attributes), [])
+  span.end()
+  assert.deepEqual(exporter.getFinishedSpans()[0]?.attributes, { "moyai.knowledge.outcome": "budget_exceeded" })
+
+  // A page that lands after the budget does not fetch the pages behind it.
+  const pages: number[] = []
+  login.connectorRequest = async (_id: string, path: string) => {
+    pages.push(Number(new URL(path, "https://example.test").searchParams.get("page")))
+    await sleep(100)
+    return Response.json({ spaces: [team], memories: [{ ...fact, ...team }], total: 500 })
+  }
+  assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner", undefined, 50)).files).every(text => text === ""))
+  await sleep(300)
+  assert.deepEqual(pages, [1])
 })
 
 it("keeps team knowledge out of the turns of a person who turned it off", async t => {

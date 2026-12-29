@@ -945,13 +945,16 @@ function spawnEnvironment(
 const DEFAULT_MCP_STARTUP_WAIT_MS = "500"
 
 // The early attach is a serial gateway MCP handshake that often takes longer than 3s.
-// Disposing the prepared process mid-handshake makes the turn start a cold process and
-// repeat the whole handshake, which costs more than waiting for the one in flight.
-// Only a hung adapter should hit this deadline.
+// It runs to completion while no turn is waiting, so a turn that arrives after it
+// claims a connected process. Only a hung adapter should hit this deadline.
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
-// A turn arriving mid-attach gets a fresh adapter (initialize + session/new,
-// ~1-2s) sooner than a wedged attach reaches its 10s disposal deadline.
-const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 2_500
+// A turn arriving mid-attach starts a fresh adapter (initialize + session/new, about 1.2s)
+// instead of waiting: Claude Code holds its first model request only
+// DEFAULT_MCP_STARTUP_WAIT_MS for a gateway that is still connecting. In production the
+// handshake in flight at turn start needed 0.7-2.5s more plus about 0.5s to finalize, and
+// two of three outlasted a 2.5s wait and then paid for the fresh adapter as well.
+// Set MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS to wait.
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 0
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
