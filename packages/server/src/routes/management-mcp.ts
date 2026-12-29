@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { MCP_CONSENT_PATH, McpAuthorizationRequest, type Automation, type Run, type Session } from "@moyai/shared"
 import { serveMcp } from "@moyai/shared/mcp-http"
@@ -90,8 +89,9 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
         store.listRuns(session.id, { authored: true }), store.listApprovals(session.id),
         store.conversationPage(session.id, undefined, 1, OUTPUT_CHARS + 1),
       ])
-      const latest = runs.at(-1)
-      const output = latest?.finishedAt && last?.role === "assistant" ? last.text : null
+      const [latest] = runs
+      // A turn that ended without replying must not show the reply to an earlier one.
+      const output = latest?.finishedAt && last?.role === "assistant" && last.at >= latest.startedAt ? last.text : null
       return {
         session: summary(session), latestTurn: latest ? turn(latest) : null,
         output: output && output.length > OUTPUT_CHARS ? `${output.slice(0, OUTPUT_CHARS)}… [truncated]` : output,
@@ -194,11 +194,8 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
     method: ["GET", "POST", "DELETE"], url: MCP_PATH,
     config: { rateLimit: {
       max: 600, timeWindow: "1 minute",
-      // A gateway sends everyone's calls from one address.
-      keyGenerator: (request: FastifyRequest) => {
-        const token = bearer(request)
-        return token ? createHash("sha256").update(token).digest("hex") : request.ip
-      },
+      // A gateway sends everyone's calls from one address, so count by approval. Anything else counts by address.
+      keyGenerator: (request: FastifyRequest) => oauth.approval(bearer(request)) ?? request.ip,
     } },
     async handler(request, reply) {
       const token = bearer(request)

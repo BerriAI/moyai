@@ -109,6 +109,14 @@ describe("management MCP sign-in", () => {
       assert.deepEqual([refused.statusCode, refused.json().error], [400, "invalid_redirect_uri"], uri)
     }
     assert.equal((await register(app, gatewayCallback, { token_endpoint_auth_method: "client_secret_basic" })).statusCode, 400)
+
+    // The largest registration Moyai accepts still yields a client ID that sign-in accepts.
+    const longest = [1, 2, 3, 4, 5].map(n => `http://localhost:${n}/`.padEnd(400, "a"))
+    const big = await register(app, gatewayCallback, { redirect_uris: longest, client_name: "n".repeat(500) })
+    assert.equal(big.statusCode, 201, big.body)
+    const request = { response_type: "code", client_id: big.json().client_id, redirect_uri: longest[4], code_challenge: s256("x"), code_challenge_method: "S256" }
+    assert.equal((await consent(app, "ana", request)).statusCode, 200)
+    assert.equal((await register(app, gatewayCallback, { redirect_uris: [longest[0] + "a"] })).statusCode, 400)
   })
 
   it("asks the signed-in person and never redirects an unregistered callback", async t => {
@@ -160,6 +168,14 @@ describe("management MCP sign-in", () => {
     assert.equal((await app.inject({ url: "/api/sessions", headers: { authorization: `Bearer ${access_token}` } })).statusCode, 401)
     assert.equal((await app.inject({ url: MCP_PATH, headers: { authorization: `Bearer ${access_token}` } })).statusCode, 405)
     assert.equal((await rpc(app, access_token, "tools/list", {}, { "x-moyai-session-id": "sess-1" })).statusCode, 403)
+
+    // Made-up tokens share the caller's address budget, and each approval has its own.
+    const left = async (bearer: string) => Number((await rpc(app, bearer, "tools/list")).headers["x-ratelimit-remaining"])
+    const first = await left("moyai_mcp_access_made-up-1")
+    assert.equal(await left("moyai_mcp_access_made-up-2"), first - 1)
+    // Calls with a real approval are counted apart from that address budget.
+    await rpc(app, access_token, "tools/list")
+    assert.equal(await left("moyai_mcp_access_made-up-3"), first - 2)
   })
 
   it("follows account changes: disabling, revoking and disconnecting stop access at once", async t => {
@@ -179,6 +195,10 @@ describe("management MCP sign-in", () => {
     assert.equal((await remove("ana")).statusCode, 200)
     assert.equal(await works(second.access_token), false)
 
+    const moved = await signIn(app, "ana")
+    await store.updateUser(await userId(app, "ana"), { teamId: "team-other" })
+    assert.equal(await works(moved.access_token), false)
+    await store.updateUser(await userId(app, "ana"), { teamId: "team-default" })
     const third = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { disabled: true })
     assert.equal(await works(third.access_token), false)
@@ -193,6 +213,17 @@ describe("management MCP sign-in", () => {
     const ben = await token(app, (await approve(app, "ben", first.client_id)).form)
     assert.deepEqual(await Promise.all([first.access_token, again.json().access_token, ben.json().access_token]
       .map(async access => (await rpc(app, access, "tools/list")).statusCode)), [401, 200, 200])
+  })
+
+  it("keeps exactly one approval when two sign-ins for one client finish together", async t => {
+    const { app } = await fixture(t)
+    const { client_id } = await signIn(app, "ana")
+    const [a, b] = [await approve(app, "ana", client_id), await approve(app, "ana", client_id)]
+    const results = await Promise.all([token(app, a.form), token(app, b.form)])
+    const working = await Promise.all(results.filter(result => result.statusCode === 200)
+      .map(async result => (await rpc(app, result.json().access_token, "tools/list")).statusCode))
+    assert.deepEqual(working.filter(status => status === 200).length, 1, JSON.stringify(results.map(result => result.statusCode)))
+    assert.equal((await app.inject({ url: `${MCP_PATH}/connections`, headers: as("ana") })).json().connections.length, 1)
   })
 
   for (const kind of ["memory", ...(databaseUrl ? ["postgres"] : [])]) {
@@ -298,13 +329,18 @@ describe("management MCP tools", () => {
     await store.updateRun(created.data.turn.id, { status: "completed", error: null })
     assert.equal((await check()).output, "Pinned the clock.")
 
-    const waiting = { ...(await store.getRun(created.data.turn.id))!, id: "run-waiting", operationKey: "op-waiting", status: "running" as const, finishedAt: null }
+    const waiting = { ...(await store.getRun(created.data.turn.id))!, id: "run-waiting", operationKey: "op-waiting", status: "running" as const,
+      startedAt: new Date(Date.now() + 60_000).toISOString(), finishedAt: null }
     await store.createRun(waiting)
     await store.createApproval({ id: "appr-1", sessionId: id, runId: waiting.id, toolName: "Bash", summary: "git push", input: {},
       status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString() })
     const paused = await check()
     assert.deepEqual([paused.session.status, paused.latestTurn.id, paused.output], ["waiting_approval", waiting.id, null])
     assert.deepEqual(paused.pendingApprovals.map((approval: { summary: string }) => approval.summary), ["git push"])
+    // The newer turn ended without a reply, so the earlier reply is not its output.
+    await store.updateRun(waiting.id, { status: "failed", error: "Stopped.", finishedAt: new Date(Date.now() + 120_000).toISOString() })
+    const stopped = await check()
+    assert.deepEqual([stopped.latestTurn.id, stopped.latestTurn.error, stopped.output], [waiting.id, "Stopped.", null])
     const transcript = (await tool(app, access_token, "read_session", { sessionId: id })).data
     assert.deepEqual(transcript.messages.map((message: { text: string }) => message.text), ["Fix the flaky test", "Pinned the clock."])
   })

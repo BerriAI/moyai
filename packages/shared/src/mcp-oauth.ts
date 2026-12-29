@@ -3,10 +3,12 @@ import { z } from "zod"
 /** Where a browser reviews an MCP client's request to act as the signed-in person. */
 export const MCP_CONSENT_PATH = "/connect/mcp"
 
+export const MCP_CLIENT_ID_CHARS = 4096
+
 /** The OAuth authorization request, as the client put it in the query string. */
 export const McpAuthorizationRequest = z.object({
   response_type: z.literal("code"),
-  client_id: z.string().min(1).max(2048),
+  client_id: z.string().min(1).max(MCP_CLIENT_ID_CHARS),
   redirect_uri: z.string().min(1).max(2048),
   state: z.string().max(4096).optional(),
   code_challenge: z.string().regex(/^[\w-]{43}$/),

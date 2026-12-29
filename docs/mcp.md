@@ -16,7 +16,7 @@ Moyai serves an MCP endpoint at `<MOYAI_PUBLIC_URL>/api/mcp` (Streamable HTTP). 
 
 Rules the tools keep:
 
-- **Permissions.** Writes replay through the same web routes the app uses, so roles, harness policy and rate limits apply. A disabled account, a changed password or a removed approval ends access on the next call. A role change applies on the next call.
+- **Permissions.** Writes replay through the same web routes the app uses, so roles, harness policy and rate limits apply. A disabled account, a changed password, a move to another team or a removed approval ends access on the next call. A role change applies on the next call.
 - **Approvals.** A tool approval stays with the person. `get_session` lists `pendingApprovals` and the session URL, and nothing in this server can decide one.
 - **Incognito.** Incognito sessions and bots are invisible here, as they are to any agent acting for a person.
 - **Other people.** A session that belongs to someone else reads as `not_found_or_inaccessible`, exactly like one that does not exist.
@@ -67,7 +67,7 @@ claude mcp add --transport http moyai https://moyai.example.com/api/mcp
 claude mcp login moyai
 ```
 
-Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-known/oauth-authorization-server`. Clients register themselves (RFC 7591) as public clients and use S256 PKCE. Loopback callbacks (`http://localhost:<port>/…`) are accepted for any port. Claude Desktop's hosted callback (for example `https://claude.ai/api/mcp/auth_callback`) needs an entry in `MOYAI_MCP_REDIRECT_URIS`.
+Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-known/oauth-authorization-server`. Clients register themselves (RFC 7591) as public clients with up to five callbacks of at most 400 characters, and use S256 PKCE. Loopback callbacks (`http://localhost:<port>/…`) are accepted for any port. Claude Desktop's hosted callback (for example `https://claude.ai/api/mcp/auth_callback`) needs an entry in `MOYAI_MCP_REDIRECT_URIS`.
 
 ## Sign-in, tokens and revoking
 

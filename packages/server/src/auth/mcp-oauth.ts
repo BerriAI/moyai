@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { McpAuthorizationRequest, type McpConnection, type McpConsent } from "@moyai/shared"
+import { MCP_CLIENT_ID_CHARS, McpAuthorizationRequest, type McpConnection, type McpConsent } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { DirectoryUser, Store } from "../db/store.js"
@@ -10,6 +10,8 @@ import { resolveRolePermissions } from "./roles.js"
 
 export const MCP_PATH = "/api/mcp"
 export const ACCESS_SECONDS = 60 * 60
+// Five callbacks of this length still seal into a client ID the authorization request accepts.
+const REDIRECT_URI_CHARS = 400
 const CODE_MS = 60_000
 const IDLE_MS = 30 * 24 * 60 * 60_000
 // Two gateway replicas can refresh with the same token at once, and a response can get lost.
@@ -42,15 +44,15 @@ export class McpOAuthError extends Error {
 
 const Registration = z.object({
   client_name: z.string().optional(),
-  redirect_uris: z.array(z.string().max(2048)).min(1).max(5),
+  redirect_uris: z.array(z.string().max(REDIRECT_URI_CHARS)).min(1).max(5),
   // LiteLLM relays an empty value when its own caller left this out.
   token_endpoint_auth_method: z.enum(["none", ""]).optional(),
 })
 const Exchange = z.object({
-  code: z.string().max(4096), client_id: z.string().max(2048), redirect_uri: z.string().max(2048),
+  code: z.string().max(4096), client_id: z.string().max(MCP_CLIENT_ID_CHARS), redirect_uri: z.string().max(2048),
   code_verifier: z.string().regex(/^[\w.~-]{43,128}$/),
 })
-const Refresh = z.object({ refresh_token: z.string().max(4096), client_id: z.string().max(2048) })
+const Refresh = z.object({ refresh_token: z.string().max(4096), client_id: z.string().max(MCP_CLIENT_ID_CHARS) })
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url")
 const accountKey = (row: DirectoryUser) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch]))
@@ -93,7 +95,9 @@ export class McpOAuth {
   /** Clients are public and carry their own sealed registration, so anonymous requests store nothing. */
   async register(body: unknown) {
     const parsed = Registration.safeParse(body)
-    if (!parsed.success) throw new McpOAuthError("invalid_client_metadata", "Register as a public client with one to five callbacks.")
+    if (!parsed.success) {
+      throw new McpOAuthError("invalid_client_metadata", `Register as a public client with one to five callbacks of at most ${REDIRECT_URI_CHARS} characters.`)
+    }
     const redirectUris = parsed.data.redirect_uris
     for (const uri of redirectUris) await this.assertCallback(uri)
     const name = parsed.data.client_name?.replace(/[^\p{L}\p{N}\p{P}\p{S} ]/gu, "").trim().slice(0, 80) || "MCP client"
@@ -152,6 +156,12 @@ export class McpOAuth {
     return grant && !grant.code && grant.expiresAt > this.now() ? this.currentUser(grant) : null
   }
 
+  /** Names the approval behind a token Moyai sealed, without a lookup. Not proof that it still works. */
+  approval(token?: string): string | null {
+    const ref = token ? this.open("access", token) : null
+    return ref && `${ref.owner}:${ref.id}`
+  }
+
   async revoke(token: string): Promise<void> {
     const ref = this.open("refresh", token) ?? this.open("access", token)
     if (ref) await this.update(ref, () => null)
@@ -195,12 +205,17 @@ export class McpOAuth {
       return { ...rest, generation: 1, rotatedAt: now, expiresAt: now + IDLE_MS }
     })
     if (!issued) throw invalidGrant()
-    // One live approval per client: connecting again replaces the earlier one.
-    for (const other of await this.grants(ref.owner)) {
-      if (other.id !== ref.id && other.grant.clientId === client.id && !other.grant.code) {
-        await this.update({ owner: ref.owner, id: other.id }, () => null)
-      }
+    // One live approval per client: connecting again replaces the earlier one. Two exchanges at once agree on
+    // which approval is newer, so exactly one survives.
+    const newer = (a: { id: string; grant: Grant }, b: { id: string; grant: Grant }) =>
+      a.grant.createdAt - b.grant.createdAt || a.id.localeCompare(b.id)
+    const live = (await this.grants(ref.owner)).filter(other => other.grant.clientId === client.id && !other.grant.code)
+    const mine = live.find(other => other.id === ref.id)
+    const winner = live.reduce<typeof mine>((best, other) => !best || newer(other, best) > 0 ? other : best, undefined)
+    for (const other of live) {
+      if (other.id !== winner?.id) await this.update({ owner: ref.owner, id: other.id }, () => null)
     }
+    if (!mine || winner?.id !== ref.id) throw invalidGrant()
     return this.issue(ref, 1)
   }
 
@@ -269,7 +284,8 @@ export class McpOAuth {
   private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null> {
     const row = await this.account(grant.user, store)
     if (row === undefined) return grant.user
-    if (!row || accountKey(row) !== grant.account) return null
+    // An approval belongs to one team. After a move the person connects again from the new one.
+    if (!row || accountKey(row) !== grant.account || row.teamId !== grant.user.teamId) return null
     return { ...grant.user, role: row.role, permissions: await resolveRolePermissions(store, row.role) }
   }
 
