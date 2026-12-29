@@ -10,6 +10,7 @@ import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../gi
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
 const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
+const MERGE_STATE_TIMEOUT_MS = 3_000
 
 const PR_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
@@ -158,6 +159,108 @@ function knownRefusal(refusals: Array<[RegExp, string]>, error: unknown) {
   const texts = [error.message, ...(error.upstreamErrors ?? [])]
   const hint = refusals.find(([pattern]) => texts.some(text => pattern.test(text)))?.[1]
   return hint && new GitHubToolGuidanceError(hint, 422, "validation_failed", error.upstream)
+}
+
+const mergeBlockerHints = {
+  draft: "Mark the pull request ready for review before merging.",
+  conflicts: "Resolve the merge conflicts before trying again.",
+  behind_base: "Update the pull request branch with the latest changes from the base branch.",
+  required_checks: "Wait for required checks to pass, or fix the failing checks before merging.",
+  required_reviews: "Get the required approvals before merging.",
+  merge_queue: "Add the pull request to the merge queue instead of merging directly.",
+  branch_policy: "Check the base branch rules on GitHub and satisfy them before merging.",
+}
+
+type MergeBlocker = keyof typeof mergeBlockerHints
+
+const directMergeRefusals: Array<[RegExp, MergeBlocker]> = [
+  [/\bdraft\b/i, "draft"],
+  [/\b(?:merge conflicts?|cannot be merged without conflicts|conflicts? (?:must be resolved|with the base branch))\b/i, "conflicts"],
+  [/\b(?:not up[ -]to[ -]date|out[ -]of[ -]date|behind (?:the )?base branch)\b/i, "behind_base"],
+  [/\brequired (?:status )?checks?\b|\bstatus checks? (?:is|are|must be) required\b/i, "required_checks"],
+  [/\brequired (?:approving )?reviews?\b|\bapproving reviews? (?:is|are) required\b|\breview(?:s| approval)? (?:is|are) required\b/i, "required_reviews"],
+  [/\bmerge queue\b/i, "merge_queue"],
+  [/\b(?:base branch policy|protected branch|branch protection|repository rule(?:s|set)?)\b/i, "branch_policy"],
+]
+
+type MergeState = {
+  state?: string
+  isDraft?: boolean
+  mergeable?: string
+  mergeStateStatus?: string
+  reviewDecision?: string
+  isInMergeQueue?: boolean
+  isMergeQueueEnabled?: boolean
+  statusCheckRollup?: { contexts?: { nodes?: Array<{
+    isRequired?: boolean; status?: string; conclusion?: string; state?: string
+  } | null> } }
+}
+
+const pendingCheckRuns = new Set(["REQUESTED", "QUEUED", "IN_PROGRESS", "WAITING", "PENDING"])
+const failedCheckRuns = new Set(["ACTION_REQUIRED", "TIMED_OUT", "CANCELLED", "FAILURE", "STARTUP_FAILURE", "STALE"])
+const blockingCommitStatuses = new Set(["EXPECTED", "ERROR", "FAILURE", "PENDING"])
+
+function mergeStateBlocker(pr: MergeState | null | undefined): { blocker: MergeBlocker; hint?: string } | undefined {
+  if (pr?.state !== "OPEN") return
+  if (pr.isDraft === true || pr.mergeStateStatus === "DRAFT") return { blocker: "draft" }
+  if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") return { blocker: "conflicts" }
+  if (pr.mergeStateStatus === "BEHIND") return { blocker: "behind_base" }
+  if (pr.reviewDecision === "CHANGES_REQUESTED") {
+    return { blocker: "required_reviews", hint: "Address the requested changes and get the required approvals before merging." }
+  }
+  if (pr.reviewDecision === "REVIEW_REQUIRED") return { blocker: "required_reviews" }
+  if (pr.statusCheckRollup?.contexts?.nodes?.some(check => check?.isRequired === true &&
+    (blockingCommitStatuses.has(check.state ?? "") || pendingCheckRuns.has(check.status ?? "") ||
+      (check.status === "COMPLETED" && failedCheckRuns.has(check.conclusion ?? ""))))) return { blocker: "required_checks" }
+  if (pr.isInMergeQueue === true) return { blocker: "merge_queue", hint: "Wait for the merge queue instead of merging directly." }
+  if (pr.isMergeQueueEnabled === true) return { blocker: "merge_queue" }
+}
+
+async function readMergeState(github: GitHubAccess, userId: string, repository: string, prNumber: number, signal: AbortSignal) {
+  const { owner, name } = splitRepo(repository)
+  const response = await github.apiRequest(userId, "/graphql", {
+    repository, method: "POST", signal,
+    body: JSON.stringify({
+      query: `query($owner:String!, $name:String!, $number:Int!) {
+        repository(owner:$owner, name:$name) {
+          pullRequest(number:$number) {
+            state isDraft mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue
+            statusCheckRollup {
+              contexts(last:100) {
+                nodes {
+                  ... on CheckRun { isRequired(pullRequestNumber:$number) status conclusion }
+                  ... on StatusContext { isRequired(pullRequestNumber:$number) state }
+                }
+              }
+            }
+          }
+        }
+      }`,
+      variables: { owner, name, number: prNumber },
+    }),
+  })
+  const payload = await readApiJson<{ data?: { repository?: { pullRequest?: MergeState | null } } }>(response)
+  return payload?.data?.repository?.pullRequest
+}
+
+async function directMergeRefusal(error: unknown, github: GitHubAccess, userId: string, repository: string, prNumber: number) {
+  if (!(error instanceof GitHubApiError) || error.upstream?.statusCode !== 405) return
+  const texts = [error.message, ...(error.upstreamErrors ?? [])]
+  const explicit = directMergeRefusals.find(([pattern]) => texts.some(text => pattern.test(text)))?.[1]
+  let diagnosis: ReturnType<typeof mergeStateBlocker> = explicit ? { blocker: explicit } : undefined
+  if (!diagnosis) {
+    const signal = AbortSignal.timeout(MERGE_STATE_TIMEOUT_MS)
+    const lookup = readMergeState(github, userId, repository, prNumber, signal)
+    try {
+      diagnosis = mergeStateBlocker(await Promise.race([lookup, aborted(signal, lookup).then(() => undefined)]))
+    } catch {
+      return
+    }
+  }
+  if (!diagnosis) return
+  const { blocker, hint = mergeBlockerHints[blocker] } = diagnosis
+  trace.getActiveSpan()?.setAttribute("moyai.github.merge_blocker", blocker)
+  return new GitHubToolGuidanceError(`Merge blocker: ${blocker}. ${hint}`, 405, "not_mergeable", error.upstream)
 }
 
 export function githubToolErrorResult(action: GitHubToolAction, reason: string, status?: number, hint = recoveryHints.get(reason)) {
@@ -826,6 +929,7 @@ export async function registerGitHubTools(
       }),
     })
     return readApiJson(res)
+      .catch(async error => { throw await directMergeRefusal(error, github, userId, repository, prNumber) ?? error })
   })
 
   // --- PR Triage, Comments & Reviews ---

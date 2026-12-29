@@ -528,6 +528,94 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     await expectHint("Check the arguments against the GitHub API requirements")
   })
 
+  it("tells the agent why GitHub refused a direct merge without a lookup when the refusal is explicit", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    let refusal: unknown
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => path.endsWith("/pulls/10/merge")
+      ? json(refusal, 405) : undefined)
+    t.after(() => app.close())
+    for (const [upstream, blocker, hint] of [
+      ["Pull Request is a draft", "draft", "Mark the pull request ready for review"],
+      ["Pull Request has merge conflicts", "conflicts", "Resolve the merge conflicts"],
+      ['Required status check "Private upstream detail" is expected', "required_checks", "Wait for required checks"],
+      ["At least 1 approving review is required", "required_reviews", "Get the required approvals"],
+      ["Changes must be made through the merge queue", "merge_queue", "Add the pull request to the merge queue"],
+      ["Base branch policy prohibits the merge", "branch_policy", "Check the base branch rules"],
+      ["Head branch is not up to date with the base branch", "behind_base", "Update the pull request branch"],
+    ] as const) {
+      refusal = blocker === "required_checks"
+        ? { message: "Pull Request is not mergeable: Private upstream detail", errors: [{ message: upstream }] }
+        : { message: `${upstream}: Private upstream detail` }
+      span = tracer.getTracer("test").startSpan("tool")
+      const start = requests.length
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10 },
+        new RegExp("^(?![\\s\\S]*Private upstream detail)Moyai tool error: github\\.merge_pr_http_405_not_mergeable\n"
+          + `GitHub HTTP 405: not_mergeable\\. Merge blocker: ${blocker}\\. ${hint}`))
+      assert.deepEqual(requests.slice(start).filter(r => r.path.includes("/pulls/10") || r.path === "/graphql")
+        .map(r => [r.method, r.path]), [["PUT", "/repos/Example/repo-1/pulls/10/merge"]])
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans().at(-1)?.attributes, { "moyai.github.merge_blocker": blocker })
+    }
+  })
+
+  it("looks up a direct merge blocker once after a generic refusal and keeps the 405 if inconclusive", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    let lookup: Record<string, unknown> | null = null
+    const { app, run, mcpToken, requests } = await createLiveFixture((path, body, init) => {
+      if (path.endsWith("/pulls/10/merge")) {
+        return json({ message: "Pull Request is not mergeable: Private upstream detail" }, 405)
+      }
+      if (path !== "/graphql") return
+      assert.deepEqual(body.variables, { owner: "Example", name: "repo-1", number: 10 })
+      assert.ok(init?.signal)
+      assert.match(body.query ?? "", /isRequired\(pullRequestNumber:\s*\$number\)/)
+      if (!lookup) return json({ errors: [{ message: "Private lookup detail" }] }, 502)
+      return json({ data: { repository: { pullRequest: { state: "OPEN", mergeStateStatus: "BLOCKED", ...lookup } } } })
+    })
+    t.after(() => app.close())
+    const checks = (...nodes: unknown[]) => ({ statusCheckRollup: { contexts: { nodes } } })
+    for (const [snapshot, blocker, hint] of [
+      [{ isDraft: true }, "draft", "Mark the pull request ready for review"],
+      [{ mergeable: "CONFLICTING" }, "conflicts", "Resolve the merge conflicts"],
+      [{ mergeStateStatus: "DIRTY" }, "conflicts", "Resolve the merge conflicts"],
+      [{ mergeStateStatus: "BEHIND" }, "behind_base", "Update the pull request branch"],
+      [{ reviewDecision: "REVIEW_REQUIRED" }, "required_reviews", "Get the required approvals"],
+      [{ reviewDecision: "CHANGES_REQUESTED" }, "required_reviews", "Address the requested changes"],
+      [checks({ isRequired: true, status: "COMPLETED", conclusion: "FAILURE", name: "Private lookup detail" }),
+        "required_checks", "Wait for required checks"],
+      [checks({ isRequired: true, state: "PENDING" }), "required_checks", "Wait for required checks"],
+      [{ isMergeQueueEnabled: true }, "merge_queue", "Add the pull request to the merge queue"],
+      [{ isInMergeQueue: true, isMergeQueueEnabled: true }, "merge_queue", "Wait for the merge queue"],
+      [checks({ isRequired: false, status: "COMPLETED", conclusion: "FAILURE" },
+        { isRequired: true, status: "COMPLETED", conclusion: "SKIPPED" }), undefined, undefined],
+      [{}, undefined, undefined],
+      [null, undefined, undefined],
+    ] as const) {
+      lookup = snapshot
+      span = tracer.getTracer("test").startSpan("tool")
+      const start = requests.length
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10 },
+        new RegExp("^(?![\\s\\S]*Private (?:upstream|lookup) detail)Moyai tool error: github\\.merge_pr_http_405_not_mergeable\n"
+          + "GitHub HTTP 405: not_mergeable\\. " + (blocker
+            ? `Merge blocker: ${blocker}\\. ${hint}`
+            : "The pull request cannot be merged\\. Resolve conflicts or failing merge requirements first\\.$")))
+      assert.deepEqual(requests.slice(start).filter(r => r.path.includes("/pulls/10") || r.path === "/graphql")
+        .map(r => [r.method, r.path]), [["PUT", "/repos/Example/repo-1/pulls/10/merge"], ["POST", "/graphql"]])
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans().at(-1)?.attributes, blocker ? { "moyai.github.merge_blocker": blocker } : {})
+    }
+  })
+
   it("tells the agent why GitHub refused a review", async t => {
     let errors: unknown[] = []
     const { app, run, mcpToken } = await createLiveFixture(path => path.endsWith("/pulls/10/reviews")
