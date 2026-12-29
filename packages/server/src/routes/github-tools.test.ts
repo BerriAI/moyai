@@ -1560,6 +1560,18 @@ describe("GitHub tool failure classification", () => {
       "GitHub operation failed: non_fast_forward. Update your branch before opening a pull request.")
   })
 
+  it("tells the agent a push refused while the desktop is in use cannot be retried past", () => {
+    // A person in control and a handoff that waits on the user both refuse the push, and the agent has no tool
+    // that waits for either, so the hint has to hold for both.
+    const { errorClass, message } = failureText("open_pull_request",
+      new GitHubAccessError(privateDetail, 409, "desktop_in_use"))
+    assert.equal(errorClass, "github.open_pull_request_desktop_in_use")
+    assert.match(message, /while a person controls the desktop or a handoff is waiting on them\./)
+    assert.match(message, /until no one has control and no handoff is waiting, so repeating the call before then will not help\./)
+    assert.match(message, /open it once the desktop is free\.$/)
+    assert.doesNotMatch(message, /try again/i)
+  })
+
   it("keeps a recovery hint for every reason whose plain GitHubAccessError message is withheld", () => {
     // Reasons produced by plain (non-guidance) GitHubAccessError throws on the pull request
     // and session-git paths. Their messages are withheld, so the hint map must cover them.
