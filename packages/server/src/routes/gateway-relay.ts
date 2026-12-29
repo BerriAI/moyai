@@ -941,9 +941,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 relaySpan.setAttributes({
                   "moyai.gateway.thinking_effort": effort ?? "none",
                   "moyai.gateway.thinking_effort_source": effort === undefined ? "none"
-                    : effort === modelThinkingEffort(endpoint, params) ? "request"
-                    // An effort pinned on the run is the person's choice, not a model default.
-                    : policy?.reasoningEffortPinned ? "run" : "policy_default",
+                    // An effort pinned on the run is the person's choice, even when the request agrees.
+                    : policy?.reasoningEffortPinned && effort === policy.reasoningEffort ? "run"
+                    : effort === modelThinkingEffort(endpoint, params) ? "request" : "policy_default",
                 })
               }
               body = JSON.stringify(forwarded)

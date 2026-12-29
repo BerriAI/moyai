@@ -2803,6 +2803,9 @@ export class SessionOrchestrator {
       const startedAt = Date.now()
       let firstTokenRecorded = false
       let firstDeltaTtfr: Extract<RunnerStreamEvent, { type: "delta" }>["ttfr"]
+      let firstDeltaAt: number | undefined
+      // An entity still arriving may turn out blank, so it does not count as visible yet.
+      const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
@@ -3289,7 +3292,8 @@ export class SessionOrchestrator {
                 armToolFirstProgress(event.name, event.details?.kind)
               }
               if (!resumedStream && !firstRunnerOutput && (
-                (event.type === "delta" || event.type === "message" || event.type === "thought_delta" || event.type === "complete")
+                event.type === "delta" ? hasVisibleText(settled(currentSegment + event.text))
+                  : (event.type === "message" || event.type === "thought_delta" || event.type === "complete")
                   ? hasVisibleText(event.text)
                   : event.type === "tool_call" || event.type === "plan" || event.type === "approval_request"
                     || event.type === "generated_image" || (event.type === "status" && event.code === "long_wait")
@@ -3362,10 +3366,11 @@ export class SessionOrchestrator {
                 currentSegment += event.text
                 // The runner times its first delta, which may be blank.
                 firstDeltaTtfr ??= event.ttfr
+                firstDeltaAt ??= Date.now()
                 // A wake is told to stay silent unless it has news, so its first
                 // text is the closing report, not a reply someone is waiting on.
                 // A turn that only streams blank text answered nobody either.
-                if (!firstTokenRecorded && hasVisibleText(currentSegment) && !run.operationKey.startsWith(wakePrefix)) {
+                if (!firstTokenRecorded && hasVisibleText(settled(currentSegment)) && !run.operationKey.startsWith(wakePrefix)) {
                   firstTokenRecorded = true
                   const elapsedMs = Date.now() - startedAt
                   if (!resumedStream) {
@@ -3382,6 +3387,9 @@ export class SessionOrchestrator {
                     const preparationMs = take(firstDeltaTtfr?.preparationMs)
                     const setupMs = take(firstDeltaTtfr?.setupMs)
                     const promptMs = take(firstDeltaTtfr?.promptMs)
+                    // Blank text ahead of the answer ends the runner's timings early. The wait
+                    // from there to the answer is harness time, not transport.
+                    const blankLeadMs = firstDeltaTtfr ? take(startedAt + elapsedMs - firstDeltaAt!) : 0
                     const observedModelMs = firstDeltaTtfr?.modelMs
                     const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
                       ? Math.min(promptMs, observedModelMs) : undefined
@@ -3393,10 +3401,11 @@ export class SessionOrchestrator {
                       "moyai.run.ttfr.runner_preparation_ms": preparationMs,
                       "moyai.run.ttfr.harness_setup_ms": setupMs,
                       ...(firstDeltaTtfr && modelMs === undefined ? {
-                        "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs,
+                        "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs + blankLeadMs,
                       } : {
                         "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
                         "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
+                        ...(blankLeadMs && { "moyai.run.ttfr.harness_prompt_unobserved_ms": blankLeadMs }),
                       }),
                       "moyai.run.ttfr.runner_unresolved_ms": firstDeltaTtfr ? 0 : runnerMs,
                     }

@@ -295,8 +295,19 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
         ttfr: { preparationMs: 1, setupMs: 2, promptMs: 3, ...(unobservedModel ? {} : { modelMs: 2 }) },
       }) }))
     if (!fallbackRun && !reattachRun && !warmFollowUp) await delay(10)
-    return new Response([...compaction, ...output, { type: "complete", text: deltas?.join("").trim() ?? "Warm turn worked" }]
-      .map(event => JSON.stringify(event) + "\n").join(""))
+    const lines = [...compaction, ...output, { type: "complete", text: deltas?.join("").trim() ?? "Warm turn worked" }]
+      .map(event => JSON.stringify(event) + "\n")
+    if (!deltas) return new Response(lines.join(""))
+    // Scripted deltas arrive apart, so a wait after the first one is measurable.
+    return new Response(new ReadableStream({
+      async start(controller) {
+        for (const [index, line] of lines.entries()) {
+          if (index) await delay(30)
+          controller.enqueue(new TextEncoder().encode(line))
+        }
+        controller.close()
+      },
+    }))
   })
   const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
   const principal = { source: "web" as const, userId: session.userId }
@@ -448,7 +459,10 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   // A turn that streams only blank text showed nobody anything, so it is neither
   // a first reply nor first activity. Blank text ahead of the answer does not
   // start the clock early, and the runner's phase timings still apply.
-  for (const [texts, replied] of [[["\n\n"], false], [["\n\n", "Answer"], true]] as const) {
+  // An entity split across deltas is not visible until it turns out to be more than blank.
+  for (const [texts, replied] of [
+    [["\n\n"], false], [["&nb", "sp;"], false], [["\n\n", "Answer"], true], [["&nb", "sp;", "Answer"], true],
+  ] as const) {
     deltas = [...texts]
     const { run: turn } = await sessions.startTurn({
       sessionId: session.id, userId: session.userId, prompt: "Blank", initiator: principal,
@@ -464,6 +478,10 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       if (replied) {
         assert.deepEqual(["runner_preparation", "harness_setup", "model_stream_active", "harness_prompt_other"]
           .map(stage => span.attributes[`moyai.run.ttfr.${stage}_ms`]), [1, 2, 2, 1])
+        // The wait between the blank lead and the answer is harness time, not transport.
+        assert.ok(Number(span.attributes["moyai.run.ttfr.harness_prompt_unobserved_ms"]) >= 20 * (texts.length - 1), name)
+        const stages = Object.entries(span.attributes).filter(([key]) => key.startsWith("moyai.run.ttfr."))
+        assert.equal(stages.reduce((sum, [, value]) => sum + Number(value), 0), span.attributes["moyai.run.first_token_ms"])
       }
     }
   }
