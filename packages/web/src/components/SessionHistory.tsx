@@ -394,7 +394,8 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   </div>
 }
 
-function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, ...actions }: Actions & {
+function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automationNames, ...actions }: Actions & {
+  automationNames?: ReadonlyMap<string, string>
   folder: SessionFolder; rows: Row[]; onToggleDefault?(folder: SessionFolder): void
   /** Combined filter applied to the project's contents, so a Started by or Where choice narrows here too. */
   matches?(row: Row): boolean
@@ -427,7 +428,7 @@ function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, ...action
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {shown.length ? <DayGroups rows={rows} unlabeled matches={matches} {...actions} />
+      {shown.length ? <DayGroups rows={rows} unlabeled matches={matches} automationNames={automationNames} {...actions} />
         : <p>{rows.length ? "Nothing in this project matches the filter." : "Choose “Move to project” on a session to add it here."}</p>}
     </div>}
   </>
@@ -459,7 +460,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
     const keys = flat || !cluster ? [] : (row.session.pullRequests ?? []).map(pr => `${pr.repository}#${pr.prNumber}`)
     // The most recent head leads: rows arrive newest first, whatever order the pull requests are listed in.
     const heads = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
-    const [headId, ...otherHeads] = heads.size ? recent.flatMap(head => heads.has(head.session.id) ? [head.session.id] : []) : []
+    // Automation runs only join someone's own session: with each other they stay separate, so each automation's group counts them all.
+    const [headId, ...otherHeads] = heads.size ? recent.flatMap(head =>
+      heads.has(head.session.id) && !(row.session.automationId && head.session.automationId) ? [head.session.id] : []) : []
     if (headId) {
       if (!children.has(headId)) children.set(headId, [])
       // A row linked to several clusters joins them: the other heads, with their rows, move under the first.
@@ -527,8 +530,10 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
-export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, ...actions }: Actions & {
+export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** Current automation names by id, which head each automation's group of runs. */
+  automationNames?: ReadonlyMap<string, string>
   /** Leaves out the group heading of a flat list that already has its own. */
   unlabeled?: boolean
   /** Narrows Recent to the families it accepts. Search results ignore it. */
@@ -546,10 +551,10 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
   if (flat) return <DayGroups rows={shown} flat unlabeled={unlabeled} {...actions} />
   const { pinned, groups, recent } = splitFolders(shown, folders)
   return <>
-    {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
+    {pinned.length > 0 && <DayGroups rows={pinned} automationNames={automationNames} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} matches={matches}
-      chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} {...actions} />)}
-    <DayGroups rows={recent} matches={matches} {...actions} />
+      chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} automationNames={automationNames} {...actions} />)}
+    <DayGroups rows={recent} matches={matches} automationNames={automationNames} {...actions} />
   </>
 }
 
@@ -638,8 +643,28 @@ export function workingFamilies(rows: Row[], now = Date.now()) {
     .filter(family => !family.some(member => needsYou(member.session)) && family.some(member => inProgress(member, now)))
 }
 
-function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
-  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean
+/** One automation's runs within a section. Opening a run inside reveals the group; a later collapse by hand sticks. */
+function AutomationGroup({ name, count, startOpen, selected, unread, children }: {
+  name: string; count: number; startOpen: boolean; selected?: string; unread: boolean; children: React.ReactNode
+}) {
+  const [open, setOpen] = React.useState(startOpen || Boolean(selected))
+  React.useEffect(() => { if (selected) setOpen(true) }, [selected])
+  return <>
+    <div className="sidebar-session">
+      <button className="sidebar-session-link" aria-expanded={open} title={name} onClick={() => setOpen(!open)}>
+        <span className="sidebar-session-heading automation-heading">
+          <span className="session-title">{name}</span><small>{count}</small>
+          {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
+          {!open && unread && unseenDot}
+        </span>
+      </button>
+    </div>
+    {open && <div className="session-children" role="group" aria-label={`Runs of ${name}`}>{children}</div>}
+  </>
+}
+
+function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean; automationNames?: ReadonlyMap<string, string>
 }) {
   const now = useMinuteClock() // A family moves between groups as its state changes, on the shared clock.
   const unseen = React.useContext(UnseenSessions)
@@ -666,6 +691,10 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
       && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
     else rest.push(row)
   }
+  // A deleted automation is no longer listed, but its runs were titled after it. Agents can retitle a run, so any run may hold the name.
+  const automationName = (id: string) => automationNames?.get(id)
+    ?? rows.find(row => row.session.automationId === id && row.session.title.startsWith("[Auto] "))?.session.title.slice("[Auto] ".length)
+    ?? "Automation"
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
     ...(asking.length ? [["Needs you", asking] as [string, Row[]]] : []),
@@ -673,20 +702,45 @@ function DayGroups({ rows, flat, unlabeled, matches, ...rowProps }: Actions & {
     ...(rest.length ? [["Recent", rest] as [string, Row[]]] : []),
     ...(archived.length ? [["Archive", archived] as [string, Row[]]] : []),
   ]
-  const list = (items: Row[]) => items.map(row => {
+  const family = (row: Row) => {
     const nested = descendants(row.session.id)
     return <React.Fragment key={row.session.id}>
       <SessionRow row={row} nested={nested} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
       {nested.length > 0 && <ChildGroup parent={row} rows={nested} openChoices={openChoices}
         kind={nested.every(item => related.has(item.session.id)) ? "related" : "child"} {...rowProps} />}
     </React.Fragment>
-  })
+  }
+  // A run that leads someone's own session on the same pull request stays out, so that session is not tucked away with it.
+  const automationOf = (row: Row) => flat || descendants(row.session.id).some(member => related.has(member.session.id) && !member.session.automationId)
+    ? undefined : row.session.automationId
+  /** Lists families in order, gathering an automation's repeated runs where its newest one sits. */
+  const list = (items: Row[], startOpen = false) => {
+    const runs = new Map<string, Row[]>()
+    for (const row of items) {
+      const id = automationOf(row)
+      if (!id) continue
+      if (!runs.has(id)) runs.set(id, [])
+      runs.get(id)!.push(row)
+    }
+    return items.map(row => {
+      const id = automationOf(row)
+      const group = id ? runs.get(id)! : []
+      if (!id || group.length < 2) return family(row)
+      if (group[0] !== row) return null
+      const members = group.flatMap(run => [run, ...descendants(run.session.id)]).map(member => member.session.id)
+      return <AutomationGroup key={`automation:${id}`} name={automationName(id)} count={group.length} startOpen={startOpen}
+        selected={members.find(member => member === rowProps.selected)} unread={members.some(member => unseen.has(member))}>
+        {group.map(run => family({ ...run, title: run.title.replace(/^\[Auto\] /, "") }))}
+      </AutomationGroup>
+    })
+  }
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
   return <>{groups.map(([label, items]) => (
     // The Archive starts closed: long-inactive families are kept, not shown.
     <details className="session-day" data-group={label} key={label} open={label !== "Archive" || undefined}>
       <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
-      {list(items)}
+      {/* Repeated runs only tuck away once they are history: what needs the user, is running or was pinned stays in view. */}
+      {list(items, label !== "Recent" && label !== "Archive")}
     </details>
   ))}</>
 }

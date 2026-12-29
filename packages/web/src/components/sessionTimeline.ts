@@ -472,6 +472,18 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       }
       collectLinks(turn.messages.map(message => message.text), event)
     } else if (kind === "status") {
+      const harnessId = payload.botChatPreviousHarness
+      if (typeof harnessId === "string") {
+        const label = (message: Message): Message => {
+          const { event } = message
+          if (!event.kind.startsWith("assistant_") || event.payload.harnessId) return message
+          return { ...message, event: { ...event, payload: { ...event.payload, harnessId } } }
+        }
+        for (const [key, entry] of items) {
+          if (Array.isArray(entry)) items.set(key, entry.map(label))
+          else if (entry.kind === "message") items.set(key, label(entry))
+        }
+      }
       // Runner notices such as an unavailable adapter don't end the turn.
       if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)
     }

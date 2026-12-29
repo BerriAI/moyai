@@ -1808,7 +1808,8 @@ describe("ACP process reuse", () => {
       t.diagnostic(`${rejection}: harness setup ${setupMs} ms; MCP DELETE finished at prompt: ${cleanupFinishedAtPrompt}`)
       assert.ok(native && native !== `native-${prepared.pid}`, "a fresh process must receive the prompt")
       assert.equal(cleanupFinishedAtPrompt, false, "the prompt must not wait for MCP DELETE")
-      assert.ok(setupMs !== undefined && setupMs < (rejection === "early_attach_timeout" ? 4_500 : 2_000))
+      // Neither fallback waits on the stalled attach: a fresh adapter is ready sooner.
+      assert.ok(setupMs !== undefined && setupMs < 2_000)
       const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
       assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], rejection)
       await cleanupStarted
@@ -3893,16 +3894,26 @@ describe("ACP process reuse", () => {
       { name: "mcp__onepassword__list_onepassword", reason: "onepassword.lookup_failed", errorClass: "onepassword.lookup_failed", httpStatus: undefined,
         terminal: { content: content(output("Moyai tool error: onepassword.lookup_failed\nCould not retrieve the requested 1Password data.")) } },
       { name: "slack_files: send_file", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "Connector did not provide a safe error detail",
         terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "HTTP 404: not_found", errorClass: "mcp.not_found",
+        detail: "Issue #13777 was deleted on Dec 21.",
         terminal: { rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "not_found", message: output("Issue #13777 was deleted on Dec 21."), status: 404, tool: "get_issue", request_id: randomUUID() },
         }) }] } } } },
       { name: "litellm: grafana-query_prometheus", reason: "request timed out", errorClass: "mcp.upstream_timeout",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32001: request timed out after 10000ms") }] } } } },
       { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "Connector did not provide a safe error detail",
+        terminal: { rawOutput: { stdout: "Fetched page one", result: { content: [{ type: "text", text: output("Moyai tool error: github.checks_not_found\nNot available.") }] } } } },
+      { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "cursor expired",
+        terminal: { rawOutput: { stdout: "Fetched page one", result: { content: [{ type: "text", text: "Error:" }, { type: "text", text: output("cursor expired") }] } } } },
+      { name: "mcp__litellm__grafana-query_tempo_metrics", reason: "tool call failed", errorClass: "mcp.tool_failed",
+        detail: "Unexpected response",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Unexpected response") }] } } } },
       { name: "mcp__litellm__grafana-query_loki_logs", reason: "HTTP 502: upstream_error", errorClass: "mcp.upstream_error",
+        detail: "Loki query failed.",
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [{ type: "text", text: JSON.stringify({
           error: { code: "upstream_error", message: output("Loki query failed."), status: 502 },
         }) }] } } } },
@@ -4108,6 +4119,52 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(privateDetail))
   })
 
+  it("records bounded connector error details for structured and fallback failures", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const secret = "sk-" + randomUUID()
+    const textResult = (text: string) => ({ result: { isError: true, content: [{ type: "text", text }] } })
+    const structured = (error: object) => textResult(JSON.stringify({ error }))
+    const cases = [
+      ["invalid_arguments", structured({ code: "invalid_arguments", message: "Invalid filter_json", retryable: false }), /filter_json/],
+      ["tool_failed", structured({ code: "tool_failed", detail: "Cursor expired. Authorization: Bearer " + secret,
+        message: "unused", retryable: false }), /Cursor expired/],
+      ["tool_failed", textResult("\nfailed to search issues: cursor expired\n" + secret), /cursor expired/],
+      ["tool_failed", textResult("cursor expired. " + "try another cursor ".repeat(25)), /cursor expired/],
+      ["tool_failed", textResult(""), /\S/],
+      ["tool_failed", structured({ code: "tool_failed", message: "Bearer " + secret }), /safe error detail/],
+      // Claude Code appends the input schema when the tool was called before its schema was loaded.
+      ["invalid_arguments", textResult("```\n" + JSON.stringify({ error: { code: "invalid_arguments", status: 400,
+        message: "Unable to fetch issue!", retryable: false } }) + "\n\nThis tool's input schema was not in your prompt when you called it. " +
+        'The input schema is: {"type":"object","properties":{"issue_id":{"type":["string","integer"]}},"required":["issue_id"]}\n' +
+        "If your input does not match this schema, correct it and call the tool again.\n```"), /^Unable to fetch issue!$/],
+      ["rate_limited", structured({ code: "rate_limited", retryable: true, retry_after_seconds: 1,
+        message: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." }),
+        /Wait 1 second before retrying/],
+    ] as const
+    const outcomes = cases.map(([, rawOutput]) => ({
+      name: "mcp__litellm__pylon-search_issues", terminal: { status: "failed", rawOutput },
+    }))
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(outcomes) } })
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    for (const [i, [code, , expected]] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
+      assert.ok(span)
+      assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code)
+      const detail = span.attributes["moyai.tool.error.detail"]
+      assert.equal(typeof detail, "string")
+      assert.match(String(detail), expected)
+      assert.ok(String(detail).length <= 200)
+    }
+    assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(secret))
+  })
+
   it("records desktop acquisition failures without exposing display details", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
@@ -4133,6 +4190,7 @@ describe("ACP process reuse", () => {
     const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
     assert.ok(span)
     assert.equal(span.attributes["moyai.tool.error.type"], "computer.desktop_acquire_failed", JSON.stringify(span.status))
+    assert.equal(span.status.code, SpanStatusCode.ERROR)
     assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status }), /private display startup details|Could not prepare/)
   })
 
@@ -4153,6 +4211,13 @@ describe("ACP process reuse", () => {
       span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"],
     ]), [["outcome-0", "computer.cancelled"], ["outcome-1", undefined]])
     assert.equal(spans[0].attributes["moyai.tool.name"], "Computer · request_handoff")
+    // A cancel is neither a tool failure nor a success: unset status, named outcome, no exception event.
+    assert.deepEqual(spans[0].status, { code: SpanStatusCode.UNSET })
+    assert.equal(spans[0].attributes["moyai.tool.outcome"], "cancelled")
+    assert.deepEqual(spans[0].events, [])
+    // The same text from a tool that does not own the class stays a failure.
+    assert.equal(spans[1].status.code, SpanStatusCode.ERROR)
+    assert.equal(spans[1].attributes["moyai.tool.outcome"], undefined)
   })
 
   it("records allowlisted MCP and builtin tool failure classes on ACP spans", async t => {
@@ -4166,6 +4231,7 @@ describe("ACP process reuse", () => {
     const text = (message: string) => ({ type: "text", text: message + "\n" + privateInput })
     const raw = (message: string) => ({ rawOutput: { result: { content: [text(message)] } } })
     const content = (message: string) => ({ content: [{ type: "content", content: text(message) }] })
+    const exact = (message: string) => ({ content: [{ type: "content", content: { type: "text", text: message } }] })
     const cases = [
       ["mcp__moyai__github_workflow_runs", "github.workflow_runs_rate_limited", raw("Moyai tool error: github.workflow_runs_rate_limited")],
       ["moyai: github_merge_pr", "github.merge_pr_not_mergeable", content("Moyai tool error: github.merge_pr_not_mergeable")],
@@ -4191,6 +4257,15 @@ describe("ACP process reuse", () => {
       ["WebSearch", "web_search.invalid_arguments", content("Invalid query")],
       ["WebSearch", "web_search.rate_limited", {}, { output: "Received HTTP status 429 for " + privateInput }],
       ["WebSearch", "web_search.failed", content("Unexpected response")],
+      ["TaskStop", "task_stop.not_running", content("Task b1 is not running (status: completed)")],
+      ["TaskStop", "task_stop.not_found", { rawOutput: "No task found with ID: " + privateInput }],
+      ["TaskStop", "task_stop.failed", content("Unexpected response")],
+      ["TaskStop", undefined, { ...content("Task b1 is not running"), status: "completed" }],
+      // The Claude ACP adapter's closing line for a call the harness never ran is not a tool failure class.
+      ["mcp__moyai__github_comment_on_pr", "harness.tool_not_run", exact("Claude stopped this tool call before it ran.")],
+      ["TaskStop", "harness.tool_not_run", exact("Claude stopped this tool call before it ran.")],
+      ["mcp__wait__wait_for_task", "harness.tool_no_result", exact("Claude ended the turn without returning a result for this tool.")],
+      ["mcp__moyai__github_comment_on_pr", "mcp.tool_failed", content("Claude stopped this tool call before it ran.")],
     ] as const
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env,

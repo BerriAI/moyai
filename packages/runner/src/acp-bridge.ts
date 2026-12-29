@@ -17,7 +17,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable"
 import {
   applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
-  skillManagementErrorClass, skillManagementErrorClasses,
+  isMcpArgumentParseFailure, safeMcpErrorDetail, skillManagementErrorClass, skillManagementErrorClasses,
   TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
@@ -30,7 +30,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -371,9 +371,9 @@ function isMcpToolCall(update: ToolCall | ToolCallUpdate, name: string) {
 
 const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 
-// Connectors behind the gateway report failures as {"error":{"code","status",...}}. Export
-// only the identifier-like code and HTTP status; the free-text message can carry user data.
+// Connectors behind the gateway report failures as {"error":{"code","status",...}}.
 const MAX_STRUCTURED_ERROR_LENGTH = 65_536
+const MCP_ERROR_DETAIL_UNAVAILABLE = "Connector did not provide a safe error detail"
 
 function structuredMcpError(body: unknown) {
   const error = field(body, "error")
@@ -381,11 +381,18 @@ function structuredMcpError(body: unknown) {
   if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) return
   const status = integerField(error, "status")
   const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+  const detail = mcpErrorDetail(field(error, "detail")) ?? mcpErrorDetail(field(error, "message")) ??
+    (code === "tool_failed" ? MCP_ERROR_DETAIL_UNAVAILABLE : undefined)
   return {
     reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
     type: "mcp." + code,
     ...(httpStatus !== undefined && { httpStatus }),
+    ...(detail && { detail }),
   }
+}
+
+function mcpErrorDetail(value: unknown) {
+  return typeof value === "string" ? safeMcpErrorDetail(redactRunnerText(value)) : undefined
 }
 
 function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
@@ -399,7 +406,11 @@ function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
     if (fence) body = fence[1].trim()
     if (!body.startsWith("{")) continue
     let parsed: unknown
-    try { parsed = JSON.parse(body) } catch { continue }
+    try { parsed = JSON.parse(body) } catch {
+      // Claude Code appends a tool's input schema to a failed call made
+      // before that schema was loaded, after the error's own line.
+      try { parsed = JSON.parse(body.split(/\r?\n/, 1)[0]) } catch { continue }
+    }
     const failure = structuredMcpError(parsed)
     if (failure) return failure
   }
@@ -468,6 +479,15 @@ function mcpClientRejectionFailure(httpStatus: number, text: string) {
   }
 }
 
+// The Claude ACP adapter closes a tool call the harness never finished with one
+// of these lines. The tool did not fail: it never ran, or its result never came
+// back, usually because the model response that made the call was cut off.
+const HARNESS_UNFINISHED_CALLS = new Map([
+  ["Claude stopped this tool call before it ran.", "harness.tool_not_run"],
+  ["Claude Code replaced the response that made this tool call, and stopped the call. If it had started, some of its effects may have happened.", "harness.tool_retracted"],
+  ["Claude ended the turn without returning a result for this tool.", "harness.tool_no_result"],
+])
+
 function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
   const attributes: Record<string, string> = {}
   const server = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
@@ -489,12 +509,12 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  if (name === "Read" || name === "WebSearch") {
+  if (name === "Read" || name === "WebSearch" || name === "TaskStop") {
     for (const text of signals) {
       const errorClass = readBuiltinToolErrorClass(name, text)
       if (errorClass) return errorClass
     }
-    return name === "Read" ? "read.failed" : "web_search.failed"
+    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : "task_stop.failed"
   }
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
@@ -541,6 +561,12 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
       const failure = skillManagementFailure(signal)
       if (failure) return failure
     }
+  }
+  // The tool's own error text. Buffered stderr, stdout and earlier output are added below for classification only.
+  const errorSignals = signals.filter((signal): signal is string => !!signal)
+  for (const signal of errorSignals) {
+    const unfinished = HARNESS_UNFINISHED_CALLS.get(signal.trim())
+    if (unfinished) return { reason: unfinished, type: unfinished }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   const nonemptySignals = signals.filter((signal): signal is string => !!signal)
@@ -608,7 +634,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     // string, and says the fault is the client's. Only a first line counts.
     // Without that statement the parse failure may be the connector's own
     // (an upstream reply it could not read), which keeps its class.
-    if (mcpCall && /\bfailed to parse [a-z][\w.-]{0,63}: Client error: /i.test(head.trimStart().split(/\r?\n/, 1)[0])) return failure("invalid arguments", "invalid_arguments")
+    if (mcpCall && isMcpArgumentParseFailure(head)) return failure("invalid arguments", "invalid_arguments")
     // The connector answered, but its reply was over the size it will relay.
     // The caller has to narrow the request; retrying the same call cannot work.
     if (mcpCall && /\bresponse(?: body)? exceeds (?:the )?maximum size\b/i.test(text)) return failure("response too large", "response_too_large")
@@ -645,7 +671,9 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   if (mcpCall && nonemptySignals.some(text => MCP_TRANSPORT_FAILURE.test(text.slice(0, FAILURE_SIGNAL_WINDOW).trimStart()))) {
     return failure("network error", "upstream_connection_error")
   }
-  return failure("tool call failed", "tool_failed")
+  if (!mcpCall) return failure("tool call failed", "tool_failed")
+  const detail = errorSignals.map(mcpErrorDetail).find(value => value !== undefined) ?? MCP_ERROR_DETAIL_UNAVAILABLE
+  return { ...failure("tool call failed", "tool_failed"), detail }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -815,7 +843,7 @@ export function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): U
 }
 
 export function gatewayMcpServers(
-  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl">,
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -830,12 +858,9 @@ export function gatewayMcpServers(
       headers.push({ name, value })
     }
   }
-  return [{
-    type: "http",
-    name: "litellm",
-    url: new URL("mcp", base).href,
-    headers,
-  }]
+  const servers: McpServer[] = [{ type: "http", name: "litellm", url: new URL("mcp", base).href, headers }]
+  if (req.adminMcp) servers.push({ type: "http", name: "litellm_admin", url: new URL("admin/mcp", base).href, headers })
+  return servers
 }
 
 // Only the runner can supply these endpoints, after parsing the wire request.
@@ -933,13 +958,16 @@ function spawnEnvironment(
 const DEFAULT_MCP_STARTUP_WAIT_MS = "500"
 
 // The early attach is a serial gateway MCP handshake that often takes longer than 3s.
-// Disposing the prepared process mid-handshake makes the turn start a cold process and
-// repeat the whole handshake, which costs more than waiting for the one in flight.
-// Only a hung adapter should hit this deadline.
+// It runs to completion while no turn is waiting, so a turn that arrives after it
+// claims a connected process. Only a hung adapter should hit this deadline.
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
-// A turn arriving mid-attach gets a fresh adapter (initialize + session/new,
-// ~1-2s) sooner than a wedged attach reaches its 10s disposal deadline.
-const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 2_500
+// A turn arriving mid-attach starts a fresh adapter (initialize + session/new, about 1.2s)
+// instead of waiting: Claude Code holds its first model request only
+// DEFAULT_MCP_STARTUP_WAIT_MS for a gateway that is still connecting. In production the
+// handshake in flight at turn start needed 0.7-2.5s more plus about 0.5s to finalize, and
+// two of three outlasted a 2.5s wait and then paid for the fresh adapter as well.
+// Set MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS to wait.
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 0
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
@@ -1148,7 +1176,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -1508,6 +1536,7 @@ export class AcpBridge {
     writerEpoch: number
     gatewayBaseUrl: string
     gatewayMcpToken?: string
+    adminMcp?: boolean
     slack?: { url: string; token: string }
     slackFiles?: { url: string; token: string }
   }): Promise<{ attached: boolean; servers: string[] }> {
@@ -2551,8 +2580,13 @@ export class AcpBridge {
                     "moyai.tool.error.reason": browser.cause,
                   })
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
-                  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
-                  tool.span.recordException({ message: reason })
+                  if (isCancelledToolClass(type)) {
+                    // Not a tool failure, and not a success either: leave the status unset and name the outcome.
+                    tool.span.setAttribute("moyai.tool.outcome", "cancelled")
+                  } else {
+                    tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+                    tool.span.recordException({ message: reason })
+                  }
                   if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
                     deferSpanEnd = true
                     if (pendingDenialSpans.size === MAX_ACTIVE_TOOLS) endDenialSpan(pendingDenialSpans.keys().next().value!)

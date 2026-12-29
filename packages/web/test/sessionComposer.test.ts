@@ -138,12 +138,13 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
     & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions" | "folders">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
-    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
+    const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
+    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
       onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
       onMoveSessionToFolder: async () => {}, ...props,
-    }))))
+    })))))
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
@@ -174,6 +175,7 @@ test("Customizations explains why Knowledge is unavailable without an account an
   assert.match(container.textContent ?? "", /Knowledge requires an account/)
   assert.equal(container.querySelector('a[href="/customizations/mcp"]')?.textContent, "MCPs")
 
+  assert.equal(container.querySelector('a[href="/customizations/agents"]')?.textContent, "Agents")
   await renderCustomizations(true, React.createElement("h1", null, "Your saved knowledge"))
   assert.equal(container.querySelector("h1")?.textContent, "Your saved knowledge")
   assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)
@@ -3032,14 +3034,21 @@ test("a bot's menu renames, pauses and archives it, and a shared bot offers no o
     await act(async () => { trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
     return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
   }
+  // A closed menu returns focus on a timer, which would close a menu opened before it fires.
+  const closed = async () => {
+    for (let n = 0; n < 200 && document.activeElement === document.body; n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+    assert.notEqual(document.activeElement, document.body)
+  }
   const choose = async (name: string, label: string) => {
     const item = (await open(name)).find(item => item.textContent === label)
     assert.ok(item, label)
     await act(async () => item.click())
+    await closed()
   }
   const labels = async (name: string) => {
     const found = (await open(name)).map(item => item.textContent)
     await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+    await closed()
     return found
   }
   assert.deepEqual(await labels("Scout"), ["Rename", "Change avatar", "Edit job", "Share", "Pause scheduled runs", "Archive"])

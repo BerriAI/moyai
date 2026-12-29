@@ -5,13 +5,26 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload, SlackUploadDenial, SlackUploadInvalid } from "@moyai/shared"
-import { attachmentErrorMessage, openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
+import { attachmentErrorMessage, capturePathHint, openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 import { failedTool, type SlackFileErrorClass } from "./tool-errors.js"
 import type { ShareMedia } from "./publications.js"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
 const deliveryUnconfirmed = "File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically."
+// A second send_file call is a new request, so it posts a second copy. Both results say when resending is right.
+// The upload ran, but Slack had not listed the share when the server stopped polling for it.
+// The file goes to a thread unless topLevel is set or another channel is named without threadTs.
+// Naming this conversation's own channel without threadTs still posts in its thread.
+const checkDestination = "First read the place this call posted to: the channel itself if you set topLevel or named a channel other than this conversation's without threadTs, " +
+  "otherwise the thread (the threadTs you passed, or this conversation's thread). Resend only if the file is missing there."
+const shareUnverified = "The upload ran, but Moyai could not confirm that Slack posted the file in the conversation before it stopped checking. " +
+  "It may already be there or appear shortly. Do not call send_file again for this file yet: a new call posts a duplicate. " +
+  checkDestination
+// The request itself broke, so nothing is known about the upload.
+const deliveryUnknown = "The connection to Moyai dropped before the upload was confirmed, so the file may or may not have been posted. " +
+  "Do not call send_file again for this file yet: a new call can post a duplicate. " +
+  checkDestination
 
 const uploadDenial = z.object({ reason: SlackUploadDenial })
 const uploadInvalid = z.object({ reason: SlackUploadInvalid })
@@ -102,7 +115,7 @@ async function failure(response: Response, upload = false) {
   switch (response.status) {
     case 403: return fail("slack.file_access_denied", "Check Slack access, the file’s conversation and your channel membership.")
     case 404: return fail("slack.file_destination_not_found", "No Slack user with that ID is visible in this workspace.")
-    case 409: return fail("slack.file_delivery_unconfirmed", deliveryUnconfirmed)
+    case 409: return fail("slack.file_delivery_unconfirmed", upload ? shareUnverified : deliveryUnconfirmed)
     case 424: return fail("slack.file_missing_scope", "Ask a workspace admin to add files:read and files:write and reinstall the Slack app.")
     case 429: return fail("slack.file_rate_limited", "Slack is rate limiting file requests. Try again later.")
     default: return fail("slack.file_transfer_failed", "Slack could not complete the file transfer.")
@@ -192,7 +205,7 @@ function fileMcp(
     inputSchema: {
       channel: z.string().optional().describe(SlackDestination.channel.description ?? "Channel ID. Omit for the originating conversation."),
       threadTs: z.string().optional().describe(SlackDestination.threadTs.description ?? "Thread root timestamp. Omit to reply here."),
-      path: z.string().min(1),
+      path: z.string().min(1).describe(capturePathHint),
       text: z.string().optional(),
       topLevel: SlackUpload.shape.topLevel,
       requestTs: z.string().optional().describe(SlackUpload.shape.requestTs.description ?? "With topLevel, the message ts of the latest Slack request after any live follow-up."),
@@ -262,7 +275,7 @@ function fileMcp(
         return failedTool("slack.file_unreadable",
           "The file shrank while it was being sent. No file was shared. Wait until the file is fully written, then try again.")
       }
-      return failedTool("slack.file_delivery_unconfirmed", deliveryUnconfirmed)
+      return failedTool("slack.file_delivery_unconfirmed", deliveryUnknown)
     } finally {
       await body.return(undefined).catch(() => {})
       await file.handle.close()

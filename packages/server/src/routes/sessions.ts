@@ -805,6 +805,7 @@ export function registerSessionRoutes(
       userId: user.id,
       isAdmin: user.role === "admin",
       preserveBotChat: true,
+      inPlace: input.inPlace,
     })
     return reply.status(session.id === id ? 200 : 201).send({ session })
   })

@@ -1,5 +1,5 @@
 import React from "react"
-import type { Automation, LiveSessionWake, Session } from "@moyai/shared"
+import type { Automation, HarnessEntry, LiveSessionWake, Session } from "@moyai/shared"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2,
@@ -7,7 +7,7 @@ import {
 import { DropdownMenu } from "radix-ui"
 import { Button } from "@/components/ui/button"
 import type { AutomationRoute } from "../appRoute"
-import { api } from "../v2-api"
+import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { AutomationEditor, WebhookCredentials, type WebhookCredential } from "./AutomationEditor"
 import { automationAgent, automationScheduleLabel, lastRun, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
 import { BotAvatar } from "./BotAvatar"
@@ -46,10 +46,13 @@ const firstLine = (text: string) => {
 }
 
 /** Every automation the signed-in person owns, whether Moyai or one of their bots runs it. */
-export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSession, onRunStarted }: {
+export function AutomationsPage({ route, navigate, sessions, harnesses, models, defaults, ownerName, onOpenSession, onRunStarted }: {
   route: AutomationRoute
   navigate: (route: AutomationRoute, options?: { replace?: boolean }) => void
   sessions: Session[]
+  harnesses: HarnessEntry[]
+  models: ModelItem[]
+  defaults?: SessionDefaults
   ownerName?: string
   onOpenSession: (id: string) => void
   onRunStarted: () => void
@@ -146,6 +149,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
       <Button className="automation-back" variant="ghost" size="sm" onClick={() => openList()}><ArrowLeft />Automations</Button>
       {loadError}
       {selected ? <Detail key={selected.id} item={selected} agent={automationAgent(selected, bots).name} avatar={<BotAvatar bot={automationAgent(selected, bots)} />}
+        harness={harnesses.find(harness => harness.id === selected.harnessId)?.name ?? selected.harnessId}
         ownerName={ownerName} next={nextOf(selected)} sessions={sessions} onOpenSession={onOpenSession}
         error={action.error ? errorMessage(action.error) : ""}
         actions={<div className="management-actions">
@@ -202,7 +206,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             </button></li>)}</ul>
         </div>}
     </div>}
-    {editor && <AutomationEditor bots={bots} editing={editor.item} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
+    {editor && <AutomationEditor bots={bots} harnesses={harnesses} models={models} defaults={defaults} editing={editor.item} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
       if (credential) setCredentials(credential)
       applyWrite(saved.id, list => list.some(item => item.id === saved.id) ? list.map(item => item.id === saved.id ? saved : item) : [saved, ...list])
       setNotice(`${saved.name} ${editor.item ? "updated" : "created"}.`)
@@ -226,8 +230,8 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
   </div>
 }
 
-function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error, onOpenSession }: {
-  item: Automation; agent: string; avatar: React.ReactNode; ownerName?: string; next: string; sessions: Session[]
+function Detail({ item, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
+  item: Automation; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
   actions: React.ReactNode; error: string; onOpenSession: (id: string) => void
 }) {
   const [all, setAll] = React.useState(false)
@@ -255,6 +259,8 @@ function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error
       <div><dt>Next run</dt><dd>{next}</dd></div>
       {ownerName && <div><dt>Created by</dt><dd>{ownerName}</dd></div>}
       <div><dt>Runs with</dt><dd>{avatar}{agent}</dd></div>
+      {!item.botId && <div><dt>Harness</dt><dd>{harness}</dd></div>}
+      {!item.botId && <div><dt>Model</dt><dd>{item.modelId ?? "Workspace default"}</dd></div>}
     </dl>
     <section className="automation-block"><h2>Prompt</h2><div className="automation-prompt">{item.prompt}</div></section>
     {item.conditionScript && <section className="automation-block"><h2>Only runs when this passes</h2><pre className="automation-prompt">{item.conditionScript}</pre></section>}

@@ -32,6 +32,7 @@ import {
   automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
+  CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   toolFirstProgressMessage,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
@@ -39,7 +40,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
+import { agentIsolation, browserUid, isolatedHarness, resetAgent, resetBrowser, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -76,7 +77,9 @@ import {
   withRunnerSpan,
 } from "./telemetry.js"
 import {
+  CheckpointArchiveDeadlineExceeded,
   CheckpointObjectMissing,
+  checkpointOmissionsNotice,
   clearWorkspace,
   createWorkspaceBundle,
   downloadBundle,
@@ -238,6 +241,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
+    if (agentIsolation) await resetBrowser()
     memoryMonitor = startMemoryMonitor({
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
@@ -245,8 +249,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     })
     const runnerUid = process.getuid?.()
     oomGuard = startOomGuard({
-      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
-      protectUid: agentIsolation ? runnerUid : undefined,
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers and the desktop browser alone.
+      protectUids: agentIsolation && runnerUid !== undefined ? [runnerUid, browserUid] : [],
       harnessPids: () => bridge.harnessPids(),
       protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
@@ -271,7 +275,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
-    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app, workspaceDir) : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
@@ -327,6 +331,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof CheckpointArchiveDeadlineExceeded) {
+      return reply.status(500).send({ error: err.message, code: CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED })
+    }
     if (err instanceof StaleWriterError) {
       return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
@@ -408,7 +415,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const body = request.body as {
       runId?: unknown; sessionId?: unknown; writerEpoch?: unknown
-      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; slackToken?: unknown
+      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; adminMcp?: unknown; slackToken?: unknown
       admissionScope?: unknown
     } | null | undefined
     if (!body || typeof body.runId !== "string" || !body.runId
@@ -441,7 +448,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       attached: bridge.earlyAttachPreparedMcp({
         ...binding,
         gatewayBaseUrl: body.gatewayBaseUrl,
-        gatewayMcpToken,
+        gatewayMcpToken, adminMcp: body.adminMcp === true,
         slack, slackFiles: files,
       }),
       expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
@@ -855,13 +862,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         async (span) => {
           return createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths, async bundle => {
             span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
-            await withRunnerSpan(
-              "moyai.runner.bundle_upload",
-              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
-            )
+            const startedAt = performance.now()
+            try {
+              await withRunnerSpan(
+                "moyai.runner.bundle_upload",
+                { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+                () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
+              )
+            } finally {
+              span.setAttribute("moyai.checkpoint.upload.duration_ms", performance.now() - startedAt)
+            }
             return bundle.bytes
-          }, archiveDeadline, nativeStateKey, controller.signal)
+          }, archiveDeadline, nativeStateKey, controller.signal, span)
         },
       )
       return reply.send({ ok: true, bytes })
@@ -1229,7 +1241,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
-          if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          const omissionsNotice = await checkpointOmissionsNotice(wsRoot)
+          const notices = [omissionsNotice, preparationNotice].filter(Boolean)
+          if (notices.length) parsed.prompt = `${notices.join("\n\n")}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
           const conditionOutcome = await runAutomationCondition(parsed, wsRoot, controller.signal, options.preparationTimeoutMs)
           if (conditionOutcome?.notMet) {
