@@ -48,3 +48,18 @@ test("ctrl-c cancels without settings", async () => {
   assert.equal(settings, undefined)
   assert.match(screen, /Nothing was saved/)
 })
+
+test("a narrow terminal never wraps a line, so redraws leave nothing behind", async () => {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} })
+  const output = Object.assign(new PassThrough(), { columns: 32 })
+  let screen = ""
+  output.on("data", chunk => { screen += chunk })
+  const done = setup({ input, output, env: {}, file: "/home/someone/.moyai/settings.json" })
+  for (const key of ["\x1b[B", "\x1b[A", "\x03"]) {
+    input.write(key)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  await done
+  const widest = Math.max(...screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "").split("\n").map(line => [...line].length))
+  assert.ok(widest <= 31, `a line was ${widest} columns wide`)
+})

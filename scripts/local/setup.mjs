@@ -14,6 +14,17 @@ const LOGO = [
 
 const rgb = hex => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)).join(";")
 const visible = text => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").length
+/** Cuts a line to `columns` visible characters, keeping its color codes, so it never wraps and draw() can count its rows. */
+function fit(text, columns) {
+  let out = "", used = 0, open = false
+  for (const part of text.split(/(\x1b\[[0-9;?]*[A-Za-z])/)) {
+    if (part.startsWith("\x1b[")) { out += part; open = !/\[(0|39|49|22|27)m$/.test(part); continue }
+    const room = Math.max(0, columns - used)
+    out += part.length > room ? part.slice(0, room) : part
+    used += Math.min(part.length, room)
+  }
+  return open ? `${out}\x1b[0m` : out
+}
 const clip = (text, columns) => text.length <= columns ? text : `${text.slice(0, Math.max(0, columns - 1))}…`
 
 function createTheme(color, light) {
@@ -47,7 +58,8 @@ export async function setup({ input, output, env, file, saved }) {
   let rows = 0
   /** Redraws the question in place. Rows are kept narrower than the terminal so none wraps. */
   const draw = lines => {
-    output.write(`${rows ? `\x1b[${rows}A` : ""}\r\x1b[J${lines.join("\n")}\n`)
+    const fitted = lines.map(line => fit(line, columns()))
+    output.write(`${rows ? `\x1b[${rows}A` : ""}\r\x1b[J${fitted.join("\n")}\n`)
     rows = lines.length
   }
   const answered = (label, value) => {
@@ -150,6 +162,13 @@ export async function setup({ input, output, env, file, saved }) {
   input.setRawMode(true)
   input.resume()
   output.write("\x1b[?25l")
+  // The launcher has no signal handlers yet, so put the terminal back here if setup is killed.
+  const restore = () => { output.write("\x1b[?25h"); try { input.setRawMode(false) } catch { /* Already closed. */ } }
+  const killed = signal => () => process.exit(128 + (signal === "SIGHUP" ? 1 : 15))
+  const onTerm = killed("SIGTERM"), onHup = killed("SIGHUP")
+  process.on("SIGTERM", onTerm)
+  process.on("SIGHUP", onHup)
+  process.on("exit", restore)
   try {
     const settings = {}
     const found = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"].filter(name => env[name])
@@ -189,8 +208,10 @@ export async function setup({ input, output, env, file, saved }) {
     draw([`  ${theme.muted("Setup cancelled. Nothing was saved.")}`, ""])
     return undefined
   } finally {
-    output.write("\x1b[?25h")
-    input.setRawMode(false)
+    process.off("SIGTERM", onTerm)
+    process.off("SIGHUP", onHup)
+    process.off("exit", restore)
+    restore()
     input.pause()
   }
 }

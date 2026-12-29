@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline/promises"
 import { parseArgs } from "node:util"
-import { version } from "../package.json"
+import { version as packageVersion } from "../package.json"
 import { Client, SignedOut, type Me } from "./client"
 import { repl } from "./repl"
 import { createTheme, lightBackground } from "./theme"
@@ -30,6 +30,8 @@ The sign-in is kept in ~/.config/moyai/cli.json.
 
 const client = new Client()
 const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY)
+// Started from Moyai's launcher, the version is Moyai's release rather than this package's.
+const version = process.env.MOYAI_VERSION || packageVersion
 const theme = createTheme(interactive && !process.env.NO_COLOR, lightBackground(process.env))
 
 async function question(prompt: string): Promise<string> {
@@ -136,7 +138,7 @@ async function main(): Promise<number> {
     const piped = process.stdin.isTTY ? "" : await readStdin()
     return print([prompt, piped].filter(Boolean).join("\n\n"), { resume, modelId: values.model, harnessId: values.harness, verbose: Boolean(values.verbose) })
   }
-  await repl(client, theme, { prompt: prompt || undefined, resume, modelId: values.model, harnessId: values.harness, name: user.name, email: user.email, version: process.env.MOYAI_VERSION || version })
+  await repl(client, theme, { prompt: prompt || undefined, resume, modelId: values.model, harnessId: values.harness, name: user.name, email: user.email, version })
   return 0
 }
 
