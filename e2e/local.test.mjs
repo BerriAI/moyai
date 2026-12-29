@@ -8,7 +8,8 @@ import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { test } from "node:test"
 
-const launcher = "scripts/local/index.mjs"
+// Set MOYAI_LAUNCHER to run these against an installed package instead of this checkout.
+const launcher = process.env.MOYAI_LAUNCHER || "scripts/local/index.mjs"
 const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
 
 /** A model provider that answers every request with the word "pong". */
@@ -234,7 +235,8 @@ test("npm run moyai signs in for a piped terminal command", { timeout: 60_000 },
     env: { PATH: "/nonexistent", HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) }, encoding: "utf8", timeout: 30_000,
   })
   assert.equal(version.status, 0, version.stderr)
-  assert.match(version.stdout, /^\d+\.\d+\.\d+\n$/)
+  // A release, a checkout's place past one, or "dev" when there is no git to ask.
+  assert.match(version.stdout, /^(\d+\.\d+\.\d+\S*|dev)\n$/)
 })
 
 test("npm run moyai explains which key to set", () => {

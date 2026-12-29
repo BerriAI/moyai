@@ -12,7 +12,7 @@ import { setup as runSetup } from "./setup.mjs"
  * Without `gateway`, models come from the Anthropic and OpenAI keys in the environment.
  * With `signIn: "sso"` no key is stored: you sign in to the gateway in the browser.
  */
-export async function loadSettings(home, setup) {
+export async function loadSettings(home, setup, command) {
   const file = join(home, "settings.json")
   const saved = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined
   // The file can hold a gateway key. An editor may have replaced it with one others can read.
@@ -20,7 +20,7 @@ export async function loadSettings(home, setup) {
   if (!setup && (saved || !process.stdin.isTTY || !process.stdout.isTTY)) return { interface: "browser", ...saved }
 
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error(`Setup needs a terminal. Edit ${file} instead.`)
-  const settings = await runSetup({ input: process.stdin, output: process.stdout, env: process.env, file, saved })
+  const settings = await runSetup({ input: process.stdin, output: process.stdout, env: process.env, file, saved, command })
   if (!settings) process.exit(130)
   // The file can hold a gateway key, so only its owner may read it.
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 })

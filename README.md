@@ -25,7 +25,13 @@ export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
 npm run moyai
 ```
 
-The first run asks two questions, picked with the arrow keys, and saves the answers in `~/.moyai/settings.json`: whether models come from the keys above or from an AI gateway you already run, and whether to use Moyai in the browser or in the terminal. Run `npm run moyai -- --setup` to change them, or edit the file:
+Without a checkout, the same thing is one command. It needs only Node.js 22 or later:
+
+```bash
+npx @berriai/moyai
+```
+
+The first run asks two questions, picked with the arrow keys, and saves the answers in `~/.moyai/settings.json`: whether models come from the keys above or from an AI gateway you already run, and whether to use Moyai in the browser or in the terminal. Run `npm run moyai -- --setup` (or `npx @berriai/moyai --setup`) to change them, or edit the file:
 
 ```json
 {

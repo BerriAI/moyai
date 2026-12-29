@@ -1,19 +1,31 @@
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs"
 import module from "node:module"
 import { homedir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { build } from "./build.mjs"
 import { startGateway } from "./gateway.mjs"
 import { LocalSandboxes } from "./sandboxes.mjs"
 import { loadSettings, sessionSecret } from "./settings.mjs"
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
+const here = dirname(fileURLToPath(import.meta.url))
+// Installed from npm, the server, runner, web app and terminal app are prebuilt beside this file. A checkout builds them on first run.
+const packaged = existsSync(join(here, "server.mjs"))
+const root = resolve(here, packaged ? ".." : "../..")
+const command = packaged ? "npx @berriai/moyai" : "npm run moyai --"
+// Moyai's version is its release: the package's version from npm, or in a checkout the release tag it is at or past,
+// such as 2026.1229.310-4-gabc1234. A checkout without tags is just "dev".
+const release = packaged
+  ? JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version
+  : spawnSync("git", ["describe", "--tags", "--match", "v[0-9]*"], { cwd: root, encoding: "utf8" }).stdout?.trim().replace(/^v/, "") || "dev"
+const args = process.argv.slice(2)
+if (args[0] === "--version" || args[0] === "-v") {
+  console.log(release)
+  process.exit(0)
+}
 const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
 mkdirSync(home, { recursive: true })
-const args = process.argv.slice(2)
-const settings = await loadSettings(home, args.includes("--setup"))
+const settings = await loadSettings(home, args.includes("--setup"), command)
 // The environment wins over the saved gateway, so one run can point elsewhere.
 const saved = !process.env.LITELLM_API_BASE && settings.gateway
 // With single sign-on the server signs you in at the gateway and uses your own access, so no key is involved.
@@ -25,7 +37,7 @@ if (saved && !sso) {
 }
 const gateway = sso ? { close() {} } : await startGateway(process.env)
 if (!gateway) {
-  console.error("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or run npm run moyai -- --setup to use an AI gateway you already have.")
+  console.error(`Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or run ${command} --setup to use an AI gateway you already have.`)
   process.exit(1)
 }
 // With the built-in relay, provider keys stay here and never reach a sandbox.
@@ -34,18 +46,26 @@ if (!sso && !process.env.LITELLM_API_BASE) {
 }
 
 const cli = settings.interface === "cli"
-const entries = await build(root, cli)
+const entries = packaged
+  ? { server: join(here, "server.mjs"), runner: join(here, "runner.mjs"), cli: join(here, "cli.cjs") }
+  : await (await import("./build.mjs")).build(root, cli)
+if (packaged) process.env.MOYAI_STATIC_DIR = join(here, "web")
 // Later launches reuse compiled server code and skip most of the parse time.
 module.enableCompileCache?.(join(home, "compile-cache"))
 process.env.NODE_COMPILE_CACHE = join(home, "compile-cache")
 
-// Harnesses come from this checkout's dependencies, then anything already installed.
+// Harnesses come from the packages installed with Moyai, wherever npm put their commands, then anything already installed.
+const bins = []
+for (let dir = here; dir !== dirname(dir); dir = dirname(dir)) {
+  if (existsSync(join(dir, "node_modules/.bin"))) bins.push(join(dir, "node_modules/.bin"))
+}
 // The catalog still starts the Claude Code adapter under its earlier name.
 const bin = join(home, "bin")
 mkdirSync(bin, { recursive: true })
 rmSync(join(bin, "claude-code-acp"), { force: true })
-symlinkSync(join(root, "node_modules/.bin/claude-agent-acp"), join(bin, "claude-code-acp"))
-process.env.PATH = [bin, join(root, "node_modules/.bin"), process.env.PATH].join(delimiter)
+const adapter = bins.map(dir => join(dir, "claude-agent-acp")).find(existsSync)
+if (adapter) symlinkSync(adapter, join(bin, "claude-code-acp"))
+process.env.PATH = [bin, ...bins, process.env.PATH].join(delimiter)
 
 // Settings for a cluster deployment do not apply to one person's machine. Left in
 // place, they send checkpoints over HTTP or make the server refuse to start.
@@ -67,7 +87,8 @@ Object.assign(process.env, {
     : { LITELLM_API_BASE: gateway.base, LITELLM_API_KEY: gateway.key }),
 })
 
-const sandboxes = new LocalSandboxes(entries.runner, home, cli)
+// A runner only starts when it is run by its real path.
+const sandboxes = new LocalSandboxes(realpathSync(entries.runner), home, cli)
 const { createServer } = await import(pathToFileURL(entries.server).href)
 const server = await createServer({ sandboxes })
 // Sign-in is off, so only this machine's own pages may call the app: reject
@@ -79,7 +100,7 @@ server.app.addHook("onRequest", async (request, reply) => {
   // The gateway returns a sign-in to 127.0.0.1, so the sign-in has to start there too.
   if (sso && request.method === "GET" && host !== `127.0.0.1:${port}`) return reply.redirect(origin + request.url)
 })
-const { DEFAULT_HARNESSES } = await import(pathToFileURL(join(root, "packages/shared/dist/index.js")).href)
+const { DEFAULT_HARNESSES } = await import("../../packages/shared/dist/index.js")
 const installed = command => process.env.PATH.split(delimiter).some(dir => existsSync(join(dir, command)))
 await server.store.putSetting("disabled_harnesses", {
   disabledHarnessIds: DEFAULT_HARNESSES.filter(harness => !installed(harness.command)).map(harness => harness.id),
@@ -108,11 +129,9 @@ for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => stop(0))
 if (cli) {
   // The terminal app owns the keyboard, including Ctrl+C. Moyai stops when it exits.
   process.on("SIGINT", () => {})
-  // Moyai's version is its release tag, so a checkout shows the release it is at or past, such as 2026.1229.310-4-gabc1234.
-  const release = spawnSync("git", ["describe", "--tags", "--match", "v[0-9]*"], { cwd: root, encoding: "utf8" }).stdout?.trim().replace(/^v/, "")
   // A gateway sign-in lasts for one launch, so the terminal app may sign in even when its output is piped.
   terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
-    stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli"), ...(release && { MOYAI_VERSION: release }), ...(sso && { MOYAI_SIGN_IN_PIPED: "true" }) },
+    stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli"), MOYAI_VERSION: release, ...(sso && { MOYAI_SIGN_IN_PIPED: "true" }) },
   })
   // When Moyai is already stopping it ended the terminal app itself, so let that stop finish.
   terminal.once("exit", code => { if (!stopping) void stop(code ?? 1) })

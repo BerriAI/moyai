@@ -51,7 +51,7 @@ function gatewayAddress(text) {
  * The first-run questions, drawn in the terminal app's colors: arrow keys or a number pick an
  * option, and each answer folds into one line. Resolves to the settings to save, or undefined when cancelled.
  */
-export async function setup({ input, output, env, file, saved }) {
+export async function setup({ input, output, env, file, saved, command = "npm run moyai --" }) {
   const theme = createTheme(!env.NO_COLOR, ["7", "15"].includes(env.COLORFGBG?.split(";").at(-1) ?? ""))
   const columns = () => Math.max(24, (output.columns || 80) - 1)
   const shown = file.startsWith(homedir()) ? `~${file.slice(homedir().length)}` : file
@@ -201,7 +201,7 @@ export async function setup({ input, output, env, file, saved }) {
       { name: "In the browser", detail: "The full web app, opened on this computer." },
       { name: "In this terminal", detail: "Chat right here. /browser opens the web app any time." },
     ], saved?.interface === "cli" ? 1 : 0)]
-    output.write(`\n  ${theme.success("✓")} ${theme.bold("You’re set.")} ${theme.muted("Change this any time with")} ${theme.accent("npm run moyai -- --setup")}\n\n`)
+    output.write(`\n  ${theme.success("✓")} ${theme.bold("You’re set.")} ${theme.muted("Change this any time with")} ${theme.accent(`${command} --setup`)}\n\n`)
     return settings
   } catch (error) {
     if (error !== CANCELLED) throw error
