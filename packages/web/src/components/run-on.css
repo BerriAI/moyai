@@ -1,0 +1,4 @@
+.run-on-menu { width: min(390px, calc(100vw - 24px)); max-height: none; }
+.run-on-folders { border-top: 1px solid var(--ui-border); margin-top: 4px; padding-top: 4px; }
+.composer-tools button:disabled { cursor: default; }
+.composer-tools button:disabled:hover { background: none; color: var(--ui-muted); }

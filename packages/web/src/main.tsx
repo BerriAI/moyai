@@ -25,6 +25,7 @@ import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
+import { localHarnesses, type LocalTarget } from "./components/RunOn"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
@@ -214,6 +215,7 @@ function App({ account, onAccountChange }: {
   }, [])
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
+  const [runOn, setRunOn] = React.useState<LocalTarget | null>(null)
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
   const accountId = account?.id
   const onHarnessCatalogLoaded = React.useCallback((result: Awaited<ReturnType<typeof api.harnesses>>) => {
@@ -757,6 +759,7 @@ function App({ account, onAccountChange }: {
     if (!target) throw new Error(`Unknown harness “${command.harnessId}”. Available harnesses: ${available}.`)
     const modelId = command.modelId ? resolveCommandModel(command.modelId) : undefined
     if (!activeSessionId) {
+      if (runOn && !localHarnesses([target]).length) throw new Error("Only Claude Code and Codex can run on your computer.")
       setSelectedHarness(target.id)
       if (modelId) await setSelectedModel(modelId)
       setFeedbackNotice(`This draft uses ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
@@ -823,6 +826,7 @@ function App({ account, onAccountChange }: {
         ...options,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
+        ...(runOn && { computer: { id: runOn.computerId, folder: runOn.folder } }),
         ...(incognito && { incognito: true, unpersonalized: incognito === "unpersonalized" }),
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads),
@@ -1039,6 +1043,8 @@ function App({ account, onAccountChange }: {
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
+            runOn={runOn}
+            onChangeRunOn={setRunOn}
             onChangeModel={setSelectedModel}
             selectedEffort={selectedEffort}
             onChangeEffort={setSelectedEffort}
