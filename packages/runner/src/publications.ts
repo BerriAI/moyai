@@ -33,6 +33,11 @@ export type ShareMediaFailureReason =
 export type ShareMediaResult = { ok: true; kind: SharedMediaKind } | { ok: false; message: string; reason?: ShareMediaFailureReason }
 export type ShareMedia = (path: string, requestKey: string, text: string | undefined, signal: AbortSignal) => Promise<ShareMediaResult>
 
+// People in Slack see none of this, so the agent must not tell them a file is there.
+const webChatOnly = "It was not posted to Slack or any other chat app, so do not tell people there that it is attached."
+export const shownInWebChat = (kind: SharedMediaKind) =>
+  `Shown inline in the Moyai web chat only, as ${kind === "video" ? "a video" : "an image"}. ${webChatOnly}`
+
 const mediaFormats = "PNG, JPEG, GIF or WebP up to 10 MiB, or MP4 or WebM up to 50 MiB"
 
 // The JSON prefix travels in the body, independent of header limits. The
@@ -114,7 +119,7 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
           } catch { return "network" }
         }
         server.registerTool("attach_file", {
-          description: "Attach a copy of a text, code or document file from the workspace to the Moyai chat side panel so the user can open it. To show an image or video inline in the chat, use send_file instead. Never attach secrets. Files must be at most 2 MiB.",
+          description: "Attach a copy of a text, code or document file from the workspace to the Moyai web chat side panel so the user can open it there. It never posts to Slack. To show an image or video inline in the chat, use send_file instead. Never attach secrets. Files must be at most 2 MiB.",
           inputSchema: { path: z.string().min(1).max(4096).describe(workspacePathHint) },
         }, async ({ path }, extra) => {
           let local: string
@@ -136,17 +141,17 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
           } catch { return failedTool("publication.unreadable", "Could not read the workspace file.")
           } finally { await handle.close() }
           const status = await publish({ kind: "artifact", path: local, content: bytes.subarray(0, size).toString("base64") }, extra.signal)
-          if (typeof status === "number" && status >= 200 && status < 300) return result("Attached to chat.")
+          if (typeof status === "number" && status >= 200 && status < 300) return result(`Attached in the Moyai web chat only. ${webChatOnly}`)
           const { errorClass, message } = publishFailure(status)
           return failedTool(errorClass, message)
         })
         // In a Slack-linked turn, Slack's send_file already shows media in both places. One tool name per job.
         if (!options.slackFiles) server.registerTool("send_file", {
-          description: `Show an image or video inline in the Moyai chat, such as a generated image, a chart, a rendered video, or a saved desktop screenshot or recording. Accepts a workspace path or a capture path: ${mediaFormats}. Use attach_file for text, code or documents. Never share secrets.`,
+          description: `Show an image or video inline in the Moyai web chat, such as a generated image, a chart, a rendered video, or a saved desktop screenshot or recording. On this turn it does not post to Slack. Accepts a workspace path or a capture path: ${mediaFormats}. Use attach_file for text, code or documents. Never share secrets.`,
           inputSchema: { path: z.string().min(1).max(4096).describe(capturePathHint), text: SharedFile.shape.text },
         }, async ({ path, text }, extra) => {
           const shared = await shareMedia(path, String(extra.requestId), text, AbortSignal.any([signal, extra.signal]))
-          if (shared.ok) return result(`Shown inline in the Moyai chat as ${shared.kind === "video" ? "a video" : "an image"}.`)
+          if (shared.ok) return result(shownInWebChat(shared.kind))
           return failedTool(`publication.${shared.reason ?? "transfer_failed"}`, shared.message)
         })
         if (grant.previewsEnabled) server.registerTool("publish_preview", {

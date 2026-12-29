@@ -1547,12 +1547,13 @@ describe("ACP process reuse", () => {
       "prompt should still be dispatched on the prepared process")
   })
 
-  for (const { refuse, github, refuseDelegation } of [
-    { refuse: false }, { refuse: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
+  for (const { refuse, github, refuseDelegation, wake } of [
+    { refuse: false }, { refuse: true }, { refuse: false, wake: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
   ]) it(
     refuseDelegation ? "disposes prepared MCP when admission-time delegation attachment is refused" :
       github ? "adopts a prepared GitHub-enabled Slack turn with live delegation tools" :
       refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
+      wake ? "lets a resumed Slack turn send files, and only send them" :
         "adopts a prepared Slack turn with the same live slack_files registration", async t => {
     const token = randomUUID()
     const upstream = createServer(async (request, response) => {
@@ -1590,7 +1591,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: "Continue the Slack turn", slackToken: randomUUID(),
+      prompt: "Continue the Slack turn", slackToken: randomUUID(), ...(wake && { slackScope: "wake" as const, slackOrigin: true }),
       ...(github && {
         delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
         env: { GH_TOKEN: token, GITHUB_TOKEN: token },
@@ -1625,7 +1626,7 @@ describe("ACP process reuse", () => {
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
-    const slackFiles = "download_file,download_profile_picture,send_file"
+    const slackFiles = wake ? "send_file" : "download_file,download_profile_picture,send_file"
     assert.equal(events.find(event => event.type === "complete")?.text,
       github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
