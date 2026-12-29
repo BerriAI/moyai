@@ -152,7 +152,7 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   // Playwright messages and stacks can include browser inputs and process logs.
   if (error instanceof BrowserActionError) return error.message
   if (signal.aborted && error === signal.reason) return "Browser call cancelled."
-  if (error instanceof PasswordCheckTimeoutError) return "Could not verify the page was clear of private sign-in fields. Take a fresh snapshot."
+  if (error instanceof PasswordCheckTimeoutError) return "The page did not respond, so it could not be checked for private sign-in fields. Take a fresh snapshot, or navigate away if it stays unresponsive."
   if (isBrowserTimeout(error)) return BROWSER_TIMEOUT_MESSAGE
   if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") {
     return "Invalid browser URL. Use a full http:// or https:// web address (or about:blank)."
@@ -199,9 +199,12 @@ function browserLocatorFailure(error: unknown, operation: string) {
       return { errorClass: "computer.browser_locator_not_found",
         reason: "No element on the active tab matches that ref. A ref only works on the tab and snapshot that returned it. Take a fresh snapshot and use a ref from it." } as const
     }
-    const blocker = /^\s*- .* intercepts pointer events$/m.test(log) ? "Another element covers it and takes the click. Take a fresh snapshot and dismiss or use that element first."
-      : /^\s*- element is not enabled$/m.test(log) ? "It is disabled. Take a fresh snapshot and check what enables it."
-      : /^\s*- element is not visible$/m.test(log) ? "It is not visible. Take a fresh snapshot and reveal it first."
+    // Playwright retries until the deadline, so only the last reason it logged is why the wait ran out.
+    const last = log.match(/^\s*- (?:.* intercepts pointer events|element is not (?:enabled|visible|stable))$/gm)?.at(-1)
+    const blocker = !last ? undefined
+      : last.endsWith("intercepts pointer events") ? "Another element covers it and takes the click. Take a fresh snapshot and dismiss or use that element first."
+      : last.endsWith("not enabled") ? "It is disabled. Take a fresh snapshot and check what enables it."
+      : last.endsWith("not visible") ? "It is not visible. Take a fresh snapshot and reveal it first."
       : undefined
     if (blocker) return { errorClass: "computer.browser_element_not_actionable", reason: "The element was found but stayed unready for that action. " + blocker } as const
     return { errorClass: "computer.browser_locator_timeout",

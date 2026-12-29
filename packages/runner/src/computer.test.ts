@@ -336,6 +336,12 @@ it("traces browser actions and exports only safe failure reasons", async t => {
       `      - <div id="${value}">…</div> intercepts pointer events`, "computer.browser_element_not_actionable", /Another element covers it/],
     [`  - waiting for locator('aria-ref=e123')\n    - locator resolved to <button disabled id="${value}">Go</button>\n      - element is not enabled`,
       "computer.browser_element_not_actionable", /It is disabled\./],
+    [`  - waiting for locator('aria-ref=e123')\n    - locator resolved to <button id="${value}">Go</button>\n` +
+      `      - <div id="${value}">…</div> intercepts pointer events\n    - retrying click action\n      - element is not enabled`,
+      "computer.browser_element_not_actionable", /It is disabled\./],
+    [`  - waiting for locator('aria-ref=e123')\n    - locator resolved to <a id="${value}">Go</a>\n` +
+      `      - element is not visible\n    - retrying click action\n      - element is not stable`,
+      "computer.browser_locator_timeout", /^Browser operation timed out waiting for the element\./],
     [`  - waiting for locator('aria-ref=e123')\n    - locator resolved to <a id="${value}">Go</a>\n      - element is not stable`,
       "computer.browser_locator_timeout", /^Browser operation timed out waiting for the element\./],
   ] as const) {
