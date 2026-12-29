@@ -1,5 +1,6 @@
 import { z } from "zod"
-import type { Approval, RunStatus, Session } from "./sessions.js"
+import type { ArtifactPublication, PreviewPublication } from "./publications.js"
+import type { Approval, RunStatus, Session, SessionPullRequestSummary } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -98,7 +99,9 @@ export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
 // Team and organization shares are chat-only. Public also lets members edit general settings.
 export const BotVisibility = z.enum(["private", "team", "organization", "public"])
-export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string } | { removeEveryone: true }
+/** Someone a bot can be shared with. */
+export interface WorkspacePerson { name: string; email: string }
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -145,6 +148,8 @@ export const BotSchema = z.object({
   // own version. A member's save never changes the bot's own fields, so nothing
   // that runs as the owner reads a member's text or loses to a member's save.
   workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
+  // Only the owner can use it, and every session it starts is incognito.
+  incognito: z.boolean().optional(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
@@ -153,6 +158,8 @@ export const BotSchema = z.object({
   // Who GitHub sees when this bot's automation runs call GitHub tools: the
   // bot owner's linked account, or the Moyai GitHub App.
   githubIdentity: BotGitHubIdentity.optional(),
+  // Holds back recurring runs until the owner resumes them. Chats, events and one-time timers still work.
+  schedulePaused: z.boolean().optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -185,6 +192,7 @@ export const AutomationRunStatusSchema = z.enum([
   "failed",
   "auth_required",
   "skipped_concurrency",
+  "condition_not_met",
 ])
 export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
 
@@ -197,9 +205,18 @@ export const AutomationTriggerFilterSchema = z.object({
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
 
+/** A file or running app a piece of work published. */
+export type BotWorkOutput =
+  | ({ kind: "artifact" } & ArtifactPublication)
+  | ({ kind: "preview" } & PreviewPublication)
+
 export interface BotActivity {
   work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
     status: RunStatus | "not_started"
+    /** What finished work reported: the opening of its last answer, as plain text. */
+    result?: string
+    pullRequests?: SessionPullRequestSummary[]
+    outputs?: BotWorkOutput[]
   }>
   workCount: number
   pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
@@ -217,7 +234,13 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
+  // Runs in the session sandbox before the harness starts. Exit 0 continues
+  // the run; any other exit skips it without an LLM call.
+  conditionScript: z.string().max(8192).nullable().default(null),
+  // The harness and model apply to runs without a bot. A bot brings its own.
   harnessId: z.string().default("claude-code"),
+  /** Null follows the workspace default model, read when each run starts. */
+  modelId: z.string().trim().min(1).max(512).nullable().default(null),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),
@@ -282,3 +305,12 @@ export type TeamsSetupView = { id: string } & (
   | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
   | { state: "failed"; error: string }
 )
+
+/** Public catalog fields only. Never expose the gateway's upstream configuration. */
+export interface GatewayAgent {
+  botId?: string
+  id: string
+  name: string
+  description: string
+  skills: string[]
+}

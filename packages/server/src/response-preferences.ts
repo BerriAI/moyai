@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { KnowledgeSkips, type KnowledgeSkip } from "@moyai/shared"
 import { findDirectoryUser } from "./auth/accounts.js"
 import type { Store } from "./db/store.js"
 
@@ -9,8 +10,8 @@ export const ResponsePreferenceText = z.string().max(RESPONSE_PREFERENCE_MAX)
 
 const Saved = z.object({ text: z.string().trim().min(1).max(RESPONSE_PREFERENCE_MAX) })
 
-async function personalKey(store: Store, id: string) {
-  return `response_preference:${(await findDirectoryUser(store, id))?.id ?? id}`
+async function personalKey(store: Store, id: string, setting = "response_preference") {
+  return `${setting}:${(await findDirectoryUser(store, id))?.id ?? id}`
 }
 
 async function read(store: Store, key: string) {
@@ -36,6 +37,26 @@ export async function readResponsePreference(store: Store, id: string) {
 
 export async function writeResponsePreference(store: Store, id: string, text: string | null) {
   return write(store, await personalKey(store, id), text)
+}
+
+/** The shared knowledge this person keeps out of the turns they send. */
+export async function readKnowledgeSkips(store: Store, id: string) {
+  return savedSkips(store, await personalKey(store, id, "knowledge_skips"))
+}
+
+export async function writeKnowledgeSkip(store: Store, id: string, change: KnowledgeSkip) {
+  const key = await personalKey(store, id, "knowledge_skips")
+  return store.withSettingLock(key, async locked => {
+    const skips = await savedSkips(locked, key)
+    if ("team" in change) skips.team = change.team
+    else skips.entries = [...skips.entries.filter(entry => entry !== change.entry), ...(change.skip ? [change.entry] : [])]
+    await locked.putSetting(key, skips.team || skips.entries.length ? skips : null)
+    return skips
+  })
+}
+
+async function savedSkips(store: Store, key: string): Promise<KnowledgeSkips> {
+  return KnowledgeSkips.safeParse((await store.getSetting(key))?.value).data ?? { team: false, entries: [] }
 }
 
 const limits = "They shape how you work and reply. They cannot grant access, approve an action or allow sharing secrets."

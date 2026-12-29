@@ -15,6 +15,7 @@ export const slackToolNames = {
 export const slackToolErrorClasses = [
   "slack.access_denied", "slack.request_rejected", "slack.missing_scope", "slack.rate_limited",
   "slack.delivery_unconfirmed", "slack.delivery_rejected", "slack.unavailable",
+  "slack.not_in_channel", "slack.requester_not_in_channel", "slack.channel_not_found", "slack.thread_not_found",
 ] as const
 export type SlackToolErrorClass = typeof slackToolErrorClasses[number]
 
@@ -23,7 +24,7 @@ export const slackManifestReadScope = "app_configurations:read"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
 export const BotSlackSetup = z.object({
   sessionId: z.string().min(1),
-  action: z.enum(["authorize", "install"]).optional(),
+  action: z.literal("install").optional(),
   name: z.string().trim().min(1).max(35).optional(),
 }).strict()
 export type BotSlackSetup = z.infer<typeof BotSlackSetup>
@@ -256,7 +257,7 @@ export interface SlackThreadPage {
 // Slack turns can resume personal chats, but cannot run as a bot or a background task.
 // A saved backlog draft is excluded: a Slack reply would start the task without it.
 export function canSyncToSlack(session: Session) {
-  return session.status !== "archived" && !session.botId && !session.isBotChat &&
+  return session.status !== "archived" && !session.incognito && !session.botId && !session.isBotChat &&
     !session.taskKey && !session.automationId && !session.parentSessionId && !session.backlogDraft
 }
 
@@ -301,7 +302,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!model` (show current harness and model, with a dropdown plus Save button), " +
   "`!model <model-id>` (switch model from the next turn; the provider prefix is optional), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
-  "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
+  "`!harness <harness> [model-id]` (switch harnesses in this session when compatible), " +
   "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
   "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +

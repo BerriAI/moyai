@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
+import { BotSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
@@ -53,6 +54,43 @@ it("coalesces missed heartbeats, handles daylight saving changes and rejects sta
   await wakes.tick(new Date("2027-03-16T12:00:00Z"))
   assert.equal(calls, 1)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("skips recurring runs while the bot's schedule is paused and keeps one-time timers", async () => {
+  const store = new MemoryStore()
+  const sessions = fixture(store)
+  const now = new Date("2027-03-12T15:00:00Z")
+  const bot = BotSchema.parse({ id: "scout", name: "Scout", ownerId: "alex", createdAt: now.toISOString(), updatedAt: now.toISOString() })
+  await store.upsertBot(bot)
+  const session = await sessions.createSession({ userId: "alex", botId: bot.id })
+  const run = await store.createRun({
+    id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
+    prompt: "Audit daily", harnessId: session.harnessId, modelId: session.modelId,
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: now.toISOString(), finishedAt: null,
+  })
+  const started: string[] = []
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async (_tx, _session, wake) => () => { started.push(wake.prompt) })
+  await wakes.schedule(session, run, "daily", { cron: "0 17 * * *" }, now)
+  await wakes.schedule(session, run, "once", { at: "2027-03-12T18:00:00Z" }, now)
+  await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  await store.upsertBot({ ...bot, schedulePaused: true })
+  await wakes.tick(new Date("2027-03-12T19:00:00Z"))
+  assert.deepEqual(started, ["once"])
+  const left = await store.sessionWakes({ sessionId: session.id })
+  assert.deepEqual(left.map(wake => [wake.prompt, wake.dueAt]), [["daily", "2027-03-13T17:00:00.000Z"]])
+  await store.upsertBot({ ...bot, schedulePaused: false })
+  await wakes.tick(new Date("2027-03-13T17:00:00Z"))
+  assert.deepEqual(started, ["once", "daily"])
+
+  // Due while the chat is busy and paused: gone, not run late after a resume.
+  await store.upsertBot({ ...bot, schedulePaused: true })
+  await store.updateRun(run.id, { finishedAt: null, status: "running" })
+  await wakes.tick(new Date("2027-03-14T17:00:00Z"))
+  await store.upsertBot({ ...bot, schedulePaused: false })
+  await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-03-14T18:00:00Z"))
+  assert.deepEqual(started, ["once", "daily"])
 })
 
 it("persists timers across restart and atomically queues one durable command across replicas", { skip: !database }, async t => {
@@ -233,11 +271,11 @@ it("keeps the owner's authority only for timers chained from an owner-authorized
   }
 })
 
-it("rechecks idle watches on a retry of the same close without waking an open PR", async () => {
+for (const finished of ["closed", "merged"] as const) it(`rechecks idle watches on a retry of the same close without waking an open PR, and retires them once ${finished}`, async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
   const pr = { repository: "example/project", prNumber: 19 }
-  const live = { state: "open" as "open" | "closed", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+  const live = { state: "open" as "open" | "closed" | "merged", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
   let unavailable = false
   const owners: string[] = []
   const wakes = new SessionWakes(store, {
@@ -265,7 +303,7 @@ it("rechecks idle watches on a retry of the same close without waking an open PR
   unavailable = false
   await wakes.tick(retry)
   assert.deepEqual((await rows()).map(row => row.dueAt), [null, null, null])
-  live.state = "closed"
+  live.state = finished
   // A publish can invalidate the tracked status update but keep the same close check pending.
   await verify()
   assert.equal((await store.sessionWakes({ due: new Date().toISOString() })).length, 2)

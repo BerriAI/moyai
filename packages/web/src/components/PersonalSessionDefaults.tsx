@@ -1,8 +1,9 @@
 import React from "react"
 import { Check } from "lucide-react"
-import { resolveSessionPreference, type HarnessEntry, type SessionPreference, type SessionProfiles } from "@moyai/shared"
+import { resolveSessionPreference, type HarnessEntry, type ReasoningEffort, type SessionPreference, type SessionProfiles } from "@moyai/shared"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { modelAfterHarnessChange, selectDraftDefaults, suggestedModels } from "../modelSelection"
+import { EffortSelect } from "./EffortSelect"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { HarnessLogo } from "./HarnessLogo"
 import { ErrorNotice, Field, PanelHeader, errorMessage } from "./ManagementUI"
@@ -68,6 +69,12 @@ export function PersonalSessionDefaults({
     }
   }
 
+  // The effort is saved with the default that names this model: the chosen preset, or the harness and model pair.
+  const effort = personal?.reasoningEffort
+  const chooseEffort = (reasoningEffort: ReasoningEffort | undefined) => pair && choose(current?.kind === "profile"
+    ? { ...current, reasoningEffort }
+    : { kind: "pair", harnessId: pair.harnessId, modelId: pair.modelId, reasoningEffort })
+
   const presets = Object.entries(profiles ?? {}).sort(([a], [b]) => a.localeCompare(b, "en"))
   const suggested = pair ? suggestedModels(models, pair.harnessId) : []
   const modelOptions = [
@@ -77,18 +84,23 @@ export function PersonalSessionDefaults({
 
   return <section className="settings-section-group">
     <PanelHeader as="h2" title="Default for new sessions"
-      description="Used on the web and in Slack. Saves as soon as you pick. Picks in the composer don’t change it." />
+      description="Used on the web and in Slack, with the reasoning effort you pick for the model. Saves as soon as you pick. Picks in the composer don’t change it." />
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {pair && <div className="session-pickers">
       <Field label="Harness">
         <SearchSelect label="Harness" value={pair.harnessId}
           options={harnesses.map(({ id, name }) => ({ value: id, label: name, icon: <HarnessLogo harnessId={id} size={15} /> }))}
-          onChange={harnessId => void choose({ kind: "pair", harnessId, modelId: modelAfterHarnessChange(models, harnessId, pair.modelId) })} />
+          onChange={harnessId => {
+            const modelId = modelAfterHarnessChange(models, harnessId, pair.modelId)
+            // Another model starts at its own default effort.
+            void choose({ kind: "pair", harnessId, modelId, reasoningEffort: modelId === pair.modelId ? effort : undefined })
+          }} />
       </Field>
       <Field label="Model">
         <SearchSelect label="Model" value={pair.modelId} options={modelOptions}
           onChange={modelId => void choose({ kind: "pair", harnessId: pair.harnessId, modelId })} />
       </Field>
+      {pair.modelId && <EffortSelect modelId={pair.modelId} value={effort ?? null} onChange={value => chooseEffort(value ?? undefined)} />}
     </div>}
     {presets.length > 0 && <div className="preset-list" role="group" aria-label="Use a preset">
       <span className="management-muted">Or use a preset</span>

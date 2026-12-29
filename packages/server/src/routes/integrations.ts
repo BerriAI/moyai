@@ -7,6 +7,8 @@ import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { AccountError } from "../auth/accounts.js"
+import type { A2AGatewayOptions } from "../gateway/a2a-gateway.js"
+import { listGatewayAgents } from "../gateway/agents.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
@@ -119,7 +121,24 @@ export function registerIntegrationRoutes(
   scheduler: AutomationScheduler,
   gateway: LiteLLMGateway,
   connectorFlow?: ConnectorOAuth,
+  a2aGateway?: A2AGatewayOptions,
 ): void {
+  app.get("/api/integrations/agents", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const login = gateway.login
+    if (!login?.connectorRequest) return { agents: [] }
+    try {
+      const { revision } = await login.account(user.id)
+      const agents = await listGatewayAgents((path, init) => login.connectorRequest!(user.id, path, init, revision),
+        await a2aGateway?.localAgents())
+      return { agents }
+    } catch (error) {
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
+      return reply.status(502).send({ error: "Could not load gateway agents. Check your gateway access and try again." })
+    }
+  })
+
   // 1. Agent tools: MCP servers registered on the LiteLLM / AI Gateway
   app.get<{ Querystring: { botId?: string } }>("/api/integrations/mcps", async (request, reply) => {
     const user = getRequestUser(request, config)

@@ -54,7 +54,7 @@ export function SetupPicker({
   const options = React.useMemo(() => modelsForHarness(models, harnessId).map(model => {
     const { name, provider } = modelDisplay(model.id)
     return {
-      value: model.id, label: name, hint: provider, title: model.id,
+      value: model.id, label: name, hint: provider, title: model.id, searchFirst: name.endsWith(" Latest"),
       badge: model.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
     }
   }), [models, harnessId])

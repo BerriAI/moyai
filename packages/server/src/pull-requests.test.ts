@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { it } from "node:test"
-import { OpenSessionPullRequest } from "@moyai/shared"
+import { OpenSessionPullRequest, RunSchema } from "@moyai/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
-import { GitHubAccess, GitHubAccessError, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
+import { GitHubAccess, GitHubAccessError, GitHubAppPermissionDenial, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
+import { withGitHubPermissionDenials } from "./github-permission-denials.js"
 
 const origin = "https://moyai.example.com"
 const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
@@ -92,6 +93,52 @@ it("updates an open PR by head even when its original base was deleted", async (
   })
   assert.deepEqual(calls, ["repository", "existing", "push"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
+})
+
+async function createPermissionTestRun(store: MemoryStore) {
+  const now = new Date().toISOString()
+  const { id } = await store.createRun(RunSchema.parse({
+    id: "run-pr-permissions", sessionId: "session-pr-permissions", userId: user.id, title: "PR permissions",
+    harnessId: "codex", modelId: "model", blueprintId: "portable", sandboxId: "sandbox-1", writerEpoch: 1,
+    status: "running", createdAt: now, updatedAt: now, lastActiveAt: now, operationKey: "pr-permissions",
+    initiatorUserId: user.id, initiatorSource: "web", startedAt: now, prompt: "Update the branch",
+  }))
+  return id
+}
+
+it("skips the installation lookup on a retry when the App lacks Contents write", async () => {
+  const { github, calls, store } = await setup(200, "", { appFallback: true, withoutContents: true })
+  const runId = await createPermissionTestRun(store)
+  const update = OpenSessionPullRequest.parse({ ...input, updateExisting: true })
+  for (const [args, cached] of [[input, undefined], [update, true]] as const) {
+    await assert.rejects(withGitHubPermissionDenials(store, runId, "open_pull_request", () =>
+      github.openSessionPullRequest("another-user", args, async () => assert.fail("must not push without Contents write"))),
+    (error: unknown) => error instanceof GitHubAppPermissionDenial &&
+      error.denial.permission === "Contents: write" && error.denial.cached === cached)
+    assert.deepEqual(calls, ["installation"])
+  }
+})
+
+it("pushes to an existing PR after a PR write denial without requiring PR write on the App", async () => {
+  const { github, scoped, calls, store } = await setup(200, "", {
+    appFallback: true, openPR: true, pullRequestsReadOnly: true,
+  })
+  const runId = await createPermissionTestRun(store)
+  await assert.rejects(withGitHubPermissionDenials(store, runId, "open_pull_request", () =>
+    github.openSessionPullRequest("another-user", input, async () => assert.fail("must not push before a denied PR creation"))),
+  (error: unknown) => error instanceof GitHubAppPermissionDenial && error.denial.permission === "Pull requests: write")
+  await assert.rejects(withGitHubPermissionDenials(store, runId, "open_pull_request", () =>
+    github.openSessionPullRequest("another-user", input, async () => assert.fail("must not push before a cached denial"))),
+  (error: unknown) => error instanceof GitHubAppPermissionDenial && error.denial.cached === true)
+  calls.length = 0
+  const update = OpenSessionPullRequest.parse({ ...input, updateExisting: true })
+  const result = await withGitHubPermissionDenials(store, runId, "open_pull_request", () =>
+    github.openSessionPullRequest("another-user", update, async token => {
+      assert.equal(token, scoped)
+      calls.push("push")
+    }))
+  assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
+  assert.deepEqual(calls, ["installation", "grant", "repository", "existing", "push"])
 })
 
 it("rejects pushing the base or default branch before looking for an open PR", async () => {
@@ -196,7 +243,7 @@ it("accepts the active environment App installation even with an older stored Ap
 })
 
 async function setup(status = 200, validation = "", {
-  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false, gitRead = false, gitWrite = false, withoutContents = false,
+  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false, gitRead = false, gitWrite = false, withoutContents = false, pullRequestsReadOnly = false,
 } = {}) {
   const token = randomBytes(32).toString("base64url")
   const scoped = randomBytes(32).toString("base64url")
@@ -233,11 +280,14 @@ async function setup(status = 200, validation = "", {
         }) : Response.json({}, { status })
       case "/repos/Example/project/installation":
         calls.push("installation")
-        return Response.json({ ...installation, app_id: installationAppId, ...(withoutContents ? { permissions: { pull_requests: "read" } } : {}) })
+        return Response.json({ ...installation, app_id: installationAppId,
+          ...(withoutContents ? { permissions: { pull_requests: "read" } }
+            : pullRequestsReadOnly ? { permissions: { contents: "write", pull_requests: "read" } } : {}),
+        })
       case "/app/installations/17/access_tokens":
         calls.push("grant")
         assert.deepEqual(JSON.parse(String(init?.body)),
-          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : gitWrite ? { contents: "write" } : readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
+          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : gitWrite ? { contents: "write" } : readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: pullRequestsReadOnly ? "read" : "write" } })
         return Response.json({ token: scoped, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 })
       case `/repos/Example/project/branches/${encodeURIComponent(base)}`:
         calls.push("base")
@@ -266,5 +316,5 @@ async function setup(status = 200, validation = "", {
   }, undefined, store)
   const url = new URL(await github.connections.authorizeUrl(user, origin))
   await github.completeOAuth("link-code", url.searchParams.get("state")!, user, origin)
-  return { github, scoped, actorToken, calls }
+  return { github, scoped, actorToken, calls, store }
 }

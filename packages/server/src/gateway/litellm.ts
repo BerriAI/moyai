@@ -224,6 +224,10 @@ export class LiteLLMGateway {
     return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
   }
 
+  async adminMcpEnabled() {
+    return (await this.options?.current({ fresh: true }))?.adminMcpEnabled === true
+  }
+
   async runnerAccess(
     userId: string | null, runId: string, traceparent: string, interactive = false,
     loginRevision?: string, skills?: SkillRef[], mcp?: "task" | "owner-task" | "automation" | "inherited" | { connectorId: string },
@@ -259,11 +263,14 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
+    // Never delegate an installation's shared credential to Admin MCP.
+    const adminMcp = interactive && !mcp && (perUser || (!!user.subject && !this.settings)) &&
+      await this.adminMcpEnabled()
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
     } else if (interactive) {
-      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser })
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, adminMcp })
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
@@ -271,12 +278,13 @@ export class LiteLLMGateway {
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
+      gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
-      gatewayMcpToken,
+      gatewayMcpToken, adminMcp,
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
@@ -773,7 +781,11 @@ export class LiteLLMGateway {
     return parsed.success ? parsed.data : null
   }
 
-  // The browser must visit the gateway itself to receive its OAuth state cookie.
+  /**
+   * The browser must visit the gateway itself to receive its OAuth state cookie, and that page needs a gateway
+   * session. Go through the gateway's sign-in, which returns there without a prompt when the identity provider
+   * already knows this person.
+   */
   async mcpAuthorizeLocation(userId: string, serverId: string, params: {
     redirectUri: string
     state: string
@@ -788,7 +800,9 @@ export class LiteLLMGateway {
     })
     const root = await this.gatewayUiRoot()
     if (!root || !await this.mcpAuthStatus(userId, serverId)) throw new SignInRequired()
-    return `${root}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    // LiteLLM accepts only a path here, relative to its origin rather than its root path.
+    const returnTo = `${new URL(root).pathname.replace(/\/$/, "")}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    return `${root}/sso/key/generate?${new URLSearchParams({ return_to: returnTo })}`
   }
 
   /** Exchanges the authorization code at the gateway's MCP token endpoint. */

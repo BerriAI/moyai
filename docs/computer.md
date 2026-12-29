@@ -2,6 +2,12 @@
 
 Start a chat with **Codex** or **Claude Code** using the Moyai image for the sandbox runner. The harness and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
 
+## Use a Claude or ChatGPT subscription
+
+Open **Computer** in a trusted personal workspace. Once the desktop starts, choose **Claude via Claude Code** or **ChatGPT via Codex**. Sign in with your plan in the CLI and enter prompts in its terminal. The CLI works in the session workspace. Regular Moyai chat continues to use the configured gateway.
+
+The CLI can read and change the workspace files, so only use it with code and processes you trust. In the Moyai image it runs under its own operating system account, so it cannot read the runner's or the agent's private files and the agent cannot read your sign-in. Like the agent, it can read the files the runner shares with the agent, but it cannot open the agent's desktop. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
+
 ## Record a demo
 
 Ask for a video in the same message as the task. For example, with your app running in the sandbox, send this prompt.
@@ -26,7 +32,7 @@ Use **Cancel request** to end the request without confirming it. If the browser 
 
 When the harness asks you to sign in, take control and enter the details in the sandbox browser. Close any password prompts before choosing **I’m signed in**. Keep credentials out of chat.
 
-Computer blocks harness desktop actions and pauses screen capture during a handoff or while you have control. A confirmed handoff resumes recording. Cancelling finishes the existing clip. Anything still visible after you return control can appear in the next observation or recording. The browser and the harness share a sandbox, including its operating system account. Use a trusted workspace and a test account with limited permissions.
+Computer blocks harness desktop actions and pauses screen capture during a handoff or while you have control. A confirmed handoff resumes recording. Cancelling finishes the existing clip. Anything still visible after you return control can appear in the next observation or recording. The browser and the harness share a sandbox. In the Moyai image the browser runs under its own operating system account, so it cannot read files private to the runner or the harness, but the harness still drives it. Use a trusted workspace and a test account with limited permissions.
 
 Use **Screenshot** or **Record** in view-only mode. Choose **Stop recording** to finish the video, then open a capture to preview or download it. Saved captures stay on the active desktop until you or the harness remove them, or until you release the sandbox. Download any you need before choosing **Pause**. Checkpointing preserves workspace files and native conversation state. A released sandbox loses its browser profile, open programs and captures.
 

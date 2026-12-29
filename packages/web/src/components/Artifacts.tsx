@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
 import { hasStaticMarkup } from "./artifactPreview"
-import { frameSandbox, policy, printMarkdown, printViewer, printableMarkup, viewerHead } from "./artifactPrint"
+import { frameSandbox, policy, printMarkdown, printViewer, printableMarkup, viewerDocument } from "./artifactPrint"
 import "./artifacts.css"
 
 export type ArtifactItem = {
@@ -147,22 +147,6 @@ function Sharing({ page, close, saved }: { page: Page; close: () => void; saved:
   </ManagementDialog>
 }
 
-// Fragment links in srcdoc otherwise resolve against the embedding app URL.
-const sectionLinks = `<script>
-document.addEventListener("click", event => {
-  const href = event.target.closest?.("a")?.getAttribute("href")
-  if (href == null || event.defaultPrevented) return
-  event.preventDefault()
-  if (!href.startsWith("#")) return
-  if (href === "#") return window.scrollTo(0, 0)
-  try {
-    const target = decodeURIComponent(href.slice(1))
-    const section = document.getElementById(target) || document.getElementsByName(target)[0]
-    section?.scrollIntoView()
-  } catch {}
-})
-</script>`
-
 export function ArtifactViewer({ id, close, items, select, library }: {
   id: string; close: () => void; items?: string[]; select?: (id: string) => void
   /** Set when the page opens beside the library list instead of a conversation. */
@@ -228,7 +212,7 @@ export function ArtifactViewer({ id, close, items, select, library }: {
     {error && <ErrorNotice>{error} <Button variant="ghost" onClick={reload}><RefreshCw />Retry</Button></ErrorNotice>}
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
-      ? <iframe ref={frame} onLoad={() => setFrameReady(true)} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerHead(page.title) + sectionLinks + page.source.content} />
+      ? <iframe ref={frame} onLoad={() => setFrameReady(true)} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerDocument(page.title, page.source.content)} />
       : <article ref={article} onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload(); library?.onShared() }} />}
   </aside>

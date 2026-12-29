@@ -2,6 +2,8 @@
 // MCP over HTTP without model calls or any external accounts.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { once } from "node:events"
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -10,6 +12,7 @@ import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
+import websocket from "@fastify/websocket"
 import { WebSocket } from "ws"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -26,6 +29,144 @@ async function eventually(read, condition) {
   } while (Date.now() < deadline)
   assert.fail("Desktop state did not converge")
 }
+
+it("reaps a detached sign-in browser before deleting the terminal home", async t => {
+  // Replace only the interactive CLI so the offline test reaches Chromium.
+  const launch = Display.prototype.launch
+  t.mock.method(Display.prototype, "launch", function (name, args, cwd) {
+    if (args.at(-1) === "/usr/local/bin/claude") {
+      args = [...args.slice(0, -1), "sh", "-c",
+        'id -u > /workspace/cli.uid; touch "$HOME/profile"; ' +
+        'setsid "$BROWSER" --no-first-run --disable-dev-shm-usage about:blank & echo $! > /workspace/browser.pid; wait']
+    }
+    return launch.call(this, name, args, cwd)
+  })
+  t.after(() => Promise.all(["cli.uid", "browser.pid"].map(name => rm("/workspace/" + name, { force: true }))))
+  const isolated = process.env.MOYAI_ISOLATE_HARNESS === "true"
+  const exec = promisify(execFile)
+  const home = () => exec("/usr/local/bin/moyai-agent-isolation", ["subscription", "exec", "/usr/bin/find", "/home/moyai-subscription", "-mindepth", "1"])
+  const display = await Display.start({ command: "claude", workspace: "/workspace" })
+  let pid
+  try {
+    await eventually(() => display.run("xdotool", "search", "--onlyvisible", "--class", "chromium")
+      .catch(() => ""), Boolean)
+    pid = Number(await readFile("/workspace/browser.pid", "utf8"))
+    assert.ok(pid > 1)
+    if (isolated) {
+      // The CLI and its browser run under their own UID, away from the runner and the agent.
+      assert.equal((await readFile("/workspace/cli.uid", "utf8")).trim(), "1002")
+      assert.match(await readFile(`/proc/${pid}/status`, "utf8"), /Uid:\t1002\t1002\t1002\t1002/)
+      assert.throws(() => process.kill(pid, 0), { code: "EPERM" })
+      await assert.rejects(readdir("/home/moyai-subscription"), { code: "EACCES" })
+      assert.match((await home()).stdout, /\/home\/moyai-subscription\/profile/)
+    } else {
+      process.kill(pid, 0)
+    }
+  } finally {
+    await display.close()
+  }
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+  await assert.rejects(readdir(display.dir), { code: "ENOENT" })
+  // The helper recreates the empty temporary directory for each command.
+  if (isolated) assert.equal((await home()).stdout, "/home/moyai-subscription/tmp\n")
+})
+
+it("finishes closing the display when the subscription account cannot be cleared", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async t => {
+  const display = await Display.start({ command: "codex", workspace: "/workspace" })
+  const reset = Display.prototype.resetTerminal
+  t.mock.method(Display.prototype, "resetTerminal", async () => { throw new Error("Could not clear the subscription UID and home.") })
+  const closed = display.close()
+  const result = await Promise.race([closed.then(() => "closed", error => error.message), delay(8_000, "hung")])
+  // The next session clears whatever the failed reset left behind.
+  await reset.call(display)
+  assert.equal(result, "Could not clear the subscription UID and home.")
+  await assert.rejects(readdir(display.dir), { code: "ENOENT" })
+})
+
+it("never starts a program from desktop input to the window manager", async () => {
+  // The agent and the subscription CLI can send input to a desktop whose window manager runs as the runner.
+  const display = await Display.start()
+  try {
+    const programs = async () => (await promisify(execFile)("ps", ["-eo", "pid=,ppid=,comm="])).stdout.split("\n")
+      .map(line => line.trim().split(/\s+/)).filter(([, , name]) => name && name !== "ps" && name !== "xdotool")
+    const before = await programs()
+    // The desktop's own browser keeps starting helper processes.
+    const browser = new Set(before.filter(([, , name]) => name === "chromium").map(([pid]) => pid))
+    // Uncover the desktop, then open the window manager's own menu.
+    await display.run("xdotool", "search", "--onlyvisible", "--class", "chromium", "windowunmap", "%@")
+    await delay(500)
+    await display.run("xdotool", "mousemove", "400", "300", "click", "3")
+    await delay(500)
+    await display.run("xdotool", "key", "Down", "Return")
+    await display.run("xdotool", "key", "super+e", "Print", "alt+Print")
+    await delay(1_500)
+    const known = new Set(before.map(([pid]) => pid))
+    assert.deepEqual((await programs()).filter(([pid, parent]) => !known.has(pid) && !browser.has(parent)), [])
+  } finally {
+    await display.close()
+  }
+})
+
+it("keeps the desktop browser off the runner account and open across agent resets", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async t => {
+  const exec = promisify(execFile)
+  const { control, resetAgent } = await import("../dist/agent-isolation.js")
+  const upload = `/workspace/upload-${randomUUID()}.txt`
+  const saved = `/workspace/saved-${randomUUID()}.txt`
+  t.after(() => Promise.all([upload, saved].map(path => rm(path, { force: true }))))
+  await writeFile(upload, "from the workspace", { mode: 0o640 })
+  const display = await Display.start()
+  try {
+    const page = await display.page()
+    await page.goto(`data:text/html,<title>ready</title><input id="draft"><input id="file" type="file">
+      <a download="report.txt" href="data:text/plain,downloaded">Download</a>`)
+    await page.fill("#draft", "unsent text")
+    await page.setInputFiles("#file", upload)
+    assert.equal(await page.evaluate("document.querySelector('#file').files[0].text()"), "from the workspace")
+    const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")])
+    assert.equal(await download.failure(), null)
+    for (const preserveHome of [false, true]) {
+      await resetAgent({ preserveHome })
+      assert.equal(await display.page(), page)
+      assert.equal(await page.inputValue("#draft"), "unsent text")
+    }
+    // The agent drives this browser, so none of it may hold the runner's access to files.
+    const processes = async () => (await exec("ps", ["-eo", "uid=,comm="])).stdout.split("\n")
+      .map(line => line.trim().split(/\s+/))
+    const owners = (await processes()).filter(([, name]) => name === "chromium").map(([uid]) => uid)
+    assert.ok(owners.length > 0)
+    assert.deepEqual([...new Set(owners)], ["1003"])
+    for (const name of ["home", "profile", "downloads"]) {
+      await exec(control, ["exec", "/usr/bin/test", "!", "-r", "/home/moyai-browser/" + name], { env: {} })
+    }
+    // A file saved from the browser into the workspace is for the agent too.
+    await exec(control, ["browser", "exec", "/usr/bin/touch", saved], { env: {} })
+    await exec(control, ["exec", "/usr/bin/test", "-w", saved], { env: {} })
+    await display.close()
+    assert.deepEqual((await processes()).filter(([uid, name]) => uid === "1003" && name !== ""), [])
+    await assert.rejects(stat("/home/moyai-browser/profile"), { code: "ENOENT" })
+  } finally {
+    await display.close()
+    await resetAgent()
+  }
+})
+
+it("keeps the subscription account off the agent desktop", { skip: process.env.MOYAI_ISOLATE_HARNESS !== "true" }, async () => {
+  const { control } = await import("../dist/agent-isolation.js")
+  const display = await Display.start()
+  try {
+    // Offer every cookie the runner left where the workspace group can look.
+    const shared = (await readdir(tmpdir())).filter(name => name.startsWith("moyai-display-access-"))
+    const cookie = `XAUTHORITY=${join(tmpdir(), shared[0] ?? "none", "Xauthority")}`
+    const open = (...account) => promisify(execFile)(control,
+      [...account, "exec", "/usr/bin/env", cookie, "/usr/bin/xdpyinfo", "-display", ":99"], { env: {} })
+    assert.match((await open()).stdout, /name of display:\s+:99/)
+    // The agent's desktop is not the subscription account's to drive.
+    await assert.rejects(open("subscription"), /unable to open display/)
+  } finally {
+    await display.close()
+    await promisify(execFile)(control, ["subscription", "reset"], { env: {} })
+  }
+})
 
 it("clears stale display files before launching Xvfb and closes it cleanly", async t => {
   const lock = "/tmp/.X99-lock"
@@ -117,6 +258,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
   t.after(() => page.close())
   const url = `http://localhost:${page.address().port}/`
   const app = Fastify()
+  await app.register(websocket)
   const computer = registerComputer(app)
   const base = await app.listen({ port: 0, host: "localhost" })
   const computerKey = randomUUID()
@@ -163,6 +305,63 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     assert.equal(submissions, 0)
   })
 
+  for (const provider of ["claude", "codex"]) {
+    await t.test(provider + " has its own temporary desktop under exclusive control", async () => {
+      const profiles = async () => (await readdir("/tmp")).filter(name => name.startsWith("moyai-desktop-"))
+      const before = await profiles()
+      const stream = base.replace(/^http/, "ws") + "/computer/stream?mode=" + provider + "&epoch=1&clientId=" + clientId
+      const owner = new WebSocket(stream, { headers })
+      await once(owner, "message")
+      await eventually(state, s => s.controlled)
+      const added = (await profiles()).filter(name => !before.includes(name))
+      assert.equal(added.length, 1)
+      const env = { DISPLAY: ":98", XAUTHORITY: join("/tmp", added[0], "Xauthority") }
+      const visible = () => promisify(execFile)("xdotool", ["search", "--onlyvisible", "--class", "XTerm"], { env })
+        .then(result => result.stdout.trim(), () => "")
+      await eventually(visible, Boolean)
+      const handoff = await call("request_handoff", { reason: "Check the order" })
+      assert.equal(handoff.isError, true)
+      assert.match(handoff.content[0].text, /computer\.desktop_busy/)
+      assert.equal((await state()).request, null)
+      assert.equal((await command({ action: "screenshot" })).statusCode, 409)
+      assert.equal((await command({ action: "paste", text: "test", clientId: randomUUID() })).statusCode, 409)
+      owner.terminate()
+      await eventually(state, s => !s.controlled)
+      assert.deepEqual(await profiles(), before)
+      assert.match(await browser("snapshot"), /Demo/)
+    })
+  }
+
+  for (const phase of ["startup", "disconnect"]) {
+    await t.test("capture resumes despite failed subscription cleanup during " + phase, async t => {
+      const resume = t.mock.method(Capture.prototype, "endPause")
+      const start = Display.start
+      t.mock.method(Display, "start", async options => {
+        if (phase === "startup") {
+          if (owner.readyState === WebSocket.CONNECTING) await once(owner, "open")
+          owner.terminate()
+        }
+        const screen = await start(options)
+        const close = screen.close.bind(screen)
+        screen.close = async () => {
+          await close()
+          throw new Error("Profile cleanup failed")
+        }
+        return screen
+      })
+      const stream = base.replace(/^http/, "ws") + "/computer/stream?mode=claude&epoch=1&clientId=" + clientId
+      const owner = new WebSocket(stream, { headers })
+      if (phase === "disconnect") {
+        await once(owner, "message")
+        owner.terminate()
+      }
+      await eventually(() => resume.mock.callCount(), count => count === 1)
+      assert.deepEqual(resume.mock.calls[0].arguments, ["resume"])
+      assert.equal((await state()).controlled, false)
+      assert.match(await browser("snapshot"), /Demo/)
+    })
+  }
+
   await t.test("exclusive control, pause, answer exactly once and require a fresh observation", async () => {
     await tool("capture", "start_recording")
     await delay(1000)
@@ -172,6 +371,9 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     assert.equal((await command({ action: "screenshot" })).statusCode, 409)
     assert.equal((await call("capture", { action: "inspect" })).isError, true)
     const stream = `${base.replace(/^http/, "ws")}/computer/stream?mode=control&epoch=1&clientId=`
+    const subscription = new WebSocket(stream.replace("mode=control", "mode=codex") + clientId, { headers })
+    assert.equal((await once(subscription, "close"))[0], 1008)
+    assert.equal((await state()).request.id, request.id)
     const owner = new WebSocket(stream + clientId, { headers })
     const [hello] = await once(owner, "message")
     assert.match(hello.toString(), /^RFB /)
@@ -264,7 +466,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     await once(owner, "message")
     const handoff = call("request_handoff", {})
     const { request } = await eventually(state, s => s.request)
-    assert.equal(request.reason, "Review the desktop before continuing.")
+    assert.equal(request.reason, "Complete the step that requires your input.")
     assert.equal((await command({ action: "release", clientId })).statusCode, 200)
     assert.equal((await state()).request.id, request.id)
     assert.equal((await call("browser", { action: "snapshot" })).isError, true)

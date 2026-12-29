@@ -13,12 +13,16 @@ test("personal harness and model defaults fill the counterpart independently", (
     { harnessId: "claude-code", modelId: "openai/gpt-5" })
   assert.equal(resolveSessionPreference({ kind: "harness", id: "other" }, defaults, enabled, models), undefined)
   assert.equal(resolveSessionPreference({ kind: "model", id: "missing" }, defaults, enabled, models), undefined)
+  // The effort saved with a default rides on the harness and model it resolves to.
+  assert.deepEqual(resolveSessionPreference({ kind: "model", id: "openai/gpt-5", reasoningEffort: "high" }, defaults, enabled, models),
+    { harnessId: "claude-code", modelId: "openai/gpt-5", reasoningEffort: "high" })
 })
 
 test("a saved profile supplies both settings or falls back as a pair", () => {
   const choice = { kind: "profile", id: "review" } as const
   const review = { harnessId: "codex", modelId: "openai/gpt-5" }
   assert.deepEqual(resolveSessionPreference(choice, defaults, enabled, models, { review }), review)
+  assert.deepEqual(resolveSessionPreference({ ...choice, reasoningEffort: "low" }, defaults, enabled, models, { review }), { ...review, reasoningEffort: "low" })
   assert.equal(resolveSessionPreference(choice, defaults, enabled, models, {}), undefined)
   assert.equal(resolveSessionPreference(choice, defaults, enabled, [], { review }), undefined)
   assert.equal(resolveSessionPreference(choice, defaults, id => id !== "codex", models, { review }), undefined)
@@ -91,6 +95,7 @@ test("a fallback skips geo-prefixed Bedrock routes the gateway's region may not 
 test("a pair default keeps its harness and model together, and yields when either is unavailable", () => {
   const choice = { kind: "pair", harnessId: "claude-code", modelId: "openai/gpt-5" } as const
   assert.deepEqual(resolveSessionPreference(choice, defaults, enabled, models), { harnessId: "claude-code", modelId: "openai/gpt-5" })
+  assert.deepEqual(resolveSessionPreference({ ...choice, reasoningEffort: "high" }, defaults, enabled, models), { harnessId: "claude-code", modelId: "openai/gpt-5", reasoningEffort: "high" })
   assert.equal(resolveSessionPreference(choice, defaults, id => id !== "claude-code", models), undefined)
   assert.equal(resolveSessionPreference(choice, defaults, enabled, []), undefined)
 })
