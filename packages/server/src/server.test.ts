@@ -4615,7 +4615,7 @@ describe("stale approval expiry", () => {
       res.writeHead(200, { "content-type": "application/x-ndjson" })
       if (body.permissionMode !== "ask") return void res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
       stream = res
-      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName, summary: "execute sk-fake", input: {} }) + "\n")
+      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName, summary: "execute made-up", input: {} }) + "\n")
     })
     await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
     t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
@@ -4657,10 +4657,10 @@ describe("stale approval expiry", () => {
     assert.equal((await server.store.getSession(session.id))?.permissionMode, "ask")
     await settle(password)
     // Teammates in a shared session can read its events, but not its approvals.
-    assert.match((await server.store.getApproval(approvalId))!.summary, /sk-fake/)
+    assert.match((await server.store.getApproval(approvalId))!.summary, /made-up/)
     const log = JSON.stringify(await server.store.listEvents(session.id))
     assert.match(log, /ap-test-password/)
-    assert.doesNotMatch(log, /sk-fake/)
+    assert.doesNotMatch(log, /made-up/)
 
     approvalId = "ap-always"
     toolName = "bash"

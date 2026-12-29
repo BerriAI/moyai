@@ -330,18 +330,18 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     const site = `http://localhost:${login.address().port}`
     const ref = (tree, name) => tree.match(new RegExp(`${name}.*?\\[ref=((?:f\\d+)?e\\d+)\\]`))?.[1]
     let tree = await browser("navigate", { url: site + "/framed" })
-    assert.equal(await browser("fill", { ref: ref(tree, 'textbox "Outside"'), value: "sk-fake" }), "Request a private sign-in.")
+    assert.equal(await browser("fill", { ref: ref(tree, 'textbox "Outside"'), value: "made-up" }), "Request a private sign-in.")
     assert.deepEqual(asked, [])
 
     tree = await browser("navigate", { url: site })
-    const password = { action: "fill", ref: ref(tree, 'textbox "Password"'), value: "sk-fake" }
+    const password = { action: "fill", ref: ref(tree, 'textbox "Password"'), value: "made-up" }
     assert.match((await call("browser", password)).content[0].text, /did not approve/)
     answer = "approved"
     tree = (await call("browser", password)).content[0].text
-    assert.deepEqual(asked, [[site, "sk-fake"], [site, "sk-fake"]])
+    assert.deepEqual(asked, [[site, "made-up"], [site, "made-up"]])
     await browser("click", { ref: ref(tree, 'button "Sign in"') })
     assert.match(await browser("snapshot"), /heading "Dashboard"/)
-    assert.deepEqual(signIns, ["user=&password=sk-fake"])
+    assert.deepEqual(signIns, ["user=&password=made-up"])
     await browser("navigate", { url })
   })
 

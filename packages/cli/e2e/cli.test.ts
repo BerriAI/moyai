@@ -101,12 +101,12 @@ test("/harness keeps the transcript and stream when a message races the switch r
 test("asks about an approval with the owner's full request, which the session log leaves out", { timeout: 10000 }, async t => {
   const { directory, server, login } = await setup(t)
   assert.equal((await login()).code, 0)
-  server.state.approvals = [{ id: "a1", toolName: "Type a test password", summary: 'Type "sk-fake" on http://localhost:4000.' }]
+  server.state.approvals = [{ id: "a1", toolName: "Type a test password", summary: 'Type "made-up" on http://localhost:4000.' }]
   server.state.script = [{ kind: "approval_request", payload: { approvalId: "a1", toolName: "Type a test password", summary: "Details withheld" } }]
   const { child, screen, until } = interactive(t, directory)
   await until(/No sessions yet/)
   child.stdin.write("sign in\r")
-  await until(/Type "sk-fake" on http:\/\/localhost:4000\.[^]*3\. No/)
+  await until(/Type "made-up" on http:\/\/localhost:4000\.[^]*3\. No/)
   assert.doesNotMatch(screen.output, /Details withheld/)
   child.stdin.write("1")
   while (!server.calls.some(call => call.path === "/api/approvals/a1/decide")) await new Promise(resolve => setTimeout(resolve, 20))

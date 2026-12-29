@@ -3188,12 +3188,12 @@ test("a test password is approved in Moyai, never blindly from Slack", async t =
   const { worker, privateNotices } = recovery(t, store, sessions)
   const approval = await store.createApproval(ApprovalSchema.parse({
     id: "12345678-abcd-4000-8000-000000000003", runId, sessionId, toolName: TEST_PASSWORD_TOOL,
-    summary: 'Type "sk-fake" into the password field on http://localhost:4000.', createdAt: new Date().toISOString(),
+    summary: 'Type "made-up" into the password field on http://localhost:4000.', createdAt: new Date().toISOString(),
   }))
   await worker.recover()
   assert.equal(privateNotices.length, 1)
   assert.match(privateNotices[0].text, /test password.*in Moyai/)
-  assert.doesNotMatch(JSON.stringify(privateNotices), /sk-fake|localhost|approve_once/)
+  assert.doesNotMatch(JSON.stringify(privateNotices), /made-up|localhost|approve_once/)
 
   // An older card or a forged click cannot answer it either.
   const notices = new SlackNotices(store, new SecretBox(config.sessionSecret), worker, async () => {}, sessions)

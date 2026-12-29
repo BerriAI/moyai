@@ -984,15 +984,18 @@ it("takes the answer to a test password only from the control plane and never as
     }
     return events
   }
-  const asked = await run("fake", "sk-fake")
+  const asked = await run("fake", "made-up")
   assert.deepEqual(statuses, [403, 403, 200])
-  assert.equal(login.typed, "sk-fake")
+  assert.equal(login.typed, "made-up")
   const request = asked.find(event => event.type === "approval_request")
   assert.equal(request?.toolName, TEST_PASSWORD_TOOL)
-  assert.match(request!.summary, /"sk-fake".*http:\/\/localhost:4000\./)
+  assert.match(request!.summary, /"made-up".*http:\/\/localhost:4000\./)
 
-  const env = { DATABASE_URL: "postgres://app:Real%40Pass99@db.example.test/app", SERVICE_CREDENTIAL: JSON.stringify({ password: 'quoted"value1' }) }
-  for (const [index, secret] of [req.gatewayApiKey!, "Real@Pass99", "Real%40Pass99", 'quoted"value1'].entries()) {
+  // Built here so no credential-shaped value sits in the file.
+  const inUrl = "@" + randomUUID(), inJson = '"' + randomUUID()
+  const database = Object.assign(new URL("postgres://db.example.test/app"), { username: "app", password: inUrl })
+  const env = { DATABASE_URL: database.href, SERVICE_CREDENTIAL: JSON.stringify({ password: inJson }) }
+  for (const [index, secret] of [req.gatewayApiKey!, inUrl, database.password, inJson].entries()) {
     login.typed = ""
     const refused = await run("secret-" + index, secret, env)
     assert.ok(!refused.some(event => event.type === "approval_request"), secret)
