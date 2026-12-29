@@ -370,11 +370,24 @@ export function registerOrchestration(
 
     const wakes = orchestrator.wakes
     const wakePrompt = z.string().trim().min(1).describe("Instructions for this session when it wakes. Include the goal and when to report back.")
-    async function scheduled(action: () => Promise<unknown>) {
+    // rejectsInput: the call carries settings the service validates, so its 400
+    // is about this call. A 400 from running a saved automation is not.
+    async function scheduled(action: () => Promise<unknown>, rejectsInput = false) {
       try { return textResult(await action()) }
       catch (error) {
         const detail = error instanceof Error ? error.message : "Scheduling failed."
-        if (!(error instanceof SessionWakeError)) return textResult({ error: detail }, "orchestration.operation_failed")
+        if (!(error instanceof SessionWakeError)) {
+          // The automation service says whose fault a refusal is with a status
+          // code. Only what it cannot explain is a failed operation.
+          const status = error instanceof Error && "statusCode" in error ? error.statusCode : undefined
+          if (status === 400 && rejectsInput) {
+            const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
+            return textResult({ error: detail, retryable: false, message }, "orchestration.invalid_input", detail)
+          }
+          if (status === 404) return textResult({ error: detail, retryable: false }, "orchestration.not_found_or_inaccessible", detail)
+          if (status === 409) return textResult({ error: detail }, "orchestration.operation_conflict", detail)
+          return textResult({ error: detail }, "orchestration.operation_failed")
+        }
         const message = error.errorClass === "orchestration.invalid_schedule"
           ? "Fix the rejected field before calling this tool again. Do not retry the unchanged call."
           : undefined
@@ -467,7 +480,7 @@ export function registerOrchestration(
           nextRun: automations.nextRun(automation),
           webhookUrl: automations.webhookUrl(automation),
         }
-      }))
+      }, true))
 
       registerTool("update_automation", {
         title: "Update automation",
@@ -498,7 +511,7 @@ export function registerOrchestration(
         await assertBotReach(patch.botId)
         const automation = await automations.update(caller.userId, id, patch)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
-      }))
+      }, true))
 
       registerTool("delete_automation", {
         title: "Delete automation",

@@ -1892,6 +1892,17 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(created.automation.timezone, "America/Los_Angeles")
     assert.ok(created.nextRun)
 
+    const rejected = (await call("run-alice", undefined, "create_automation", {
+      name: "Bad harness", prompt: "Summarize open PRs", cronExpression: "0 9 * * 1-5", harnessId: "no-such-harness",
+    })).result
+    assert.equal(rejected?.isError, true)
+    assert.equal(rejected!.content[0]!.text, "Moyai tool error: orchestration.invalid_input\nChoose an available harness.")
+    assert.equal(parseJson(rejected).retryable, false)
+    assert.match(parseJson(rejected).message, /do not retry the unchanged call/i)
+    const missing = (await call("run-bob", undefined, "update_automation", { id: created.automation.id, enabled: false })).result
+    assert.equal(missing?.isError, true)
+    assert.equal(missing!.content[0]!.text, "Moyai tool error: orchestration.not_found_or_inaccessible\nAutomation not found")
+
     const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
     assert.equal(listedAlice.automations.length, 1)
     assert.equal(listedAlice.automations[0].id, created.automation.id)
