@@ -56,15 +56,36 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
   return { knowledge, revision: account.revision }
 }
 
-export async function knowledgeAccess(config: AppConfig, store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string) {
-  if (!session.sandboxId || !run.initiatorUserId || !gateway.login?.connectorRequest) return
+// Turn admission awaits these gateway reads. Gateway memory answers in well under a
+// second, so a stalled request gives up here instead of holding the turn for the 10s
+// request timeout. The turn then starts as it does when gateway memory is unavailable.
+const TURN_KNOWLEDGE_BUDGET_MS = 3_000
+
+function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Knowledge lookup exceeded the turn budget")), budgetMs)
+  })
+  void work.catch(() => {})
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer))
+}
+
+export async function knowledgeAccess(config: AppConfig, store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string,
+  budgetMs = TURN_KNOWLEDGE_BUDGET_MS) {
+  const { sandboxId } = session
+  const userId = run.initiatorUserId
+  if (!sandboxId || !userId || !gateway.login?.connectorRequest) return
   try {
-    const access = await forRun(store, gateway, session, run, revision)
+    const access = await withinBudget((async () => {
+      const access = await forRun(store, gateway, session, run, revision)
+      if (!access) return
+      const page = await access.knowledge.search({ scope: access.knowledge.defaultScope, page_size: 1 })
+      if ("setup" in page || !page.spaces.some(s => s.scope === access.knowledge.defaultScope)) return
+      return access
+    })(), budgetMs)
     if (!access) return
-    const page = await access.knowledge.search({ scope: access.knowledge.defaultScope, page_size: 1 })
-    if ("setup" in page || !page.spaces.some(s => s.scope === access.knowledge.defaultScope)) return
     return internalMcpAccess(config, "knowledge", {
-      sessionId: session.id, runId: run.id, userId: run.initiatorUserId, sandboxId: session.sandboxId,
+      sessionId: session.id, runId: run.id, userId, sandboxId,
       writerEpoch: session.writerEpoch, revision: access.revision, botId: session.botId ?? null,
     })
   } catch {
@@ -87,27 +108,33 @@ const knowledgeFileBytes = 256 * 1024
  * Every scope file is always written, so each turn replaces the previous
  * sender's view. Personal notes appear only in the sender's own session.
  */
-export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, session: Session, senderId: string | null, revision?: string) {
+export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, session: Session, senderId: string | null, revision?: string,
+  budgetMs = TURN_KNOWLEDGE_BUDGET_MS) {
   // Without gateway memory there is nothing to write or rotate.
   if (!gateway.login?.connectorRequest) return { files: {}, count: 0, omitted: 0 }
   let memories: KnowledgeEntry[] = []
   let unread = 0
   if (senderId) {
     try {
-      const knowledge = await knowledgeFor(store, gateway, senderId, session.botId ?? undefined, revision, false,
-        await readKnowledgeSkips(store, senderId))
-      let read = 0
-      for (let page = 1; page <= knowledgePageLimit; page++) {
-        const result = await knowledge.search({ page, page_size: knowledgePageSize })
-        if ("setup" in result) break
-        read += result.memories.length
-        unread = Math.max(0, result.total - read)
-        memories.push(...result.memories.filter(m => !knowledge.isSkipped(m)))
-        if (!result.memories.length || page * knowledgePageSize >= result.total) break
-      }
+      ({ memories, unread } = await withinBudget((async () => {
+        const knowledge = await knowledgeFor(store, gateway, senderId, session.botId ?? undefined, revision, false,
+          await readKnowledgeSkips(store, senderId))
+        const memories: KnowledgeEntry[] = []
+        let unread = 0
+        let read = 0
+        for (let page = 1; page <= knowledgePageLimit; page++) {
+          const result = await knowledge.search({ page, page_size: knowledgePageSize })
+          if ("setup" in result) break
+          read += result.memories.length
+          unread = Math.max(0, result.total - read)
+          memories.push(...result.memories.filter(m => !knowledge.isSkipped(m)))
+          if (!result.memories.length || page * knowledgePageSize >= result.total) break
+        }
+        return { memories, unread }
+      })(), budgetMs))
     } catch {
-      // A sender without gateway memory, or a failed later page, still rotates
-      // out the previous sender's files instead of writing a partial view.
+      // A sender without gateway memory, a failed later page, or a read past the turn
+      // budget still rotates out the previous sender's files instead of writing a partial view.
       memories = []
       unread = 0
     }

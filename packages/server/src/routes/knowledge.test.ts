@@ -186,6 +186,13 @@ it("withholds the knowledge connector from delegated bot task runs", async () =>
     writerEpoch: 0, prompt: "", operationKey: "task-2", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
   }))
   assert.ok(await knowledgeAccess(config, store, gateway, session, human))
+  // A stalled gateway read starts the turn without the connector at the turn budget.
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: () => new Promise<Response>(() => {}),
+  }) } as unknown as BotKnowledge
+  const stalledAt = performance.now()
+  assert.equal(await knowledgeAccess(config, store, gateway, session, human, undefined, 50), undefined)
+  assert.ok(performance.now() - stalledAt < 2_000)
 })
 
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {
@@ -315,6 +322,14 @@ it("writes the sender's readable memories as files that rotate with every turn",
   assert.equal(knowledgeFilesPrompt(none), undefined)
   login.connectorRequest = async () => { throw new Error("down") }
   assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
+
+  // A stalled gateway read gives up at the turn budget instead of holding admission.
+  login.connectorRequest = () => new Promise<Response>(() => {})
+  const stalledAt = performance.now()
+  const stalled = await knowledgeFiles(store, gateway, session, "owner", undefined, 50)
+  assert.ok(performance.now() - stalledAt < 2_000)
+  assert.deepEqual(Object.keys(stalled.files).sort(), ["agent", "org", "personal", "team"].map(s => `${KNOWLEDGE_DIR}/${s}.md`))
+  assert.ok(Object.values(stalled.files).every(text => text === ""))
 })
 
 it("keeps team knowledge out of the turns of a person who turned it off", async t => {
