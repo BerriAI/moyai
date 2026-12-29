@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import { createServer } from "node:net"
 import { join } from "node:path"
@@ -12,12 +13,10 @@ function freePort() {
   })
 }
 
-// What only the server needs. Everything in a runner's environment is readable by the agent it runs.
-const SERVER_ONLY = new Set([
-  "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LITELLM_API_KEY", "LITELLM_API_BASE", "LITELLM_API_URL", "DATABASE_URL",
-  "GITHUB_APP_PRIVATE_KEY", "GITHUB_USER_APP_CLIENT_SECRET", "MOYAI_AUTH_PROXY_SECRET", "MOYAI_RUNNER_BIND_PRIVATE_KEY", "MOYAI_SESSION_SECRET",
-  "MOYAI_SSO_CLIENT_SECRET", "MOYAI_WEBHOOK_SECRET", "OPENSANDBOX_API_KEY", "SLACK_CLIENT_SECRET", "SLACK_SIGNING_SECRET", "TEAMS_APP_PASSWORD",
-])
+// Everything in a runner's environment is readable by the agent it runs. The person's own settings pass through,
+// but server settings do not: many are secrets, so only the ones a runner reads are named.
+const SERVER_SETTING = /^(MOYAI|LITELLM|OPENSANDBOX|TEAMS_APP|GITHUB_APP|GITHUB_USER_APP|SLACK_CLIENT|SLACK_SIGNING)_|^(ANTHROPIC_API_KEY|OPENAI_API_KEY|DATABASE_URL)$/
+const RUNNER_SETTING = /^MOYAI_(INTERNAL_URL|PUBLIC_URL|ALLOWED_GATEWAY_HOSTS|ALLOWED_CHECKPOINT_ORIGINS|HANDOFF_TIMEOUT_MS|COMPUTER_ENABLED|CODEX_BUILTIN_CATALOG|ACP_[A-Z_]+)$/
 
 /**
  * Local stand-in for the cluster sandbox controller. A session's sandbox is
@@ -42,9 +41,12 @@ export class LocalSandboxes {
       mkdirSync(dir, { recursive: true })
       const port = await freePort()
       const endpoint = `http://127.0.0.1:${port}`
-      const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !SERVER_ONLY.has(name)))
+      // Anyone on this computer can open the port. Only requests with this runner's own key are answered.
+      const key = randomBytes(32).toString("hex")
+      const headers = { "x-moyai-local-key": key }
+      const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !SERVER_SETTING.test(name) || RUNNER_SETTING.test(name)))
       const child = spawn(process.execPath, [this.runner], {
-        env: { ...inherited, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true" },
+        env: { ...inherited, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true", MOYAI_RUNNER_LOCAL_KEY: key },
         stdio: ["ignore", "ignore", this.quiet ? "ignore" : "inherit"],
       })
       this.#children.add(child)
@@ -54,7 +56,7 @@ export class LocalSandboxes {
       })
       const ready = (async () => {
         const deadline = Date.now() + 30_000
-        const healthy = () => fetch(`${endpoint}/health`, { signal: AbortSignal.timeout(1000) }).then(response => response.ok, () => false)
+        const healthy = () => fetch(`${endpoint}/health`, { headers, signal: AbortSignal.timeout(1000) }).then(response => response.ok, () => false)
         while (!await healthy()) {
           if (!this.#children.has(child)) throw new Error(`Sandbox runner exited (${child.exitCode ?? child.signalCode})`)
           if (Date.now() > deadline) {
@@ -63,7 +65,7 @@ export class LocalSandboxes {
           }
           await new Promise(resolve => setTimeout(resolve, 25))
         }
-        return { endpoint, child }
+        return { endpoint, headers, child }
       })()
       ready.catch(() => {})
       return { child, ready }
@@ -74,14 +76,14 @@ export class LocalSandboxes {
 
   async allocate(sessionId) {
     const sandboxId = `local-${sessionId}.${Date.now().toString(36)}`
-    const { endpoint } = await this.#start(sandboxId)
-    return { sandboxId, endpoint, fromWarmPool: false, profile: "portable" }
+    const { endpoint, headers } = await this.#start(sandboxId)
+    return { sandboxId, endpoint, headers, fromWarmPool: false, profile: "portable" }
   }
 
   async connect(sandboxId) {
     const running = this.#runners.get(sandboxId)
-    const { endpoint } = await (running ? running.then(({ ready }) => ready) : this.#start(sandboxId))
-    return { endpoint }
+    const { endpoint, headers } = await (running ? running.then(({ ready }) => ready) : this.#start(sandboxId))
+    return { endpoint, headers }
   }
 
   async release(sandboxId) {
@@ -90,8 +92,8 @@ export class LocalSandboxes {
     ;(await running)?.child.kill()
   }
 
-  async checkActivity(endpoint) {
-    const response = await fetch(`${endpoint}/activity`, { signal: AbortSignal.timeout(3000) })
+  async checkActivity(endpoint, headers) {
+    const response = await fetch(`${endpoint}/activity`, { headers, signal: AbortSignal.timeout(3000) })
     if (!response.ok) throw new Error(`Activity probe failed (${response.status})`)
     return response.json()
   }

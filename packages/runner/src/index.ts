@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
+import { createHash, createPublicKey, randomUUID, timingSafeEqual, verify } from "node:crypto"
 import { execFile } from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { lstatSync } from "node:fs"
@@ -114,6 +114,8 @@ export interface RunnerOptions {
    * loopback requests, and the workspace folder outlives it. Defaults to MOYAI_RUNNER_LOCAL.
    */
   local?: boolean
+  /** The `x-moyai-local-key` header every request to a local runner must carry. Defaults to MOYAI_RUNNER_LOCAL_KEY. */
+  localKey?: string
   /** Test seam: replaces fs.rm for restore workspace cleanup. */
   removeWorkspaceEntry?: typeof rm
   preparationTimeoutMs?: number
@@ -227,13 +229,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
   const localRunner = options.local ?? process.env.MOYAI_RUNNER_LOCAL === "true"
-  // No network boundary surrounds a local runner, so a web page could otherwise reach it
-  // directly or by pointing its own hostname at loopback.
+  const localKey = options.localKey ?? process.env.MOYAI_RUNNER_LOCAL_KEY
+  // Agents inherit this environment.
+  delete process.env.MOYAI_RUNNER_LOCAL_KEY
+  // No network boundary surrounds a local runner, so another user of the computer or a web page
+  // could otherwise reach it directly, or by pointing its own hostname at loopback.
   if (localRunner) app.addHook("onRequest", async (request, reply) => {
     const loopback = (value?: string) => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(value ?? "")
     const { host, origin } = request.headers
     if (!loopback(host) || (origin !== undefined && !loopback(origin.replace(/^https?:\/\//, "")))) {
       return reply.status(403).send({ error: "Forbidden" })
+    }
+    const supplied = Buffer.from(String(request.headers["x-moyai-local-key"] ?? ""))
+    const expected = Buffer.from(localKey ?? "")
+    if (localKey !== undefined && (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))) {
+      return reply.status(401).send({ error: "Unauthorized" })
     }
   })
   app.addHook("onRequest", async (request, reply) => {

@@ -1991,6 +1991,15 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(await status({ host: "127.0.0.1:4100", origin: "https://other.example" }), 403)
   })
 
+  it("answers only requests with its key when a local runner has one", async t => {
+    const app = createRunnerApp({ local: true, localKey: "runner-key" })
+    t.after(() => app.close())
+    const status = async (headers: Record<string, string>) => (await app.inject({ url: "/health", headers: { host: "127.0.0.1:4100", ...headers } })).statusCode
+    assert.equal(await status({}), 401)
+    assert.equal(await status({ "x-moyai-local-key": "another-key" }), 401)
+    assert.equal(await status({ "x-moyai-local-key": "runner-key" }), 200)
+  })
+
   it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {
     await installReportingAdapter(t)
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-"))
