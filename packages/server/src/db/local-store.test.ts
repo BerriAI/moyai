@@ -261,6 +261,16 @@ it("does not keep a file whose chat was deleted while it arrived", async t => {
   body.end("late")
   await assert.rejects(saving, /expired/)
   assert.equal(await f.store.attachments.readImport("chat", "late"), undefined)
+
+  // Reopening a finished import must not bring it back either.
+  await f.store.createSession(session())
+  const file = { sessionId: "chat", reference: "again", ...bytes("again") }
+  await f.store.attachments.open(file)
+  const reopening = f.store.attachments.open(file)
+  const deleting = f.store.deleteSession("chat")
+  await assert.rejects(reopening, /expired/)
+  await deleting
+  assert.equal(await f.store.attachments.readImport("chat", "again"), undefined)
 })
 
 it("chat updates leave saved files alone, and deleting a chat removes them", async t => {

@@ -105,6 +105,13 @@ test("a native workspace default runs a model the gateway offers on a gateway ha
   assert.equal((await turn("codex")).request.modelId, NATIVE_DEFAULT_MODEL)
 })
 
+test("a native agent starts without asking the gateway for models", async t => {
+  const { turn, gatewayRequests } = await fixture(t, { gatewayEnabled: true })
+  const { request } = await turn("codex", NATIVE_DEFAULT_MODEL)
+  assert.equal(request.modelId, NATIVE_DEFAULT_MODEL)
+  assert.deepEqual(gatewayRequests.filter(url => url.endsWith("/models")), [])
+})
+
 test("hosted deployments ignore local connection settings", async t => {
   const { app, turn, nativeEnv } = await fixture(t, { local: false })
   const response = await app.inject("/api/models")

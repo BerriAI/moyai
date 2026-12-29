@@ -242,8 +242,8 @@ export class LocalStore extends MemoryStore {
     attachments.draft = async (owner, file, bytes, options) => draft(owner, file, await received(bytes), options)
     attachments.open = async source => {
       // A file imported earlier is served without downloading it again.
-      if (await attachments.readImport(source.sessionId, source.reference)) return open(source)
-      const file = await received(source)
+      const imported = await attachments.readImport(source.sessionId, source.reference)
+      const file = imported ? source : await received(source)
       return this.forSession(source.sessionId, () => open(file))
     }
     media.save = async source => {
