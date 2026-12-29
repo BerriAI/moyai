@@ -374,7 +374,18 @@ export function registerOrchestration(
       try { return textResult(await action()) }
       catch (error) {
         const detail = error instanceof Error ? error.message : "Scheduling failed."
-        if (!(error instanceof SessionWakeError)) return textResult({ error: detail }, "orchestration.operation_failed")
+        if (!(error instanceof SessionWakeError)) {
+          // The automation service says whose fault a refusal is with a status
+          // code. Only what it cannot explain is a failed operation.
+          const status = error instanceof Error && "statusCode" in error ? error.statusCode : undefined
+          if (status === 400) {
+            const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
+            return textResult({ error: detail, retryable: false, message }, "orchestration.invalid_input", detail)
+          }
+          if (status === 404) return textResult({ error: detail, retryable: false }, "orchestration.not_found_or_inaccessible", detail)
+          if (status === 409) return textResult({ error: detail }, "orchestration.operation_conflict", detail)
+          return textResult({ error: detail }, "orchestration.operation_failed")
+        }
         const message = error.errorClass === "orchestration.invalid_schedule"
           ? "Fix the rejected field before calling this tool again. Do not retry the unchanged call."
           : undefined
