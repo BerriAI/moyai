@@ -2360,7 +2360,8 @@ export class SessionOrchestrator {
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
       !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
-        ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)
+        ? withPreSubmitSpan("build_request.knowledge_access", () =>
+          knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined))
         : undefined,
       // A turn another turn started keeps the owner principal for its grants, but nobody sent it.
       // A participant in someone else's thread gets their own team's instructions, not the owner's.
@@ -2368,7 +2369,8 @@ export class SessionOrchestrator {
         : userId === actor.userId ? teamId ?? null : (await findDirectoryUser(this.store, userId))?.teamId ?? null))(),
       // Rotated every turn to what this turn's sender can read through the gateway.
       // Without a personal sender the files are empty.
-      knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
+      withPreSubmitSpan("build_request.knowledge_files", () =>
+        knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)),
     ])
     const usable = policy ? policy.withholdUnusable(granted) : granted
     const access = session.unpersonalized ? { ...usable, gatewayMcpToken: undefined, skills: undefined } : usable
@@ -2795,11 +2797,17 @@ export class SessionOrchestrator {
       "moyai.release": getServiceVersion(),
       "moyai.user_id": actor.userId,
       "moyai.run.stream_mode": "fresh",
+      // Lets a latency panel separate turns a person is watching from unattended ones.
+      ...(run.initiatorSource ? { "moyai.run.initiator_source": run.initiatorSource } : {}),
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
     }, withHandoff(async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
+      let firstDeltaTtfr: Extract<RunnerStreamEvent, { type: "delta" }>["ttfr"]
+      let firstDeltaAt: number | undefined
+      // An entity still arriving may turn out blank, so it does not count as visible yet.
+      const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
@@ -3271,8 +3279,63 @@ export class SessionOrchestrator {
                 if (tool) armToolFirstProgress(String(tool.payload.name), details?.kind)
               }
             }
+            // A wake is told to stay silent unless it has news, so its first
+            // text is the closing report, not a reply someone is waiting on.
+            // A turn that only streams blank text answered nobody either.
+            const noteFirstToken = (text: string, now: number) => {
+              if (firstTokenRecorded || !hasVisibleText(text) || run.operationKey.startsWith(wakePrefix)) return
+              firstTokenRecorded = true
+              const elapsedMs = now - startedAt
+              if (!resumedStream) {
+                const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
+                const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
+                const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
+                let remaining = runnerMs
+                const take = (ms: unknown) => {
+                  if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
+                  const attributed = Math.min(ms, remaining)
+                  remaining -= attributed
+                  return attributed
+                }
+                const preparationMs = take(firstDeltaTtfr?.preparationMs)
+                const setupMs = take(firstDeltaTtfr?.setupMs)
+                const promptMs = take(firstDeltaTtfr?.promptMs)
+                // Blank text ahead of the answer ends the runner's timings early. The wait
+                // from there to the answer is harness time, not transport.
+                const blankLeadMs = firstDeltaTtfr ? take(now - firstDeltaAt!) : 0
+                const observedModelMs = firstDeltaTtfr?.modelMs
+                const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
+                  ? Math.min(promptMs, observedModelMs) : undefined
+                const attributes = {
+                  "moyai.run.first_token_ms": elapsedMs,
+                  "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
+                  "moyai.run.ttfr.admission_ms": admissionMs,
+                  "moyai.run.ttfr.runner_transport_ms": firstDeltaTtfr ? remaining : 0,
+                  "moyai.run.ttfr.runner_preparation_ms": preparationMs,
+                  "moyai.run.ttfr.harness_setup_ms": setupMs,
+                  ...(firstDeltaTtfr && modelMs === undefined ? {
+                    "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs + blankLeadMs,
+                  } : {
+                    "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
+                    "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
+                    ...(blankLeadMs && { "moyai.run.ttfr.harness_prompt_unobserved_ms": blankLeadMs }),
+                  }),
+                  "moyai.run.ttfr.runner_unresolved_ms": firstDeltaTtfr ? 0 : runnerMs,
+                }
+                for (const target of [span, turnSpan]) {
+                  target.setAttributes(attributes)
+                  target.addEvent("first_token")
+                }
+              }
+              const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
+              const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
+              ttfr.record(elapsedMs, {
+                harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
+              })
+            }
             for await (const event of runnerEvents(response.body, secrets, awaitToolFirstProgress)) {
               signal?.throwIfAborted()
+              const now = Date.now()
               if (resumedStream) pauseToolFirstProgress()
               if ((event.type === "delta" || event.type === "message" || event.type === "complete") && hasVisibleText(event.text)) {
                 visibleReply = true
@@ -3286,14 +3349,23 @@ export class SessionOrchestrator {
                 armToolFirstProgress(event.name, event.details?.kind)
               }
               if (!resumedStream && !firstRunnerOutput && (
-                (event.type === "delta" || event.type === "message" || event.type === "thought_delta" || event.type === "complete")
+                event.type === "delta" ? hasVisibleText(settled(currentSegment + event.text))
+                  : (event.type === "message" || event.type === "thought_delta" || event.type === "complete")
                   ? hasVisibleText(event.text)
                   : event.type === "tool_call" || event.type === "plan" || event.type === "approval_request"
                     || event.type === "generated_image" || (event.type === "status" && event.code === "long_wait")
               )) {
                 firstRunnerOutput = true
                 const elapsed = Math.max(0, Date.now() - Date.parse(run.startedAt))
-                const attributes = { "moyai.run.runner_first_output_ms": elapsed, "moyai.runner.output.kind": event.type }
+                const attributes = {
+                  "moyai.run.runner_first_output_ms": elapsed, "moyai.runner.output.kind": event.type,
+                  // Same clock and same turns as first_token_ms, so the two compare directly:
+                  // the first thing a person can see (thinking, a tool call, a plan, a wait
+                  // notice or text) against the first reply text.
+                  ...(!run.operationKey.startsWith(wakePrefix) && {
+                    "moyai.run.first_activity_ms": Math.max(0, now - startedAt),
+                  }),
+                }
                 span.setAttributes(attributes).addEvent("runner_first_output", attributes)
                 turnSpan.setAttributes(attributes).addEvent("runner_first_output", attributes)
                 getMoyaiMetrics().timeToRunnerFirstOutputMs.record(elapsed, {
@@ -3314,6 +3386,8 @@ export class SessionOrchestrator {
                 // Legacy runners omit blankFinal. A replay after a saved cursor can
                 // start with just the trailing whitespace of a visible answer.
                 const partialReplay = recovery?.submitted && recovery.cursor > 0
+                // The reply ended, so text held as an unfinished entity is what it is.
+                noteFirstToken(currentSegment, now)
                 const blankFinal = event.blankFinal ?? (!partialReplay && Boolean(currentSegment) && !hasVisibleText(currentSegment))
                 if (!segments?.length) {
                   const hasFinalSegment = hasVisibleText(currentSegment)
@@ -3344,59 +3418,16 @@ export class SessionOrchestrator {
               }
               if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
                 seenToolCalls.add(event.callId)
+                noteFirstToken(currentSegment, now)
                 if (currentSegment) streamedSegments.push(currentSegment)
                 currentSegment = ""
               }
               if (event.type === "delta") {
                 currentSegment += event.text
-                // A wake is told to stay silent unless it has news, so its first
-                // text is the closing report, not a reply someone is waiting on.
-                if (!firstTokenRecorded && !run.operationKey.startsWith(wakePrefix)) {
-                  firstTokenRecorded = true
-                  const elapsedMs = Date.now() - startedAt
-                  if (!resumedStream) {
-                    const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
-                    const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
-                    const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
-                    let remaining = runnerMs
-                    const take = (ms: unknown) => {
-                      if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
-                      const attributed = Math.min(ms, remaining)
-                      remaining -= attributed
-                      return attributed
-                    }
-                    const preparationMs = take(event.ttfr?.preparationMs)
-                    const setupMs = take(event.ttfr?.setupMs)
-                    const promptMs = take(event.ttfr?.promptMs)
-                    const observedModelMs = event.ttfr?.modelMs
-                    const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
-                      ? Math.min(promptMs, observedModelMs) : undefined
-                    const attributes = {
-                      "moyai.run.first_token_ms": elapsedMs,
-                      "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
-                      "moyai.run.ttfr.admission_ms": admissionMs,
-                      "moyai.run.ttfr.runner_transport_ms": event.ttfr ? remaining : 0,
-                      "moyai.run.ttfr.runner_preparation_ms": preparationMs,
-                      "moyai.run.ttfr.harness_setup_ms": setupMs,
-                      ...(event.ttfr && modelMs === undefined ? {
-                        "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs,
-                      } : {
-                        "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
-                        "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
-                      }),
-                      "moyai.run.ttfr.runner_unresolved_ms": event.ttfr ? 0 : runnerMs,
-                    }
-                    for (const target of [span, turnSpan]) {
-                      target.setAttributes(attributes)
-                      target.addEvent("first_token")
-                    }
-                  }
-                  const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
-                  const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
-                  ttfr.record(elapsedMs, {
-                    harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
-                  })
-                }
+                // The runner times its first delta, which may be blank.
+                firstDeltaTtfr ??= event.ttfr
+                firstDeltaAt ??= now
+                noteFirstToken(settled(currentSegment), now)
               }
               if (event.type === "approval_expired") {
                 const expired = await this.writeRun(run, recovery, store =>

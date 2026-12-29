@@ -832,6 +832,22 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: textError("quota limit exceeded"), code: "rate_limited", retryable: true },
     { body: textError("result rows limit exceeded"), code: "tool_failed", retryable: false },
     { body: textError("cursor expired"), code: "tool_failed", retryable: false, bom: true },
+    { body: textError("failed to search issues: filter_json failed validation: Invalid attribute for issue property number — rebuild via build_filter"),
+      code: "invalid_arguments", retryable: false,
+      detail: "filter_json failed validation. Invalid attribute for issue property number — rebuild via build_filter" },
+    { body: textError('validating "arguments": validating root: unexpected additional properties ["issue"]'),
+      code: "invalid_arguments", retryable: false, sse: true,
+      detail: 'validating "arguments". validating root. unexpected additional properties issue' },
+    { body: textError('invalid input: {"query": "' + secret + '"}'), code: "invalid_arguments", retryable: false,
+      detail: "Invalid connector arguments" },
+    { body: textError("MCPError: Rate limit exceeded for tool get_issue_messages. Please retry after 1 seconds."),
+      code: "rate_limited", retryable: true, retryAfter: 1,
+      detail: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." },
+    { body: textError("Too many requests, try again in 2 minutes"), code: "rate_limited", retryable: true, retryAfter: 120 },
+    { body: textError("Rate limit exceeded. Please retry after 2 hours."), code: "rate_limited", retryable: true, retryAfter: 3600 },
+    { body: textError("Rate limit exceeded, retry after 3 fortnights"), code: "rate_limited", retryable: true },
+    { body: textError("login failed validation: password: hunter2"), code: "invalid_arguments", retryable: false,
+      detail: "Invalid connector arguments" },
     { body: { result: { isError: true, content: [] } }, code: "tool_failed", retryable: false },
     { body: { result: { isError: true, content: [
       { type: "text", text: "Search failed" }, { type: "text", text: "HTTP 503 Service Unavailable" },
@@ -861,7 +877,7 @@ it("returns safe connector failure causes and retryability in tool results and r
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   provider.register()
   t.after(async () => { await provider.shutdown(); trace.disable() })
-  for (const [id, { code, retryable, sse, http, status, detail }] of cases.entries()) await t.test(String(id), async () => {
+  for (const [id, { code, retryable, sse, http, status, detail, retryAfter }] of cases.entries()) await t.test(String(id), async () => {
     exporter.reset()
     const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pylon-search_issues" } })
     assert.equal(response.statusCode, 200)
@@ -878,6 +894,8 @@ it("returns safe connector failure causes and retryability in tool results and r
     const { error } = JSON.parse(payload.result.content[0].text)
     assert.equal(error.code, code)
     assert.equal(error.retryable, retryable)
+    assert.equal(error.retry_after_seconds, retryAfter)
+    if (code === "rate_limited") assert.match(error.message, /(?:Wait|wait at least) \d+ seconds? before retrying/)
     assert.equal(error.status, http ?? status)
     assert.ok(error.message.length > 0 && error.message.length <= 200)
     if (detail) assert.equal(error.message, detail)
@@ -1337,6 +1355,38 @@ it("fails an MCP initialize fast with a typed retryable error when the retry als
   assert.deepEqual(seen.closed, ["session-1", "session-2", "session-1", "session-2"])
 })
 
+it("hands a rate-limited connector call back with the connector's retry time instead of repeating it", async t => {
+  const limited = (id: number) => ({ jsonrpc: "2.0", id, result: { isError: true, content: [{
+    type: "text", text: "MCPError: Rate limit exceeded for tool get_issue_messages. Please retry after 1 seconds.",
+  }] } })
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === issuer + "/token") return Response.json(token)
+    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    assert.equal(url, issuer + "/mcp")
+    const { id, params } = JSON.parse(String(init?.body))
+    calls++
+    if (params.name === "pylon-search_issues") return new Response(null, { status: 429, headers: { "retry-after": "7" } })
+    return params.name === "pylon-get_issue"
+      ? new Response("event: message\ndata: " + JSON.stringify(limited(id)) + "\n\n", { headers: { "content-type": "text/event-stream" } })
+      : Response.json(limited(id))
+  })
+  const { send } = await mcpRelay(t)
+  for (const [id, [name, status, seconds]] of ([
+    ["pylon-get_issue_messages", undefined, 1], ["pylon-get_issue", undefined, 1], ["pylon-search_issues", 429, 7],
+  ] as const).entries()) {
+    const response = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } })
+    assert.equal(response.statusCode, 200)
+    const data = response.body.split(/\r?\n/).find(line => line.startsWith("data: "))
+    const { result } = data ? JSON.parse(data.slice(6)) : response.json()
+    assert.deepEqual(JSON.parse(result.content[0].text).error, {
+      code: "rate_limited", ...(status && { status }), retryable: true, retry_after_seconds: seconds,
+      message: `Connector rate limit exceeded. Wait ${seconds} second${seconds === 1 ? "" : "s"} before retrying, and send calls to this connector one at a time.`,
+    })
+  }
+  assert.equal(calls, 3, "the relay sends each call once and leaves the repeat to the model")
+})
+
 it("never retries an MCP tool call or a session-bound request", async t => {
   const seen = handshakeUpstream(t, 60, (call, init) => {
     const { id, method } = JSON.parse(String(init.body))
@@ -1734,6 +1784,25 @@ describe("gateway-relay tracing", () => {
       assert.equal(span.attributes["moyai.gateway.thinking_effort"], effort)
       assert.equal(span.attributes["moyai.gateway.thinking_effort_source"], source)
       assert.ok(!JSON.stringify(span.attributes).includes(invalidEffort))
+    }
+    // An effort picked for the run is reported as the run's, not as a model default.
+    const pinned = await store.createRun({
+      ...run, id: "pinned-effort-run", operationKey: "pinned-effort-op", reasoningEffort: "max",
+    })
+    const pinnedAccess = await gateway.runnerAccess(user.id, pinned.id, "pinned-effort-trace")
+    // A request that already carries the pinned effort is still the run's choice.
+    for (const requested of ["low", "max"]) {
+      exporter.reset()
+      const res = await app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/responses",
+        headers: { authorization: `Bearer ${pinnedAccess.gatewayApiKey}` },
+        payload: { reasoning: { effort: requested } },
+      })
+      assert.equal(res.statusCode, 200)
+      assert.deepEqual(forwarded.reasoning, { effort: "max" })
+      const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+      assert.equal(span?.attributes["moyai.gateway.thinking_effort"], "max")
+      assert.equal(span?.attributes["moyai.gateway.thinking_effort_source"], "run")
     }
   })
 

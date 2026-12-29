@@ -520,9 +520,13 @@ export class AcpRelaySession {
     const mcpSessionLost = response.status === 404 && headers.has("mcp-session-id")
     if (artifact && !mcpSessionLost && response.status >= 400 && (typeof rpcId === "string" || typeof rpcId === "number")) {
       await response.body?.cancel()
+      // Nothing retries a tool call, and a publish that timed out upstream may still have stored the artifact.
+      const unknownPublish = response.status >= 500 && !shareArtifact
+        ? " The publish may or may not have completed, and it was not retried. Check your artifacts with litellm_find_artifacts before publishing again, so you do not create a duplicate."
+        : ""
       reply.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify({
         jsonrpc: "2.0", id: rpcId, result: failedTool(artifactHttpErrorClass(response.status),
-          `LiteLLM could not complete this MCP request (HTTP ${response.status}).`),
+          `LiteLLM could not complete this MCP request (HTTP ${response.status}).${unknownPublish}`),
       }))
       return
     }
