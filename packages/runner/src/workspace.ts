@@ -25,6 +25,12 @@ export class CheckpointArchiveDeadlineExceeded extends Error {
   }
 }
 
+export class CheckpointTooLarge extends Error {
+  constructor(bytes: number, maxBytes: number) {
+    super(`The workspace archive is ${bytes} bytes, over the ${maxBytes} byte limit for this checkpoint`)
+  }
+}
+
 type ArchiveStage = "native_state" | "find" | "git_ls_files" | "git_diff" | "tracked_discovery" | "tar"
 
 class CheckpointDiagnostics {

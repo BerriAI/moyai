@@ -82,6 +82,7 @@ import {
 import {
   CheckpointArchiveDeadlineExceeded,
   CheckpointObjectMissing,
+  CheckpointTooLarge,
   checkpointOmissionsNotice,
   clearWorkspace,
   createWorkspaceBundle,
@@ -379,6 +380,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (err instanceof CheckpointArchiveDeadlineExceeded) {
       return reply.status(500).send({ error: err.message, code: CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED })
     }
+    if (err instanceof CheckpointTooLarge) return reply.status(413).send({ error: err.message })
     if (err instanceof StaleWriterError) {
       return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
@@ -410,6 +412,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
+      supportsLiveCheckpoint: true,
       ...(publicKey && { supportsWorkspacePreparation: true, supportsConditionScripts: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
@@ -435,6 +438,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.get("/activity", async () => activityState())
 
   let resetting = false
+  // A save that keeps the agent running only reads the workspace, so previews and git reads stay available.
+  let savingLive = false
   app.post("/acp/prewarm", async (_request, reply) => {
     if (process.env.MOYAI_ACP_PREWARM !== "true") return reply.code(404).send()
     const state = activity.getActivity()
@@ -535,9 +540,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   let pushing = false
   let workspaceGeneration = 0
-  const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
+  const ownsGitWorkspace = (sessionId: string, writerEpoch: number, exclusive = false) => {
     const state = activity.getActivity()
-    return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
+    return (!resetting || (savingLive && !exclusive)) && !isRestorePending() &&
+      state.sessionId === sessionId && state.writerEpoch === writerEpoch
   }
   const preview = registerRunnerPreview(app, ownsGitWorkspace)
 
@@ -707,7 +713,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch, true)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
       return conflict("run_inactive", "This run is no longer active.")
     }
@@ -752,7 +758,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch, true)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
       return conflict("run_inactive", "This run is no longer active.")
     }
@@ -897,16 +903,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.raw.once("close", abortCheckpoint)
     if (reply.raw.destroyed) abortCheckpoint()
     resetting = true
+    savingLive = parsed.keepRunning === true
     try {
-      if (preparedMcp) await dropPreparedMcp(preparedMcp)
-      await bridge.clear()
-      await resetAgent({ preserveHome: true })
+      if (!parsed.keepRunning) {
+        if (preparedMcp) await dropPreparedMcp(preparedMcp)
+        await bridge.clear()
+        await resetAgent({ preserveHome: true })
+      }
       const bytes = await withRunnerSpan(
         "moyai.runner.checkpoint",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
         async (span) => {
           return createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths, async bundle => {
             span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+            if (parsed.maxBytes !== undefined && bundle.bytes > parsed.maxBytes) {
+              throw new CheckpointTooLarge(bundle.bytes, parsed.maxBytes)
+            }
             const startedAt = performance.now()
             try {
               await withRunnerSpan(
@@ -925,6 +937,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } finally {
       reply.raw.off("close", abortCheckpoint)
       resetting = false
+      savingLive = false
     }
   })
 

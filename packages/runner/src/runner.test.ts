@@ -1777,6 +1777,78 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.ok(!JSON.stringify(attrs).includes("marker"))
   })
 
+  it("saves a running workspace without stopping the agent, and refuses an archive over the limit", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-live-checkpoint-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    await writeFile(join(workspaceDir, "notes.md"), "notes")
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const clear = t.mock.method(AcpBridge.prototype, "clear", async () => {})
+    const save = (name: string, options: object) => app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(root, name)).href, ...options,
+    } })
+    assert.equal((await app.inject("/activity")).json().supportsLiveCheckpoint, true)
+    const live = await save("live", { keepRunning: true, maxBytes: 1024 * 1024 })
+    assert.equal(live.statusCode, 200, live.body)
+    await access(join(root, "live"))
+    const oversized = await save("oversized", { keepRunning: true, maxBytes: 1 })
+    assert.equal(oversized.statusCode, 413, oversized.body)
+    await assert.rejects(access(join(root, "oversized")), { code: "ENOENT" })
+    assert.equal(clear.mock.callCount(), 0)
+    assert.equal((await save("release", {})).statusCode, 200)
+    assert.equal(clear.mock.callCount(), 1)
+  })
+
+  it("keeps git reads available during a live save, but not during a release checkpoint", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-live-checkpoint-reads-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    await writeFile(join(workspaceDir, "notes.md"), "notes")
+    const realTar = execFileSync("sh", ["-c", "command -v tar"]).toString().trim()
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    t.mock.method(AcpBridge.prototype, "clear", async () => {})
+    const read = () => app.inject("/git?sessionId=session&writerEpoch=1")
+    // Holds each archive in flight until the test has probed the runner.
+    const during = async (name: string, options: object, probe: () => Promise<void>) => {
+      const started = join(root, `${name}-started`)
+      const release = join(root, `${name}-release`)
+      const gatedTar = [
+        "#!/bin/sh",
+        'echo 1 > "$(dirname "$0")/attempts"',
+        `echo "$$" > "${started}"`,
+        `while [ ! -e "${release}" ]; do sleep 0.05; done`,
+        `exec "${realTar}" "$@"`,
+      ].join("\n")
+      await withStubTar(t, gatedTar, async () => {
+        const checkpoint = app.inject({ method: "POST", url: "/checkpoint", payload: {
+          sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(root, name)).href, ...options,
+        } })
+        try {
+          const deadline = performance.now() + 5_000
+          while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+          await access(started)
+          await probe()
+        } finally {
+          await writeFile(release, "1")
+          assert.equal((await checkpoint).statusCode, 200)
+        }
+      })
+    }
+    await during("live", { keepRunning: true }, async () => {
+      assert.equal((await read()).statusCode, 200)
+      // No turn starts while the archive is being built.
+      assert.equal((await app.inject("/activity")).json().canStartTurn, false)
+    })
+    await during("release", {}, async () => {
+      assert.equal((await read()).statusCode, 409)
+    })
+    assert.equal((await read()).statusCode, 200)
+  })
+
   it("reports a retryable busy admission while a checkpoint is in flight and keeps scope fencing", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-busy-"))
     t.after(() => rm(root, { recursive: true, force: true }))
