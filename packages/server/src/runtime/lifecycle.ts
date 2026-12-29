@@ -2360,7 +2360,8 @@ export class SessionOrchestrator {
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
       !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
-        ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)
+        ? withPreSubmitSpan("build_request.knowledge_access", () =>
+          knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined))
         : undefined,
       // A turn another turn started keeps the owner principal for its grants, but nobody sent it.
       // A participant in someone else's thread gets their own team's instructions, not the owner's.
@@ -2368,7 +2369,8 @@ export class SessionOrchestrator {
         : userId === actor.userId ? teamId ?? null : (await findDirectoryUser(this.store, userId))?.teamId ?? null))(),
       // Rotated every turn to what this turn's sender can read through the gateway.
       // Without a personal sender the files are empty.
-      knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
+      withPreSubmitSpan("build_request.knowledge_files", () =>
+        knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)),
     ])
     const usable = policy ? policy.withholdUnusable(granted) : granted
     const access = session.unpersonalized ? { ...usable, gatewayMcpToken: undefined, skills: undefined } : usable

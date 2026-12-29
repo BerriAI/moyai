@@ -10,13 +10,13 @@ export function isMcpArgumentParseFailure(line: string) {
 // JSON keys ("password":), and a URL's user:password@ part counts too. Paging
 // and counting names (page_token, max_tokens) and reauthorization are not
 // credentials, and the model needs the reason that follows them.
-const credentialMarker = /(?:(?<![a-z])(?:authorization|cookie)|api[_ -]?key|(?<!(?:page|next|continuation|cursor|sync|max|min|input|output|total|prompt|completion)[_-]?)token|secret|password|passwd|credential)s?["']?\s*[:=]|\b(?:bearer|basic)\s+\S|:\/\/[^\s\/@:]*:[^\s\/@]*@|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i
+export const mcpCredentialMarker = /(?:(?<![a-z])(?:authorization|cookie)|api[_ -]?key|(?<!(?:page|next|continuation|cursor|sync|max|min|input|output|total|prompt|completion)[_-]?)token|secret|password|passwd|credential)s?["']?\s*[:=]|\b(?:bearer|basic)\s+\S|:\/\/[^\s\/@:]*:[^\s\/@]*@|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+/i
 const MCP_ERROR_TEXT_LIMIT = 2000
 
 // Text before the first credential marker, without the start of the name the
 // marker sits in: "client_secret=…" leaves nothing, not "client_".
 function beforeCredential(text: string) {
-  let end = text.search(credentialMarker)
+  let end = text.search(mcpCredentialMarker)
   if (end < 0) return text
   while (end > 0 && /[\w-]/.test(text[end - 1])) end--
   return text.slice(0, end)

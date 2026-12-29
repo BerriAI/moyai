@@ -10,7 +10,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { createParser } from "eventsource-parser"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, mcpErrorTextForCaller, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, mcpCredentialMarker, mcpErrorTextForCaller, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -82,6 +82,32 @@ const mcpToolCauses = {
 }
 type McpToolCode = keyof typeof mcpToolCauses
 
+// How long the connector asked the caller to wait, in whole seconds, from a
+// Retry-After value or wording such as "Please retry after 1 seconds". A
+// number followed by a unit this does not know is not read as seconds.
+const mcpRetryUnit = "ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?"
+const mcpRetryAfterSignal = new RegExp(
+  `\\bretry[-_ ]after\\b["']?\\s*[:=]?\\s*["']?(\\d{1,5}(?:\\.\\d{1,3})?)(?:\\s*(${mcpRetryUnit})\\b|(?!\\s*[a-z]|\\d|\\.\\d))` +
+  `|\\b(?:retry|try again|wait)\\s+(?:in|for)\\s+(\\d{1,5}(?:\\.\\d{1,3})?)\\s*(${mcpRetryUnit})\\b`, "i")
+
+function mcpRetryAfterSeconds(signal: string | null | undefined) {
+  const match = signal ? mcpRetryAfterSignal.exec(signal) : undefined
+  if (!match) return
+  const unit = (match[2] ?? match[4] ?? "s").toLowerCase()
+  const seconds = Number(match[1] ?? match[3]) * (unit.startsWith("ms") || unit.startsWith("milli") ? 0.001
+    : unit.startsWith("m") ? 60 : unit.startsWith("h") ? 3600 : unit.startsWith("d") ? 86_400 : 1)
+  return Math.min(Math.max(Math.ceil(seconds), 1), 3600)
+}
+
+// The result is all the model sees of a limit, so it says how long to wait.
+function mcpRateLimitMessage(detail: string | undefined, retryAfter: number | undefined, limit = 198) {
+  const advice = retryAfter === undefined
+    ? "The connector gave no retry time, so wait at least 10 seconds before retrying, and send its calls one at a time."
+    : `Wait ${retryAfter} second${retryAfter === 1 ? "" : "s"} before retrying, and send calls to this connector one at a time.`
+  const cause = detail?.replace(/[.\s]+$/, "")
+  return `${cause && cause.length + advice.length < limit ? cause : mcpToolCauses.rate_limited}. ${advice}`
+}
+
 function mcpToolRetryable(code: McpToolCode, status: number | undefined) {
   return code === "upstream_timeout" || code === "upstream_connection_error" || code === "rate_limited" ||
     (code === "upstream_error" && (status === 502 || status === 503 || status === 504))
@@ -123,7 +149,7 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : status !== undefined ? mcpToolHttpErrorCode(status)
     : fields?.code === -32602 && matches(/\bTool [\w.-]{1,128} not found\b/i) ? "tool_unavailable"
     : fields?.code === -32602 || parseError ||
-      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/im) ? "invalid_arguments"
+      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b/im) ? "invalid_arguments"
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
     : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden|not allowed to (?:use|access|call|perform))\b/i) ? "permission_denied"
@@ -138,14 +164,42 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     ? "Invalid filter JSON in filter_json."
     : code === "upstream_auth" ? undefined : safeMcpErrorDetail(fields?.detail) ??
       safeMcpErrorDetail(status === undefined ? undefined : signals[statuses.indexOf(status)]) ??
-      signals.map(safeMcpErrorDetail).find(Boolean)
+      signals.map(safeMcpErrorDetail).find(Boolean) ??
+      (code === "invalid_arguments" ? signals.map(invalidArgumentsDetail).find(Boolean) : undefined)
+  const retryAfter = code === "rate_limited" ? signals.map(mcpRetryAfterSeconds).find(Boolean) : undefined
   // The reconnect guidance replaces an authorization failure's own text.
   const text = code === "upstream_auth" ? undefined : mcpErrorTextForCaller(
     [fields?.detail, fields?.message, error].find(value => typeof value === "string" && value.trim()) ?? blocks.join("\n"))
-  return { code, status, detail, text }
+  return { code, status, detail, text, retryAfter }
 }
 
-function mcpToolError(message: unknown, id: string | number) {
+// A rejection worded as a chain, such as "filter_json failed validation:
+// Invalid attribute for issue property number", names what to change. It is
+// kept only when every link is safe on its own, so a quoted body never leaks,
+// and never when the line labels a credential such as "password: ...".
+function invalidArgumentsDetail(signal: string) {
+  const line = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
+  if (mcpCredentialMarker.test(line)) return
+  const names = line
+    .replace(/\[((?:"[A-Za-z_]\w{0,63}"(?:,\s*)?){1,5})\]/g, (_list, names: string) => names.replace(/"/g, ""))
+  const links = names.split(/:\s+/, 5).map(link => safeMcpErrorDetail(link))
+  if (links.length < 2 || links.some(link => !link)) return
+  return safeMcpErrorDetail(links.join(". "))
+}
+
+type McpToolFailure = { code: McpToolCode; status?: number; detail?: string; text?: string; retryAfter?: number }
+
+function mcpToolHttpFailure(response: Response): McpToolFailure {
+  const header = response.status === 429 ? response.headers.get("retry-after") : null
+  // Retry-After is whole seconds or an HTTP date.
+  const seconds = header === null ? NaN : /^\s*\d{1,5}\s*$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000
+  return {
+    code: mcpToolHttpErrorCode(response.status), status: response.status,
+    ...(seconds >= 0 && { retryAfter: Math.min(Math.max(Math.ceil(seconds), 1), 3600) }),
+  }
+}
+
+function mcpToolError(message: unknown, id: string | number): McpToolFailure | undefined {
   if (!message || typeof message !== "object") return
   const envelope = message as { jsonrpc?: unknown; id?: unknown; error?: unknown; result?: {
     isError?: unknown; content?: unknown; structuredContent?: { error?: unknown }
@@ -200,7 +254,7 @@ async function inspectMcpToolReply(source: Readable, id: string | number) {
   })(), { objectMode: false }) }
 }
 
-function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: ReturnType<typeof classifyMcpToolError>) => object) {
+function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: McpToolFailure) => object) {
   async function* events() {
     let pending = ""
     let record: string[] = []
@@ -778,23 +832,29 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
         const mcpToolCallId = rpc?.method === "tools/call" && !isArtifactTool(rpc.params?.name) ? rpc.id : undefined
         // The span keeps the safe detail. The model gets the connector's own words.
-        const mcpToolFailurePayload = (code: McpToolCode, status?: number, detail = mcpToolCauses[code], text = detail) => {
+        const mcpToolFailurePayload = ({ code, status, detail, text, retryAfter }: McpToolFailure) => {
+          const safe = code === "rate_limited" ? mcpRateLimitMessage(detail, retryAfter) : detail ?? mcpToolCauses[code]
+          // A limit with a parsed wait keeps the short wait hint. Without one, the connector's own
+          // words ("resets in about 3 minutes") are the only timing the model gets.
+          const message = code !== "rate_limited" ? text ?? safe
+            : retryAfter === undefined && text ? mcpRateLimitMessage(text, retryAfter, 2000) : safe
           relaySpan.setAttributes({
             "moyai.tool.error.type": "mcp." + code,
-            "moyai.tool.error.detail": detail,
+            "moyai.tool.error.detail": safe,
           })
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: "mcp." + code })
           endSpan()
           return {
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
               type: "text", text: JSON.stringify({ error: {
-                code, status, message: text, retryable: mcpToolRetryable(code, status),
+                code, status, message, retryable: mcpToolRetryable(code, status),
+                ...(retryAfter !== undefined && { retry_after_seconds: retryAfter }),
               } }),
             }] },
           }
         }
-        const mcpToolFailure = (code: McpToolCode, status?: number, detail?: string, text?: string) =>
-          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(code, status, detail, text))
+        const mcpToolFailure = (failure: McpToolFailure) =>
+          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(failure))
         const mcpFailure = (status: number, code: string | undefined, cause: string, retryable: boolean) => {
           relaySpan.setAttribute("http.response.status_code", status)
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
@@ -1092,7 +1152,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 response = await dispatch(closing ? AbortSignal.timeout(4000) : abort.signal)
               } catch (err) {
                 const code = mcpToolCallId !== undefined && !abort.signal.aborted ? mcpConnectionErrorCode(err) : undefined
-                if (code) return mcpToolFailure(code)
+                if (code) return mcpToolFailure({ code })
                 throw err
               }
             }
@@ -1127,7 +1187,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           if (mcpToolCallId !== undefined && response.status >= 400 && response.status <= 599 &&
             !(response.status === 404 && mcpSession !== undefined)) {
             void response.body?.cancel().catch(() => {})
-            return mcpToolFailure(mcpToolHttpErrorCode(response.status), response.status)
+            return mcpToolFailure(mcpToolHttpFailure(response))
           }
           if (!response.ok || (!mcp && !script && !response.body)) {
             stopKeepAlive()
@@ -1221,13 +1281,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           let source = Readable.fromWeb(response.body)
           if (mcpToolCallId !== undefined && response.status === 200) {
             if (isEventStream) {
-              source = rewriteMcpToolEvents(source, mcpToolCallId, ({ code, status, detail, text }) => mcpToolFailurePayload(code, status, detail, text))
+              source = rewriteMcpToolEvents(source, mcpToolCallId, mcpToolFailurePayload)
             } else {
               const inspected = await inspectMcpToolReply(source, mcpToolCallId)
-              if (inspected.failure) {
-                const { code, status, detail, text } = inspected.failure
-                return mcpToolFailure(code, status, detail, text)
-              }
+              if (inspected.failure) return mcpToolFailure(inspected.failure)
               source = inspected.source
             }
           }

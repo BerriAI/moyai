@@ -1808,7 +1808,8 @@ describe("ACP process reuse", () => {
       t.diagnostic(`${rejection}: harness setup ${setupMs} ms; MCP DELETE finished at prompt: ${cleanupFinishedAtPrompt}`)
       assert.ok(native && native !== `native-${prepared.pid}`, "a fresh process must receive the prompt")
       assert.equal(cleanupFinishedAtPrompt, false, "the prompt must not wait for MCP DELETE")
-      assert.ok(setupMs !== undefined && setupMs < (rejection === "early_attach_timeout" ? 4_500 : 2_000))
+      // Neither fallback waits on the stalled attach: a fresh adapter is ready sooner.
+      assert.ok(setupMs !== undefined && setupMs < 2_000)
       const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
       assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], rejection)
       await cleanupStarted
@@ -4135,6 +4136,14 @@ describe("ACP process reuse", () => {
       ["tool_failed", textResult("cursor expired. " + "try another cursor ".repeat(25)), /cursor expired/],
       ["tool_failed", textResult(""), /\S/],
       ["tool_failed", structured({ code: "tool_failed", message: "Bearer " + secret }), /safe error detail/],
+      // Claude Code appends the input schema when the tool was called before its schema was loaded.
+      ["invalid_arguments", textResult("```\n" + JSON.stringify({ error: { code: "invalid_arguments", status: 400,
+        message: "Unable to fetch issue!", retryable: false } }) + "\n\nThis tool's input schema was not in your prompt when you called it. " +
+        'The input schema is: {"type":"object","properties":{"issue_id":{"type":["string","integer"]}},"required":["issue_id"]}\n' +
+        "If your input does not match this schema, correct it and call the tool again.\n```"), /^Unable to fetch issue!$/],
+      ["rate_limited", structured({ code: "rate_limited", retryable: true, retry_after_seconds: 1,
+        message: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." }),
+        /Wait 1 second before retrying/],
     ] as const
     const outcomes = cases.map(([, rawOutput]) => ({
       name: "mcp__litellm__pylon-search_issues", terminal: { status: "failed", rawOutput },
@@ -4181,6 +4190,7 @@ describe("ACP process reuse", () => {
     const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
     assert.ok(span)
     assert.equal(span.attributes["moyai.tool.error.type"], "computer.desktop_acquire_failed", JSON.stringify(span.status))
+    assert.equal(span.status.code, SpanStatusCode.ERROR)
     assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status }), /private display startup details|Could not prepare/)
   })
 
@@ -4201,6 +4211,13 @@ describe("ACP process reuse", () => {
       span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"],
     ]), [["outcome-0", "computer.cancelled"], ["outcome-1", undefined]])
     assert.equal(spans[0].attributes["moyai.tool.name"], "Computer · request_handoff")
+    // A cancel is neither a tool failure nor a success: unset status, named outcome, no exception event.
+    assert.deepEqual(spans[0].status, { code: SpanStatusCode.UNSET })
+    assert.equal(spans[0].attributes["moyai.tool.outcome"], "cancelled")
+    assert.deepEqual(spans[0].events, [])
+    // The same text from a tool that does not own the class stays a failure.
+    assert.equal(spans[1].status.code, SpanStatusCode.ERROR)
+    assert.equal(spans[1].attributes["moyai.tool.outcome"], undefined)
   })
 
   it("records allowlisted MCP and builtin tool failure classes on ACP spans", async t => {
