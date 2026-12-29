@@ -6211,8 +6211,26 @@ test("!stop says when nothing is running or the stop fails, and starts no sessio
   assert.match((await send(slackEvent("!stop", "im", "U2")))!, /Nothing is running here/)
   assert.equal(starts.length, 1)
   await stoppable(t, ctx)
+  const failed = "I couldn’t stop the task. Try again, or use Stop task in Moyai."
   t.mock.method(globalThis, "fetch", async () => { throw new Error("private runner detail") })
-  assert.equal(await send(reply("1700.111", "!stop", "U2")), "I couldn’t stop the task. Try again, or use Stop task in Moyai.")
+  assert.equal(await send(reply("1700.111", "!stop", "U2")), failed)
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ok: false }))
+  assert.equal(await send(reply("1700.112", "!stop", "U2")), failed)
+})
+
+test("a !stop repeated because its reply was not delivered cannot stop a newer task", async t => {
+  const ctx = await sharedThread(t)
+  const { send, reply, workspace } = ctx
+  const { stops, restart, path } = await stoppable(t, ctx)
+  const stop = reply("1700.110", "!stop", "U2")
+  const post = t.mock.method(workspace as unknown as { deliverEphemeral(): Promise<void> }, "deliverEphemeral",
+    async () => { throw new Error("Slack is unavailable") })
+  await assert.rejects(workspace.handleEvent(stop), /Slack is unavailable/)
+  post.mock.restore()
+  await restart()
+  assert.match((await send(stop))!, /already handled that stop/)
+  assert.deepEqual(stops, [path])
+  assert.equal(await send(reply("1700.111", "!stop", "U2")), "Stopping the task.")
 })
 
 test("!stop works in a DM task's thread", async t => {
@@ -6261,7 +6279,11 @@ test("Slack's stop button takes the same path, once per press, and refreshes the
     for (let i = 0; i < 50 && statuses.length === before; i++) await new Promise(resolve => setTimeout(resolve, 5))
     return delivered.at(-1)
   }
+  const log = t.mock.method(console, "info", (_line: string) => {})
   const pressed = await press("1700.110", "U3")
+  const events = log.mock.calls.map(call => JSON.parse(call.arguments[0])).filter(line => line.message === "Slack inbox decision")
+  assert.ok(events.length && events.every(line => line["slack.event.type"] === "agent_session_stopped"))
+  log.mock.restore()
   assert.equal(pressed?.text, "Stopping the task.")
   assert.deepEqual(pressed?.target, { channel: "C1", threadTs: root, senderId: "U3" })
   assert.deepEqual(statuses, [`C1:${root}:`])

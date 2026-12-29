@@ -1642,7 +1642,7 @@ export class SlackWorkspace extends AgentChatSurface {
       }
       : undefined
     const stop = async (owner: SenderProfile) =>
-      this.commands.stop(settings.installation, owner, await resolveConversation?.(owner) ?? conversationId)
+      this.commands.stop(request, owner, await resolveConversation?.(owner) ?? conversationId)
     const onRouting: WorkspaceContext["onRouting"] = (scope, sessionId, created) => {
       slackRouting(event, scope, typeof message.metadata.thread_ts === "string", sessionId, created)
     }

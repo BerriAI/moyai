@@ -68,7 +68,7 @@ export function slackMessageId(channel: string, ts: string, managedBotId?: strin
 
 export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
   return { ...request.telemetry, installation: request.installation, channel: request.channel, ts: request.ts,
-    eventType: request.isMention ? "app_mention" : "message" }
+    eventType: request.telemetry?.eventType ?? (request.isMention ? "app_mention" : "message") }
 }
 
 async function managedWithdrawal(store: Store, request: SlackRequest): Promise<boolean> {

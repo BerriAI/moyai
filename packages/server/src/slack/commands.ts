@@ -570,15 +570,22 @@ export class SlackSessionCommands {
    * sender may steer. They run this while routing, because a follow-up waiting
    * for the same run would otherwise hold the stop behind it.
    */
-  async stop(installation: string, owner: SenderProfile, conversationId: string) {
+  async stop({ installation, message }: Pick<SlackRequest, "installation" | "message">, owner: SenderProfile, conversationId: string) {
+    const failed = "I couldn’t stop the task. Try again, or use Stop task in Moyai."
     const session = await this.messages.conversationSession(installation, owner.senderId, owner.account.userId, conversationId)
     if (!session || session.teamId !== owner.account.teamId) return nothingRunning
-    try {
-      return await this.sessions.interruptSession?.(session.id) ? "Stopping the task." : nothingRunning
-    } catch {
-      // A later retry could stop a newer task, so the sender decides whether to try again.
-      return "I couldn’t stop the task. Try again, or use Stop task in Moyai."
+    // The inbox repeats a request whose reply was not delivered. By then a newer task may be running, so each request stops at most once.
+    if (!await this.store.recordWebhookDelivery(`slack:stop:${installation}:${message.id}`, "slack")) {
+      return "I already handled that stop. If a task is still running, send `!stop` again."
     }
+    try {
+      if (await this.sessions.interruptSession?.(session.id)) return "Stopping the task."
+    } catch {
+      return failed
+    }
+    // The runner can also refuse the interrupt while the task is still open.
+    const runs = await this.store.listRuns(session.id)
+    return runs.some(({ status }) => status === "queued" || status === "running" || status === "waiting_approval") ? failed : nothingRunning
   }
 
   /** A pin belongs to the person who sent the command, not to the session's owner. */

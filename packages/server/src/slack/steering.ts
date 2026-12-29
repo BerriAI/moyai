@@ -303,7 +303,7 @@ export class SlackSteering {
         return
       }
       if (command?.action === "help") return slackCommandHelp
-      if (command?.action === "stop") return this.sessionCommands.stop(installation, sender, `${channel}:${threadTs}`)
+      if (command?.action === "stop") return this.sessionCommands.stop(request, sender, `${channel}:${threadTs}`)
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...prepared }
     }
@@ -351,7 +351,7 @@ export class SlackSteering {
       if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
       const source = { channel, threadTs, ts, ownerId: owner.senderId, linkId: owner.linkId, senderId: sender.senderId, participantLinkId: sender.linkId }
       if (!permissionId || !await this.authorized(installation, workspaceId, owner.account, { ...source, permissionId })) return denied
-      return this.sessionCommands.stop(installation, owner, `${channel}:${threadTs}`)
+      return this.sessionCommands.stop(request, owner, `${channel}:${threadTs}`)
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."
