@@ -11,6 +11,7 @@ const COMMANDS = [
   { name: "/model", description: "Choose the model for your next messages" },
   { name: "/harness", description: "Choose the harness that runs this session" },
   { name: "/open", description: "Open this session in the browser" },
+  { name: "/browser", description: "Open Moyai in the browser" },
   { name: "/status", description: "Show the server, account and session" },
   { name: "/exit", description: "Quit" },
 ]
@@ -197,6 +198,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       return say(`Renamed to “${argument}”.`)
     }
     if (resolved === "/open") return session ? (openInBrowser(client.sessionUrl(session.id)), say(client.sessionUrl(session.id))) : say("Send a message first.")
+    if (resolved === "/browser" || name === "/web") return client.origin ? (openInBrowser(client.origin), say(client.origin)) : say("Sign in first.")
     if (resolved === "/status") {
       return say(`Server: ${client.host}`, `Account: ${options.email}`, `Session: ${session ? client.sessionUrl(session.id) : "none yet"}`,
         `Harness: ${session?.harnessId ?? harnessId ?? "the server default"}`, `Model: ${modelId ?? session?.modelId ?? "the server default"}`)
