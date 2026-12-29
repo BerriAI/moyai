@@ -59,6 +59,17 @@ export function mcpRequest(input: Exclude<McpOperation, { action: "tools" }>): M
   }
 }
 
+// The gateway's own text names the existing server's id, and it may be hidden
+// from this caller. Repeat only the name they submitted.
+export function duplicateConnector(input: McpOperation, reason: unknown) {
+  if ((input.action !== "create" && input.action !== "request") || typeof reason !== "string") return
+  const field = /^An MCP server with (alias|server_name) '.*' already exists/.exec(reason)?.[1]
+  if (!field) return
+  const name = (field === "alias" && input.server.alias) || input.server.server_name
+  const exists = `A connector named “${name}” already exists on the gateway.`
+  return input.action === "create" ? exists : `${exists} If it isn’t in your list, ask a gateway admin for access to “${name}”.`
+}
+
 // Admin views may contain upstream secrets even when the user has permission
 // to see them. Return only the fields needed to identify and manage objects.
 const fields = new Set([
