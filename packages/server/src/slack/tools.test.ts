@@ -2302,6 +2302,70 @@ for (const origin of ["channel", "dm"] as const) {
   })
 }
 
+for (const origin of ["channel", "dm"] as const) {
+  test(`send_update posts progress in the originating Slack ${origin} without replacing the answer`, async t => {
+    const { start, call, controls, sends, complete, workspace, notices } = await fixture(t, undefined, origin)
+    controls.stream = [{ type: "complete", text: "Done." }]
+    const turn = await start()
+    assert.match(turn.prompt, /use send_update at key points/)
+    const text = "Tests pass. Recording the demo now."
+    assert.equal((await call(1, "send_update", { text })).isError, undefined)
+    await call(1, "send_update", { text })
+    assert.equal(sends.length, 1, "a replay must not post twice")
+    assert.equal(sends[0].channel, origin === "dm" ? "D1" : "C1")
+    if (origin === "channel") assert.equal(sends[0].thread_ts, "1700.123")
+    assert.equal(sends[0].text, text)
+    assert.ok((await call(2, "send_update", { text, channel: "C5" })).isError)
+    assert.ok((await call(3, "send_update", { text: "x".repeat(301) })).isError)
+    assert.equal(sends.length, 1)
+    await complete()
+    await workspace.recover()
+    assert.deepEqual(notices, ["Done."])
+  })
+}
+
+test("send_update stops when the requester leaves the channel", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  await start()
+  controls.member = false
+  assert.ok((await call(1, "send_update", { text: "Still going." })).isError)
+  assert.deepEqual(sends, [])
+})
+
+test("send_update cannot ping the channel", async t => {
+  const { start, call, sends } = await fixture(t)
+  await start()
+  await call(1, "send_update", { text: "<!channel> <!here> <!subteam^S1> Tests pass." })
+  assert.equal(sends[0].text, "&lt;!channel&gt; &lt;!here&gt; &lt;!subteam^S1&gt; Tests pass.")
+})
+
+for (const delivered of [true, false]) test(`${delivered ? "a delivered update replaces" : "a rejected update keeps"} the generic wait notice`, async t => {
+  const { store, controls, start, call, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { sessionId } = await start()
+  emit({ type: "tool_call", callId: "update", name: "mcp__slack__send_update", input: {} })
+  const update = await call(1, "send_update", { text: delivered ? "Tests are running." : "x".repeat(301) })
+  assert.equal(Boolean(update.isError), !delivered)
+  emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
+  emit({ type: "status", code: "long_wait", message: "I’m waiting for the background task to finish." })
+  for (let i = 0; i < 100; i++) {
+    if ((await store.listEvents(sessionId)).some(event => event.payload.code === "long_wait")) break
+    await delay(5)
+  }
+  await workspace.recover()
+  const wait = delivered ? [] : ["I’m waiting for the background task to finish."]
+  assert.deepEqual(notices, wait)
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [...wait, "Done."])
+  assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
+})
+
 test("the runner can resolve 'above' without a keyword, including after a live follow-up", async t => {
   const { start, store, call, controls } = await fixture(t)
   controls.question = "Look at the message above"
@@ -3391,7 +3455,7 @@ test("incoming files use the active run grant in every authenticated deployment"
 })
 
 test("Slack connector consent resumes with fresh, scoped tools without another message", async t => {
-  const { store, gateway, sessions, turns, complete, start, workspace, controls } = await fixture(t, undefined, "channel", {
+  const { store, gateway, sessions, turns, complete, start, workspace, controls, rpc, sends } = await fixture(t, undefined, "channel", {
     hasActiveGrant: async id => id === actor.userId,
     account: async id => ({
       user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
@@ -3414,7 +3478,13 @@ test("Slack connector consent resumes with fresh, scoped tools without another m
     replies.push(text)
     return "1800.100"
   })
-  controls.stream = [{ type: "complete", text: "Updated the issue." }]
+  let finish!: () => void
+  controls.body = new ReadableStream({ start(controller) {
+    finish = () => {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Updated the issue." }) + "\n"))
+      controller.close()
+    }
+  } })
   const consent = {
     id: "consent", sessionId, originRunId, ...actor, connectorId: "linear",
     slack: { linkId: source.linkId, senderId: source.senderId },
@@ -3431,6 +3501,11 @@ test("Slack connector consent resumes with fresh, scoped tools without another m
   assert.equal(wake.orchestration, undefined)
   assert.equal(wake.sessionLookup, undefined)
   assert.deepEqual(wake.personalSecrets, {})
+  assert.match(wake.prompt, /use send_update at key points/)
+  const update = (await rpc(1, "send_update", { text: "Issue read. Writing the fix now." }, wake.slackToken)).json().result
+  assert.equal(update.isError, undefined)
+  assert.deepEqual(sends.map(({ channel, thread_ts }) => ({ channel, thread_ts })), [{ channel: "C1", thread_ts: "1700.123" }])
+  finish()
   await complete(wake)
   await workspace.recover()
   assert.ok(replies.includes("Updated the issue."))
