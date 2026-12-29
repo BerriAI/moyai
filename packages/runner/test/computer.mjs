@@ -266,9 +266,9 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
   const computerKey = randomUUID()
   const headers = { "x-moyai-computer": computerKey }
   async function startTurn() {
-    const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal, async (site, password) => {
-      asked.push([site, password])
-      return answer
+    const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal, {
+      isSecret: () => false,
+      ask: async (site, password) => { asked.push([site, password]); return answer },
     })
     const client = new Client({ name: "smoke", version: "1" })
     await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {

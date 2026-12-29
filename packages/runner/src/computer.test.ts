@@ -885,12 +885,16 @@ function loginPage(t: TestContext) {
 it("types a password only on a sandbox site and only after a person approves that value", async t => {
   const computer = new Computer()
   const asked: string[][] = []
-  let answer: "approved" | "denied" | "expired" | "saved_secret" = "denied"
-  const server = computerMcp(computer, new AbortController().signal, async (...[site, password]) => {
-    // The desktop stays free while a person decides.
-    assert.equal(computer.busy, false)
-    asked.push([site, password])
-    return answer
+  let answer: "approved" | "denied" | "expired" = "denied"
+  const secrets = new Set<string>()
+  const server = computerMcp(computer, new AbortController().signal, {
+    isSecret: password => secrets.has(password),
+    async ask(...[site, password]) {
+      // The desktop stays free while a person decides.
+      assert.equal(computer.busy, false)
+      asked.push([site, password])
+      return answer
+    },
   })
   const client = new Client({ name: "test-client", version: "1" })
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
@@ -906,7 +910,6 @@ it("types a password only on a sandbox site and only after a person approves tha
   for (const [outcome, message, isError] of [
     ["denied", /did not approve this password/, true],
     ["expired", /Nobody answered/, undefined],
-    ["saved_secret", /matches a saved secret.*Request a private sign-in/, undefined],
   ] as const) {
     answer = outcome
     const refused = await fill("fake-1")
@@ -920,6 +923,13 @@ it("types a password only on a sandbox site and only after a person approves tha
   assert.equal(login.typed, "fake-1")
   assert.match((await fill("fake-1")).text, /heading Demo/)
   assert.deepEqual(asked, [["http://localhost:4000", "fake-1"]], "the same password on the same site is asked once")
+
+  // The approval lasts across turns, so the value can become a saved secret after it.
+  secrets.add("fake-1")
+  login.typed = ""
+  assert.match((await fill("fake-1")).text, /matches a saved secret.*Request a private sign-in/)
+  assert.equal(login.typed, "")
+  secrets.clear()
 
   // Another value, or the same value on another site, is a new question.
   await fill("fake-2")
@@ -994,6 +1004,11 @@ it("takes the answer to a test password only from the control plane and never as
   // Built here so no credential-shaped value sits in the file.
   const inUrl = "@" + randomUUID(), inJson = '"' + randomUUID()
   const database = Object.assign(new URL("postgres://db.example.test/app"), { username: "app", password: inUrl })
+  login.typed = ""
+  const reused = await run("reused", "made-up", { SERVICE_PASSWORD: "made-up" })
+  assert.match((reused.at(-1) as { text: string }).text, /matches a saved secret/, "an earlier approval never outranks a secret saved since")
+  assert.equal(login.typed, "")
+
   const env = { DATABASE_URL: database.href, SERVICE_CREDENTIAL: JSON.stringify({ password: inJson }) }
   for (const [index, secret] of [req.gatewayApiKey!, inUrl, database.password, inJson].entries()) {
     login.typed = ""

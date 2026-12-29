@@ -3729,6 +3729,8 @@ export class SessionOrchestrator {
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string, always = false) {
     // "Always allow" only widens an approval; a denial never switches the session to yolo.
     always &&= approved
+    // Allowing one fake password says nothing about running tools without asking.
+    if (always && (await this.store.getApproval(approvalId))?.toolName === TEST_PASSWORD_TOOL) always = false
     if (always && !await readYoloAllowed(this.store)) throw new YoloDisabledError()
     return withSpan(
       "moyai.approval.decide",
@@ -3739,8 +3741,6 @@ export class SessionOrchestrator {
         span.setAttribute("moyai.session_id", approval.sessionId)
         span.setAttribute("moyai.run_id", approval.runId)
         if (approval.status !== "pending") throw Object.assign(new Error("Approval already decided"), { statusCode: 409 })
-        // Allowing one fake password says nothing about running tools without asking.
-        if (approval.toolName === TEST_PASSWORD_TOOL) always = false
         const run = await this.store.getRun(approval.runId)
         if (run?.finishedAt) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         const session = await this.store.getSession(approval.sessionId)

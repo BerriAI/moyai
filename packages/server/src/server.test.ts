@@ -4690,6 +4690,16 @@ describe("stale approval expiry", () => {
     assert.equal(decisions.at(-1)?.always, false)
     assert.equal((await server.store.getApproval(approvalId))?.always, false, "Allow once never records Always allow")
     await settle(governed)
+
+    // A client that still offers Always allow must not lose the approval of a fake password where YOLO is off.
+    approvalId = "ap-governed-password"
+    toolName = TEST_PASSWORD_TOOL
+    const governedPassword = await send("governed password")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const allowed = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(allowed.statusCode, 200, allowed.body)
+    assert.deepEqual([decisions.at(-1)?.approved, decisions.at(-1)?.always], [true, false])
+    await settle(governedPassword)
   })
 
   for (const race of ["no decision", "late 404", "early 404"]) it(race === "no decision"

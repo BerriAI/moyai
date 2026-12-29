@@ -1329,17 +1329,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           delete parsed.publication
           const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
-          const local = computer?.begin(parsed, controller.signal, async (site, password, signal, timeoutMs) => {
-            // Never ask about a saved secret. It is not a test password, and the request would show it redacted.
-            if (matchesSecret(password, secrets)) return "saved_secret"
-            return bridge.askOwner({
+          const local = computer?.begin(parsed, controller.signal, {
+            isSecret: password => matchesSecret(password, secrets),
+            ask: (site, password, signal, timeoutMs) => bridge.askOwner({
               toolName: TEST_PASSWORD_TOOL,
               summary: `Type ${JSON.stringify(password)} into the password field on ${site}. Approve it only if this password is fake. ` +
                 "The agent can then use it on this site again without asking.",
             }, {
               sessionId: parsed.sessionId, runId: parsed.runId, ownerKey: parsed.computerKey!, signal: controller.signal, emit,
               onExpiry: approvalId => stream.trackApprovalExpiry(approvalId),
-            }, signal, timeoutMs)
+            }, signal, timeoutMs),
           })
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)

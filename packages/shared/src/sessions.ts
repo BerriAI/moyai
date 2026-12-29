@@ -222,9 +222,6 @@ export const ApprovalSchema = z.object({
 })
 export type Approval = z.infer<typeof ApprovalSchema>
 
-// The runner always asks a person about this one, even in a session that runs tools without asking.
-export const TEST_PASSWORD_TOOL = "Type a test password"
-
 // The runner assigns a random UUID. Share its first two groups for display only.
 export function approvalReference(id: string) {
   return `Tool request #${id.slice(0, 13)}`

@@ -45,9 +45,12 @@ class TestPasswordRequest extends Error {
 class BrowserDeadlineError extends Error {}
 class PasswordCheckTimeoutError extends Error {}
 
-/** Asks the session owner whether a password is fake and may be typed on this site. */
-export type ApproveTestPassword = (site: string, password: string, signal: AbortSignal, timeoutMs: number) =>
-  Promise<"approved" | "denied" | "expired" | "saved_secret">
+export interface TestPasswords {
+  /** Whether this is, or is part of, one of the session's current secrets. */
+  isSecret(password: string): boolean
+  /** Asks the session owner whether this is fake and may be typed on this site. */
+  ask(site: string, password: string, signal: AbortSignal, timeoutMs: number): Promise<"approved" | "denied" | "expired">
+}
 
 type BrowserStep = <T>(name: BrowserOperation, work: () => Promise<T>) => Promise<T>
 type BrowserInput = z.infer<typeof browserInput>
@@ -74,12 +77,16 @@ function sandboxSite(frame: Frame) {
   if (/^https?:$/.test(protocol) && /^(?:(?:[\w-]+\.)*localhost|127(?:\.\d+){3}|\[::1\])$/.test(hostname)) return origin
 }
 
-async function fillPassword(computer: Computer, element: Locator, password: string, signal: AbortSignal) {
+async function fillPassword(computer: Computer, passwords: TestPasswords | undefined, element: Locator, password: string, signal: AbortSignal) {
   // Keep the element that was checked. A handle cannot follow the frame to another site.
   const field = await element.elementHandle({ signal })
   const frame = await field.ownerFrame()
   const site = frame ? sandboxSite(frame) : undefined
-  if (!site || !password) throw new BrowserHandoffRequired(PRIVATE_SIGN_IN)
+  if (!passwords || !site || !password) throw new BrowserHandoffRequired(PRIVATE_SIGN_IN)
+  // Check on every fill. A value approved earlier can be saved as a secret since.
+  if (passwords.isSecret(password)) {
+    throw new BrowserHandoffRequired("That matches a saved secret, so nothing was typed. Use a made-up password instead. For a real one: " + PRIVATE_SIGN_IN)
+  }
   if (!computer.testPasswordsFor(site).includes(password)) throw new TestPasswordRequest(site, password)
   await field.fill(password, { signal })
 }
@@ -126,7 +133,7 @@ async function checkPasswordFields(page: Page, computer: Computer) {
 
 async function browser(
   computer: Computer, display: Display, input: BrowserInput, target: URL | undefined, signal: AbortSignal, step: BrowserStep,
-  completeAction: () => void,
+  completeAction: () => void, passwords?: TestPasswords,
 ) {
   let page = await step("display.page", () => display.page(signal))
   const ctx = page.context()
@@ -159,7 +166,7 @@ async function browser(
     if (action === "fill") {
       const type = await step("locator.getAttribute", () => element.getAttribute("type", { signal }))
       await step("locator.fill", () => type?.toLowerCase() === "password"
-        ? fillPassword(computer, element, value ?? "", signal) : element.fill(value ?? "", { signal }))
+        ? fillPassword(computer, passwords, element, value ?? "", signal) : element.fill(value ?? "", { signal }))
     }
     if (action === "select") await step("locator.selectOption", () => element.selectOption({ label: value ?? "" }, { signal }))
   }
@@ -340,7 +347,7 @@ async function callDesktop(
   }
 }
 
-async function callBrowser(computer: Computer, signal: AbortSignal, input: BrowserInput) {
+async function callBrowser(computer: Computer, signal: AbortSignal, input: BrowserInput, passwords?: TestPasswords) {
   const span = getRunnerTracer().startSpan("moyai.runner.computer.browser", {
     attributes: { "moyai.tool.name": "browser", "moyai.tool.action": input.action },
   })
@@ -371,7 +378,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
       stage.operation = "desktop.acquire"
       return computer.agent(input.action === "snapshot", active, display => {
         started = true
-        return browser(computer, display, input, target, active, step, () => { actionCompleted = true })
+        return browser(computer, display, input, target, active, step, () => { actionCompleted = true }, passwords)
       })
     }
     const task = input.action === "snapshot"
@@ -434,15 +441,11 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
 }
 
 // Never hold the desktop while waiting for a person. Ask between two attempts at the same fill.
-async function browserWithApproval(computer: Computer, signal: AbortSignal, input: BrowserInput, approve?: ApproveTestPassword) {
+async function browserWithApproval(computer: Computer, signal: AbortSignal, input: BrowserInput, passwords?: TestPasswords) {
   for (;;) {
-    const result = await callBrowser(computer, signal, input)
+    const result = await callBrowser(computer, signal, input, passwords)
     if (!(result instanceof TestPasswordRequest)) return result
-    if (!approve) return text(PRIVATE_SIGN_IN)
-    const answer = await approve(result.site, result.password, signal, handoffTimeoutMs())
-    if (answer === "saved_secret") {
-      return text("That matches a saved secret, so nothing was typed. Use a made-up password instead. For a real one: " + PRIVATE_SIGN_IN)
-    }
+    const answer = await passwords!.ask(result.site, result.password, signal, handoffTimeoutMs())
     if (answer === "expired") {
       return text("Nobody answered the approval request, so nothing was typed. Tell the user what you need, then try again when they reply.")
     }
@@ -496,7 +499,7 @@ async function native(display: Display, { action, ...args }: z.infer<typeof desk
   return { content, isError: !!result.isError }
 }
 
-export function computerMcp(computer: Computer, signal: AbortSignal, approve?: ApproveTestPassword) {
+export function computerMcp(computer: Computer, signal: AbortSignal, passwords?: TestPasswords) {
   const server = new McpServer({ name: "computer", version: "1.0.0" }, {
     instructions: "For a screen recording or demo video, use the computer browser or desktop with capture " +
       "(start_recording before the steps, stop_recording when finished). This publishes a downloadable MP4 " +
@@ -508,7 +511,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal, approve?: A
       "On an app running in this sandbox (localhost), you can fill a password field with a made-up test password. " +
       "The user is asked to approve it first. Never do this with a real credential.",
     inputSchema: browserInput.shape,
-  }, (input, extra) => browserWithApproval(computer, active(extra.signal), input, approve))
+  }, (input, extra) => browserWithApproval(computer, active(extra.signal), input, passwords))
 
   server.registerTool("desktop", {
     description: "Operate a native Linux app using Open Computer Use on the shared desktop. Open the editor or list apps, then get_app_state and use the app name for actions.",

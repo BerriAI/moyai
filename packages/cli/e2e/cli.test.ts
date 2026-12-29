@@ -98,17 +98,24 @@ test("/harness keeps the transcript and stream when a message races the switch r
   assert.equal(server.calls.filter(call => call.path === "/api/sessions/sess-1/events").length, 1)
 })
 
-test("asks about an approval with the owner's full request, which the session log leaves out", { timeout: 10000 }, async t => {
+test("asks about an approval with the owner's full request, even after a failed load, and offers no lasting permission for a test password", { timeout: 10000 }, async t => {
   const { directory, server, login } = await setup(t)
   assert.equal((await login()).code, 0)
-  server.state.approvals = [{ id: "a1", toolName: "Type a test password", summary: 'Type "made-up" on http://localhost:4000.' }]
-  server.state.script = [{ kind: "approval_request", payload: { approvalId: "a1", toolName: "Type a test password", summary: "Details withheld" } }]
+  server.state.failApprovals = 1
+  server.state.approvals = [
+    { id: "a1", status: "pending", toolName: "Type a test password", summary: 'Type "made-up" on http://localhost:4000.' },
+    { id: "a2", status: "pending", toolName: "Bash", summary: "npm test" },
+  ]
+  server.state.script = [{ kind: "approval_request", payload: { approvalId: "a1", toolName: "Type a test password", summary: "Details withheld" } },
+    { kind: "approval_request", payload: { approvalId: "a2", toolName: "Bash", summary: "npm test" } }]
   const { child, screen, until } = interactive(t, directory)
   await until(/No sessions yet/)
   child.stdin.write("sign in\r")
-  await until(/Type "made-up" on http:\/\/localhost:4000\.[^]*3\. No/)
-  assert.doesNotMatch(screen.output, /Details withheld/)
+  await until(/Type "made-up" on http:\/\/localhost:4000\.[^]*2\. No/)
+  assert.match(screen.output, /Try again\./)
+  assert.doesNotMatch(screen.output, /Details withheld|don’t ask again/)
   child.stdin.write("1")
+  await until(/npm test[^]*don’t ask again[^]*3\. No/)
   while (!server.calls.some(call => call.path === "/api/approvals/a1/decide")) await new Promise(resolve => setTimeout(resolve, 20))
   assert.deepEqual(server.calls.find(call => call.path === "/api/approvals/a1/decide")?.body, { approved: true, always: false })
 })
