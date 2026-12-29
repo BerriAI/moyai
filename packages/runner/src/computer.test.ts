@@ -925,7 +925,13 @@ it("types a password only on a sandbox site and only after a person approves tha
   assert.deepEqual(asked, [["http://localhost:4000", "fake-1"]], "the same password on the same site is asked once")
 
   // The approval lasts across turns, so the value can become a saved secret after it.
+  const look = async () => {
+    const { content } = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
+    return (content as { text: string }[])[0].text
+  }
+  assert.match(await look(), /heading Demo/)
   secrets.add("fake-1")
+  assert.match(await look(), /Sign-in is still open/, "a page still holding that value is hidden too")
   login.typed = ""
   assert.match((await fill("fake-1")).text, /matches a saved secret.*Request a private sign-in/)
   assert.equal(login.typed, "")
@@ -939,8 +945,7 @@ it("types a password only on a sandbox site and only after a person approves tha
 
   // A password someone typed by hand still hides the page.
   login.typed = "typed-by-hand"
-  const guarded = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
-  assert.match((guarded.content as { text: string }[])[0].text, /Sign-in is still open/)
+  assert.match(await look(), /Sign-in is still open/)
 
   login.typed = ""
   asked.length = 0

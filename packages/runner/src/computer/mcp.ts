@@ -91,7 +91,7 @@ async function fillPassword(computer: Computer, passwords: TestPasswords | undef
   await field.fill(password, { signal })
 }
 
-async function checkPasswordFields(page: Page, computer: Computer) {
+async function checkPasswordFields(page: Page, computer: Computer, passwords?: TestPasswords) {
   const checked = new Set<Frame>()
   const detachedSubframe = (frame: Frame) => frame.isDetached() && frame !== page.mainFrame()
   let finished = false
@@ -101,12 +101,14 @@ async function checkPasswordFields(page: Page, computer: Computer) {
   })
   const checkFrame = async (frame: Frame) => {
     let hasPassword: boolean
+    // An approved value stops counting as a test password once it is saved as a secret.
+    const approved = computer.testPasswordsFor(sandboxSite(frame)).filter(password => passwords && !passwords.isSecret(password))
     try {
       hasPassword = await frame.locator('input[type="password" i]').evaluateAll((fields, approved) =>
         fields.some(field => {
           const { value } = field as { value?: string }
           return !!value && !approved.includes(value)
-        }), computer.testPasswordsFor(sandboxSite(frame)))
+        }), approved)
     } catch (error) {
       if (detachedSubframe(frame)) return
       throw error
@@ -172,7 +174,7 @@ async function browser(
   }
   if (action !== "snapshot") completeAction()
   if (action === "close_tab") page = await step("display.page", () => display.page(signal))
-  await step("locator.evaluateAll", () => checkPasswordFields(page, computer))
+  await step("locator.evaluateAll", () => checkPasswordFields(page, computer, passwords))
   const tabs = await step("page.title", () => Promise.all(ctx.pages().map(async (p, i) =>
     `${i + 1}${page === p ? "*" : ""} ${await p.title()}`)))
   const tree = await step("page.ariaSnapshot", () => page.ariaSnapshot({ mode: "ai", signal }))
