@@ -69,7 +69,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       try {
         const result = await broker.onePassword.request(auth.slice(7), parsed.data)
         if (!result) return reply.code(403).send()
-        if ("missing" in result) return reply.code(404).send()
+        if ("missing" in result) return reply.code(404).send(result)
         return result
       } catch {
         return reply.code(502).send()

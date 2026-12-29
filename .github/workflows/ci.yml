@@ -83,6 +83,10 @@ jobs:
             npm run typecheck --workspace "@moyai/$workspace"
           done
       - run: npm run build
+      - name: Run a harness turn through npm run moyai
+        run: npm run test:e2e
+      - name: Run the same turns from the installed npm package
+        run: npm run test:e2e:npm
       - name: Run tests
         env:
           MOYAI_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/moyai_test

@@ -5,7 +5,7 @@ import { SlackDestination as target, mcpAuthTypeNeedsUserOAuth, slackToolNames, 
 import { z } from "zod"
 import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
 import { WorkspaceError } from "../workspace/messages.js"
-import type { SlackToolAccess, SlackTools } from "./access.js"
+import { withoutBroadcasts, type SlackToolAccess, type SlackTools } from "./access.js"
 import { withSlackAuthorship } from "./avatar.js"
 import { dmSessionTag } from "./dm-metadata.js"
 import { result } from "./result.js"
@@ -104,11 +104,8 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
         ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
-      const safe = (formatted: string) => access.wake
-        ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
-        : formatted
-      const safeText = safe(formatSlackReply(body))
-      const tables = slackTableBlocks(body, part => safe(formatSlackPart(part)))
+      const safeText = access.withoutBroadcasts(formatSlackReply(body))
+      const tables = slackTableBlocks(body, part => access.withoutBroadcasts(formatSlackPart(part)))
       const sent = await withSlackAuthorship(publisher.author, author => postWithTables(tables, blocks => publisher.client.chat.postMessage({
         ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
         channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
@@ -132,6 +129,28 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
     }, send)
   } else if (!access.wake) {
     server.registerTool(slackToolNames.sendMessage, { description: "Send a Slack message to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
+  }
+  if (access.nativeReply && access.fromSlack && access.origin) {
+    server.registerTool(slackToolNames.sendUpdate, {
+      description: "Post a short progress update in this Slack conversation while you keep working. Use it on long tasks at key points only: a stage finished, the plan changed, or a long wait is starting. Never use it for the answer, a question or routine steps.",
+      inputSchema: z.object({
+        text: text.max(300).describe("One short sentence: what just finished or changed, and what is running now"),
+      }).strict(),
+    }, ({ text }, extra) => result(async () => {
+      const { channel, threadTs } = await access.resolve()
+      const publisher = await access.publisher(channel)
+      const receipt = await access.once(extra.requestId, { channel, threadTs, text }, async () => {
+        const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
+          ...author, ...dmSessionTag(channel, threadTs, access.sessionId),
+          channel, ...(threadTs && { thread_ts: threadTs }), text: withoutBroadcasts(formatSlackReply(text)), unfurl_links: false, unfurl_media: false,
+        }))
+        if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+        return { channel, ts: sent.ts }
+      }, publisher.check)
+      // The update is already posted. Losing the note only lets the generic wait notice through.
+      await access.noteUpdate().catch(() => {})
+      return receipt
+    }))
   }
   if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {
     server.registerTool(slackToolNames.startThread, {

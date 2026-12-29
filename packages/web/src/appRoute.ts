@@ -2,7 +2,7 @@ import type { BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
   "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
-  "security-privacy", "gateway", "harnesses", "session-execution",
+  "security-privacy", "gateway", "harnesses", "session-execution", "notifications",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
@@ -14,7 +14,7 @@ export type PeopleAccessTab = typeof peopleAccessTabs[number]
 export type SettingsRoute = { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider; workspace?: true; peopleTab?: PeopleAccessTab }
 
 export type CustomizationRoute =
-  | { tab: "customizations"; section: "knowledge" | "mcp"; q: string }
+  | { tab: "customizations"; section: "knowledge" | "mcp" | "agents"; q: string }
   | { tab: "customizations"; section: "skills"; skillName: string | null; q: string }
 
 export type AutomationRoute = { tab: "automations"; automationId: string | null; q: string }
@@ -82,11 +82,11 @@ function hasOnePasswordHash(hash: string | undefined): boolean {
 export function parseAppRoute(pathname: string, search = "", hash = ""): AppRoute {
   const params = new URLSearchParams(search)
   const q = params.get("q") ?? ""
-  const customization = /^\/customizations(?:\/(knowledge|skills|mcp)(?:\/([^/]+))?)?\/?$/.exec(pathname)
+  const customization = /^\/customizations(?:\/(knowledge|skills|mcp|agents)(?:\/([^/]+))?)?\/?$/.exec(pathname)
   if (customization) {
     const [, section, detail] = customization
     if (section === "skills") return skillRoute(detail, q)
-    if (!detail) return { tab: "customizations", section: section === "mcp" ? "mcp" : "knowledge", q }
+    if (!detail) return { tab: "customizations", section: section === "mcp" || section === "agents" ? section : "knowledge", q }
   }
   const [, page, segment] = /^\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname) ?? []
   switch (page) {

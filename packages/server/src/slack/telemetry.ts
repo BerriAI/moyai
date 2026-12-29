@@ -96,7 +96,7 @@ export function slackDecision(
   const fields = {
     "slack.disposition": disposition,
     "slack.reason": reason,
-    "slack.event.type": oneOf(event.eventType, ["app_mention", "message", "reaction_added", "reaction_removed",
+    "slack.event.type": oneOf(event.eventType, ["app_mention", "message", "agent_session_stopped", "reaction_added", "reaction_removed",
       "app_rate_limited", "url_verification", "app_uninstalled", "tokens_revoked"]),
     "slack.event.subtype": oneOf(event.subtype, ["bot_message", "file_share", "thread_broadcast", "message_changed",
       "message_deleted", "message_replied", "channel_join", "channel_leave"]),

@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { test, type TestContext } from "node:test"
+import { stripVTControlCharacters } from "node:util"
 import { fakeServer } from "../test/fake-server"
 
 const bin = resolve(import.meta.dirname, "../dist/main.cjs")
@@ -45,6 +46,78 @@ test("signs in through the browser and keeps the sign-in private", async t => {
   const signedOut = await run(["sessions"])
   assert.equal(signedOut.code, 1)
   assert.match(signedOut.stderr, /signed out/)
+})
+
+/** Drives the interactive CLI over pipes without requiring a platform-specific PTY. */
+function interactive(t: TestContext, directory: string) {
+  const child = spawn(process.execPath, ["-e", `
+    Object.assign(process.stdin, { isTTY: true, setRawMode() { return this } })
+    Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 40 })
+    require(${JSON.stringify(bin)})
+  `], { env: { ...process.env, MOYAI_CONFIG_DIR: directory, MOYAI_URL: "", NO_COLOR: "1" } })
+  t.after(() => child.kill())
+  const chunks = child.stdout[Symbol.asyncIterator]()
+  const screen = { output: "" }
+  async function until(pattern: RegExp) {
+    while (!pattern.test(screen.output)) {
+      const next = await chunks.next()
+      assert.ok(!next.done, `CLI exited early: ${screen.output}`)
+      screen.output += stripVTControlCharacters(String(next.value))
+    }
+  }
+  return { child, screen, until }
+}
+
+test("/harness keeps the transcript and stream when a message races the switch reply", { timeout: 10000 }, async t => {
+  const { directory, server, login } = await setup(t)
+  assert.equal((await login()).code, 0)
+  const switching = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  server.state.beforeSwitchReply = () => { switching.resolve(); return release.promise }
+  server.state.script = [{ kind: "assistant_message", payload: { text: "First reply" } }]
+  t.after(() => release.resolve())
+  const { child, screen, until } = interactive(t, directory)
+  await until(/No sessions yet/)
+  child.stdin.write("hello\r")
+  await until(/First reply/)
+  child.stdin.write("/harness codex\r")
+  await switching.promise
+  server.state.script = [{ kind: "assistant_message", payload: { text: "Second reply" } }]
+  child.stdin.write("follow up\r")
+  await until(/Second reply/)
+  release.resolve()
+  await until(/Switched to Codex|Pick it up with/)
+  child.stdin.write("/status\r")
+  await until(/Harness: \S+/)
+  assert.match(screen.output, /Harness: codex/)
+  server.state.script = [{ kind: "assistant_message", payload: { text: "Third reply" } }]
+  child.stdin.write("after switch\r")
+  await until(/Third reply/)
+  assert.doesNotMatch(screen.output, /Pick it up with/)
+  assert.equal(screen.output.match(/First reply/g)?.length, 1)
+  assert.equal(server.sessions.size, 1)
+  assert.equal(server.calls.filter(call => call.path === "/api/sessions/sess-1/events").length, 1)
+})
+
+test("asks about an approval with the owner's full request, even after a failed load, and offers no lasting permission for a test password", { timeout: 10000 }, async t => {
+  const { directory, server, login } = await setup(t)
+  assert.equal((await login()).code, 0)
+  server.state.failApprovals = 1
+  server.state.approvals = [
+    { id: "a1", status: "pending", toolName: "Type a test password", summary: 'Type "made-up" on http://localhost:4000.' },
+    { id: "a2", status: "pending", toolName: "Bash", summary: "npm test" },
+  ]
+  server.state.script = [{ kind: "approval_request", payload: { approvalId: "a1", toolName: "Type a test password", summary: "Details withheld" } },
+    { kind: "approval_request", payload: { approvalId: "a2", toolName: "Bash", summary: "npm test" } }]
+  const { child, screen, until } = interactive(t, directory)
+  await until(/No sessions yet/)
+  child.stdin.write("sign in\r")
+  await until(/Type "made-up" on http:\/\/localhost:4000\.[^]*2\. No/)
+  assert.match(screen.output, /Try again\./)
+  assert.doesNotMatch(screen.output, /Details withheld|don’t ask again/)
+  child.stdin.write("1")
+  await until(/npm test[^]*don’t ask again[^]*3\. No/)
+  while (!server.calls.some(call => call.path === "/api/approvals/a1/decide")) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(server.calls.find(call => call.path === "/api/approvals/a1/decide")?.body, { approved: true, always: false })
 })
 
 test("refuses an address that isn't Moyai", async t => {
