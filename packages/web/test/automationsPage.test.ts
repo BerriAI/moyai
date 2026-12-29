@@ -24,8 +24,9 @@ const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", na
 const models = [{ id: "anthropic/claude-fable-5" }, { id: "bedrock/us.anthropic.claude-opus-5-6" }, { id: "openai/gpt-6.2-sol" }] as ModelItem[]
 const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
-async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; models?: ModelItem[]; defaults?: typeof defaults | null }) {
+async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; desktop?: Map<string, string>; models?: ModelItem[]; defaults?: typeof defaults | null }) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/automations", pretendToBeVisual: true })
+  if (options.desktop) window.moyaiDesktop = { notify() {}, setBadge() {}, onCommand: () => () => {} } as unknown as typeof window.moyaiDesktop
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
   // jsdom does not lay out, so it has no scrolling.
@@ -59,6 +60,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     window, document: window.document, Event: window.Event, CustomEvent: window.CustomEvent, Element: window.Element, HTMLElement: window.HTMLElement,
     HTMLInputElement: window.HTMLInputElement, Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
     DocumentFragment: window.DocumentFragment, fetch: fetchStub, requestAnimationFrame: window.requestAnimationFrame.bind(window),
+    localStorage: options.desktop ? { getItem: (key: string) => options.desktop!.get(key) ?? null, setItem: (key: string, value: string) => void options.desktop!.set(key, value) } : window.localStorage,
     cancelAnimationFrame: window.cancelAnimationFrame.bind(window), getComputedStyle: window.getComputedStyle.bind(window), IS_REACT_ACT_ENVIRONMENT: true,
   }
   for (const [key, value] of Object.entries(globals)) {
@@ -135,6 +137,50 @@ test("a refused run explains itself until the next action, and pausing saves", {
   await view.until(() => view.page().includes("Resume"))
   assert.deepEqual(view.requests.at(-1), { method: "PATCH", path: "/api/automations/inbox", body: { enabled: false } })
   assert.doesNotMatch(view.page(), /Not started/)
+})
+
+test("the desktop app remembers a muted automation, and the browser does not offer it", { timeout: 60000 }, async t => {
+  const bells = () => document.querySelectorAll('[aria-label="Notifications muted"]').length
+  const items = async () => {
+    const trigger = document.querySelector<HTMLButtonElement>('[aria-label="More actions"]')!
+    await act(async () => { trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+    return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+  }
+  const choose = async (label: string) => {
+    const item = (await items()).find(item => item.textContent === label)
+    assert.ok(item, label)
+    await act(async () => item.click())
+  }
+  // Each mount loads the app afresh, so only what was saved carries over, as when the app restarts.
+  const saved = new Map<string, string>()
+  const open = (t: TestContext) => mount(t, { automations: [make({})], route: { automationId: "inbox" }, desktop: saved })
+  await t.test("mute", async t => {
+    const view = await open(t)
+    assert.equal(bells(), 0)
+    await choose("Mute notifications")
+    assert.equal(bells(), 1)
+    await view.click("Automations")
+    assert.equal(bells(), 1)
+    await view.settled()
+  })
+  await t.test("unmute after a restart", async t => {
+    const view = await open(t)
+    assert.equal(bells(), 1)
+    await choose("Unmute notifications")
+    assert.equal(bells(), 0)
+    await view.settled()
+  })
+  await t.test("still unmuted after another restart", async t => {
+    const view = await open(t)
+    assert.equal(bells(), 0)
+    await view.settled()
+  })
+  await t.test("browser", async t => {
+    const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
+    assert.deepEqual((await items()).map(item => item.textContent), ["Edit", "Remove"])
+    await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+    await view.settled()
+  })
 })
 
 test("a failed refresh keeps known run outcomes and does not call a schedule unscheduled", { timeout: 20000 }, async t => {
