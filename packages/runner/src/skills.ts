@@ -58,7 +58,8 @@ function hubFailure(status: number, action: "load" | "search") {
   }
   if (action === "load") {
     if (status === 404) {
-      return new SkillsError("skills.not_found", "This skill is no longer available. Use search_skills to check the name against the current catalog.")
+      // The Hub answers 404 both for a skill that is gone and for a private one this account cannot open.
+      return new SkillsError("skills.not_found", "This skill can’t be loaded: it was removed or renamed, or it is private and not shared with this account. Use search_skills to check the name. If the name is right, tell the user the skill’s owner has to share it; loading it again will not help.")
     }
     if (status === 409) {
       return new SkillsError("skills.not_found", "This skill changed since it was selected. Use search_skills and load the current version.")

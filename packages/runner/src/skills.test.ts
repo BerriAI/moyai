@@ -108,6 +108,8 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal(missing.isError, true)
   assert.doesNotMatch(JSON.stringify(missing), /upstream detail|example-skills/)
   assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
+  // A 404 also covers a private skill, so the agent is told sharing is the way out, not another load.
+  assert.match((missing.content as { text: string }[])[0].text, /private and not shared with this account[^]*owner has to share it/)
   const classified = async (name: string, pattern: RegExp) => {
     const failure = await client.callTool({ name: "load_skill", arguments: { name } })
     assert.equal(failure.isError, true)
