@@ -31,6 +31,7 @@ import { AgentChatSurface } from "../agentchat/surface.js"
 import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import { slackDefinition } from "./definition.js"
 import { signInBlocks, slackBlocks } from "./cards.js"
+import { postWithTables, slackTableBlocks } from "./tables.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -175,9 +176,9 @@ export interface SlackTarget {
   senderId: string
 }
 
-function formatSlackBody(text: string) {
+function formatSlackBody(text: string, empty = text) {
   try {
-    return slackifyMarkdown(text).trimEnd() || text
+    return slackifyMarkdown(text).trimEnd() || empty
   } catch {
     // An unparseable link must not prevent delivery of the reply.
     return text
@@ -196,6 +197,9 @@ export function formatSlackReply(text: string, link?: string) {
   return withSessionLink(formatSlackBody(text), link)
 }
 
+/** One part of a reply around a table. Unlike a whole reply, a part the formatter empties stays empty. */
+export const formatSlackPart = (text: string) => formatSlackBody(text, "")
+
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
   sessionId?: string,
@@ -205,16 +209,23 @@ export async function deliverSlackReply(
   if (!blocks && !hasVisibleText(text)) return
   const client = slackClient(botToken)
   const body = formatSlackBody(text)
-  const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
-    channel: target.channel,
-    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: withSessionLink(body, link),
-    ...(blocks && { blocks }),
-    ...dmSessionTag(target.channel, target.threadTs, sessionId),
-    ...identity,
-    unfurl_links: false, unfurl_media: false,
+  // Slack shows blocks instead of the text, so the session link needs its own block.
+  const tables = blocks ? undefined : slackTableBlocks(text, formatSlackPart)
+  if (tables && link) tables.push({ type: "section", text: { type: "mrkdwn", text: link } })
+  let posted = blocks
+  const sent = await withSlackAuthorship(author, identity => postWithTables(tables, tables => {
+    posted = blocks ?? tables
+    return client.chat.postMessage({
+      channel: target.channel,
+      ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+      text: withSessionLink(body, link),
+      ...(posted && { blocks: posted }),
+      ...dmSessionTag(target.channel, target.threadTs, sessionId),
+      ...identity,
+      unfurl_links: false, unfurl_media: false,
+    })
   }))
-  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(blocks?.length))
+  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(posted?.length))
   return sent.ts
 }
 
@@ -762,6 +773,16 @@ export class SlackWorkspace extends AgentChatSurface {
     // A name that cannot be read is left out. The mention still links to Slack.
     return this.botClient(installation).then(bot => visibleRoom(bot, channel, [sender.senderId]))
       .then(room => room.name, () => undefined)
+  }
+
+  /** The name of a person mentioned in a message, for a linked viewer. */
+  async mentionedUserName(viewer: Pick<AuthUser, "id" | "teamId">, slackUserId: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !/^[UW][A-Z0-9]+$/.test(slackUserId)) return undefined
+    const { installation } = settings
+    if (!await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })) return undefined
+    const token = await this.activeBotToken(installation)
+    return token ? (await lookupSlackUser(token, slackUserId)).displayName : undefined
   }
 
   async attachmentSource(viewer: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
@@ -1624,7 +1645,7 @@ export class SlackWorkspace extends AgentChatSurface {
       const id = request.managedBotId
       const bot = await this.store.getBot(id)
       const app = await this.managed.get(installation, id)
-      if (!bot?.enabled || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
+      if (!bot?.enabled || bot.incognito || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
         return slackDecision(event, "ignored", "managed_app_unavailable")
       }
       const token = app.botToken
@@ -1638,8 +1659,8 @@ export class SlackWorkspace extends AgentChatSurface {
         sender: { id: userId }, message, conversation: { id: conversationId }, resolveConversation, onRouting,
         followUpOnly: isChannelReply,
         route: async owner => {
-          if (!await this.managed.admit(settings, app, bot.ownerId, owner.account.userId, userId)) {
-            return isChannelReply ? undefined : "Ask the bot owner to share this bot with you in Slack settings."
+          if (!await this.managed.admit(settings, app, bot, owner.account, userId)) {
+            return isChannelReply ? undefined : "Ask the bot’s owner to give you access to it in Moyai."
           }
           const { command } = request
           if (command?.action === "pin") {

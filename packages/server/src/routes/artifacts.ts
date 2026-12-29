@@ -27,18 +27,8 @@ const opened = summary.extend({
 })
 const list = z.object({ artifacts: summary.array(), next_offset: z.number().nullable() })
 
-// The gateway's "library" holds the person's own pages and those shared with them.
-const isOwn = (item: z.infer<typeof summary>) => !item.shared_via
-const views = {
-  all: { scope: "accessible", keep: () => true },
-  mine: { scope: "library", keep: isOwn },
-  "shared-by-me": { scope: "library", keep: item => isOwn(item) && (item.visibility !== "private" || item.shared_with.length > 0) },
-  "shared-with-me": { scope: "shared", keep: () => true },
-  everyone: { scope: "accessible", keep: item => item.in_explore },
-} satisfies Record<string, { scope: string; keep: (item: z.infer<typeof summary>) => boolean }>
 const listing = z.object({
   search: z.string().max(256).default(""), offset: z.coerce.number().int().nonnegative().default(0),
-  view: z.enum(["all", "mine", "shared-by-me", "shared-with-me", "everyone"]).default("all"),
   owner: z.string().max(256).optional(),
 })
 
@@ -54,8 +44,8 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
       }
       const item = url.endsWith(":id") ? z.object({ id }).parse(request.params).id : undefined
       const params = listing.parse(request.query)
-      const { scope, keep } = views[params.view]
-      const path = item ? "/artifact/" + item : "/artifact/list?" + new URLSearchParams({ search: params.search, offset: String(params.offset), scope })
+      // "accessible" is every page this person can open: their own, those shared with them, and open ones.
+      const path = item ? "/artifact/" + item : "/artifact/list?" + new URLSearchParams({ search: params.search, offset: String(params.offset), scope: "accessible" })
       const body = method === "PATCH" ? JSON.stringify(sharing.parse(request.body)) : undefined
       try {
         const { revision } = await login.account(user.id)
@@ -73,7 +63,11 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
         if (item) return (method === "PATCH" ? summary : opened).parse(await response.json())
         // A filtered page can be short or empty while next_offset still points at more.
         const page = list.parse(await response.json())
-        return { ...page, artifacts: page.artifacts.filter(row => keep(row) && (!params.owner || row.owner_user_id === params.owner)) }
+        // The owner filter takes the creator's id or the email (or its start) shown in the list.
+        const owner = params.owner?.toLowerCase()
+        const byOwner = (row: z.infer<typeof summary>) =>
+          !owner || row.owner_user_id?.toLowerCase() === owner || row.owner_user_email?.toLowerCase().startsWith(owner)
+        return { ...page, artifacts: page.artifacts.filter(byOwner) }
       } catch (error) {
         if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
         return reply.code(502).send({ error: "Couldn’t reach gateway artifacts. Check your connection and retry." })

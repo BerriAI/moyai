@@ -70,10 +70,10 @@ function capture(stream: NodeJS.ReadableStream) {
   }
 }
 
-function runScript(script: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, timeoutMs: number) {
+function runScript(script: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, timeoutMs: number, strict = true) {
   return new Promise<{ failure?: string; output: string }>(resolve => {
     signal.throwIfAborted()
-    const shell = isolatedHarness("/bin/bash", ["-e", "-o", "pipefail", script])
+    const shell = isolatedHarness("/bin/bash", strict ? ["-e", "-o", "pipefail", script] : [script])
     const child = spawn(shell.executable, shell.args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] })
     const stdout = capture(child.stdout)
     const stderr = capture(child.stderr)
@@ -100,6 +100,43 @@ function runScript(script: string, cwd: string, env: NodeJS.ProcessEnv, signal: 
     child.once("exit", () => stop())
     child.once("close", (code, killedBy) => finish(code === 0 ? undefined : killedBy ?? `exit code ${code}`))
   })
+}
+
+/**
+ * Runs an automation's condition script in the workspace. Exit 0 means the
+ * condition is met and the harness should start; any other outcome (non-zero
+ * exit, kill, or a script that could not run) skips the run.
+ */
+export async function runAutomationCondition(
+  turn: RunnerTurnRequest,
+  directory: string,
+  signal: AbortSignal,
+  timeoutMs = 120_000,
+): Promise<{ notMet: boolean; detail: string } | undefined> {
+  const script = turn.condition?.script
+  if (!script) return
+  signal.throwIfAborted()
+  let outcome: Awaited<ReturnType<typeof runScript>>
+  try {
+    await mkdir(directory, { recursive: true })
+    const scratch = await mkdtemp(join(tmpdir(), "moyai-condition-"))
+    try {
+      await chmod(scratch, agentDirectoryMode)
+      const file = join(scratch, "condition.sh")
+      await writeFile(file, script + "\n", { mode: agentFileMode })
+      const env = preparationEnvironment(turn.env)
+      delete env.MOYAI_GIT_READ_RELAY
+      // Plain Bash semantics, unlike setup commands: a condition often tests a
+      // failing command (`grep -q`, `$?`) and decides with its own exit code.
+      outcome = await withRedactedSecrets(proxyCredentials(env), () => runScript(file, directory, env, signal, timeoutMs, false))
+    } finally {
+      await rm(scratch, { recursive: true, force: true })
+    }
+  } catch {
+    outcome = { failure: "could not execute the condition script", output: "" }
+  }
+  signal.throwIfAborted()
+  return { notMet: Boolean(outcome.failure), detail: [outcome.failure, outcome.output].filter(Boolean).join("\n") }
 }
 
 export async function prepareWorkspace(

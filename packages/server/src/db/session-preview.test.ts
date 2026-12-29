@@ -47,4 +47,27 @@ for (const backend of ["memory", "postgres"]) {
     await store.appendEvent(id, null, "user_message", { text: prefix + "\u{1F600} extra" }, { userAuthored: true })
     assert.equal((await preview())?.text, prefix)
   })
+
+  it(`${backend} keeps what the agent needs through its own wakes and clears it when the user writes`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const id = randomUUID(), userId = randomUUID()
+    const now = new Date().toISOString()
+    await store.init()
+    t.after(async () => {
+      try { await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.createSession(SessionSchema.parse({
+      id, userId, title: "Test", harnessId: "test", modelId: "test", blueprintId: "test",
+      lastActiveAt: now, createdAt: now, updatedAt: now,
+    }))
+    const needsYou = async () => (await store.listSessions(userId, { sidebar: true }))[0].needsYou ?? null
+    await store.updateSession(id, { needsYou: "Pick a region" })
+    await store.appendEvent(id, null, "user_message", { automatic: true, text: "CI finished" })
+    await store.appendEvent(id, null, "assistant_message", { text: "Still waiting" })
+    assert.equal(await needsYou(), "Pick a region")
+    await store.appendEvent(id, null, "user_message", { text: "us-east" }, { userAuthored: true })
+    assert.equal(await needsYou(), null)
+  })
 }

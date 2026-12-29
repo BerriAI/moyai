@@ -166,6 +166,8 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     if (!response.ok) {
       const detail = managementErrorDetail(await readGatewayErrorText(response.body))
       if (detail) setHttpErrorDetail(reply, detail)
+      const retryAfter = response.headers.get("retry-after")
+      if (response.status === 429 && retryAfter) reply.header("retry-after", retryAfter)
       return reply.code(response.status >= 400 ? response.status : 502).send({ error: "Gateway rejected the action.", detail })
     }
     if (file && response.body) {

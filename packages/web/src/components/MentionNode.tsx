@@ -20,6 +20,18 @@ export class MentionNode extends DecoratorNode<React.ReactNode> {
   decorate() { return <InlineMention item={this.item} /> }
 }
 
+/** Fill an empty editor with a draft from $readDraft. */
+export function $writeDraft({ text, mentions }: MessageDraft) {
+  const end = $getRoot().selectEnd()
+  let cursor = 0
+  for (const { start, ...item } of mentions) {
+    end.insertRawText(text.slice(cursor, start))
+    end.insertNodes([new MentionNode(item)])
+    cursor = start + mentionText(item).length
+  }
+  end.insertRawText(text.slice(cursor))
+}
+
 export function $readDraft(): MessageDraft {
   let text = ""
   const mentions: Mention[] = []

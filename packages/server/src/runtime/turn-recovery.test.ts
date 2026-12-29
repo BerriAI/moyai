@@ -17,6 +17,16 @@ import type { SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const terminalFailureSpanName = "moyai.run.terminal_failure"
+
+function captureTerminalFailureSpans(t: TestContext) {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  assert.equal(trace.setGlobalTracerProvider(provider), true)
+  t.after(async () => { trace.disable(); await provider.shutdown() })
+  return () => exporter.getFinishedSpans().filter(span => span.name === terminalFailureSpanName)
+}
+
 const reader = new class extends MetricReader {
   protected async onForceFlush() {}
   protected async onShutdown() {}
@@ -204,6 +214,7 @@ it("hands off a turn interrupted mid-stream by worker shutdown and resumes after
 })
 
 it("records one terminal failure when a disconnected runner ran out of memory", { skip: !databaseUrl }, async t => {
+  const terminalSpans = captureTerminalFailureSpans(t)
   const { store, sessions, run, turn } = await fixture(t, () => assert.fail("A dead runner cannot acknowledge a fence"), { oom: true })
   const workerId = randomUUID()
   assert.ok(await store.claimTurn(run.id, workerId))
@@ -218,9 +229,30 @@ it("records one terminal failure when a disconnected runner ran out of memory", 
   assert.deepEqual(outcomes.filter(point => point.metric === "moyai.run.outcomes"), [
     { metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "failure", value: 1 },
   ])
+  assert.deepEqual(terminalSpans().map(span => span.attributes["moyai.run.failure_reason"]), ["sandbox_oom"])
+})
+
+it("exports a standalone span when an activity times out outside its attempt", { skip: !databaseUrl }, async t => {
+  const terminalSpans = captureTerminalFailureSpans(t)
+  const { sessions, turn } = await fixture(t, () => assert.fail("Unexpected runner request"))
+  await sessions.failInterruptedTurn(turn, true)
+  await terminalMetrics()
+  assert.deepEqual(terminalSpans().map(span => span.attributes["moyai.run.failure_reason"]), ["turn_timeout"])
+})
+
+it("exports a standalone span when a submitted turn's workflow closes", { skip: !databaseUrl }, async t => {
+  const terminalSpans = captureTerminalFailureSpans(t)
+  const { store, sessions, run, turn } = await fixture(t, (_request, respond) => respond(200, {}))
+  const workflowRunId = randomUUID()
+  assert.equal(await store.dispatchCommand(turn, async () => workflowRunId), true)
+  await store.markSubmitted(run.id, null, false)
+  await sessions.failClosedWorkflowTurn({ ...turn, workflowRunId }, "TERMINATED")
+  await terminalMetrics()
+  assert.deepEqual(terminalSpans().map(span => span.attributes["moyai.run.failure_reason"]), ["workflow_closed"])
 })
 
 it("does not count a terminal failure when the transaction cannot commit", { skip: !databaseUrl }, async t => {
+  const terminalSpans = captureTerminalFailureSpans(t)
   const { store, sessions, run, turn, isolatedUrl } =
     await fixture(t, () => assert.fail("A dead runner cannot acknowledge a fence"), { oom: true })
   const client = new pg.Client({ connectionString: isolatedUrl.toString() })
@@ -244,6 +276,7 @@ it("does not count a terminal failure when the transaction cannot commit", { ski
   await assert.rejects(sessions.failDisconnectedTurn(turn, workerId), /Terminal write rejected/)
   assert.equal((await store.getRun(run.id))?.finishedAt, null)
   assert.deepEqual(await terminalMetrics(), [])
+  assert.deepEqual(terminalSpans(), [])
 })
 
 it("records an abandoned run once when recovering without Temporal", { skip: !databaseUrl }, async t => {
@@ -264,6 +297,7 @@ it("records an abandoned run once when recovering without Temporal", { skip: !da
 })
 
 it("finishes a recovered turn as interrupted when its Stop was already delivered", { skip: !databaseUrl }, async t => {
+  const terminalSpans = captureTerminalFailureSpans(t)
   const { store, sessions, session, run, turn, requests, runnerAccess } = await fixture(t, (req, respond) => {
     assert.fail(`The runner must not receive ${req.method} ${req.url} for a stopped turn`)
   })
@@ -285,6 +319,7 @@ it("finishes a recovered turn as interrupted when its Stop was already delivered
   assert.deepEqual(await terminalMetrics(), [
     { metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "cancelled", value: 1 },
   ])
+  assert.deepEqual(terminalSpans(), [])
 })
 
 for (const when of ["after queueing", "while building the runner request"]) {
@@ -543,8 +578,18 @@ function captureTerminalOutcomeLogs(t: TestContext): Record<string, unknown>[] {
 }
 
 it("logs an attributable terminal outcome when restart recovery fails an abandoned run", { skip: !databaseUrl }, async t => {
+  const terminalSpans = captureTerminalFailureSpans(t)
+  const release = "2.2.0-test.173"
+  const priorRelease = process.env.MOYAI_RELEASE
+  process.env.MOYAI_RELEASE = release
+  t.after(() => {
+    if (priorRelease === undefined) delete process.env.MOYAI_RELEASE
+    else process.env.MOYAI_RELEASE = priorRelease
+  })
   const logs = captureTerminalOutcomeLogs(t)
   const { store, sessions, session, run, isolatedUrl } = await fixture(t, () => assert.fail("Unexpected runner request"), { temporal: false })
+  const traceId = "b".repeat(32)
+  await store.updateRun(run.id, { traceId })
   const client = new pg.Client({ connectionString: isolatedUrl.toString() })
   await client.connect()
   try {
@@ -565,6 +610,17 @@ it("logs an attributable terminal outcome when restart recovery fails an abandon
   assert.equal(entry["moyai.run.failure_reason"], "server_restart")
   assert.equal(typeof entry["moyai.release"], "string")
   assert.notEqual(entry["moyai.release"], "")
+  assert.equal(entry["moyai.release"], release)
+  assert.equal(terminalSpans().length, 1)
+  const [span] = terminalSpans()
+  assert.equal(span.parentSpanId, undefined)
+  assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: "server_restart" })
+  assert.deepEqual(span.events.map(event => event.name), ["run_failed"])
+  assert.deepEqual(span.attributes, {
+    "moyai.run_id": run.id, "moyai.session_id": session.id, "moyai.harness_id": run.harnessId,
+    "moyai.model_id": run.modelId, "moyai.run.outcome": "failure", "moyai.run.failure_reason": "server_restart",
+    "moyai.release": release, "moyai.run.trace_id": traceId,
+  })
 })
 
 it("logs a typed terminal outcome when a disconnected runner ran out of memory", { skip: !databaseUrl }, async t => {

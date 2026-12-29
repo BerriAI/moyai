@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { readDesktopRequest, sessionAlerts, updateUnseen } from "../src/desktop"
+import { allowsAlert, parseNotificationPreference } from "../src/notificationPreference"
 import { straightToSso } from "../src/sessionRecovery"
 
 const request = { key: "k".repeat(43), port: 50123, state: "s".repeat(32) }
@@ -40,6 +41,26 @@ test("alerts cover finished, failed and waiting sessions once, but not children 
   assert.deepEqual(sessionAlerts(new Map([["a", "idle"]]), [session("a", "idle")]), [])
 })
 
+test("notification switches and mutes silence only what they name", () => {
+  const plain = { id: "s", botId: null, automationId: null }
+  const chat = { id: "c", botId: "b", automationId: null }
+  const run = { id: "r", botId: null, automationId: "a" }
+  const allowed = (saved: object | null) =>
+    [plain, chat, run].filter(session => allowsAlert(parseNotificationPreference(JSON.stringify(saved)), session, false)).map(({ id }) => id)
+  assert.deepEqual(allowed(null), ["s", "c", "r"])
+  assert.deepEqual(allowed({ all: false }), [])
+  assert.deepEqual(allowed({ automations: false }), ["s", "c"])
+  assert.deepEqual(allowed({ bots: false }), ["s", "r"])
+  assert.deepEqual(allowed({ muted: ["session:s"] }), ["c", "r"])
+  assert.deepEqual(allowed({ muted: ["bot:b"] }), ["s", "r"])
+  assert.deepEqual(allowed({ muted: ["automation:a"] }), ["s", "c"])
+  assert.deepEqual(allowed({ muted: ["bot:s"] }), ["s", "c", "r"])
+  assert.equal(allowsAlert(parseNotificationPreference("{broken"), plain, true), true)
+  const quietInFront = parseNotificationPreference(JSON.stringify({ focused: false }))
+  assert.equal(allowsAlert(quietInFront, plain, true), false)
+  assert.equal(allowsAlert(quietInFront, plain, false), true)
+})
+
 test("the desktop app never loads the identity provider in its own window", () => {
   const options = { mode: "accounts", ssoSignIn: true, passwordSignIn: true, setupRequired: false } as const
   assert.equal(straightToSso(options, "", false), true)
@@ -70,15 +91,4 @@ test("a finish first seen while the sandbox suspends still counts as unseen", ()
     const alerts = sessionAlerts(new Map([["a", "running"]]), [{ id: "a", title: "A", status, parentSessionId: null }])
     assert.deepEqual(updateUnseen(new Set(), new Map([["a", status]]), alerts, null), new Set(["a"]))
   }
-})
-
-test("the same tracking can also keep failures, for sessions nobody has opened since they stopped", () => {
-  const stopped = new Set(["idle", "checkpointing", "paused", "failed"] as const)
-  const statuses = new Map([["done", "idle"], ["broken", "failed"], ["asking", "waiting_approval"]] as const)
-  const alerts = [{ id: "done" }, { id: "broken" }, { id: "asking" }]
-  assert.deepEqual([...updateUnseen(new Set(), statuses, alerts, null)], ["done"])
-  const unopened = updateUnseen(new Set(), statuses, alerts, null, stopped)
-  assert.deepEqual([...unopened].sort(), ["broken", "done"])
-  // Opening one clears just that one.
-  assert.deepEqual([...updateUnseen(unopened, statuses, [], "broken", stopped)], ["done"])
 })

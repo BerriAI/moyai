@@ -48,7 +48,7 @@ export class CredentialBroker {
       credentials: {
         initiatorUserId: run.initiatorSource === "automation" ? `automation:${run.id}` : userId,
         nativeStateKey, personalSecrets,
-        slackToken: slack?.slackToken, slackScope: slack?.slackScope,
+        slackToken: slack?.slackToken, slackScope: slack?.slackScope, slackOrigin: slack?.slackOrigin,
         gatewayBaseUrl: gateway.gatewayBaseUrl, gatewayApiKey: gateway.gatewayApiKey,
         gatewayImageToken: gateway.gatewayImageToken, gatewayScriptToken: gateway.gatewayScriptToken,
         gatewayMcpToken, skills: gateway.skills,

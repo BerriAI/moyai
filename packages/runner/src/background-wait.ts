@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto"
 import { once } from "node:events"
+import { relative, resolve, sep } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
-import { openAttachment } from "./attachments.js"
+import { AttachmentError, openAttachment, privateName } from "./attachments.js"
 import { failedTool, type WaitErrorClass } from "./tool-errors.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 
@@ -97,14 +98,51 @@ async function readEnd(workspace: string, path: string, maxBytes: number) {
   } finally { await handle.close() }
 }
 
+type WatchedFile = "status_file" | "log_file"
+
+// Each refusal: the rule name recorded in telemetry and the opening of the sentence the agent reads.
+const rejections: Record<string, readonly [rule: string, says: string]> = {
+  INVALID_PATH: ["invalid_path", "the path contains '..', a backslash or a control character."],
+  OUTSIDE_WORKSPACE: ["outside_workspace", "the path is outside the workspace"],
+  PRIVATE_NAME: ["private_name", "the path part "],
+  ELOOP: ["linked", "the path is or passes through a symlink, or the file is hard-linked."],
+  EISDIR: ["not_regular_file", "the path is a directory or special file, not a regular file."],
+  EACCES: ["unreadable", "the file is not readable."],
+  EPERM: ["unreadable", "the file is not readable."],
+}
+const openFailed = ["open_failed", "the file could not be opened."] as const
+
+// Names the refused argument and the rule it broke, so one corrected call can
+// follow. Only the path part that matched a naming rule is echoed back.
+class WatchFileRejected extends Error {
+  constructor(workspace: string, argument: WatchedFile, path: string, error: unknown) {
+    const code = error instanceof AttachmentError ? error.code : undefined
+    const part = code === "PRIVATE_NAME"
+      ? relative(workspace, resolve(workspace, path)).split(sep).find(name => privateName.test(name)) : undefined
+    const [, says] = (code !== undefined && Object.hasOwn(rejections, code) && rejections[code]) || openFailed
+    super(`Rejected ${argument}: ${says}` + (
+      code === "OUTSIDE_WORKSPACE" ? ` (${workspace}).`
+      : code === "PRIVATE_NAME" ? `${JSON.stringify(part ?? "")} is not allowed. No part of the path may start with a dot, ` +
+        "be node_modules, contain \"credentials\" or \"secret\", or end in .pem, .key or .p12."
+      : ""))
+  }
+}
+
+// The refused argument and rule from a wait_for_task error, for telemetry. Never the path.
+export function watchRejectionRule(text: string) {
+  const match = /Rejected (status_file|log_file): ([^\n]*)/.exec(text)
+  const rule = match && [...Object.values(rejections), openFailed].find(([, says]) => match[2].startsWith(says))?.[0]
+  return rule ? `${match[1]}: ${rule}` : undefined
+}
+
 // A file that does not exist yet is the normal "still running" case. Any other
 // refusal (traversal, links, hidden or non-regular files) ends the wait.
-async function readWatched(workspace: string, path: string, maxBytes: number) {
+async function readWatched(workspace: string, argument: WatchedFile, path: string, maxBytes: number) {
   try {
     return await readEnd(workspace, path, maxBytes)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
-    throw error
+    throw new WatchFileRejected(workspace, argument, path, error)
   }
 }
 
@@ -130,16 +168,18 @@ async function watchTask(
   statusFile?: string, logFile?: string, pattern?: string,
 ): Promise<WatchOutcome> {
   let waiting = false
+  // A log watched only for its tail is otherwise first opened when the wait ends.
+  if (logFile && !pattern) await readWatched(workspace, "log_file", logFile, 0)
   while (true) {
     signal.throwIfAborted()
     if (statusFile) {
-      const status = await readWatched(workspace, statusFile, STATUS_BYTES)
+      const status = await readWatched(workspace, "status_file", statusFile, STATUS_BYTES)
       if (status !== undefined) {
         const exitCode = /^-?\d{1,6}$/.test(status.trim()) ? Number(status.trim()) : null
         return { outcome: "exited", exitCode }
       }
     }
-    if (logFile && pattern && (await readWatched(workspace, logFile, SCAN_BYTES))?.includes(pattern)) {
+    if (logFile && pattern && (await readWatched(workspace, "log_file", logFile, SCAN_BYTES))?.includes(pattern)) {
       return { outcome: "pattern_found", pattern }
     }
     const remaining = deadline - performance.now()
@@ -159,7 +199,8 @@ function waitResult(result: Record<string, unknown>, restarted: boolean) {
 }
 
 function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: number, watchGraceMs: number, onWait: () => void) {
-  const invalidFiles = "Watch regular, non-hidden files inside the workspace. " + waitFileLocation(workspace) +
+  const invalidFiles = (error: unknown) => "Watch regular, non-hidden files inside the workspace. " +
+    (error instanceof WatchFileRejected ? error.message + " " : "") + waitFileLocation(workspace) +
     " If the task is already running with files elsewhere, monitor it using the launching shell tool; do not relaunch it."
   const watches = new Map<string, Watch>()
   const expiry = new Map<string, ReturnType<typeof setTimeout>>()
@@ -208,13 +249,13 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
       const timer = setTimeout(() => removeWatch(taskId), timeout_seconds * 1000 + watchGraceMs)
       expiry.set(taskId, timer.unref())
       void watchTask(workspace, watching, task.deadline, onWait, status_file, log_file, pattern).then(async outcome => {
-        const logTail = log_file ? await readWatched(workspace, log_file, TAIL_BYTES) : undefined
+        const logTail = log_file ? await readWatched(workspace, "log_file", log_file, TAIL_BYTES) : undefined
         watching.throwIfAborted()
         task.result = { ...outcome, waitedMs: Math.floor(performance.now() - started), ...(logTail !== undefined && { logTail }) }
-      }).catch(() => {
+      }).catch(error => {
         task.result = signal.aborted
           ? { errorClass: "wait.watch_cancelled", error: WAIT_ENDED }
-          : { errorClass: "wait.watch_file_rejected", error: invalidFiles }
+          : { errorClass: "wait.watch_file_rejected", error: invalidFiles(error) }
       }).finally(() => task.done.dispatchEvent(new Event("done")))
     }
 
@@ -226,7 +267,7 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
       }
       active.throwIfAborted()
       if (!watch.result) {
-        const logTail = watch.logFile ? await readWatched(workspace, watch.logFile, TAIL_BYTES) : undefined
+        const logTail = watch.logFile ? await readWatched(workspace, "log_file", watch.logFile, TAIL_BYTES) : undefined
         active.throwIfAborted()
         if (!watch.result) {
           const now = performance.now()
@@ -242,8 +283,8 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
         return failedTool(watch.result.errorClass, (restarted ? "Watch not found; started a fresh watch. " : "") + watch.result.error)
       }
       return waitResult(watch.result, restarted)
-    } catch {
-      return active.aborted ? failedTool("wait.watch_cancelled", WAIT_ENDED) : failedTool("wait.watch_file_rejected", invalidFiles)
+    } catch (error) {
+      return active.aborted ? failedTool("wait.watch_cancelled", WAIT_ENDED) : failedTool("wait.watch_file_rejected", invalidFiles(error))
     } finally {
       if (cancel && !watch.exposed && id !== undefined) {
         cancel.abort()

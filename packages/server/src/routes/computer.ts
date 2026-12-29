@@ -1,4 +1,3 @@
-import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { createWebSocketStream, WebSocket } from "ws"
 import { ComputerActionSchema, ComputerStreamSchema } from "@moyai/shared"
@@ -6,6 +5,7 @@ import { applicationOrigin, getRequestUser, type Authenticator } from "../auth/a
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { proxyMedia } from "./media-proxy.js"
 
 const path = "/api/sessions/:id/computer"
 
@@ -61,28 +61,7 @@ export function registerComputerRoutes(
     async handler(request, reply) {
       const { media } = request.params
       if (!/^[a-f0-9-]{36}$/.test(media)) return reply.code(404).send()
-      // Bound the wait for headers, then let the client finish or cancel the download.
-      const download = new AbortController()
-      reply.raw.once("close", () => download.abort())
-      const timeout = setTimeout(() => download.abort(), 30000)
-      const response = await forward(request, media, download.signal).finally(() => clearTimeout(timeout))
-      const type = response?.headers.get("content-type")
-      if (response?.status === 416) {
-        await response.body?.cancel()
-        const range = response.headers.get("content-range")
-        if (range) reply.header("content-range", range)
-        return reply.code(416).send()
-      }
-      if (!response?.ok || (type !== "image/png" && type !== "video/mp4")) {
-        await response?.body?.cancel()
-        return reply.code(404).send()
-      }
-      for (const name of ["accept-ranges", "content-range", "content-length"]) {
-        const value = response.headers.get(name)
-        if (value) reply.header(name, value)
-      }
-      return reply.code(response.status).type(type).header("x-content-type-options", "nosniff")
-        .send(response.body ? Readable.fromWeb(response.body) : undefined)
+      return proxyMedia(request, reply, ["image/png", "video/mp4"], signal => forward(request, media, signal))
     },
   })
 

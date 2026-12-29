@@ -4,13 +4,14 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
-import type { Blueprint, RunnerActivity } from "@moyai/shared"
+import { DEFAULT_SANDBOX_PLUGINS, sandboxPluginToBlueprint, type Blueprint, type RunnerActivity } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { buildPluginNetworkPolicy, type SandboxProvider } from "./opensandbox.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
+import { emptySandboxPoolsConfig, resolveSandboxBlueprint } from "./sandbox-pools.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { CheckpointStorage } from "./storage.js"
 
@@ -81,6 +82,65 @@ afterEach(() => {
 })
 
 describe("GitPluginLoader & SandboxRegistry", () => {
+  it("uses the configured default image for built-in plugins unless a blueprint override is set", () => {
+    const config = loadConfig({ MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:release" })
+    const noImageConfig = loadConfig({})
+    for (const plugin of DEFAULT_SANDBOX_PLUGINS) {
+      const blueprint = sandboxPluginToBlueprint(plugin)
+      const configured = resolveSandboxBlueprint(config, blueprint, emptySandboxPoolsConfig)
+      assert.ok(configured.defaultImageRef === config.sandboxImage, `${blueprint.id} should default to the configured sandbox image`)
+      assert.equal(configured.imageRef, configured.defaultImageRef)
+
+      const unconfigured = resolveSandboxBlueprint(noImageConfig, blueprint, emptySandboxPoolsConfig)
+      assert.equal(unconfigured.defaultImageRef, blueprint.imageRef)
+      assert.equal(unconfigured.imageRef, blueprint.imageRef)
+
+      const imageRef = "registry.example.test/runner:override"
+      const overridden = resolveSandboxBlueprint(config, blueprint, {
+        pools: [], blueprintOverrides: { [blueprint.id]: { imageRef } },
+      })
+      assert.equal(overridden.defaultImageRef, configured.defaultImageRef)
+      assert.equal(overridden.imageRef, imageRef)
+    }
+  })
+
+  it("uses the configured image for custom plugins inheriting a built-in image, including stored plugins", async () => {
+    const config = loadConfig({ MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:release" })
+    const store = new MemoryStore()
+    const registry = new SandboxRegistry(store)
+    const template = registry.get("ubuntu-dev")!
+    const input = {
+      id: "custom-ubuntu",
+      name: "Custom Ubuntu",
+      description: "",
+      version: "1.0.0",
+      enabled: true,
+      extendsTemplateId: template.id,
+    }
+    const inherited = await registry.create(input, "admin-1")
+    await registry.create({ ...input, id: "nested-ubuntu", extendsTemplateId: inherited.id }, "admin-1")
+    await store.upsertSandboxPlugin({ ...inherited, id: "stored-ubuntu", inheritsDefaultImage: undefined })
+    await registry.create({ ...input, id: "pinned-ubuntu", imageRef: template.imageRef }, "admin-1")
+    await registry.load()
+
+    for (const id of [inherited.id, "nested-ubuntu", "stored-ubuntu"]) {
+      const blueprint = registry.getBlueprint(id)!
+      const configured = resolveSandboxBlueprint(config, blueprint, emptySandboxPoolsConfig)
+      assert.ok(configured.defaultImageRef === config.sandboxImage, `${id} should inherit the configured sandbox image`)
+      assert.equal(configured.imageRef, configured.defaultImageRef)
+      assert.equal(resolveSandboxBlueprint({}, blueprint, emptySandboxPoolsConfig).imageRef, template.imageRef)
+      const override = "registry.example.test/runner:override"
+      assert.equal(resolveSandboxBlueprint(config, blueprint, {
+        pools: [], blueprintOverrides: { [id]: { imageRef: override } },
+      }).imageRef, override)
+    }
+    const pinned = registry.getBlueprint("pinned-ubuntu")!
+    assert.equal(resolveSandboxBlueprint(config, pinned, emptySandboxPoolsConfig).imageRef, template.imageRef)
+    await registry.update(inherited.id, { imageRef: template.imageRef })
+    const updated = registry.getBlueprint(inherited.id)!
+    assert.equal(resolveSandboxBlueprint(config, updated, emptySandboxPoolsConfig).imageRef, template.imageRef)
+  })
+
   it("persists validated pool assignments and returns effective blueprint images only to admins", async t => {
     const store = new MemoryStore()
     const config = loadConfig({
@@ -178,6 +238,10 @@ lifecycle:
     assert.equal(installed.commitSha, sha)
     assert.equal(installed.placement.runtimeClassName, "gvisor")
     assert.equal(installed.lifecycle.cleanupMode, "after_turn")
+    const config = loadConfig({ MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:release" })
+    const blueprint = registry.getBlueprint(installed.id)!
+    assert.ok(resolveSandboxBlueprint(config, blueprint, emptySandboxPoolsConfig).imageRef === config.sandboxImage,
+      "the Git plugin should inherit the configured sandbox image")
 
     // Push a second commit updating description & version, then sync
     writeFileSync(
@@ -235,6 +299,7 @@ name: Finance (gVisor Non-Root)
 description: Locked-down finance sandbox
 version: 1.0.0
 extends: ubuntu-restricted
+image: registry.example.test/runner:finance
 placement:
   runtimeClassName: gvisor
   nodePool: finance-nodes
@@ -248,7 +313,10 @@ lifecycle:
 
     const fake = makeFakeSandboxes()
     const server = await createServer({
-      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", PORT: "0" }),
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", PORT: "0",
+        MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:release",
+      }),
       store: new MemoryStore(),
       sandboxes: fake.provider,
       storage: noopStorage,
@@ -283,10 +351,11 @@ lifecycle:
         url: "/api/admin/sandboxes/finance-gvisor/test",
       })
       assert.equal(testRes.statusCode, 200)
-      const testBody = testRes.json() as { ok: boolean; sandboxId: string }
+      const testBody = testRes.json() as { ok: boolean; sandboxId: string; imageRef: string }
       assert.equal(testBody.ok, true)
       assert.equal(fake.allocated.length, 1)
       assert.equal(fake.allocated[0].blueprint.id, "finance-gvisor")
+      assert.equal(testBody.imageRef, fake.allocated[0].blueprint.imageRef)
       assert.equal(fake.allocated[0].blueprint.placement?.runtimeClassName, "gvisor")
       assert.equal(fake.allocated[0].blueprint.security?.allowSudo, false)
       assert.equal(fake.allocated[0].blueprint.cleanupMode, "after_turn")
