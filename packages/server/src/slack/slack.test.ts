@@ -4033,7 +4033,7 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
-test("a rejected model gets a private Slack recovery notice without exposing the raw gateway error", async t => {
+test("a failed turn tells its requester privately in Slack what went wrong", async t => {
   const { send, signIn, link, workspace, store, turns, login, starts } = await setup()
   const notices: { target: SlackTarget; text: string }[] = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
@@ -4052,7 +4052,7 @@ test("a rejected model gets a private Slack recovery notice without exposing the
     },
     {
       target: { channel: "C1", threadTs: "1700.102", senderId: "U2" },
-      text: "The task failed. Open the session in Moyai for details.",
+      text: "The task failed: invalid messages: private request detail",
     },
   ])
 })
