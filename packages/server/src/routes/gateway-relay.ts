@@ -942,7 +942,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                   "moyai.gateway.thinking_effort": effort ?? "none",
                   "moyai.gateway.thinking_effort_source": effort === undefined ? "none"
                     // An effort pinned on the run is the person's choice, even when the request agrees.
-                    : policy?.reasoningEffortPinned && effort === policy.reasoningEffort ? "run"
+                    // A messages call without adaptive thinking never takes the pin.
+                    : policy?.reasoningEffortPinned && effort === policy.reasoningEffort
+                      && (endpoint !== "messages" || policy.adaptiveThinking) ? "run"
                     : effort === modelThinkingEffort(endpoint, params) ? "request" : "policy_default",
                 })
               }

@@ -3277,8 +3277,63 @@ export class SessionOrchestrator {
                 if (tool) armToolFirstProgress(String(tool.payload.name), details?.kind)
               }
             }
+            // A wake is told to stay silent unless it has news, so its first
+            // text is the closing report, not a reply someone is waiting on.
+            // A turn that only streams blank text answered nobody either.
+            const noteFirstToken = (text: string, now: number) => {
+              if (firstTokenRecorded || !hasVisibleText(text) || run.operationKey.startsWith(wakePrefix)) return
+              firstTokenRecorded = true
+              const elapsedMs = now - startedAt
+              if (!resumedStream) {
+                const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
+                const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
+                const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
+                let remaining = runnerMs
+                const take = (ms: unknown) => {
+                  if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
+                  const attributed = Math.min(ms, remaining)
+                  remaining -= attributed
+                  return attributed
+                }
+                const preparationMs = take(firstDeltaTtfr?.preparationMs)
+                const setupMs = take(firstDeltaTtfr?.setupMs)
+                const promptMs = take(firstDeltaTtfr?.promptMs)
+                // Blank text ahead of the answer ends the runner's timings early. The wait
+                // from there to the answer is harness time, not transport.
+                const blankLeadMs = firstDeltaTtfr ? take(now - firstDeltaAt!) : 0
+                const observedModelMs = firstDeltaTtfr?.modelMs
+                const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
+                  ? Math.min(promptMs, observedModelMs) : undefined
+                const attributes = {
+                  "moyai.run.first_token_ms": elapsedMs,
+                  "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
+                  "moyai.run.ttfr.admission_ms": admissionMs,
+                  "moyai.run.ttfr.runner_transport_ms": firstDeltaTtfr ? remaining : 0,
+                  "moyai.run.ttfr.runner_preparation_ms": preparationMs,
+                  "moyai.run.ttfr.harness_setup_ms": setupMs,
+                  ...(firstDeltaTtfr && modelMs === undefined ? {
+                    "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs + blankLeadMs,
+                  } : {
+                    "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
+                    "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
+                    ...(blankLeadMs && { "moyai.run.ttfr.harness_prompt_unobserved_ms": blankLeadMs }),
+                  }),
+                  "moyai.run.ttfr.runner_unresolved_ms": firstDeltaTtfr ? 0 : runnerMs,
+                }
+                for (const target of [span, turnSpan]) {
+                  target.setAttributes(attributes)
+                  target.addEvent("first_token")
+                }
+              }
+              const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
+              const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
+              ttfr.record(elapsedMs, {
+                harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
+              })
+            }
             for await (const event of runnerEvents(response.body, secrets, awaitToolFirstProgress)) {
               signal?.throwIfAborted()
+              const now = Date.now()
               if (resumedStream) pauseToolFirstProgress()
               if ((event.type === "delta" || event.type === "message" || event.type === "complete") && hasVisibleText(event.text)) {
                 visibleReply = true
@@ -3329,6 +3384,8 @@ export class SessionOrchestrator {
                 // Legacy runners omit blankFinal. A replay after a saved cursor can
                 // start with just the trailing whitespace of a visible answer.
                 const partialReplay = recovery?.submitted && recovery.cursor > 0
+                // The reply ended, so text held as an unfinished entity is what it is.
+                noteFirstToken(currentSegment, now)
                 const blankFinal = event.blankFinal ?? (!partialReplay && Boolean(currentSegment) && !hasVisibleText(currentSegment))
                 if (!segments?.length) {
                   const hasFinalSegment = hasVisibleText(currentSegment)
@@ -3359,6 +3416,7 @@ export class SessionOrchestrator {
               }
               if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
                 seenToolCalls.add(event.callId)
+                noteFirstToken(currentSegment, now)
                 if (currentSegment) streamedSegments.push(currentSegment)
                 currentSegment = ""
               }
@@ -3366,60 +3424,8 @@ export class SessionOrchestrator {
                 currentSegment += event.text
                 // The runner times its first delta, which may be blank.
                 firstDeltaTtfr ??= event.ttfr
-                firstDeltaAt ??= Date.now()
-                // A wake is told to stay silent unless it has news, so its first
-                // text is the closing report, not a reply someone is waiting on.
-                // A turn that only streams blank text answered nobody either.
-                if (!firstTokenRecorded && hasVisibleText(settled(currentSegment)) && !run.operationKey.startsWith(wakePrefix)) {
-                  firstTokenRecorded = true
-                  const elapsedMs = Date.now() - startedAt
-                  if (!resumedStream) {
-                    const preAdmissionMs = Math.max(0, Math.min(elapsedMs, admissionStartedAt - startedAt))
-                    const admissionMs = Math.max(0, Math.min(elapsedMs - preAdmissionMs, admissionEndedAt - admissionStartedAt))
-                    const runnerMs = Math.max(0, elapsedMs - preAdmissionMs - admissionMs)
-                    let remaining = runnerMs
-                    const take = (ms: unknown) => {
-                      if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return 0
-                      const attributed = Math.min(ms, remaining)
-                      remaining -= attributed
-                      return attributed
-                    }
-                    const preparationMs = take(firstDeltaTtfr?.preparationMs)
-                    const setupMs = take(firstDeltaTtfr?.setupMs)
-                    const promptMs = take(firstDeltaTtfr?.promptMs)
-                    // Blank text ahead of the answer ends the runner's timings early. The wait
-                    // from there to the answer is harness time, not transport.
-                    const blankLeadMs = firstDeltaTtfr ? take(startedAt + elapsedMs - firstDeltaAt!) : 0
-                    const observedModelMs = firstDeltaTtfr?.modelMs
-                    const modelMs = typeof observedModelMs === "number" && Number.isSafeInteger(observedModelMs) && observedModelMs >= 0
-                      ? Math.min(promptMs, observedModelMs) : undefined
-                    const attributes = {
-                      "moyai.run.first_token_ms": elapsedMs,
-                      "moyai.run.ttfr.pre_admission_ms": preAdmissionMs,
-                      "moyai.run.ttfr.admission_ms": admissionMs,
-                      "moyai.run.ttfr.runner_transport_ms": firstDeltaTtfr ? remaining : 0,
-                      "moyai.run.ttfr.runner_preparation_ms": preparationMs,
-                      "moyai.run.ttfr.harness_setup_ms": setupMs,
-                      ...(firstDeltaTtfr && modelMs === undefined ? {
-                        "moyai.run.ttfr.harness_prompt_unobserved_ms": promptMs + blankLeadMs,
-                      } : {
-                        "moyai.run.ttfr.model_stream_active_ms": modelMs ?? 0,
-                        "moyai.run.ttfr.harness_prompt_other_ms": promptMs - (modelMs ?? 0),
-                        ...(blankLeadMs && { "moyai.run.ttfr.harness_prompt_unobserved_ms": blankLeadMs }),
-                      }),
-                      "moyai.run.ttfr.runner_unresolved_ms": firstDeltaTtfr ? 0 : runnerMs,
-                    }
-                    for (const target of [span, turnSpan]) {
-                      target.setAttributes(attributes)
-                      target.addEvent("first_token")
-                    }
-                  }
-                  const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
-                  const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
-                  ttfr.record(elapsedMs, {
-                    harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
-                  })
-                }
+                firstDeltaAt ??= now
+                noteFirstToken(settled(currentSegment), now)
               }
               if (event.type === "approval_expired") {
                 const expired = await this.writeRun(run, recovery, store =>

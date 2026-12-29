@@ -460,8 +460,10 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   // a first reply nor first activity. Blank text ahead of the answer does not
   // start the clock early, and the runner's phase timings still apply.
   // An entity split across deltas is not visible until it turns out to be more than blank.
+  // A reply that ends on an unfinished entity is visible text, counted when the reply ends.
   for (const [texts, replied] of [
     [["\n\n"], false], [["&nb", "sp;"], false], [["\n\n", "Answer"], true], [["&nb", "sp;", "Answer"], true],
+    [["&copy"], true],
   ] as const) {
     deltas = [...texts]
     const { run: turn } = await sessions.startTurn({
