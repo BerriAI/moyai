@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import Fastify from "fastify"
 import { it } from "node:test"
-import { mcpActions, mcpOperation } from "@moyai/shared"
+import { mcpActions, mcpOperation, safeManagementErrorDetail } from "@moyai/shared"
 import { manageGateway } from "./management.js"
 import { mcpRequest, mcpResult } from "./mcp-management.js"
 
@@ -79,6 +79,12 @@ it("explains a rejected connector without exposing the one that already has its 
   assert.equal(await reject(duplicate("alias", "pylon")), ask("pylon"))
   assert.equal(await reject(duplicate("server_name", "pylon"), { server: { alias: "support" } }), ask("pylon"))
   assert.equal(await reject(duplicate("alias", "support"), { server: { alias: "support" } }), ask("support"))
+
+  // manage_mcp filters the reason again, so a name that filter refuses must not cost the explanation.
+  const long = "customer_support_ticket_search"
+  const unnamed = await reject(duplicate("alias", long), { server: { server_name: long } })
+  assert.equal(unnamed, "A connector with that name already exists on the gateway. If it isn’t in your list, ask a gateway admin for access to it by name.")
+  for (const reason of [unnamed, ask("pylon")]) assert.equal(safeManagementErrorDetail(reason), reason)
 
   const team = "Registration requires an API key associated with a team. Use a team-scoped key."
   assert.equal(await reject({ error: team }), team)
