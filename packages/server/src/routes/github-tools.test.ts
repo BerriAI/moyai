@@ -373,6 +373,56 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.deepEqual(tools.filter(tool => !isDeepStrictEqual(tool._meta, ALWAYS_LOAD_TOOL_META)).map(tool => tool.name), [])
   })
 
+  for (const { name, actions, offered } of [
+    { name: "holds Actions: write", actions: "write", offered: true },
+    { name: "holds only Actions: read", actions: "read", offered: false },
+    { name: "holds no Actions permission", actions: undefined, offered: false },
+    { name: "cannot be read", actions: null, offered: true },
+  ]) {
+    it(`offers workflow rerun and dispatch only where the GitHub App may write Actions (the installation ${name})`, async t => {
+      const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+        if (path.endsWith("/installation")) {
+          if (actions === null && path.startsWith("/orgs/")) return json({ message: "Server Error" }, 500)
+          return json({
+            id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+            permissions: { contents: "write", pull_requests: "write", metadata: "read", ...(actions && { actions }) },
+          })
+        }
+        if (path.endsWith("/actions/runs")) return json({ workflow_runs: [{ id: 301, name: "CI" }] })
+        if (path.endsWith("/actions/runs/301/rerun")) return new Response(null, { status: 201 })
+      })
+      t.after(() => app.close())
+      const listed = await app.inject({
+        method: "POST", url: `/api/internal/delegation/${run.id}`,
+        headers: { authorization: `Bearer ${mcpToken}`, accept: "application/json, text/event-stream" },
+        payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+      })
+      type Tool = { name: string; description: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }
+      const tool = listed.json<{ result: { tools: Tool[] } }>().result.tools.find(item => item.name === "github_workflow_runs")!
+      assert.deepEqual(tool.inputSchema.properties.action!.enum, offered ? ["list", "rerun", "rerun_failed", "dispatch"] : ["list"])
+      assert.equal("runId" in tool.inputSchema.properties, offered)
+      assert.equal("workflowId" in tool.inputSchema.properties, offered)
+      assert.equal(/not available in this workspace/.test(tool.description), !offered)
+      assert.doesNotMatch(tool.description, /grant|organization owner/i)
+      // The permission is read once per server and reused by later requests.
+      const lookups = () => requests.filter(request => request.path === "/orgs/Example/installation").length
+      const before = lookups()
+
+      const repository = "Example/repo-1"
+      // Listing needs only Actions: read on GitHub's side and is offered either way.
+      if (actions !== undefined) assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository }))[0].id, 301)
+      const writes = () => requests.filter(request => request.method === "POST" && request.path.includes("/actions/")).length
+      for (const args of [{ action: "rerun", runId: 301 }, { action: "rerun_failed", runId: 301 }, { action: "dispatch", workflowId: "ci.yml", ref: "main" }]) {
+        if (offered) continue
+        // A call sent anyway is refused as an unknown action and never reaches GitHub.
+        await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository, ...args }, /Invalid arguments for tool github_workflow_runs/)
+      }
+      if (offered && actions) assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository, action: "rerun", runId: 301 })).ok, true)
+      assert.equal(writes(), offered && actions ? 1 : 0)
+      if (actions !== null) assert.equal(lookups(), before)
+    })
+  }
+
   it("forwards percent signs in labels and slash-separated branch names without rewriting the path", async t => {
     const { app, run, mcpToken, requests } = await createLiveFixture(path => {
       if (path.endsWith("/labels/100%25%20coverage")) return new Response(null, { status: 204 })
@@ -552,7 +602,10 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       const result = await callMcpTool(app, run.id, mcpToken, `github_${action}`, { repository: "Example/repo-1", ...args })
       assert.equal(result.outcome, "permission_required")
       assert.equal(result.permission, permission)
-      assert.match(result.message, /Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
+      // Nobody is asked to grant Actions: write. The other permissions keep the request to an organization owner.
+      assert.match(result.message, permission === "Actions: write"
+        ? /^Rerunning and dispatching workflows is not available for this repository[^\n]*Do not retry\./
+        : /Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
     })
   }
 
@@ -596,9 +649,14 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     const write = { repository: "Example/repo-1", action: "rerun", runId: 301 }
     const result = await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", write)
     assert.equal(result.outcome, "permission_required")
-    assert.match(result.message, /Actions: write[^\n]*Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
+    assert.equal(result.permission, "Actions: write")
+    assert.match(result.message, /^Rerunning and dispatching workflows is not available for this repository[^\n]*Do not retry\./)
+    assert.doesNotMatch(result.message, /grant|organization owner/i)
+    // The denial showed the App's real permissions, so the write actions are no longer offered:
+    // a repeat is refused as an unknown action without another GitHub request.
     const requestCount = requests.length
-    assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { ...write, action: "rerun_failed" })).cached, true)
+    await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { ...write, action: "rerun_failed" },
+      /Invalid arguments for tool github_workflow_runs/)
     assert.equal(requests.length, requestCount)
     assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: write.repository })).length, 1)
     assert.ok(!requests.some(request => request.path.endsWith("/actions/runs/301/rerun")))

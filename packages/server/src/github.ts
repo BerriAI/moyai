@@ -159,6 +159,7 @@ const RepositoryPageSchema = z.object({
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
+const APP_PERMISSION_TTL_MS = 5 * 60_000
 /** A page this fresh is served without a conditional GET; after that the stored ETag revalidates it. */
 const REPOSITORY_PAGE_FRESH_MS = 60_000
 const runnerGitHubAuthorizationMaxAgeMs = 5_000
@@ -532,6 +533,45 @@ export class GitHubAccess {
     }
   }
 
+  // Installation records already pass through here at every turn start and on every App-token call.
+  // Keeping the newest one per organization tells whether the App holds a permission before a tool is offered.
+  private readonly appPermissions = new Map<string, { expires: number; granted: Promise<Record<string, string> | undefined> }>()
+
+  private rememberInstallation(app: AppKey, installation: Installation) {
+    this.appPermissions.set(`${app.id}:${installation.account.login.toLowerCase()}`, {
+      expires: Date.now() + APP_PERMISSION_TTL_MS,
+      granted: Promise.resolve(installation.suspended_at ? undefined : installation.permissions),
+    })
+  }
+
+  /**
+   * The level the GitHub App holds for one permission in the repository's organization. A linked user's
+   * token is issued for the same App, so it cannot exceed this level. Undefined when it cannot be told.
+   */
+  async appPermission(repository: string, key: string): Promise<"none" | "read" | "write" | undefined> {
+    const owner = repository.split("/")[0]!.toLowerCase()
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app || !this.matchesOrganization(owner)) return
+    const cacheKey = `${app.id}:${owner}`
+    let entry = this.appPermissions.get(cacheKey)
+    if (!entry || entry.expires <= Date.now()) {
+      // No record on this server yet, or a stale one: read the installation once and keep it.
+      const lookup = async () => {
+        if (this.connections.legacyApp) return this.organization ? await this.findInstallation() : null
+        const stored = settings?.installations.find(item => item.organization.toLowerCase() === owner)
+        return stored ? this.findInstallationById(app, stored.id) : null
+      }
+      entry = {
+        expires: Date.now() + APP_PERMISSION_TTL_MS,
+        granted: lookup().then(found => found && !found.suspended_at ? found.permissions : undefined, () => undefined),
+      }
+      this.appPermissions.set(cacheKey, entry)
+    }
+    const granted = await entry.granted
+    return granted && permission(granted[key])
+  }
+
   async assertGitHubPermissions(userId: string | undefined, repository: string, permissions: readonly string[]) {
     if (!githubPermissionDenialsActive()) return
     const settings = await this.connections.settings()
@@ -567,6 +607,7 @@ export class GitHubAccess {
         throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
           404, "invalid_github_response", { errorClass: "invalid_response", statusCode: installed.status })
       }
+      if (String(installation.data.app_id) === app!.id) this.rememberInstallation(app!, installation.data)
       if (installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
           installation.data.account.login.toLowerCase() !== owner!.toLowerCase() ||
@@ -1418,6 +1459,7 @@ export class GitHubAccess {
         || String(parsed.data.app_id) !== this.config.githubAppId!.trim()) {
         throw new GitHubAccessError("GitHub returned an installation outside the configured organization or app.")
       }
+      this.rememberInstallation(this.connections.legacyApp!, parsed.data)
       return parsed.data
     })
   }
@@ -1460,6 +1502,7 @@ export class GitHubAccess {
       const parsed = InstallationSchema.safeParse(await this.readJson(response))
       if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id ||
         !this.matchesOrganization(parsed.data.account.login)) return null
+      this.rememberInstallation(app, parsed.data)
       return parsed.data
     })
   }
