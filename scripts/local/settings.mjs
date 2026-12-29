@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createInterface } from "node:readline/promises"
 import { Writable } from "node:stream"
@@ -14,6 +14,8 @@ import { Writable } from "node:stream"
 export async function loadSettings(home, setup) {
   const file = join(home, "settings.json")
   const saved = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined
+  // The file can hold a gateway key. An editor may have replaced it with one others can read.
+  if (saved && statSync(file).mode & 0o077) chmodSync(file, 0o600)
   if (!setup && (saved || !process.stdin.isTTY || !process.stdout.isTTY)) return { interface: "browser", ...saved }
 
   let hidden = false

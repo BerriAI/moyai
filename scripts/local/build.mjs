@@ -8,7 +8,7 @@ import { join } from "node:path"
  * difference between a slow start and a fast one. Returns the server,
  * runner and terminal app entry points.
  */
-export async function build(root) {
+export async function build(root, terminal) {
   const output = name => join(root, "packages", name, "dist")
   const runner = join(output("runner"), "index.js")
   if (!existsSync(join(output("server"), "index.js")) || !existsSync(runner) || !existsSync(join(output("web"), "index.html"))) {
@@ -29,6 +29,7 @@ export async function build(root) {
   }
   // The terminal app is its own package and is not part of the workspace build.
   const cli = join(output("cli"), "main.cjs")
-  if (!existsSync(cli)) execFileSync(process.execPath, ["build.mjs"], { cwd: join(root, "packages/cli"), stdio: "inherit" })
+  // Packing it takes a tenth of a second, so do it on every terminal launch and never run a stale one.
+  if (terminal) execFileSync(process.execPath, ["build.mjs"], { cwd: join(root, "packages/cli"), stdio: "inherit" })
   return { server, runner, cli }
 }

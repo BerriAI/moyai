@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createServer, get } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -127,6 +127,7 @@ test("npm run moyai uses the saved gateway and terminal interface", { timeout: 1
   const home = mkdtempSync(join(tmpdir(), "moyai-local-"))
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
   writeFileSync(join(home, "settings.json"), JSON.stringify({ interface: "cli", gateway: { baseUrl: `${model.url}/v1`, apiKey: "gateway-key" } }))
+  chmodSync(join(home, "settings.json"), 0o644)
   const child = spawn(process.execPath, [launcher, "-p", "ping", "--harness", "claude-code", "--model", "claude-test"], {
     env: { PATH: process.env.PATH, HOME: process.env.HOME, MOYAI_HOME: home, PORT: String(await freePort()) },
     stdio: ["ignore", "pipe", "inherit"],
@@ -136,6 +137,8 @@ test("npm run moyai uses the saved gateway and terminal interface", { timeout: 1
   const [code] = await once(child, "exit")
   assert.equal(code, 0, output)
   assert.match(output, /pong/)
+  // The settings hold the gateway key, so the launcher makes them private again.
+  assert.equal(statSync(join(home, "settings.json")).mode & 0o777, 0o600)
 })
 
 test("npm run moyai explains which key to set", () => {

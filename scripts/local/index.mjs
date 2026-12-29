@@ -29,7 +29,8 @@ if (!process.env.LITELLM_API_BASE) {
   for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"]) delete process.env[name]
 }
 
-const entries = await build(root)
+const cli = settings.interface === "cli"
+const entries = await build(root, cli)
 // Later launches reuse compiled server code and skip most of the parse time.
 module.enableCompileCache?.(join(home, "compile-cache"))
 process.env.NODE_COMPILE_CACHE = join(home, "compile-cache")
@@ -61,7 +62,6 @@ Object.assign(process.env, {
   LITELLM_API_KEY: gateway.key,
 })
 
-const cli = settings.interface === "cli"
 const sandboxes = new LocalSandboxes(entries.runner, home, cli)
 const { createServer } = await import(pathToFileURL(entries.server).href)
 const server = await createServer({ sandboxes })
@@ -82,11 +82,16 @@ await server.scheduler.syncAll()
 await server.app.listen({ port, host: "127.0.0.1" })
 
 // Runners must never outlive this process, whichever way it ends.
-process.on("exit", () => sandboxes.kill())
+process.on("exit", () => {
+  sandboxes.kill()
+  terminal?.kill()
+})
 let stopping = false
+let terminal
 async function stop(code) {
   if (stopping) process.exit(1)
   stopping = true
+  terminal?.kill()
   await server.close().catch(() => {})
   gateway.close()
   process.exit(code)
@@ -96,7 +101,7 @@ for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => stop(0))
 if (cli) {
   // The terminal app owns the keyboard, including Ctrl+C. Moyai stops when it exits.
   process.on("SIGINT", () => {})
-  const terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
+  terminal = spawn(process.execPath, [entries.cli, ...args.filter(arg => arg !== "--setup")], {
     stdio: "inherit", env: { ...process.env, MOYAI_URL: origin, MOYAI_CONFIG_DIR: join(home, "cli") },
   })
   terminal.once("exit", code => stop(code ?? 1))
