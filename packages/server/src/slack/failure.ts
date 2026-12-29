@@ -1,11 +1,14 @@
 import { profileModelPattern, type Run } from "@moyai/shared"
 
 const maxReasonChars = 300
+// The patterns below backtrack, so a huge error must not reach them whole.
+const maxErrorChars = 20_000
+const maxLineChars = 2_000
 const secrets = [
   // The words that follow a scheme's name in prose, as in "Bearer token is missing", are not its credential.
   /\b(?:Bearer|Basic)\s+(?:token\s+)?(?!(?:auth(?:entication|orization)?|tokens?|credentials?|scheme|header|is|was|not|required|missing|invalid|expired)(?![\w~+/=-]|\.\w))[\w.~+/=-]+/gi,
   // A labeled value can hold spaces or a scheme, so the rest of the line goes too. Counts such as "tokens: 210000" stay.
-  /(?!tokens["')]*\s*[:=]\s*\d[\d,.]*(?![\w~+/=-]))(?:api[_ -]?key|token|secret|password|passwd|credential|authorization|cookie|signature)s?["')]*(?:\s+(?:provided|received|used))?\s*[:=].*/gi,
+  /\b(?![\w-]*tokens["')\\]*\s*[:=]\s*\d[\d,.]*(?![\w~+/=-]))(?:api )?[\w-]*(?:key|token|secret|passw(?:or)?d|passphrase|pwd|credential|authorization|cookie|signature)[\w-]*["')\\]*(?:\s+(?:provided|received|used))?\s*[:=].*/gi,
   /\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|A[KS]IA|AIza)[\w.-]+/gi,
   // Long opaque values, such as key hashes.
   /\b(?=\w*\d)\w{24,}\b/g,
@@ -18,7 +21,7 @@ const internals = [
   /\bE(?:CONN[A-Z]+|HOST[A-Z]+|NET[A-Z]+|ADDR[A-Z]+|NOTFOUND|AI_AGAIN|TIMEDOUT|PIPE|NOENT|ACCES|PERM|EXIST|NOTDIR|ISDIR|MFILE|NOSPC|ROFS|BUSY|IO)\b/,
   /\b(?:\d{1,3}\.){3}\d{1,3}\b|\blocalhost\b|\b[\w-]+\.(?:internal|local|svc|cluster)\b/i,
   // API routes such as /v1/chat/completions are not file paths.
-  /(?:^|[\s'"`(=:])(?:(?:~|\.{1,2})\/[\w.@-]|\/(?:home|root|workspace|tmp|var|etc|usr|opt|app|run|proc|srv|mnt|dev|lib|bin|data|Users|private)\/)/,
+  /(?:^|[\s'"`(=:])(?:~|\.{1,2})?\/(?!(?:api|v\d\w*)\/)[\w.@-]+\/[\w.@-]/,
   /\bviolates [\w-]+ (?:\w+ )?constraint\b|\brelation "|\bsyntax error at or near\b|\bSQLSTATE\b|\bdeadlock detected\b/i,
   /\.(?:[cm]?[jt]sx?|py):\d+/,
 ]
@@ -39,7 +42,9 @@ function innermostMessage(error: string): string {
 /** One line saying why a run failed, safe to post as Slack text. Nothing when only internal diagnostics are left. */
 export function failureReason(error: string): string | undefined {
   // Format characters can hide text.
-  let line = innermostMessage(error).trim().replace(wrappers, "").split(/[\r\n]/, 1)[0].replace(/[\p{C}\s]+/gu, " ").trim()
+  let line = innermostMessage(error.slice(0, maxErrorChars)).trim().replace(wrappers, "").split(/[\r\n]/, 1)[0].replace(/[\p{C}\s]+/gu, " ").trim()
+  // Drop the last word of a cut line, since it could be part of a credential.
+  if (line.length > maxLineChars) line = line.slice(0, maxLineChars).replace(/\S+$/, "")
   if (internalFailure.test(error) || internals.some(pattern => pattern.test(line))) return
   line = line.replace(links, "[link]")
   for (const secret of secrets) line = line.replace(secret, "[redacted]")

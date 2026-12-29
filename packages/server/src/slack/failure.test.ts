@@ -35,7 +35,9 @@ test("labeled credentials are redacted while ordinary words and counts stay", ()
   for (const [error, reason] of [
     ["Rejected password=correct horse battery", "Rejected [redacted]"],
     ["Rejected password: 123456", "Rejected [redacted]"],
-    ['Rejected {"client_secret": "a b c"}', 'Rejected {"client_[redacted]'],
+    ['Rejected {"client_secret": "a b c"}', 'Rejected {"[redacted]'],
+    ['Rejected {\\"password\\":\\"abc\\"}', 'Rejected {\\"[redacted]'],
+    ["Rejected AWS_SECRET_ACCESS_KEY=abc/def", "Rejected [redacted]"],
     ["Rejected Authorization: Bearer abc", "Rejected [redacted]"],
     ["Rejected Authorization: Token abc def", "Rejected [redacted]"],
     ["Rejected Bearer token abc", "Rejected [redacted]"],
@@ -48,6 +50,15 @@ test("labeled credentials are redacted while ordinary words and counts stay", ()
     ["Too long (max_tokens=4096)", "Too long (max_tokens=4096)"],
     ["POST /v1/chat/completions is not supported", "POST /v1/chat/completions is not supported"],
   ]) assert.equal(notice(error), `The task failed: ${reason}`)
+})
+
+test("a huge error is cut before it is cleaned", () => {
+  const start = performance.now()
+  for (const error of ["a-".repeat(100_000), `Failed ${"key ".repeat(50_000)}`]) notice(error)
+  assert.ok(performance.now() - start < 1_000)
+  // The cut can fall inside a credential, which redaction then no longer recognizes.
+  const padding = "https://example.com/".padEnd(1_990, "x")
+  assert.equal(notice(`Failed ${padding} s${"k-live12345".repeat(5)}`), "The task failed: Failed [link]")
 })
 
 test("a posted reason has no links", () => {
@@ -66,6 +77,7 @@ test("internal diagnostics keep the generic notice", () => {
     "Could not reach moyai-postgres.moyai.svc",
     "ENOENT: no such file or directory, open '/home/agent/.codex/auth.json'",
     'duplicate key value violates unique constraint "runs_pkey"',
+    "Could not read /nix/store/config",
     "Unexpected token at lifecycle.ts:3201",
   ]) assert.equal(notice(error), undefined, error)
 })
