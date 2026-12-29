@@ -229,6 +229,11 @@ test("uses the apps on the computer when an admin allows it, and asks first if r
     assert.match(await answer(look), /^Used: /)
     assert.doesNotMatch(await answer(look), /Another Moyai session/)
 
+    // The test's home folder has no Chrome. The answer comes from the packaged tools, so they started.
+    const chrome = await start("USE browser_snapshot {}")
+    await settled(chrome)
+    assert.match(await answer(chrome), /^Used: .*does not have the Playwright Extension/s)
+
     await allow({ computerUse: false })
     const refused = await start("USE list_apps {}")
     await settled(refused)
