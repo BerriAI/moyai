@@ -1,5 +1,6 @@
 import React from "react"
 import { ArrowLeft } from "lucide-react"
+import type { GatewayMcpServer } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "../appRoute"
 import { ApiError, api } from "../v2-api"
@@ -7,7 +8,7 @@ import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 import { ConnectionOverview, connectionNames, type ConnectionStatus } from "./ConnectionOverview"
 import { GitHubAccess } from "./GitHubAccess"
 import { GitProviderAccess, gitProviders } from "./GitProviderAccess"
-import { LinearAccess } from "./LinearAccount"
+import { TrackerAccess } from "./TrackerAccess"
 import { PanelHeader, useLoad } from "./ManagementUI"
 import { OnePasswordConnection } from "./OnePasswordConnection"
 import { SlackAccess } from "./SlackAccount"
@@ -44,8 +45,22 @@ export function Connections({ provider, workspace, workspaceApps, allowOnePasswo
       <ConnectionList onSelect={provider => onSelect(provider)} />
       {admin && <ConnectionList workspace visible={provider => canManageWorkspaceApp(workspaceApps, provider)}
         allowOnePassword={allowOnePassword && canManageWorkspaceApp(workspaceApps, "onepassword")} onSelect={provider => onSelect(provider, true)} />}
-      <LinearAccess />
+      <Trackers />
     </div>
+}
+
+/** Tracker rows (Linear, Jira). They need the gateway's MCP servers, so load those here. */
+function Trackers() {
+  const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
+  const refresh = React.useCallback(async () => {
+    // A deployment without a gateway has no MCP servers; the rows still offer mentions.
+    try { setMcps((await api.listGatewayMcps()).mcps) } catch { /* ignore */ }
+  }, [])
+  React.useEffect(() => { void refresh() }, [refresh])
+  return <>
+    <TrackerAccess id="linear" servers={mcps} onToolsChanged={refresh} />
+    <TrackerAccess id="jira" servers={mcps} onToolsChanged={refresh} />
+  </>
 }
 
 function ProviderConnection({ provider, workspace, allowToolChoice, onBack, githubReturn, onGitHubReturnHandled, gitLabReturn, slackError, onSlackReturnHandled }: {

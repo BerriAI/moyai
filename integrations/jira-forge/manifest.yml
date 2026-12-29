@@ -1,0 +1,39 @@
+# Moyai's Jira agent app. `forge register` fills in app.id. See docs/connect-jira.md.
+app:
+  id: ari:cloud:ecosystem::app/REPLACE_ME
+permissions:
+  scopes: [read:app-system-token, read:jira-work, write:jira-work]
+remotes:
+  - key: moyai
+    baseUrl: https://moyai.example.com
+    operations: [compute, storage]
+resources:
+  - key: assets
+    path: static/assets
+modules:
+  rovo:agentConnector:
+    - key: moyai
+      name: Moyai
+      description: Works on the item and replies with the result.
+      icon: resource:assets;moyai.svg
+      productContexts: [jira]
+      protocols:
+        agent2Agent:
+          version: "1.0"
+          jsonRpcTransport:
+            endpoint: a2a
+  trigger:
+    - key: installed
+      endpoint: installed
+      events: [avi:forge:installed:app]
+  endpoint:
+    - key: a2a
+      remote: moyai
+      route: { path: /hooks/jira/a2a }
+      auth:
+        appSystemToken: { enabled: true }
+    - key: installed
+      remote: moyai
+      route: { path: /hooks/jira/installed }
+      auth:
+        appSystemToken: { enabled: true }

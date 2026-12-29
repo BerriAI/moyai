@@ -1,7 +1,4 @@
 .integration-access > svg { width: 23px; height: 23px; color: var(--ui-foreground); }
-.linear-installation { padding-block: 6px 12px; }
-.linear-installation > span:first-child { width: 23px; flex: none; }
-.linear-installation small { display: block; margin-top: 3px; color: var(--ui-muted); font-size: 13px; }
 .integration-link {
   text-align: left; padding-inline: 12px; margin-inline: -12px;
   width: calc(100% + 24px); border-radius: 10px;
@@ -50,6 +47,16 @@ a.integration-connect:hover { text-decoration: underline; text-underline-offset:
   .integration-link .management-row-copy { flex-basis: 0; }
   .integration-link small { white-space: normal; overflow-wrap: anywhere; }
 }
+.tracker-steps { list-style: none; margin: 0; padding: 0; border: 1px solid var(--ui-border); border-radius: 12px; }
+.tracker-steps li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 12px; padding: 16px; }
+.tracker-steps li + li { border-top: 1px solid var(--ui-border); }
+.tracker-steps li > span { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--ui-secondary); font-size: 12px; font-weight: 600; }
+.tracker-steps li[data-done] > span { color: var(--ui-success); }
+.tracker-steps li > div { display: grid; gap: 10px; justify-items: start; }
+.tracker-steps li p { color: var(--ui-muted); font-size: 13.5px; margin-top: -6px; }
+.tracker-steps .tracker-on { display: inline; margin-left: 8px; color: var(--ui-success); }
+.tracker-steps .tracker-place { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; margin: 0; color: var(--ui-foreground); }
+.tracker-steps .tracker-place-actions { display: flex; gap: 4px; flex-shrink: 0; }
 .teams-setup-code { display: grid; justify-items: start; gap: 10px; }
 .teams-setup-code strong { font-family: var(--font-mono, ui-monospace, monospace); font-size: 28px; letter-spacing: 0.12em; }
 .teams-setup-code p { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
