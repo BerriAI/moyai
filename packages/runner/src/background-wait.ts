@@ -100,6 +100,18 @@ async function readEnd(workspace: string, path: string, maxBytes: number) {
 
 type WatchedFile = "status_file" | "log_file"
 
+// Each refusal: the rule name recorded in telemetry and the opening of the sentence the agent reads.
+const rejections: Record<string, readonly [rule: string, says: string]> = {
+  INVALID_PATH: ["invalid_path", "the path contains '..', a backslash or a control character."],
+  OUTSIDE_WORKSPACE: ["outside_workspace", "the path is outside the workspace"],
+  PRIVATE_NAME: ["private_name", "the path part "],
+  ELOOP: ["linked", "the path is or passes through a symlink, or the file is hard-linked."],
+  EISDIR: ["not_regular_file", "the path is a directory or special file, not a regular file."],
+  EACCES: ["unreadable", "the file is not readable."],
+  EPERM: ["unreadable", "the file is not readable."],
+}
+const openFailed = ["open_failed", "the file could not be opened."] as const
+
 // Names the refused argument and the rule it broke, so one corrected call can
 // follow. Only the path part that matched a naming rule is echoed back.
 class WatchFileRejected extends Error {
@@ -107,16 +119,20 @@ class WatchFileRejected extends Error {
     const code = error instanceof AttachmentError ? error.code : undefined
     const part = code === "PRIVATE_NAME"
       ? relative(workspace, resolve(workspace, path)).split(sep).find(name => privateName.test(name)) : undefined
-    super(`Rejected ${argument}: ` + (
-      code === "INVALID_PATH" ? "the path contains '..', a backslash or a control character."
-      : code === "OUTSIDE_WORKSPACE" ? `the path is outside the workspace (${workspace}).`
-      : code === "PRIVATE_NAME" ? `the path part ${JSON.stringify(part ?? "")} is not allowed. No part of the path may start with a dot, ` +
+    const [, says] = (code !== undefined && Object.hasOwn(rejections, code) && rejections[code]) || openFailed
+    super(`Rejected ${argument}: ${says}` + (
+      code === "OUTSIDE_WORKSPACE" ? ` (${workspace}).`
+      : code === "PRIVATE_NAME" ? `${JSON.stringify(part ?? "")} is not allowed. No part of the path may start with a dot, ` +
         "be node_modules, contain \"credentials\" or \"secret\", or end in .pem, .key or .p12."
-      : code === "ELOOP" ? "the path is or passes through a symlink, or the file is hard-linked."
-      : code === "EISDIR" ? "the path is a directory or special file, not a regular file."
-      : code === "EACCES" || code === "EPERM" ? "the file is not readable."
-      : "the file could not be opened."))
+      : ""))
   }
+}
+
+// The refused argument and rule from a wait_for_task error, for telemetry. Never the path.
+export function watchRejectionRule(text: string) {
+  const match = /Rejected (status_file|log_file): ([^\n]*)/.exec(text)
+  const rule = match && [...Object.values(rejections), openFailed].find(([, says]) => match[2].startsWith(says))?.[0]
+  return rule ? `${match[1]}: ${rule}` : undefined
 }
 
 // A file that does not exist yet is the normal "still running" case. Any other
