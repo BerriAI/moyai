@@ -271,13 +271,13 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(unverified.isError, true)
   const unverifiedText = (unverified.content as { text: string }[])[0].text
   assert.match(unverifiedText, /^Moyai tool error: slack\.file_delivery_unconfirmed\nThe upload ran, but Moyai could not confirm/)
-  assert.match(unverifiedText, /Do not call send_file again for this file yet: a new call posts a duplicate\. First read the place this call posted to: the channel itself if you set topLevel or passed a channel without threadTs, otherwise the thread\. Resend only if the file is missing there\./)
+  assert.match(unverifiedText, /Do not call send_file again for this file yet: a new call posts a duplicate\. First read the place this call posted to: the channel itself if you set topLevel or named a channel other than this conversation's without threadTs, otherwise the thread \(the threadTs you passed, or this conversation's thread\)\. Resend only if the file is missing there\./)
   // A dropped connection says nothing about the upload either way, and gives the same resend rule.
   status = 0
   const dropped = await send()
   assert.equal(dropped.isError, true)
   assert.match((dropped.content as { text: string }[])[0].text,
-    /^Moyai tool error: slack\.file_delivery_unconfirmed\nThe connection to Moyai dropped.*may or may not have been posted.*otherwise the thread\. Resend only if the file is missing there\.$/)
+    /^Moyai tool error: slack\.file_delivery_unconfirmed\nThe connection to Moyai dropped.*may or may not have been posted.*or this conversation's thread\)\. Resend only if the file is missing there\.$/)
   status = 502
   const before = calls.length
   const invalid = await call("send_file", { path, text: "   " })
