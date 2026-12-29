@@ -224,6 +224,10 @@ export class LiteLLMGateway {
     return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
   }
 
+  async adminMcpEnabled() {
+    return (await this.options?.current({ fresh: true }))?.adminMcpEnabled === true
+  }
+
   async runnerAccess(
     userId: string | null, runId: string, traceparent: string, interactive = false,
     loginRevision?: string, skills?: SkillRef[], mcp?: "task" | "owner-task" | "automation" | "inherited" | { connectorId: string },
@@ -259,11 +263,14 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
+    // Never delegate an installation's shared credential to Admin MCP.
+    const adminMcp = interactive && !mcp && (perUser || (!!user.subject && !this.settings)) &&
+      await this.adminMcpEnabled()
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
     } else if (interactive) {
-      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser })
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, adminMcp })
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
@@ -271,12 +278,13 @@ export class LiteLLMGateway {
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
+      gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
-      gatewayMcpToken,
+      gatewayMcpToken, adminMcp,
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser

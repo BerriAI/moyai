@@ -861,7 +861,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     const response = await send(grant.tokens.bearerToken)
     if (response.status !== 401 || init.method !== "POST" || typeof init.body !== "string") return response
 
-    const mcp = path === "/mcp"
+    const mcp = path === "/mcp" || path === "/admin/mcp"
     if (mcp) {
       if (await gatewayBearerExpiry(response) !== "oidc") return response
     } else {

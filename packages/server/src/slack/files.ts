@@ -313,7 +313,8 @@ async function upload(
   access: SlackToolAccess, length: number, size: number, stream: Readable, signal: AbortSignal,
 ) {
   const input = await readMetadata(stream, length)
-  const { filename, requestId, text, ...target } = input
+  const { filename, requestId, text: caption, ...target } = input
+  const text = caption && access.withoutBroadcasts(caption)
   const resolved = await access.fileTarget(target)
   const { channel, threadTs, check } = resolved
   let { publisher } = resolved
@@ -434,7 +435,8 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
         }
         const signal = cancellation(reply)
         const access = await tools.access(request.headers.authorization)
-        if (!access || access.wake) throw new SlackAccessDenied("invalid_grant", "File unavailable in this conversation.")
+        // An automatic wake may share files too: fileTarget keeps it in the originating thread.
+        if (!access) throw new SlackAccessDenied("invalid_grant", "File unavailable in this conversation.")
         return await upload(access, length, size, request.body, signal)
       } catch (error) {
         if (error instanceof WorkspaceError && error.statusCode === 400) {

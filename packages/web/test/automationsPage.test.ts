@@ -3,9 +3,10 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { AutomationSchema, BotSchema, SessionSchema, type Automation, type Session } from "@moyai/shared"
+import { AutomationSchema, BotSchema, SessionSchema, type Automation, type HarnessEntry, type Session } from "@moyai/shared"
 import { createServer } from "vite"
 import type { AutomationRoute } from "../src/appRoute"
+import type { ModelItem } from "../src/v2-api"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string; pretendToBeVisual: boolean }) => { window: Window & typeof globalThis }
@@ -19,13 +20,21 @@ const run = SessionSchema.parse({
   id: "sess-1", title: "Nightly run", userId: "moe", modelId: "m", harnessId: "h", blueprintId: "b", automationId: "nightly", status: "paused", createdAt: stamp, updatedAt: stamp, lastActiveAt: stamp,
 })
 
-async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[] }) {
+const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }] as HarnessEntry[]
+const models = [{ id: "anthropic/claude-fable-5" }, { id: "bedrock/us.anthropic.claude-opus-5-6" }, { id: "openai/gpt-6.2-sol" }] as ModelItem[]
+const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
+
+async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; desktop?: Map<string, string>; models?: ModelItem[]; defaults?: typeof defaults | null }) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/automations", pretendToBeVisual: true })
+  if (options.desktop) window.moyaiDesktop = { notify() {}, setBadge() {}, onCommand: () => () => {} } as unknown as typeof window.moyaiDesktop
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  // jsdom does not lay out, so it has no scrolling.
+  window.Element.prototype.scrollIntoView = () => {}
   let automations = options.automations
   let failures = 0
   let setSessions!: (sessions: Session[]) => void
+  let setModels!: (models: ModelItem[]) => void
   const requests: { method: string; path: string; body?: Record<string, unknown> }[] = []
   const fetchStub = async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET"
@@ -51,6 +60,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     window, document: window.document, Event: window.Event, CustomEvent: window.CustomEvent, Element: window.Element, HTMLElement: window.HTMLElement,
     HTMLInputElement: window.HTMLInputElement, Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
     DocumentFragment: window.DocumentFragment, fetch: fetchStub, requestAnimationFrame: window.requestAnimationFrame.bind(window),
+    localStorage: options.desktop ? { getItem: (key: string) => options.desktop!.get(key) ?? null, setItem: (key: string, value: string) => void options.desktop!.set(key, value) } : window.localStorage,
     cancelAnimationFrame: window.cancelAnimationFrame.bind(window), getComputedStyle: window.getComputedStyle.bind(window), IS_REACT_ACT_ENVIRONMENT: true,
   }
   for (const [key, value] of Object.entries(globals)) {
@@ -71,8 +81,10 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     const [current, setCurrent] = React.useState(route)
     const [sessions, updateSessions] = React.useState(options.sessions ?? [run])
     route = current
+    const [catalog, updateCatalog] = React.useState(options.models ?? models)
     setSessions = updateSessions
-    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
+    setModels = updateCatalog
+    return React.createElement(AutomationsPage, { route: current, navigate: setCurrent, sessions, harnesses, models: catalog, defaults: options.defaults === undefined ? defaults : options.defaults ?? undefined, ownerName: "Moe", onOpenSession: id => opened.push(id), onRunStarted: () => {} })
   }
   await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Host))))
   const page = () => document.body.textContent ?? ""
@@ -92,7 +104,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     await until(() => client.isFetching() === 0)
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   }
-  return { page, click, until, settled, requests, opened, route: () => route, failures: () => failures, setSessions: (sessions: Session[]) => act(async () => setSessions(sessions)) }
+  return { page, click, until, settled, requests, opened, route: () => route, failures: () => failures, setSessions: (sessions: Session[]) => act(async () => setSessions(sessions)), setModels: (models: ModelItem[]) => act(async () => setModels(models)) }
 }
 
 const nightly = make({ id: "nightly", name: "Check the build", botId: "bot-1", lastRunAt: stamp, lastRunStatus: "failed", lastRunSessionId: "sess-1", lastRunError: "Could not clone" })
@@ -127,6 +139,50 @@ test("a refused run explains itself until the next action, and pausing saves", {
   assert.doesNotMatch(view.page(), /Not started/)
 })
 
+test("the desktop app remembers a muted automation, and the browser does not offer it", { timeout: 60000 }, async t => {
+  const bells = () => document.querySelectorAll('[aria-label="Notifications muted"]').length
+  const items = async () => {
+    const trigger = document.querySelector<HTMLButtonElement>('[aria-label="More actions"]')!
+    await act(async () => { trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+    return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+  }
+  const choose = async (label: string) => {
+    const item = (await items()).find(item => item.textContent === label)
+    assert.ok(item, label)
+    await act(async () => item.click())
+  }
+  // Each mount loads the app afresh, so only what was saved carries over, as when the app restarts.
+  const saved = new Map<string, string>()
+  const open = (t: TestContext) => mount(t, { automations: [make({})], route: { automationId: "inbox" }, desktop: saved })
+  await t.test("mute", async t => {
+    const view = await open(t)
+    assert.equal(bells(), 0)
+    await choose("Mute notifications")
+    assert.equal(bells(), 1)
+    await view.click("Automations")
+    assert.equal(bells(), 1)
+    await view.settled()
+  })
+  await t.test("unmute after a restart", async t => {
+    const view = await open(t)
+    assert.equal(bells(), 1)
+    await choose("Unmute notifications")
+    assert.equal(bells(), 0)
+    await view.settled()
+  })
+  await t.test("still unmuted after another restart", async t => {
+    const view = await open(t)
+    assert.equal(bells(), 0)
+    await view.settled()
+  })
+  await t.test("browser", async t => {
+    const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
+    assert.deepEqual((await items()).map(item => item.textContent), ["Edit", "Remove"])
+    await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+    await view.settled()
+  })
+})
+
 test("a failed refresh keeps known run outcomes and does not call a schedule unscheduled", { timeout: 20000 }, async t => {
   let failing = false
   const view = await mount(t, { automations: [nightly], route: { automationId: "nightly" }, fail: () => failing })
@@ -150,8 +206,133 @@ test("a new automation runs with Moyai by default and opens once saved", { timeo
   await view.click("Create automation")
   await view.until(() => view.route().automationId === "made")
   assert.equal(view.requests[0].body?.botId, null)
+  assert.equal(view.requests[0].body?.modelId, null)
+  assert.ok(!("harnessId" in view.requests[0].body!), "an untouched harness follows the server default")
   assert.equal(view.requests[0].body?.cronExpression, "0 9 * * 1")
   assert.match(view.page(), /Weekly account brief created/)
+})
+
+const choose = async (view: Awaited<ReturnType<typeof mount>>, picker: string, option: string) => {
+  await view.click(picker)
+  await view.until(() => [...document.querySelectorAll("[role=option]")].some(item => item.textContent?.includes(option)))
+  await act(async () => {
+    [...document.querySelectorAll<HTMLElement>("[role=option]")].find(item => item.textContent?.includes(option))!.click()
+  })
+}
+
+const edit = async (view: Awaited<ReturnType<typeof mount>>) => {
+  const trigger = document.querySelector<HTMLElement>('[aria-label="More actions"]')!
+  await act(async () => { trigger.focus(); trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+  await view.until(() => !!document.querySelector("[role=menuitem]"))
+  await act(async () => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find(item => item.textContent === "Edit")!.click())
+  await view.until(() => view.page().includes("Edit automation"))
+}
+
+test("an automation picks its own harness and model, and shows them", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
+  assert.match(view.page(), /Harness.*Claude Code.*Model.*Workspace default/)
+  await edit(view)
+  await choose(view, "Model", "claude-opus-5-6")
+  await view.click("Save changes")
+  await view.until(() => /Model.*bedrock\/us\.anthropic\.claude-opus-5-6/.test(view.page()) && view.page().includes("updated"))
+  assert.equal(view.requests.at(-1)?.body?.modelId, "bedrock/us.anthropic.claude-opus-5-6")
+  await view.settled()
+})
+
+test("another harness gets a model it can run, and going back returns to the workspace default", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
+  await edit(view)
+  await choose(view, "Harness", "Codex")
+  await view.until(() => !!document.querySelector('[aria-label="Model, openai/gpt-6.2-sol"]'))
+  await choose(view, "Harness", "Claude Code")
+  await view.until(() => !!document.querySelector('[aria-label^="Model, Workspace default"]'))
+  await choose(view, "Harness", "Codex")
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  const body = view.requests.at(-1)?.body
+  assert.deepEqual([body?.harnessId, body?.modelId], ["codex", "openai/gpt-6.2-sol"])
+  await view.settled()
+})
+
+test("a harness tried on the way does not pin a model, even when the default is not the first match", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" }, defaults: { harnessId: "claude-code", modelId: "bedrock/us.anthropic.claude-opus-5-6" } })
+  await edit(view)
+  await choose(view, "Harness", "Codex")
+  await view.until(() => !!document.querySelector('[aria-label="Model, openai/gpt-6.2-sol"]'))
+  await choose(view, "Harness", "Claude Code")
+  await view.until(() => !!document.querySelector('[aria-label^="Model, Workspace default"]'))
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.equal(view.requests.at(-1)?.body?.modelId, null)
+  await view.settled()
+})
+
+for (const [missing, options] of [["models", { models: [] as ModelItem[] }], ["workspace defaults", { defaults: null }]] as const) {
+  test(`without the ${missing}, a save leaves the harness and model alone`, { timeout: 20000 }, async t => {
+    const view = await mount(t, { automations: [make({ harnessId: "codex", modelId: "openai/gpt-6.2-sol" })], ...options })
+    await view.click("Triage inbox")
+    await edit(view)
+    assert.equal(document.querySelector('[aria-label^="Harness,"]'), null)
+    assert.match(view.page(), /Saving keeps the current harness/)
+    await view.click("Save changes")
+    await view.until(() => view.page().includes("updated"))
+    await view.click("Automations")
+    await view.click("New automation")
+    await view.click("Weekly account brief")
+    assert.equal(document.querySelector('[aria-label^="Harness,"], [aria-label^="Model,"]'), null)
+    assert.match(view.page(), /uses the workspace defaults/)
+    await view.click("Create automation")
+    await view.until(() => view.route().automationId === "made")
+    for (const { body } of view.requests) assert.ok(!("harnessId" in body!) && !("modelId" in body!))
+    await view.settled()
+  })
+
+  test(`without the ${missing}, a saved model can still go back to the workspace default`, { timeout: 20000 }, async t => {
+    const view = await mount(t, { automations: [make({ modelId: "gone/model" })], route: { automationId: "inbox" }, ...options })
+    await edit(view)
+    await choose(view, "Model", "Workspace default")
+    await choose(view, "Model", "gone/model")
+    await choose(view, "Model", "Workspace default")
+    await view.click("Save changes")
+    await view.until(() => view.page().includes("updated"))
+    assert.equal(view.requests.at(-1)?.body?.modelId, null)
+    assert.ok(!("harnessId" in view.requests.at(-1)!.body!))
+    await view.settled()
+  })
+}
+
+test("harness and model appear once the models load", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" }, models: [] })
+  await edit(view)
+  await view.setModels(models)
+  await choose(view, "Harness", "Codex")
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["codex", "openai/gpt-6.2-sol"])
+  await view.settled()
+})
+
+test("a saved model that cannot run on the workspace harness gives way to the workspace default", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ harnessId: "codex", modelId: "openai/gpt-6.2-sol" })], route: { automationId: "inbox" } })
+  await edit(view)
+  await choose(view, "Harness", "Claude Code")
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["claude-code", null])
+  await view.settled()
+})
+
+test("a bot's automation offers no harness or model and leaves the saved ones alone", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ botId: "bot-1", modelId: "openai/gpt-6.2-sol" })], route: { automationId: "inbox" } })
+  await view.until(() => view.page().includes("Build bot"))
+  assert.doesNotMatch(view.page(), /Harness/)
+  await edit(view)
+  assert.match(view.page(), /this bot’s harness, model and tools/)
+  assert.equal(document.querySelector('[aria-label^="Model"]'), null)
+  await view.click("Save changes")
+  await view.until(() => view.page().includes("updated"))
+  assert.ok(!("modelId" in view.requests.at(-1)!.body!) && !("harnessId" in view.requests.at(-1)!.body!))
+  await view.settled()
 })
 
 test("a failed load offers a retry, and an unknown link says so", { timeout: 20000 }, async t => {

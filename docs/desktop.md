@@ -23,6 +23,10 @@ The server must include this feature for browser sign-in, notifications and shor
 
 Closing the window keeps the app running so it can notify you. Quit with Cmd+Q.
 
+## Choose your notifications
+
+In the app, open **Settings > Notifications** to turn off every notification, or only those from automations or bots. Turn off **While Moyai is focused** to get notifications only when you are in another app. To mute one session, bot or automation, choose **Mute notifications** in its menu. A crossed-out bell marks what you muted. Muting also hides approval requests, but unread dots still appear. These choices are saved in the app on that computer, and the browser version of Moyai does not show them.
+
 ## How sign-in works
 
 The app opens your browser, where you sign in as usual and approve the app. The server encrypts that browser's Moyai session to a one-time key held by the app, and the browser passes it to the app on a loopback address. The app and that browser share one session: signing out of an SSO session in either ends both.

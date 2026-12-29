@@ -18,6 +18,7 @@ import {
   CODEX_BACKGROUND_WAIT_INSTRUCTIONS,
   backgroundWaitInstructions,
   registerBackgroundWait,
+  watchRejectionRule,
 } from "./background-wait.js"
 
 it("reports a wait before polling, but not when the status is already present", { timeout: 5000 }, async t => {
@@ -411,6 +412,36 @@ it("steers wait files away from /tmp before launch and explains how to recover f
   assert.ok(tool.description)
   assert.ok(tool.description.includes(workspace))
   assert.match(tool.description, /not .*\/tmp/)
+
+  // Each refusal names the argument and the rule it broke, so the next call can be the fix.
+  assert.match(message, /Rejected status_file: the path is outside the workspace/)
+  await mkdir(join(workspace, ".logs"))
+  await mkdir(join(workspace, "secret-scanner"))
+  await mkdir(join(workspace, "dir.status"))
+  await writeFile(join(workspace, "job.log"), "started\n")
+  await symlink(join(outside, "job.status"), join(workspace, "linked.status"))
+  for (const [args, reason, rule] of [
+    [{ status_file: join(workspace, ".logs", "job.status") }, /Rejected status_file: the path part "\.logs" is not allowed\. No part of the path may start with a dot/, "status_file: private_name"],
+    [{ status_file: "job.status", log_file: "secret-scanner/job.log" }, /Rejected log_file: the path part "secret-scanner" is not allowed/, "log_file: private_name"],
+    [{ status_file: "nope.status", log_file: "node_modules/job.log", pattern: "x" }, /Rejected log_file: the path part "node_modules"/, "log_file: private_name"],
+    [{ status_file: "../job.status" }, /Rejected status_file: the path contains '\.\.'/, "status_file: invalid_path"],
+    [{ status_file: "linked.status" }, /Rejected status_file: the path is or passes through a symlink/, "status_file: linked"],
+    [{ status_file: "dir.status" }, /Rejected status_file: the path is a directory/, "status_file: not_regular_file"],
+  ] as const) {
+    const result = await client.callTool({ name: "wait_for_task", arguments: { timeout_seconds: 5, ...args } })
+    assert.equal(result.isError, true, JSON.stringify(args))
+    const text = String((result.content as Array<{ text: string }>)[0].text)
+    assert.match(text, /^Moyai tool error: wait\.watch_file_rejected\nWatch regular, non-hidden files inside the workspace\. /)
+    assert.match(text, reason)
+    assert.match(text, /do not relaunch/i)
+    // Telemetry gets the argument and the rule, never the path.
+    assert.equal(watchRejectionRule(text), rule)
+  }
+  assert.equal(watchRejectionRule(message), "status_file: outside_workspace")
+  for (const [says, rule] of [["the file is not readable.", "unreadable"], ["the file could not be opened.", "open_failed"]]) {
+    assert.equal(watchRejectionRule(`Watch regular files. Rejected log_file: ${says} Create the files inside.`), "log_file: " + rule)
+  }
+  assert.equal(watchRejectionRule("Watch regular, non-hidden files inside the workspace."), undefined)
 
   await writeFile(join(workspace, "job.status"), "0")
   const accepted = await client.callTool({ name: "wait_for_task", arguments: { status_file: join(workspace, "job.status") } })

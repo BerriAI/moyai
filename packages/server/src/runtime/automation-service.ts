@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
+import { AutomationSchema, DEFAULT_HARNESSES, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -17,6 +17,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   prompt: true,
   conditionScript: true,
   harnessId: true,
+  modelId: true,
   blueprintId: true,
   maxConcurrency: true,
   enabled: true,
@@ -32,6 +33,7 @@ export type CreateAutomationInput = {
   timezone?: string
   webhookProvider?: "slack" | "webhook" | "github" | null
   harnessId?: string
+  modelId?: string | null
   blueprintId?: string
   maxConcurrency?: number
   enabled?: boolean
@@ -50,6 +52,12 @@ function serviceError(statusCode: number, message: string): Error & { statusCode
 function normalizedCondition(value: unknown): unknown {
   if (value === undefined || value === null) return null
   return typeof value === "string" && !value.trim() ? null : value
+}
+
+// Only a harness picked in this request is checked, so an automation whose saved
+// harness has since gone can still be edited or paused.
+function assertKnownHarness(id: unknown) {
+  if (id != null && !DEFAULT_HARNESSES.some(harness => harness.id === id)) throw serviceError(400, "Choose an available harness.")
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -162,6 +170,7 @@ export class AutomationService {
     body: Record<string, unknown>,
     defaults?: { harnessId?: string; blueprintId?: string },
   ): Promise<Automation> {
+    assertKnownHarness(body.harnessId)
     const now = new Date().toISOString()
     const fallbackHarness = defaults?.harnessId ?? (await resolveSessionDefaults(this.store, this.config)).harnessId
     const triggerType = body.triggerType ?? "cron"
@@ -180,6 +189,7 @@ export class AutomationService {
       prompt: body.prompt,
       conditionScript: normalizedCondition(body.conditionScript),
       harnessId: body.harnessId ?? fallbackHarness,
+      modelId: body.modelId ?? null,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
       enabled: body.enabled ?? true,
@@ -205,6 +215,7 @@ export class AutomationService {
     if (!parsed.success) {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
+    if (parsed.data.harnessId !== current.harnessId) assertKnownHarness(parsed.data.harnessId)
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
     const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
     // A GitHub filter, or a filter sent with a new trigger kind, replaces the old one
