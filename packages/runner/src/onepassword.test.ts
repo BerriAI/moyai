@@ -115,6 +115,11 @@ test("a lookup miss, a refused grant, a dropped connection and a cancelled turn 
   miss = { missing: "item", entries: [{ id: "i1", title: "Deploy key" }], more: true }
   assert.match(await said("list_onepassword", { vault: "v1", item: "deploy" }),
     /No unique item named "deploy" in that vault\. .*"id":"i1".* call list_onepassword with this vault and a query/)
+  miss = { missing: "vault", entries: [{ id: "v1", title: "Engineering" }], more: true }
+  assert.match(await said("list_onepassword", { vault: "eng" }), /call list_onepassword with a query to see them\.$/)
+  miss = { missing: "field", entries: [{ id: "f1", title: "password" }], more: true }
+  assert.match(await said("use_onepassword_field", { vault: "v1", item: "i1", field: "token" }),
+    /"id":"f1".* call list_onepassword with this vault and item to see them\.$/)
   miss = { missing: "field", entries: [] }
   assert.match(await said("use_onepassword_field", { vault: "v1", item: "i1", field: "token" }),
     /No unique field named "token" with a value in that item\. .*There are no fields with a value in that item to pick from\.$/)

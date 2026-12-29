@@ -32,7 +32,8 @@ function noMatch(input: z.infer<typeof OnePasswordRequest>, body: unknown) {
   const problem = name === undefined ? "An item needs its vault."
     : `No unique ${missing} named ${JSON.stringify(name)}${container}. Names must match a title exactly, including case.`
   if (!entries.length) return `${problem} There are no ${missing}s${container} to pick from.`
-  const rest = more ? ` More exist; call list_onepassword${missing === "item" ? " with this vault and a query" : ""} to see them.` : ""
+  const scope = missing === "vault" ? "with a query" : missing === "item" ? "with this vault and a query" : "with this vault and item"
+  const rest = more ? ` More exist; call list_onepassword ${scope} to see them.` : ""
   return `${problem} Retry with one of these ${missing} IDs: ${JSON.stringify(entries)}.${rest}`
 }
 

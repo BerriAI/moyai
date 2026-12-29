@@ -49,14 +49,15 @@ function page(entries: Named[], request: z.infer<typeof OnePasswordList>) {
 }
 
 // A miss names the level that did not resolve and the titles the agent can pick
-// from. These are the same titles a listing returns, never a field value.
+// from. These are the same titles a listing returns, never a field value. Close
+// titles come first, but they never hide the rest: `more` says when some are cut.
 function miss(missing: "vault" | "item" | "field", entries: Named[], name?: string) {
   const wanted = name?.toLowerCase()
-  const close = wanted ? entries.filter(entry => {
+  const isClose = (entry: Named) => {
     const title = entry.title.toLowerCase()
-    return title.includes(wanted) || (title && wanted.includes(title))
-  }) : []
-  const choices = close.length ? close : entries
+    return !!wanted && !!title && (title.includes(wanted) || wanted.includes(title))
+  }
+  const choices = [...entries.filter(isClose), ...entries.filter(entry => !isClose(entry))]
   return {
     missing,
     entries: choices.slice(0, 20).map(({ id, title }) => ({ id, title })),

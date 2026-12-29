@@ -98,9 +98,9 @@ test("a miss names the level and the titles to pick from, and never a field valu
   // A query that matches nothing is an empty page, not a miss.
   assert.deepEqual(await secrets.request(grant, { query: "nothing" }), { entries: [], nextOffset: undefined })
   assert.deepEqual(await secrets.request(grant, { vault: "Vault 4", query: "nothing" }), { entries: [], nextOffset: undefined })
-  // A wrong-case or partial name narrows the choices to the close titles.
+  // A wrong-case or partial name puts the close titles first without hiding the rest.
   assert.deepEqual(await secrets.request(grant, { vault: "vault 4" }), {
-    missing: "vault", entries: [{ id: "v4", title: "Vault 4" }], more: undefined,
+    missing: "vault", entries: [vaults[4], ...vaults.slice(0, 4)], more: undefined,
   })
   assert.deepEqual(await secrets.request(grant, { item: "Example" }), { missing: "vault", entries: vaults, more: undefined })
   assert.deepEqual(await secrets.request(grant, { vault: "v4", item: "example" }), {
@@ -118,6 +118,14 @@ test("a miss names the level and the titles to pick from, and never a field valu
   assert.ok(many && "missing" in many)
   assert.equal(many.entries.length, 20)
   assert.equal(many.more, true)
+  // A short incidental title is close to the name, yet the cut-off names are still announced.
+  reader.items.list = async () => ["A", ...Array.from({ length: 25 }, (_, i) => `Deploy ${i}`)]
+    .map(title => ({ id: title, title, state: ItemState.Active }))
+  const incidental = await secrets.request(grant, { vault: "v4", item: "Staging deploy" })
+  assert.ok(incidental && "missing" in incidental)
+  assert.deepEqual(incidental.entries.slice(0, 2).map(entry => entry.title), ["A", "Deploy 0"])
+  assert.equal(incidental.entries.length, 20)
+  assert.equal(incidental.more, true)
 })
 
 test("turn grants stop on replacement, disconnect and loss of the current human's access", async () => {
