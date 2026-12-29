@@ -37,7 +37,8 @@ const MAX_WRITE_BYTES = 256 * 1024
 const CALLBACK_REQUESTS = new Set(["/turns", "/git/push", "/git/rebase", "/acp/prepared-mcp-attach"])
 const TERMINAL = new Set(["complete", "error", "interrupted"])
 
-export const isLocalSandbox = (sandboxId: string) => sandboxId.startsWith(LOCAL_PREFIX)
+/** `npm run moyai` names its sandboxes local-<session>.<time>. Those are not on a connected computer. */
+export const isLocalSandbox = (sandboxId: string) => /^local-[\w-]+$/.test(sandboxId)
 export const localSandboxId = (sessionId: string) => LOCAL_PREFIX + sessionId
 
 /** Why anything but the owner's own message is refused in a session on their computer. Reading it stays allowed. */
