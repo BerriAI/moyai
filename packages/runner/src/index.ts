@@ -114,7 +114,7 @@ export interface RunnerOptions {
    * loopback requests, and the workspace folder outlives it. Defaults to MOYAI_RUNNER_LOCAL.
    */
   local?: boolean
-  /** The `x-moyai-local-key` header every request to a local runner must carry. Defaults to MOYAI_RUNNER_LOCAL_KEY. */
+  /** The `x-moyai-local-key` header a local runner requires, except on routes with a token of their own. Defaults to MOYAI_RUNNER_LOCAL_KEY. */
   localKey?: string
   /** Test seam: replaces fs.rm for restore workspace cleanup. */
   removeWorkspaceEntry?: typeof rm
@@ -240,6 +240,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!loopback(host) || (origin !== undefined && !loopback(origin.replace(/^https?:\/\//, "")))) {
       return reply.status(403).send({ error: "Forbidden" })
     }
+    if (request.routeOptions.config.ownToken) return
     const supplied = Buffer.from(String(request.headers["x-moyai-local-key"] ?? ""))
     const expected = Buffer.from(localKey ?? "")
     if (localKey !== undefined && (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))) {

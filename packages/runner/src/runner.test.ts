@@ -1998,6 +1998,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(await status({}), 401)
     assert.equal(await status({ "x-moyai-local-key": "another-key" }), 401)
     assert.equal(await status({ "x-moyai-local-key": "runner-key" }), 200)
+    // Agents call these with their own token and never hold the runner's key. 403 is that token's check answering.
+    for (const url of ["/background-wait/mcp", "/skills/mcp", "/publications/mcp", "/acp"]) {
+      assert.equal((await app.inject({ method: "POST", url, headers: { host: "localhost:4100" }, payload: {} })).statusCode, 403, url)
+    }
   })
 
   it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {
