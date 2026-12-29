@@ -82,6 +82,13 @@ export class LinearApi {
     return { appUserId: data.viewer.id, organizationId: data.organization.id, organizationName: data.organization.name }
   }
 
+  /** The person's email in Linear, which they proved by signing in. Undefined for apps and deactivated people. */
+  async userEmail(accessToken: string, userId: string): Promise<string | undefined> {
+    const { user } = await this.graphql<{ user: { email?: string; active?: boolean; app?: boolean } | null }>(
+      accessToken, "query MoyaiRequester($id: String!) { user(id: $id) { email active app } }", { id: userId })
+    return user?.active && !user.app ? user.email : undefined
+  }
+
   async createActivity(accessToken: string, agentSessionId: string, content: LinearActivityContent, ephemeral = false) {
     await this.graphql(accessToken,
       "mutation MoyaiActivity($input: AgentActivityCreateInput!) { agentActivityCreate(input: $input) { success } }",

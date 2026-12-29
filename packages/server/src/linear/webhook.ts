@@ -33,6 +33,8 @@ interface EventBase {
   issue?: LinearIssueRef
   /** Who delegated, mentioned or prompted, for the audit trail. */
   requester?: string
+  /** Their Linear user ID, for matching them to a Moyai user. */
+  requesterId?: string
 }
 
 export type LinearAgentEvent =
@@ -67,6 +69,7 @@ export function parseLinearAgentEvent(body: unknown): LinearAgentEvent | undefin
     organizationId, agentSessionId,
     ...(issueRef(session?.issue) && { issue: issueRef(session?.issue) }),
     ...(text(creator?.name) && { requester: text(creator?.name) }),
+    ...(text(creator?.id) && { requesterId: text(creator?.id) }),
   }
   if (payload.action === "created") {
     const comment = record(session?.comment)
@@ -80,8 +83,11 @@ export function parseLinearAgentEvent(body: unknown): LinearAgentEvent | undefin
     const content = record(activity?.content)
     const prompt = text(content?.body) ?? text(activity?.body)
     const user = record(activity?.user)
+    // Only the person who wrote this reply counts here, never whoever started the thread.
+    const { requesterId: _creator, ...rest } = base
+    const writer = text(user?.id) ?? text(activity?.userId)
     return prompt
-      ? { ...base, kind: "prompted", activityId, body: prompt, ...(text(user?.name) && { requester: text(user?.name) }) }
+      ? { ...rest, kind: "prompted", activityId, body: prompt, ...(text(user?.name) && { requester: text(user?.name) }), ...(writer && { requesterId: writer }) }
       : undefined
   }
   return undefined

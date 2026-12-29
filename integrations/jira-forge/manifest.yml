@@ -2,7 +2,7 @@
 app:
   id: ari:cloud:ecosystem::app/REPLACE_ME
 permissions:
-  scopes: [read:app-system-token, read:jira-work, write:jira-work]
+  scopes: [read:app-system-token, read:jira-user, read:jira-work, write:jira-work]
 remotes:
   - key: moyai
     baseUrl: https://moyai.example.com

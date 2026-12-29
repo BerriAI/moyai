@@ -16,7 +16,7 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
-  initiator?: { source: "web" | "github" | ChatSurfaceId; userId: string }
+  initiator?: { source: "web" | "github" | "linear" | "jira" | ChatSurfaceId; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">

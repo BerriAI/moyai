@@ -31,22 +31,27 @@ test("accepts only tokens Atlassian signed for this app", async () => {
 async function setup() {
   const store = new MemoryStore()
   await store.upsertBot(BotSchema.parse({ id: "bot-1", name: "Moyai", ownerId: "admin", createdAt: now, updatedAt: now }))
+  const people = new Map([["dana@acme.test", { userId: "dana", teamId: "t1" }]])
+  const runs: any[] = []
   const prompts: string[] = [], turns: string[] = [], stopped: string[] = []
   const comments: { url: string; auth: string; body: string }[] = []
   /** HTTP statuses the next comment posts fail with, consumed in order. */
   const rejections: number[] = []
+  /** HTTP statuses the next requester lookups fail with, consumed in order. */
+  const userLookups: number[] = []
   let watches = 0
   let receive: (event: SessionEvent) => void = () => {}
   let failWatch: (error: Error) => void = () => {}
   const orchestrator = {
     async startTask(input: { prompt: string }) {
       prompts.push(input.prompt)
+      runs.push(input)
       await new Promise(resolve => setImmediate(resolve))
-      const session = await store.createSession(SessionSchema.parse({ id: "sess-1", title: "Jira", userId: "admin", botId: "bot-1", harnessId: "claude-code",
-        blueprintId: "portable-default", modelId: "model", createdAt: now, updatedAt: now, lastActiveAt: now })).catch(() => store.getSession("sess-1"))
-      return { session, run: { id: "run-1" } }
+      const session = await store.createSession(SessionSchema.parse({ id: `sess-${prompts.length}`, title: "Jira", userId: runs.at(-1).userId, botId: runs.at(-1).bot?.id ?? null, harnessId: "claude-code",
+        blueprintId: "portable-default", modelId: "model", createdAt: now, updatedAt: now, lastActiveAt: now }))
+      return { session, run: { id: `run-${prompts.length}` } }
     },
-    async startTurn(input: { prompt: string }) { turns.push(input.prompt); return { run: { id: `turn-${turns.length}` } } },
+    async startTurn(input: { prompt: string }) { turns.push(input.prompt); runs.push(input); return { run: { id: `turn-${turns.length}` } } },
     watchEvents(_id: string, _after: number, listener: typeof receive, onError: typeof failWatch) { watches++; receive = listener; failWatch = onError; return () => {} },
     async interruptSession(id: string) { stopped.push(id); return true },
   } as unknown as JiraOrchestrator
@@ -54,19 +59,26 @@ async function setup() {
   const gates: (() => Promise<unknown>)[] = []
   const fetcher = (async (url: string, init?: RequestInit) => {
     if (url.endsWith("/serverInfo")) return Response.json({ baseUrl: "https://acme.atlassian.net" })
+    const accountId = URL.parse(url)?.searchParams.get("accountId")
+    if (accountId) {
+      const status = userLookups.shift()
+      if (status) return new Response(null, { status })
+      return Response.json({ accountId, active: true, accountType: "atlassian", ...(accountId === "acc-dana" && { emailAddress: "dana@acme.test" }) })
+    }
     await gates.shift()?.()
     const status = rejections.shift()
     if (status) return new Response(null, { status })
     comments.push({ url, auth: (init!.headers as Record<string, string>).authorization!, body: String(init!.body) })
     return Response.json({ id: "c1" })
   }) as typeof fetch
-  const agent = new JiraAgent({ publicUrl: "https://moyai.test", sessionSecret: "test-only-session-secret-32-characters", retryMs: 5 }, store, orchestrator, fetcher)
+  const agent = new JiraAgent({ publicUrl: "https://moyai.test", sessionSecret: "test-only-session-secret-32-characters", retryMs: 5,
+    findRequester: async email => people.get(email ?? "") }, store, orchestrator, fetcher)
   const rpc = async (method: string, params: object, from = caller, token = "system-1") => await agent.rpc({ jsonrpc: "2.0", id: 1, method, params }, from, token) as any
-  const mention = (messageId = "m1") => rpc("SendMessage", { message: { messageId, role: "ROLE_USER", parts: [{ text: "You were mentioned." }, { data: {
-    invocationType: "ISSUE_COMMENT_MENTION", issue: { id: "10042", fields: { key: "PAY-42", summary: "Refund fails", description: "500 on refund" } }, comment: { id: "1", body: "@Moyai fix this" } } }] } })
+  const mention = (messageId = "m1", userAccountId?: string) => rpc("SendMessage", { message: { messageId, role: "ROLE_USER", parts: [{ text: "You were mentioned." }, { data: {
+    ...(userAccountId && { userAccountId }), invocationType: "ISSUE_COMMENT_MENTION", issue: { id: "10042", fields: { key: "PAY-42", summary: "Refund fails", description: "500 on refund" } }, comment: { id: "1", body: "@Moyai fix this" } } }] } })
   const emit = (runId: string, kind: string, payload: object) => receive({ id: "e", sessionId: "sess-1", runId, seq: 1, kind, payload, createdAt: now } as SessionEvent)
   const until = async (done: () => Promise<boolean>) => { for (let i = 0; i < 100 && !await done(); i++) await new Promise(r => setTimeout(r, 5)) }
-  return { agent, store, rpc, mention, emit, until, prompts, turns, stopped, comments, rejections, gates, watchCount: () => watches, failWatch: (error: Error) => failWatch(error) }
+  return { people, runs, agent, store, rpc, mention, emit, until, prompts, turns, stopped, comments, rejections, gates, userLookups, watchCount: () => watches, failWatch: (error: Error) => failWatch(error) }
 }
 
 test("a mention starts one session, and the answer reaches Jira's panel and the work item", async () => {
@@ -303,6 +315,48 @@ test("cancelling stops the session, and a reinstall has to be linked again", asy
   assert.equal((await t.rpc("CancelTask", { id: task.id })).error.code, -32002)
   await t.agent.installed({ ...caller, installationId: "inst-2" })
   assert.equal((await t.agent.sites())[0]!.botId, undefined)
+})
+
+test("a transient requester lookup failure fails the request instead of running as the bot", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  // A retry could match Dana and dedup under a different conversation key, so the message fails now.
+  t.userLookups.push(500)
+  assert.equal((await t.mention("m1", "acc-dana")).error.code, -32603)
+  assert.equal(t.prompts.length, 0)
+  // Jira retries the same message; the lookup now matches and exactly one session starts, as Dana.
+  const { task } = (await t.mention("m1", "acc-dana")).result
+  assert.equal(task.status.state, "TASK_STATE_WORKING")
+  assert.equal(t.prompts.length, 1)
+  assert.equal(t.runs[0].userId, "dana")
+  // A deterministic rejection (Jira hides the person) still falls back to the bot.
+  t.userLookups.push(404)
+  await t.mention("m2", "acc-dana")
+  assert.equal(t.runs[1].userId, "admin")
+  assert.equal(t.runs[1].bot.id, "bot-1")
+})
+
+test("someone with a Moyai account gets their own session and access, and others get the bot", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention("m1", "acc-dana")).result
+  assert.deepEqual([t.runs[0].userId, t.runs[0].initiator, t.runs[0].bot, t.runs[0].background, t.runs[0].interactive], ["dana", { source: "jira", userId: "dana" }, undefined, undefined, true])
+  await t.mention("m2", "acc-hidden-email")
+  assert.deepEqual([t.runs[1].userId, t.runs[1].initiator, t.runs[1].bot.id, t.runs[1].background, t.runs[1].interactive], ["admin", undefined, "bot-1", true, undefined])
+
+  const followUp = (messageId: string) => t.rpc("SendMessage", { message: { messageId, contextId: task.contextId, parts: [{ text: "And a test" }] } })
+  await followUp("m3")
+  assert.deepEqual([t.runs[2].sessionId, t.runs[2].userId, t.runs[2].initiator, t.runs[2].interactive], ["sess-1", "dana", { source: "jira", userId: "dana" }, true])
+  t.people.clear()
+  assert.equal((await followUp("m4")).result.task.status.state, "TASK_STATE_FAILED")
+  assert.equal(t.runs.length, 3)
+  // The email later verified on another Moyai account matches nobody: the
+  // conversation stays with whoever started it, never the new account.
+  t.people.set("dana@acme.test", { userId: "mallory", teamId: "t2" })
+  assert.equal((await followUp("m5")).result.task.status.state, "TASK_STATE_FAILED")
+  assert.equal(t.runs.length, 3)
 })
 
 test("untrusted Jira text cannot close the jira-context fence, even reassembled", async () => {

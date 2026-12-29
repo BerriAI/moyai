@@ -132,7 +132,7 @@ export interface AuthoredMessage {
 export const PARTICIPATED_LIMIT = 50
 
 interface TurnInput {
-  initiator?: { source: "web" | "github" | ChatSurfaceId; userId: string | null }
+  initiator?: { source: "web" | "github" | "linear" | "jira" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
@@ -1226,7 +1226,7 @@ export class SessionOrchestrator {
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
-          title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+          title: automation ? `[Auto] ${automation.name}` : bot ? `${bot.name}: ${summary}` : summary,
           // Standalone work follows the bot's setting now, not the chat its result goes to.
           ...(!input.parentSessionId && bot && { incognito: bot.incognito ?? false }),
           harnessId: bot?.harnessId ?? automation?.harnessId,
