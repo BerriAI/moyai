@@ -61,7 +61,7 @@ const slackAvatarErrorClasses = [
 const browserErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed", "computer.browser_network_error",
-  "computer.browser_locator_timeout", "computer.browser_locator_ambiguous", "computer.browser_element_detached",
+  "computer.browser_locator_timeout", "computer.browser_locator_not_found", "computer.browser_locator_ambiguous", "computer.browser_element_detached",
   "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
   "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
 ] as const
@@ -102,6 +102,7 @@ const computerErrorClasses = [
   "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
   "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
+  "computer.desktop_app_unavailable", "computer.desktop_state_required", "computer.desktop_invalid_arguments",
 ] as const
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
@@ -158,6 +159,13 @@ for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
     toolClasses.set("mcp__orchestration__" + name, orchestrationClasses)
     toolClasses.set("orchestration: " + name, orchestrationClasses)
   }
+}
+
+// The user or the end of the turn stopped these calls. The tool did not fail.
+const cancelledClasses = new Set<string>(["computer.cancelled", "onepassword.cancelled", "image.cancelled", "wait.watch_cancelled"])
+
+export function isCancelledToolClass(errorClass: string | undefined) {
+  return !!errorClass && cancelledClasses.has(errorClass)
 }
 
 const maxClassLength = 128
@@ -266,13 +274,22 @@ export function invalidArgumentFields(text: string) {
     const issue = invalidArgumentIssue.exec(line.trimEnd())
     if (!issue || issue[2].length > 64) break
     const types = /^Expected (\w{1,32}), received (\w{1,32})$/.exec(issue[1])
+    const bound = /^Number must be (less|greater) than (or equal to )?(-?\d{1,16})$/.exec(issue[1])
     fields.push(schemaFieldPath(issue[2]) + ": " + (issue[1] === "Required" ? "required"
-      : types ? `expected ${types[1]}, received ${types[2]}` : "invalid"))
+      : types ? `expected ${types[1]}, received ${types[2]}`
+      : bound ? `expected ${bound[1] === "less" ? "<" : ">"}${bound[2] ? "=" : ""}${bound[3]}` : "invalid"))
   }
   return fields.length ? fields.join("; ") : undefined
 }
 
-export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "TaskStop", text: string) {
+  if (name === "TaskStop") {
+    // The harness refuses to stop a background task that already ended or that
+    // it no longer tracks. Nothing was left running, but the call did fail.
+    if (/\b(?:is not running|not (?:currently )?running|already (?:completed|stopped|finished|exited|killed))\b/i.test(text)) return "task_stop.not_running"
+    if (/\bno (?:task|shell|agent) found\b/i.test(text)) return "task_stop.not_found"
+    return
+  }
   if (name === "Read") {
     if (/\b(?:ENOENT|no such file or directory|file (?:does not exist|not found))\b/i.test(text)) return "read.not_found"
     if (/\b(?:EISDIR|is a directory)\b/i.test(text)) return "read.is_directory"

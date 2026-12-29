@@ -47,7 +47,7 @@ export function ManagementDialog({ open, onOpenChange, title, description, icon,
 }
 
 export function PanelHeader({ title, description, children, as: Heading = "h1" }: {
-  title: string; description?: string; children?: React.ReactNode; as?: "h1" | "h2" | "h3";
+  title: React.ReactNode; description?: string; children?: React.ReactNode; as?: "h1" | "h2" | "h3";
 }) {
   return <header className="management-heading">
     <div><Heading>{title}</Heading>{description && <p>{description}</p>}</div>

@@ -30,6 +30,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/customizations/skills/v1.0-helper%2F%E2%9C%A8", { tab: "customizations", section: "skills", skillName: "v1.0-helper/✨", q: "" }],
     ["/settings/connections", { tab: "settings", section: "connections" }],
     ["/settings/connections?provider=github&view=account", { tab: "settings", section: "connections", provider: "github" }],
+    ["/customizations/agents?q=help", { tab: "customizations", section: "agents", q: "help" }],
     ["/customizations/mcp", { tab: "customizations", section: "mcp", q: "" }],
     ["/customizations/mcp?q=tickets", { tab: "customizations", section: "mcp", q: "tickets" }],
     ["/settings", { tab: "settings", section: "profile" }],

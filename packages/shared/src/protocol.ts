@@ -152,6 +152,7 @@ export const RunnerTurnRequestSchema = z.object({
   workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
+  adminMcp: z.boolean().optional(),
   gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   gatewayScriptToken: z.string().min(1).optional(),

@@ -11,9 +11,46 @@ Moyai runs coding harnesses (**Claude Code, Codex, Hermes, OpenCode, Pi, GitHub 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](packages)
 [![Kubernetes](https://img.shields.io/badge/Deploy-Helm%20%2B%20Kubernetes-326CE5?logo=kubernetes&logoColor=white)](docs/deploy.md)
 
-[Deploy on Kubernetes](docs/deploy.md) · [macOS desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Docs](docs)
+[Run locally](#run-locally) · [Deploy on Kubernetes](docs/deploy.md) · [macOS desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Docs](docs)
 
 </div>
+
+## Run locally
+
+Run the same web app, harnesses and sessions on your own machine with one command. No Docker, Kubernetes, database, sign-in or separate gateway. You need Node.js 22 or newer and a model key.
+
+```bash
+npm ci
+export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
+npm run moyai
+```
+
+Without a checkout, the same thing is one command. It needs only Node.js 22 or later:
+
+```bash
+npx @berriai/moyai
+```
+
+The first run asks two questions, picked with the arrow keys, and saves the answers in `~/.moyai/settings.json`: whether models come from the keys above or from an AI gateway you already run, and whether to use Moyai in the browser or in the terminal. Run `npm run moyai -- --setup` (or `npx @berriai/moyai --setup`) to change them, or edit the file:
+
+```json
+{
+  "interface": "browser",
+  "gateway": { "baseUrl": "https://litellm.example.com", "signIn": "sso" }
+}
+```
+
+`interface` is `browser` or `cli`. Leave out `gateway` to use your Anthropic and OpenAI keys. With `"signIn": "sso"` no key is stored: Moyai sends you to the gateway to sign in and uses your own models and tools there. This needs a LiteLLM gateway with hosted sign-in. A sign-in lasts until Moyai stops, so each launch signs in again. Use `"signIn": "key"` with an `"apiKey"` for a gateway key instead. In the browser, open the `127.0.0.1` link it prints. In the terminal, `/browser` opens the web app, and arguments after `--` go to the [CLI](docs/cli.md), for example `npm run moyai -- -p "fix the failing test"`. The first run also builds the app, which takes about a minute. After that it starts in one to two seconds.
+
+- **Harnesses.** Claude Code and Codex come with the checkout. Other harnesses show up when their command is on your `PATH`.
+- **Models.** Your keys stay in the launcher. Harnesses get a per-run token for a loopback relay that forwards to Anthropic and OpenAI. A saved gateway, or `LITELLM_API_BASE` and `LITELLM_API_KEY` for one run, replaces the relay.
+- **Sandbox.** Each session runs in its own runner process and its own folder under `~/.moyai/sessions`. The folder is the workspace: pausing or restarting never replaces it with an older checkpoint. This is not an isolation boundary: the agent runs as you, with your files, credentials and network. Use the [Kubernetes deployment](docs/deploy.md) when you need isolation.
+- **What is left out.** Sign-in, teams, roles, Slack and Teams. You are the only user and the app only answers on `127.0.0.1`.
+- **Sessions.** Chats are kept in memory and end when you stop Moyai. Their files stay in `~/.moyai/sessions`. Set `DATABASE_URL` to a PostgreSQL database to keep chats across restarts.
+
+Set `PORT` to change the port (default 8787) and `MOYAI_HOME` to move `~/.moyai`. Run `npm run build` after pulling new code.
+
+## Cloud architecture
 
 ```mermaid
 flowchart LR
@@ -45,7 +82,7 @@ flowchart LR
 
 ---
 
-## Quick start
+## Kubernetes quick start
 
 To evaluate Moyai, deploy it with Temporal, OpenSandbox, and a bundled PostgreSQL on any Kubernetes cluster with one command. The bundled PostgreSQL has one pod, one volume, and no backups; for production, use [external PostgreSQL](docs/deploy.md#deploy-for-production).
 

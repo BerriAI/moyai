@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
+import { createHash, createPublicKey, randomUUID, timingSafeEqual, verify } from "node:crypto"
 import { execFile } from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { lstatSync, realpathSync } from "node:fs"
@@ -12,6 +12,7 @@ import websocket from "@fastify/websocket"
 import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
+  TEST_PASSWORD_TOOL,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
@@ -41,7 +42,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
+import { agentIsolation, browserUid, isolatedHarness, resetAgent, resetBrowser, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -116,6 +117,13 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  /**
+   * The runner serves a person's own machine instead of a sandbox: it only answers
+   * loopback requests, and the workspace folder outlives it. Defaults to MOYAI_RUNNER_LOCAL.
+   */
+  local?: boolean
+  /** The `x-moyai-local-key` header a local runner requires, except on routes with a token of their own. Defaults to MOYAI_RUNNER_LOCAL_KEY. */
+  localKey?: string
   /** Test seam: replaces fs.rm for restore workspace cleanup. */
   removeWorkspaceEntry?: typeof rm
   preparationTimeoutMs?: number
@@ -131,6 +139,20 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 }
 
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
+
+// Also catches a password copied out of a larger secret, such as a database URL or JSON credentials.
+// Short values are skipped because they turn up inside unrelated secrets by chance.
+function matchesSecret(value: string, secrets: readonly string[]) {
+  const quoted = JSON.stringify(value).slice(1, -1)
+  return secrets.some(secret => {
+    if (!secret) return false
+    if (value.includes(secret)) return true
+    const decoded = secret.replace(/(?:%[0-9a-f]{2})+/gi, part => {
+      try { return decodeURIComponent(part) } catch { return part }
+    })
+    return value.length >= 8 && [secret, decoded].some(text => text.includes(value) || text.includes(quoted))
+  })
+}
 
 function collectTurnSecrets(req: {
   nativeStateKey?: string
@@ -239,6 +261,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
+  const localRunner = options.local ?? process.env.MOYAI_RUNNER_LOCAL === "true"
+  const localKey = options.localKey ?? process.env.MOYAI_RUNNER_LOCAL_KEY
+  // Agents inherit this environment.
+  delete process.env.MOYAI_RUNNER_LOCAL_KEY
+  // No network boundary surrounds a local runner, so another user of the computer or a web page
+  // could otherwise reach it directly, or by pointing its own hostname at loopback.
+  if (localRunner) app.addHook("onRequest", async (request, reply) => {
+    const loopback = (value?: string) => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(value ?? "")
+    const { host, origin } = request.headers
+    if (!loopback(host) || (origin !== undefined && !loopback(origin.replace(/^https?:\/\//, "")))) {
+      return reply.status(403).send({ error: "Forbidden" })
+    }
+    if (request.routeOptions.config.ownToken) return
+    const supplied = Buffer.from(String(request.headers["x-moyai-local-key"] ?? ""))
+    const expected = Buffer.from(localKey ?? "")
+    if (localKey !== undefined && (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))) {
+      return reply.status(401).send({ error: "Unauthorized" })
+    }
+  })
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url
     const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
@@ -267,6 +308,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
+    if (agentIsolation) await resetBrowser()
     // These watch a sandbox's own memory limit. A computer's operating system already does this job.
     if (projectDir) return
     memoryMonitor = startMemoryMonitor({
@@ -276,8 +318,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     })
     const runnerUid = process.getuid?.()
     oomGuard = startOomGuard({
-      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
-      protectUid: agentIsolation ? runnerUid : undefined,
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers and the desktop browser alone.
+      protectUids: agentIsolation && runnerUid !== undefined ? [runnerUid, browserUid] : [],
       harnessPids: () => bridge.harnessPids(),
       protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
@@ -303,7 +345,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const computer = options._computer !== undefined
     ? options._computer
     : projectDir ? process.env.MOYAI_LOCAL_COMPUTER ? registerLocalComputer(app, process.env.MOYAI_LOCAL_COMPUTER) : undefined
-    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app, workspaceDir) : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture, projectDir)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia, projectDir)
   let turn: TurnStream | undefined
@@ -443,7 +485,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const body = request.body as {
       runId?: unknown; sessionId?: unknown; writerEpoch?: unknown
-      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; slackToken?: unknown
+      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; adminMcp?: unknown; slackToken?: unknown
       admissionScope?: unknown
     } | null | undefined
     if (!body || typeof body.runId !== "string" || !body.runId
@@ -476,7 +518,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       attached: bridge.earlyAttachPreparedMcp({
         ...binding,
         gatewayBaseUrl: body.gatewayBaseUrl,
-        gatewayMcpToken,
+        gatewayMcpToken, adminMcp: body.adminMcp === true,
         slack, slackFiles: files,
       }),
       expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
@@ -940,6 +982,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    if (!bridge.mayDecide(approvalId, request.headers["x-moyai-computer"])) return reply.status(403).send({ ok: false })
     // A replay must match the whole decision, including Always allow, to be acknowledged.
     const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
@@ -1174,7 +1217,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           previousPrincipal = parsed.initiatorUserId ?? null
           nativeStateKey = parsed.nativeStateKey
           if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
-          if (parsed.restoreUrl) {
+          // A local session folder outlives its runner and holds files no checkpoint has,
+          // so it is the workspace. Only an empty or half-restored folder is restored.
+          const keepFolder = localRunner && !isRestorePending() &&
+            (await readdir(workspaceDir).catch(() => [])).length > 0
+          if (parsed.restoreUrl && !keepFolder) {
             if (!principalChanged) await resetAgent()
             await bridge.clear()
             let nativeRestored = false
@@ -1325,19 +1372,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             message => stream.emit({ type: "status", message }, secrets))
           if (slack) {
             additionalServers.slack = slack
-            if (parsed.slackScope !== "wake") {
-              let files
-              if (reuseFiles && pending?.files && !pending.cancel.signal.aborted) {
-                files = pending.files
-                adoptedPreparedMcp = true
-                if (preparedMcp === pending) preparedMcp = undefined
-              }
-              controller.signal.throwIfAborted()
-              files ??= attachments.begin(slack, controller.signal)
-              if (files) {
-                attachments.setOrigin(parsed.slackOrigin)
-                additionalServers.slack_files = files
-              }
+            let files
+            if (reuseFiles && pending?.files && !pending.cancel.signal.aborted) {
+              files = pending.files
+              adoptedPreparedMcp = true
+              if (preparedMcp === pending) preparedMcp = undefined
+            }
+            controller.signal.throwIfAborted()
+            files ??= attachments.begin(slack, controller.signal)
+            if (files) {
+              attachments.setTurn({ origin: parsed.slackOrigin, sendOnly: parsed.slackScope === "wake" })
+              additionalServers.slack_files = files
             }
           }
           controller.signal.throwIfAborted()
@@ -1351,7 +1396,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           delete parsed.publication
           const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
-          const local = computer?.begin(parsed, controller.signal)
+          const local = computer?.begin(parsed, controller.signal, {
+            isSecret: password => matchesSecret(password, secrets),
+            ask: (site, password, signal, timeoutMs) => bridge.askOwner({
+              toolName: TEST_PASSWORD_TOOL,
+              summary: `Type ${JSON.stringify(password)} into the password field on ${site}. Approve it only if this password is fake. ` +
+                "The agent can then use it on this site again without asking.",
+            }, {
+              sessionId: parsed.sessionId, runId: parsed.runId, ownerKey: parsed.computerKey!, signal: controller.signal, emit,
+              onExpiry: approvalId => stream.trackApprovalExpiry(approvalId),
+            }, signal, timeoutMs),
+          })
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
           if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")

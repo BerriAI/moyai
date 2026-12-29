@@ -1547,12 +1547,13 @@ describe("ACP process reuse", () => {
       "prompt should still be dispatched on the prepared process")
   })
 
-  for (const { refuse, github, refuseDelegation } of [
-    { refuse: false }, { refuse: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
+  for (const { refuse, github, refuseDelegation, wake } of [
+    { refuse: false }, { refuse: true }, { refuse: false, wake: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
   ]) it(
     refuseDelegation ? "disposes prepared MCP when admission-time delegation attachment is refused" :
       github ? "adopts a prepared GitHub-enabled Slack turn with live delegation tools" :
       refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
+      wake ? "lets a resumed Slack turn send files, and only send them" :
         "adopts a prepared Slack turn with the same live slack_files registration", async t => {
     const token = randomUUID()
     const upstream = createServer(async (request, response) => {
@@ -1590,7 +1591,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: "Continue the Slack turn", slackToken: randomUUID(),
+      prompt: "Continue the Slack turn", slackToken: randomUUID(), ...(wake && { slackScope: "wake" as const, slackOrigin: true }),
       ...(github && {
         delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
         env: { GH_TOKEN: token, GITHUB_TOKEN: token },
@@ -1625,7 +1626,7 @@ describe("ACP process reuse", () => {
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
-    const slackFiles = "download_file,download_profile_picture,send_file"
+    const slackFiles = wake ? "send_file" : "download_file,download_profile_picture,send_file"
     assert.equal(events.find(event => event.type === "complete")?.text,
       github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
@@ -1808,7 +1809,8 @@ describe("ACP process reuse", () => {
       t.diagnostic(`${rejection}: harness setup ${setupMs} ms; MCP DELETE finished at prompt: ${cleanupFinishedAtPrompt}`)
       assert.ok(native && native !== `native-${prepared.pid}`, "a fresh process must receive the prompt")
       assert.equal(cleanupFinishedAtPrompt, false, "the prompt must not wait for MCP DELETE")
-      assert.ok(setupMs !== undefined && setupMs < (rejection === "early_attach_timeout" ? 4_500 : 2_000))
+      // Neither fallback waits on the stalled attach: a fresh adapter is ready sooner.
+      assert.ok(setupMs !== undefined && setupMs < 2_000)
       const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
       assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], rejection)
       await cleanupStarted
@@ -3886,6 +3888,12 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
+      { name: "mcp__wait__wait_for_task", reason: "wait.watch_file_rejected", errorClass: "wait.watch_file_rejected",
+        detail: "status_file: unreadable",
+        terminal: { content: content(output("Moyai tool error: wait.watch_file_rejected\nWatch regular, non-hidden files inside the workspace. " +
+          "Rejected status_file: the file is not readable. Create the log and status files inside the Moyai workspace (/workspace).")) } },
+      { name: "wait: wait_for_task", reason: "wait.watch_file_rejected", errorClass: "wait.watch_file_rejected",
+        terminal: { content: content(output("Moyai tool error: wait.watch_file_rejected\nWatch regular, non-hidden files inside the workspace.")) } },
       { name: "mcp__onepassword__list_onepassword", reason: "onepassword.no_match", errorClass: "onepassword.no_match", httpStatus: 404,
         terminal: { content: content(output("Moyai tool error: onepassword.no_match\nNo unique match. List names and use the exact IDs.")) } },
       { name: "onepassword: use_onepassword_field", reason: "onepassword.access_denied", errorClass: "onepassword.access_denied", httpStatus: 403,
@@ -4135,6 +4143,14 @@ describe("ACP process reuse", () => {
       ["tool_failed", textResult("cursor expired. " + "try another cursor ".repeat(25)), /cursor expired/],
       ["tool_failed", textResult(""), /\S/],
       ["tool_failed", structured({ code: "tool_failed", message: "Bearer " + secret }), /safe error detail/],
+      // Claude Code appends the input schema when the tool was called before its schema was loaded.
+      ["invalid_arguments", textResult("```\n" + JSON.stringify({ error: { code: "invalid_arguments", status: 400,
+        message: "Unable to fetch issue!", retryable: false } }) + "\n\nThis tool's input schema was not in your prompt when you called it. " +
+        'The input schema is: {"type":"object","properties":{"issue_id":{"type":["string","integer"]}},"required":["issue_id"]}\n' +
+        "If your input does not match this schema, correct it and call the tool again.\n```"), /^Unable to fetch issue!$/],
+      ["rate_limited", structured({ code: "rate_limited", retryable: true, retry_after_seconds: 1,
+        message: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." }),
+        /Wait 1 second before retrying/],
     ] as const
     const outcomes = cases.map(([, rawOutput]) => ({
       name: "mcp__litellm__pylon-search_issues", terminal: { status: "failed", rawOutput },
@@ -4181,6 +4197,7 @@ describe("ACP process reuse", () => {
     const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
     assert.ok(span)
     assert.equal(span.attributes["moyai.tool.error.type"], "computer.desktop_acquire_failed", JSON.stringify(span.status))
+    assert.equal(span.status.code, SpanStatusCode.ERROR)
     assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status }), /private display startup details|Could not prepare/)
   })
 
@@ -4201,6 +4218,13 @@ describe("ACP process reuse", () => {
       span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"],
     ]), [["outcome-0", "computer.cancelled"], ["outcome-1", undefined]])
     assert.equal(spans[0].attributes["moyai.tool.name"], "Computer · request_handoff")
+    // A cancel is neither a tool failure nor a success: unset status, named outcome, no exception event.
+    assert.deepEqual(spans[0].status, { code: SpanStatusCode.UNSET })
+    assert.equal(spans[0].attributes["moyai.tool.outcome"], "cancelled")
+    assert.deepEqual(spans[0].events, [])
+    // The same text from a tool that does not own the class stays a failure.
+    assert.equal(spans[1].status.code, SpanStatusCode.ERROR)
+    assert.equal(spans[1].attributes["moyai.tool.outcome"], undefined)
   })
 
   it("records allowlisted MCP and builtin tool failure classes on ACP spans", async t => {
@@ -4214,6 +4238,7 @@ describe("ACP process reuse", () => {
     const text = (message: string) => ({ type: "text", text: message + "\n" + privateInput })
     const raw = (message: string) => ({ rawOutput: { result: { content: [text(message)] } } })
     const content = (message: string) => ({ content: [{ type: "content", content: text(message) }] })
+    const exact = (message: string) => ({ content: [{ type: "content", content: { type: "text", text: message } }] })
     const cases = [
       ["mcp__moyai__github_workflow_runs", "github.workflow_runs_rate_limited", raw("Moyai tool error: github.workflow_runs_rate_limited")],
       ["moyai: github_merge_pr", "github.merge_pr_not_mergeable", content("Moyai tool error: github.merge_pr_not_mergeable")],
@@ -4239,6 +4264,15 @@ describe("ACP process reuse", () => {
       ["WebSearch", "web_search.invalid_arguments", content("Invalid query")],
       ["WebSearch", "web_search.rate_limited", {}, { output: "Received HTTP status 429 for " + privateInput }],
       ["WebSearch", "web_search.failed", content("Unexpected response")],
+      ["TaskStop", "task_stop.not_running", content("Task b1 is not running (status: completed)")],
+      ["TaskStop", "task_stop.not_found", { rawOutput: "No task found with ID: " + privateInput }],
+      ["TaskStop", "task_stop.failed", content("Unexpected response")],
+      ["TaskStop", undefined, { ...content("Task b1 is not running"), status: "completed" }],
+      // The Claude ACP adapter's closing line for a call the harness never ran is not a tool failure class.
+      ["mcp__moyai__github_comment_on_pr", "harness.tool_not_run", exact("Claude stopped this tool call before it ran.")],
+      ["TaskStop", "harness.tool_not_run", exact("Claude stopped this tool call before it ran.")],
+      ["mcp__wait__wait_for_task", "harness.tool_no_result", exact("Claude ended the turn without returning a result for this tool.")],
+      ["mcp__moyai__github_comment_on_pr", "mcp.tool_failed", content("Claude stopped this tool call before it ran.")],
     ] as const
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env,
@@ -4462,6 +4496,29 @@ describe("ACP process reuse", () => {
       [{ type: "approval_expired", approvalId: requested.approvalId }])
     const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
     assert.equal(approval?.status.message, "ACP permission request expired")
+  })
+
+  it("asks the owner a runner tool's question and expires it on timeout or a dropped call, but not on a stopped turn", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const ask = (act: (approvalId: string, call: AbortController, turn: AbortController) => void, timeoutMs = 60_000) => {
+      const call = new AbortController(), turn = new AbortController()
+      const seen: string[] = []
+      return bridge.askOwner({ toolName: "Question", summary: "Allow it?" }, {
+        sessionId: "session", runId: "run", ownerKey: "owner-key", signal: turn.signal, onExpiry: () => seen.push("tracked"),
+        emit: event => {
+          seen.push(event.type)
+          if (event.type === "approval_request") act(event.approvalId, call, turn)
+        },
+      }, AbortSignal.any([call.signal, turn.signal]), timeoutMs).then(answer => [answer, ...seen])
+    }
+    assert.deepEqual(await ask(id => bridge.resolveApproval(id, true)), ["approved", "approval_request"])
+    assert.deepEqual(await ask(id => bridge.resolveApproval(id, false)), ["denied", "approval_request"])
+    let expired = ""
+    assert.deepEqual(await ask(id => { expired = id }, 5), ["expired", "approval_request", "tracked", "approval_expired"])
+    assert.equal(bridge.resolveApproval(expired, true), false)
+    assert.deepEqual(await ask((_, call) => call.abort()), ["expired", "approval_request", "tracked", "approval_expired"])
+    assert.deepEqual(await ask((_, _call, turn) => turn.abort()), ["expired", "approval_request"])
   })
 
   it("holds the next Hermes model request until expiry is acknowledged", async t => {
@@ -5362,6 +5419,9 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /report the bundled request as done only after every child has returned/)
     assert.match(MOYAI_PRODUCT_PROMPT, /say what each one delivered instead of continuing their work/)
     assert.match(MOYAI_PRODUCT_PROMPT, /Do not delegate a quick check you can run inline/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /When the user names a skill or workflow, load it and follow it\. If it cannot be loaded, say so to the user in text before your next tool call, and do not present the work as having followed it/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Run the steps it marks as required in order, before the step they gate/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /If a required step cannot run, report it to the user as a blocker before going past it, not afterwards/)
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
     assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
