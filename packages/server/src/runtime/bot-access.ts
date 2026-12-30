@@ -2,8 +2,10 @@ import { membersEditBot, sharedBot, type Bot, type BotChatAccessChange, type Wor
 import type { AppConfig } from "../config.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import type { DirectoryUser, Store } from "../db/store.js"
+import { groupIdsOf, sharedWithGroups } from "./sharing-groups.js"
 
 const general = ({ name, description, avatarIcon, avatarColor, systemPrompt }: Bot) => ({ name, description, avatarIcon, avatarColor, systemPrompt })
+const audience = (bot: Bot) => JSON.stringify([bot.visibility, bot.sharedOrganizationId ?? null, [...bot.sharedTeamIds ?? []].sort()])
 const same = (a: Bot, b: Bot) => JSON.stringify(general(a)) === JSON.stringify(general(b))
 
 // An owner's save writes the bot. A member's save writes the pause switch, which
@@ -19,7 +21,7 @@ export function applyEdit(bot: Bot, patch: Partial<Bot>, owner: boolean, updated
     const kept = { ...bot, schedulePaused: patch.schedulePaused ?? bot.schedulePaused }
     next = same(shared, sharedBot(bot)) ? kept : { ...kept, workspaceEdit: { ...general(shared), updatedAt } }
   }
-  const edit = membersEditBot(next) && next.visibility === bot.visibility && next.workspaceEdit
+  const edit = membersEditBot(next) && audience(next) === audience(bot) && next.workspaceEdit
   return edit && !same({ ...next, ...edit }, next) ? next : { ...next, workspaceEdit: null }
 }
 
@@ -54,7 +56,7 @@ export async function searchPeople(store: Store, ownerId: string, query: string)
     .sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8)
 }
 
-/** Whether "My team" is a narrower audience than everyone for this person. */
+/** Whether the older "team" value is a narrower audience than everyone for this person. */
 export async function canShareWithTeam(store: Store, authMode: AppConfig["authMode"], user: { id: string; teamId: string | null }) {
   if (authMode === "proxy" || !user.teamId) return false
   const owner = await findDirectoryUser(store, user.id)
@@ -64,7 +66,7 @@ export async function canShareWithTeam(store: Store, authMode: AppConfig["authMo
 }
 
 export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: string | null,
-  viewer = () => findDirectoryUser(store, userId)) {
+  viewer = () => findDirectoryUser(store, userId), groups = () => groupIdsOf(store, userId, teamId)) {
   if (bot.ownerId === userId) return true
   if (!bot.enabled) return false
   if (bot.visibility === "organization" || bot.visibility === "public") return true
@@ -73,7 +75,11 @@ export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: 
     const account = await viewer()
     return !!account && bot.chatGuests.some(guest => guest.userId === account.id && guest.email === verifiedEmail(account))
   }
-  if ((bot.visibility !== "team" && bot.visibility !== "team_edit") || !teamId) return false
+  if (bot.visibility === "groups" || bot.visibility === "groups_edit") {
+    const share = { teamIds: bot.sharedTeamIds, organizationId: bot.sharedOrganizationId }
+    return (await findDirectoryUser(store, bot.ownerId))?.disabled !== true && sharedWithGroups(share, await groups())
+  }
+  if (bot.visibility !== "team" || !teamId) return false
   const owner = await findDirectoryUser(store, bot.ownerId)
   return owner?.disabled === false && owner.teamId === teamId
 }

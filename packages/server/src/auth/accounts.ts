@@ -12,6 +12,7 @@ const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
 const KEY_LENGTH = 64
 export const personalKey = (id: string) => "personal-gateway:" + id
+export const groupsKey = (id: string) => "gateway-groups:" + id
 export const MIN_PASSWORD_LENGTH = 12
 export const SSO_SETTING_KEY = "sso"
 
@@ -321,6 +322,7 @@ export class Accounts {
     for (const grantId of new Set([user.id, personalKey(user.id), ...user.grantIds])) {
       await this.store.updateGatewayGrant(grantId, async () => null)
     }
+    await this.store.putSetting(groupsKey(user.id), null)
   }
 
   async updateProfile(id: string, name: string): Promise<MoyaiUser> {

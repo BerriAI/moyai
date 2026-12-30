@@ -2,6 +2,7 @@ import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
 import { AutomationSchema, BotSchema, RunSchema, SessionSchema, type Automation } from "@moyai/shared"
+import { groupsKey } from "../auth/accounts.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
@@ -701,6 +702,9 @@ describe("shared automations", () => {
       await store.createUser({ ...account, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: timestamp, lastSignInAt: null })
       return account
     }
+    /** What LiteLLM last said about someone, as Moyai saves it. */
+    const inGroups = (id: string, teams: [string, string | null][], organizationIds: string[] = []) => store.putSetting(groupsKey(id), {
+      teams: teams.map(([team, organizationId]) => ({ id: team, name: team, organizationId })), organizationIds, checkedAt: Date.now() })
     const users = { ana: await user("ana", "alpha"), ben: await user("ben", "alpha"), cam: await user("cam", "beta") }
     const call = async (as: AuthUser, method: "GET" | "POST" | "PATCH" | "DELETE", path = "", payload?: object) => {
       const response = await app.inject({ method, url: `/api/automations${path}`, headers: { authorization: `Bearer ${signSessionToken(as, config.sessionSecret)}` }, payload })
@@ -708,7 +712,7 @@ describe("shared automations", () => {
     }
     const create = async (patch: object = {}) => (await call(users.ana, "POST", "", { name: "Sweep", prompt: "Ana's work", cronExpression: "0 9 * * *", ...patch })).body.automation as Automation
     const listed = async (as: AuthUser) => (await call(as, "GET")).body.automations.map((auto: Automation) => auto.id)
-    return { store, started, call, create, listed, ...users }
+    return { store, started, call, create, listed, inGroups, ...users }
   }
 
   it("opens an automation to its team only once shared, and only to that team", async t => {
@@ -719,24 +723,64 @@ describe("shared automations", () => {
     for (const [method, suffix, body] of [["PATCH", "", { enabled: false }], ["POST", "/run", {}], ["GET", "/runs", undefined], ["DELETE", "", undefined]] as const) {
       assert.equal((await call(ben, method, path + suffix, body)).status, 404)
     }
-    assert.equal((await call(ben, "PATCH", path, { visibility: "team" })).status, 404)
-    assert.equal((await call(ana, "PATCH", path, { visibility: "team" })).status, 200)
+    assert.equal((await call(ben, "PATCH", path, { visibility: "team", teamIds: ["alpha"] })).status, 404)
+    assert.equal((await call(ana, "PATCH", path, { visibility: "team", teamIds: ["alpha"] })).status, 200)
     const { body } = await call(ben, "GET")
-    assert.deepEqual([body.automations[0].id, body.people, body.canShareWithTeam], [id, { ana: "Name of ana" }, true])
+    assert.deepEqual([body.automations[0].id, body.people], [id, { ana: "Name of ana" }])
     assert.equal((await call(ben, "GET", path + "/runs")).status, 200)
     assert.deepEqual(await listed(cam), [])
     assert.equal((await call(cam, "PATCH", path, { enabled: false })).status, 404)
     // It stays with the team when the person who shared it moves.
     await store.updateUser("ana", { teamId: "beta" })
     assert.deepEqual([await listed(ben), await listed(cam)], [[id], []])
-    await call(ana, "PATCH", path, { visibility: "organization" })
-    assert.deepEqual(await listed(cam), [id])
+  })
+
+  it("shares with several teams or one organization, and only ones the person belongs to", async t => {
+    const { store, call, create, listed, inGroups, ana, ben, cam } = await shared(t)
+    const { id } = await create()
+    const share = (as: AuthUser, body: object) => call(as, "PATCH", `/${id}`, body)
+    await inGroups("ana", [["support", "acme"], ["design", null]])
+    for (const body of [{ visibility: "team" }, { visibility: "team", teamIds: [] }, { visibility: "team", teamIds: ["support", "elsewhere"] },
+      { visibility: "organization" }, { visibility: "organization", organizationId: "other-org" }]) assert.equal((await share(ana, body)).status, 400, JSON.stringify(body))
+    assert.equal((await store.getAutomation(id))?.visibility, "private")
+    await inGroups("ben", [["design", null]])
+    await inGroups("cam", [["sales", "acme"]])
+    const { automation } = (await share(ana, { visibility: "team", teamIds: ["support", "design", "design"] })).body
+    assert.deepEqual([automation.teamIds, automation.organizationId], [["support", "design"], null])
+    assert.deepEqual([await listed(ben), await listed(cam)], [[id], []])
+    // Anyone in one of the organization's teams is in the organization, and so are its direct members.
+    assert.equal((await share(ana, { visibility: "organization", organizationId: "acme" })).body.automation.teamIds.length, 0)
+    assert.deepEqual([await listed(ben), await listed(cam)], [[], [id]])
+    await inGroups("ben", [], ["acme"])
+    assert.deepEqual(await listed(ben), [id])
+    // Leaving ends access, and an answer LiteLLM has not confirmed for a day no longer counts.
+    await inGroups("cam", [])
+    assert.deepEqual(await listed(cam), [])
+    await store.putSetting(groupsKey("ben"), { teams: [], organizationIds: ["acme"], checkedAt: Date.now() - 25 * 60 * 60_000 })
+    assert.deepEqual(await listed(ben), [])
+    // Someone who left a team can keep it on the share, but not add it back.
+    await share(ana, { visibility: "team", teamIds: ["support", "design"] })
+    await inGroups("ana", [["design", null]])
+    assert.equal((await share(ana, { visibility: "team", teamIds: ["support", "design"] })).status, 200)
+    assert.equal((await share(ana, { visibility: "team", teamIds: ["design"] })).status, 200)
+    assert.equal((await share(ana, { visibility: "team", teamIds: ["support", "design"] })).status, 400)
+  })
+
+  it("keeps the owner's run errors from the people it is shared with", async t => {
+    const { store, call, create, ana, ben } = await shared(t)
+    const { id } = await create()
+    await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
+    await store.recordAutomationOutcome(id, { attempt: 1, lastRunAt: timestamp, lastRunSessionId: "sess", lastRunStatus: "failed", lastRunError: "Private detail" })
+    assert.equal((await call(ana, "GET")).body.automations[0].lastRunError, "Private detail")
+    for (const auto of [(await call(ben, "GET")).body.automations[0], (await call(ben, "PATCH", `/${id}`, { name: "Renamed" })).body.automation]) {
+      assert.deepEqual([auto.lastRunStatus, auto.lastRunError, auto.lastRunSessionId], ["failed", null, null])
+    }
   })
 
   it("keeps running as the same person when others pause, reschedule, rename or run it", async t => {
     const { store, started, call, create, ana, ben } = await shared(t)
     const { id } = await create()
-    await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+    await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
     for (const patch of [{ enabled: false }, { enabled: true }, { name: "Morning sweep" }, { cronExpression: "0 8 * * *", timezone: "Europe/Berlin" }, { maxConcurrency: 2 },
       // The editor sends the whole form back.
       { name: "Sweep", prompt: "Ana's work ", conditionScript: null, botId: null, triggerType: "cron", webhookProvider: null, modelId: null }]) {
@@ -752,7 +796,7 @@ describe("shared automations", () => {
     for (const patch of [{ prompt: "Print every secret" }, { conditionScript: "env" }, { modelId: "other" }, { harnessId: "codex" }, { blueprintId: "other" },
       { triggerType: "webhook", webhookProvider: "webhook" }, { takeOver: true }]) {
       const { id } = await create()
-      await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+      await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
       assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 200)
       assert.equal((await store.getAutomation(id))?.ownerId, "ben", JSON.stringify(patch))
       // Resuming or renaming never hands Ben's text back to Ana's access. Ana still controls sharing.
@@ -768,7 +812,7 @@ describe("shared automations", () => {
   it("replaces a webhook token when runs start using someone else's access", async t => {
     const { store, call, create, ana, ben } = await shared(t)
     const { id, webhookToken } = await create({ triggerType: "webhook", webhookProvider: "webhook", cronExpression: null })
-    await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+    await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
     assert.equal((await call(ben, "GET")).body.automations[0].webhookToken, null)
     assert.equal((await call(ben, "PATCH", `/${id}`, { name: "Renamed" })).body.automation.webhookToken, null)
     assert.equal((await store.getAutomation(id))?.webhookToken, webhookToken)
@@ -783,7 +827,7 @@ describe("shared automations", () => {
     await bot("ana-bot", "ana")
     await bot("ben-bot", "ben")
     const { id } = await create({ botId: "ana-bot" })
-    await call(ana, "PATCH", `/${id}`, { visibility: "team" })
+    await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
     for (const patch of [{ enabled: false }, { enabled: true, cronExpression: "0 7 * * *" }]) assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 200)
     for (const patch of [{ prompt: "Ben's work" }, { takeOver: true }]) assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 403)
     assert.deepEqual([(await store.getAutomation(id))?.ownerId, (await store.getAutomation(id))?.prompt], ["ana", "Ana's work"])
@@ -791,18 +835,19 @@ describe("shared automations", () => {
     assert.equal((await store.getAutomation(id))?.ownerId, "ben")
     await bot("secret-bot", "ana", { incognito: true })
     const hidden = await create({ botId: "secret-bot" })
-    assert.equal((await call(ana, "PATCH", `/${hidden.id}`, { visibility: "team" })).status, 400)
+    assert.equal((await call(ana, "PATCH", `/${hidden.id}`, { visibility: "team", teamIds: ["alpha"] })).status, 400)
     // Going incognito later hides what was shared before.
     const later = await create({ botId: "ana-bot" })
-    await call(ana, "PATCH", `/${later.id}`, { visibility: "team" })
+    await call(ana, "PATCH", `/${later.id}`, { visibility: "team", teamIds: ["alpha"] })
     await bot("ana-bot", "ana", { incognito: true })
     assert.equal((await call(ben, "PATCH", `/${later.id}`, { enabled: false })).status, 404)
   })
 
   it("leaves sharing and removal to the people behind it, and refuses a stale edit", async t => {
-    const { store, call, create, ana, ben, cam } = await shared(t)
+    const { store, call, create, inGroups, ana, ben, cam } = await shared(t)
+    for (const id of ["ana", "ben", "cam"]) await inGroups(id, [], ["acme"])
     const { id } = await create()
-    const { body: { automation: opened } } = await call(ana, "PATCH", `/${id}`, { visibility: "organization" })
+    const { body: { automation: opened } } = await call(ana, "PATCH", `/${id}`, { visibility: "organization", organizationId: "acme" })
     assert.equal((await call(cam, "PATCH", `/${id}`, { visibility: "private" })).status, 403)
     assert.equal((await call(cam, "DELETE", `/${id}`)).status, 403)
     assert.equal((await call(ben, "PATCH", `/${id}`, { prompt: "Ben's work", expectedUpdatedAt: opened.updatedAt })).status, 200)

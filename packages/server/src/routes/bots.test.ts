@@ -11,6 +11,7 @@ import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { AutomationScheduler } from "./automations.js"
 import { resultSummary } from "./bots.js"
+import { groupsKey } from "../auth/accounts.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 
@@ -227,7 +228,7 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(editor, "PATCH", path, edits)).statusCode, 404)
   })
 
-  it("lets only the owner's team edit and pause a team-editable bot", async t => {
+  it("lets only the chosen teams edit and pause a bot shared with them for editing", async t => {
     const { app, config, store, close } = await fixture()
     t.after(close)
     const now = new Date().toISOString()
@@ -242,9 +243,12 @@ describe("bot customization and delegation", () => {
     })
     const { bot } = (await call(owner, "POST", "/api/bots", { name: "Scout", systemPrompt: "Original" })).json()
     const path = `/api/bots/${bot.id}`
-    await call(owner, "PATCH", path, { visibility: "team" })
+    assert.equal((await call(owner, "PATCH", path, { visibility: "groups" })).statusCode, 400)
+    assert.equal((await call(owner, "PATCH", path, { visibility: "groups", sharedTeamIds: ["beta"] })).statusCode, 400)
+    assert.equal((await call(owner, "PATCH", path, { visibility: "groups", sharedTeamIds: ["alpha"] })).statusCode, 200)
     assert.equal((await call(teammate, "PATCH", path, { schedulePaused: true })).statusCode, 404)
-    assert.equal((await call(owner, "PATCH", path, { visibility: "team_edit" })).statusCode, 200)
+    assert.equal((await call(teammate, "GET", path)).json().bot.sharedTeamIds, undefined)
+    assert.equal((await call(owner, "PATCH", path, { visibility: "groups_edit" })).statusCode, 200)
     const edited = (await call(teammate, "PATCH", path, { systemPrompt: "Team text", schedulePaused: true })).json().bot
     assert.deepEqual([edited.systemPrompt, edited.schedulePaused], ["Team text", true])
     const owned = (await call(owner, "GET", path)).json().bot
@@ -252,8 +256,15 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(outsider, "GET", path)).statusCode, 404)
     assert.equal((await call(outsider, "PATCH", path, { schedulePaused: false })).statusCode, 404)
     // A wider audience never inherits text only the team wrote.
-    const opened = (await call(owner, "PATCH", path, { visibility: "public" })).json().bot
-    assert.deepEqual([opened.systemPrompt, opened.workspaceEdit], ["Original", null])
+    await store.putSetting(groupsKey("owner"), { teams: [{ id: "sales", name: "Sales", organizationId: "acme" }], organizationIds: [], checkedAt: Date.now() })
+    const opened = (await call(owner, "PATCH", path, { sharedTeamIds: ["alpha", "sales"] })).json().bot
+    assert.deepEqual([opened.systemPrompt, opened.workspaceEdit, opened.sharedTeamIds], ["Original", null, ["alpha", "sales"]])
+    await store.putSetting(groupsKey("outsider"), { teams: [], organizationIds: ["acme"], checkedAt: Date.now() })
+    assert.equal((await call(outsider, "GET", path)).statusCode, 404)
+    assert.equal((await call(owner, "PATCH", path, { visibility: "groups", sharedTeamIds: [], sharedOrganizationId: "acme" })).statusCode, 200)
+    assert.equal((await call(outsider, "POST", path + "/chat")).statusCode, 200)
+    const closed = (await call(owner, "PATCH", path, { visibility: "private" })).json().bot
+    assert.deepEqual([closed.sharedTeamIds, closed.sharedOrganizationId], [[], null])
   })
 
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {

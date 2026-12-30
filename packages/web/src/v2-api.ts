@@ -8,7 +8,7 @@ import type {
   OutcomeSummary,
   Bot,
   BotChatAccessChange,
-  WorkspacePerson,
+  WorkspacePerson, SharingGroups,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -503,7 +503,8 @@ export const api = {
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "PATCH", body: JSON.stringify(access) }),
   joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
-  listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  listBots: (scope?: "mine") => req<{ bots: Bot[] }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  sharingGroups: (signal?: AbortSignal) => req<SharingGroups>("/api/sharing-groups", { signal }),
   people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
@@ -526,7 +527,6 @@ export const api = {
     automations: Automation[]
     /** Names for the people on shared automations, by user ID. */
     people?: Record<string, string>
-    canShareWithTeam?: boolean
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]

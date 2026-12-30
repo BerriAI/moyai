@@ -40,6 +40,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     const method = init?.method ?? "GET"
     if (method !== "GET") requests.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined })
     if (path.startsWith("/api/bots")) return Response.json({ bots: [bot] })
+    if (path === "/api/sharing-groups") return Response.json({ teams: [{ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta" }], organizations: [{ id: "org-1", name: "Acme" }, { id: "org-2", name: "Acme Labs" }] })
     if (options.fail?.()) { failures++; return Response.json({ error: "List unavailable" }, { status: 500 }) }
     if (path.endsWith("/runs")) return Response.json({ statuses: { "sess-1": "failed" } })
     if (path.startsWith("/api/automations/wakes/")) return Response.json({ ok: true })
@@ -54,7 +55,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
       return Response.json({ automation: automations.find(item => item.id === id) })
     }
     if (method === "DELETE") { automations = automations.filter(item => item.id !== id); return Response.json({ ok: true }) }
-    return Response.json({ automations, people: { ana: "Ana" }, canShareWithTeam: true, nextRuns: {}, sessionWakes: requests.some(request => request.path.includes("/wakes/")) ? [] : options.wakes })
+    return Response.json({ automations, people: { ana: "Ana" }, nextRuns: {}, sessionWakes: requests.some(request => request.path.includes("/wakes/")) ? [] : options.wakes })
   }
   const globals = {
     window, document: window.document, Event: window.Event, CustomEvent: window.CustomEvent, Element: window.Element, HTMLElement: window.HTMLElement,
@@ -377,21 +378,49 @@ const chooseItem = (name: string) => act(async () => {
   item.click()
 })
 
-test("sharing opens an automation to the team and says so", { timeout: 20000 }, async t => {
+const openLabelled = (prefix: string) => act(async () => {
+  document.querySelector(`[aria-label^="${prefix}"]`)!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+})
+const items = (role: string) => [...document.querySelectorAll<HTMLElement>(`[role="${role}"]`)]
+const pick = (role: string, name: string) => act(async () => {
+  const item = items(role).find(value => value.textContent === name)
+  assert.ok(item, `${name} in ${items(role).map(value => value.textContent)}`)
+  item.click()
+})
+const saveButton = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Save")!
+
+test("sharing picks several teams or one organization by name", { timeout: 20000 }, async t => {
   const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
   await openMenu("More actions")
   await chooseItem("Share")
-  await view.click("My team")
-  assert.match(view.page(), /Your team can see its prompt, and edit, pause and run it/)
-  await view.click("Save")
-  await view.until(() => /Who can use itShared with team.*Runs useYour access/.test(view.page()))
-  assert.deepEqual(view.requests.at(-1)?.body, { visibility: "team" })
+  await view.until(() => !!document.querySelector('[aria-label="Who can use it, Only me"]'))
+  await openLabelled("Who can use it")
+  assert.deepEqual(items("menuitemradio").map(item => item.textContent), ["Only me", "Certain teams", "Acme", "Acme Labs"])
+  await pick("menuitemradio", "Certain teams")
+  assert.match(view.page(), /People in these teams can see, edit, pause and run it/)
+  assert.equal(saveButton().disabled, true, "a team has to be chosen")
+  await openLabelled("Teams, none chosen")
+  await pick("menuitemcheckbox", "Alpha")
+  await pick("menuitemcheckbox", "Beta")
+  assert.equal(items("menuitemcheckbox").length, 2, "the list stays open for the next team")
+  await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+  await act(async () => saveButton().click())
+  await view.until(() => /Shared withAlpha, Beta.*Runs useYour access/.test(view.page()))
+  assert.deepEqual(view.requests.at(-1)?.body, { visibility: "team", teamIds: ["alpha", "beta"] })
+  await view.settled()
+  await openMenu("More actions")
+  await chooseItem("Share")
+  await openLabelled("Who can use it")
+  await pick("menuitemradio", "Acme")
+  await act(async () => saveButton().click())
+  await view.until(() => /Shared withAcme/.test(view.page()))
+  assert.deepEqual(view.requests.at(-1)?.body, { visibility: "organization", organizationId: "org-1" })
   await view.settled()
 })
 
 test("a teammate's automation names whose access runs use, and can be taken over but not removed", { timeout: 20000 }, async t => {
-  const view = await mount(t, { automations: [make({ ownerId: "ana", sharedBy: "ana", visibility: "team", teamId: "alpha" })], route: { automationId: "inbox" } })
-  assert.match(view.page(), /Runs useAna’s access/)
+  const view = await mount(t, { automations: [make({ ownerId: "ana", sharedBy: "ana", visibility: "team", teamIds: ["alpha", "secret"] })], route: { automationId: "inbox" } })
+  await view.until(() => /Shared withAlpha and 1 more.*Runs useAna’s access/.test(view.page()))
   await openMenu("More actions")
   assert.deepEqual([...document.querySelectorAll('[role="menuitem"]')].map(item => item.textContent), ["Edit", "Run with my access"])
   await chooseItem("Edit")

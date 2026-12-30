@@ -1,5 +1,5 @@
 import React from "react"
-import { managesAutomation, type Automation, type HarnessEntry, type LiveSessionWake, type Session } from "@moyai/shared"
+import { managesAutomation, type Automation, type HarnessEntry, type LiveSessionWake, type Session, type SharingGroups } from "@moyai/shared"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2, UserRoundCheck, Users,
@@ -11,9 +11,9 @@ import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { AutomationEditor, WebhookCredentials, type WebhookCredential } from "./AutomationEditor"
 import { automationAgent, automationScheduleLabel, lastRun, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
 import { BotAvatar } from "./BotAvatar"
-import { BotChoice } from "./BotChoice"
 import { EmptyState, ErrorNotice, errorMessage, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
 import { MuteAction, MutedBell } from "./Notifications"
+import { organizationName, sameAudience, ShareAudience, teamNames, useSharingGroups, type Audience } from "./ShareAudience"
 import "./bots.css"
 import "./automations.css"
 
@@ -60,6 +60,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   onRunStarted: () => void
 }) {
   const queryClient = useQueryClient()
+  const groups = useSharingGroups().data
   // Runs start on their own, so the open page checks for them.
   const automations = useQuery({ queryKey: automationsKey, queryFn: ({ signal }) => api.listAutomations(signal), refetchInterval: 30_000 })
   const botList = useQuery({ queryKey: ["automation-bots"], queryFn: () => api.listBots("mine") })
@@ -171,7 +172,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
       <Button className="automation-back" variant="ghost" size="sm" onClick={() => openList()}><ArrowLeft />Automations</Button>
       {loadError}
       {selected ? <Detail key={selected.id} item={selected} agent={agentOf(selected).name} avatar={<BotAvatar bot={agentOf(selected)} />}
-        actingName={actingName(selected)}
+        groups={groups} actingName={actingName(selected)}
         harness={harnesses.find(harness => harness.id === selected.harnessId)?.name ?? selected.harnessId}
         ownerName={ownerName} next={nextOf(selected)} sessions={sessions} onOpenSession={onOpenSession}
         error={action.error ? errorMessage(action.error) : ""}
@@ -220,7 +221,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
             const agent = agentOf(item)
             const next = nextLabel(item)
             return <li key={item.id}><button className="automation-columns" data-paused={!item.enabled || undefined} onClick={() => navigate({ ...route, automationId: item.id })}>
-              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}<MutedBell kind="automation" id={item.id} /></b><small>{agent.name}{item.visibility !== "private" && ` · ${sharedWith[item.visibility]}`}</small></span></span>
+              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}<MutedBell kind="automation" id={item.id} /></b><small>{agent.name}{item.visibility !== "private" && ` · Shared with ${sharedWith(item, groups)}`}</small></span></span>
               <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled && !botPaused(item) ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
               <span className="automation-last"><LastRun auto={item} sessions={sessions} /></span>
             </button></li>
@@ -239,7 +240,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
       if (!editor.item) navigate({ ...route, automationId: saved.id })
     }} />}
     {credentials && <WebhookCredentials {...credentials} onClose={() => setCredentials(undefined)} />}
-    {sharing && <ShareDialog item={sharing} mine={mine(sharing)} canShareWithTeam={automations.data?.canShareWithTeam === true} onClose={() => setSharing(undefined)} onSaved={saved => {
+    {sharing && <ShareDialog item={sharing} mine={mine(sharing)} onClose={() => setSharing(undefined)} onSaved={saved => {
       setSharing(undefined)
       applyWrite(saved.id, list => list.map(item => item.id === saved.id ? saved : item))
       setNotice(saved.visibility === "private" ? `${saved.name} is no longer shared.` : `${saved.name} is shared.`)
@@ -267,37 +268,49 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   </div>
 }
 
-const sharedWith = { private: "Only you", team: "Shared with team", organization: "Shared with everyone" } as const
-const audienceHelp = {
-  private: "Nobody else can see or change it.",
-  team: "Your team can see its prompt, and edit, pause and run it.",
-  organization: "Everyone in your workspace can see its prompt, and edit, pause and run it.",
-} as const
+const audienceHelp: Record<Audience["kind"], string> = {
+  me: "Nobody else can see or change it",
+  people: "People you add can see, edit, pause and run it",
+  teams: "People in these teams can see, edit, pause and run it",
+  organization: "Anyone in this organization can see, edit, pause and run it",
+  "my-team": "Your team can see, edit, pause and run it",
+  everyone: "Everyone can see, edit, pause and run it",
+}
 
-function ShareDialog({ item, mine, canShareWithTeam, onClose, onSaved }: {
-  item: Automation; mine: boolean; canShareWithTeam: boolean; onClose: () => void; onSaved: (saved: Automation) => void
+function audienceOf(item: Automation): Audience {
+  return item.visibility === "team" ? { kind: "teams", teamIds: item.teamIds }
+    : item.visibility === "organization" && item.organizationId ? { kind: "organization", id: item.organizationId } : { kind: "me" }
+}
+
+function sharedWith(item: Automation, groups?: SharingGroups) {
+  const audience = audienceOf(item)
+  return audience.kind === "teams" ? teamNames(audience.teamIds, groups) : audience.kind === "organization" ? organizationName(audience.id, groups) : "Not shared"
+}
+
+function ShareDialog({ item, mine, onClose, onSaved }: {
+  item: Automation; mine: boolean; onClose: () => void; onSaved: (saved: Automation) => void
 }) {
-  const [visibility, setVisibility] = React.useState(item.visibility)
+  const [audience, setAudience] = React.useState(() => audienceOf(item))
   const save = useMutation({
-    mutationFn: () => api.updateAutomation(item.id, { visibility }),
+    mutationFn: () => api.updateAutomation(item.id, audience.kind === "teams" ? { visibility: "team", teamIds: [...audience.teamIds] }
+      : audience.kind === "organization" ? { visibility: "organization", organizationId: audience.id } : { visibility: "private" }),
     onSuccess: ({ automation }) => onSaved({ ...automation, webhookToken: null }),
   })
+  const unready = sameAudience(audience, audienceOf(item)) || (audience.kind === "teams" && !audience.teamIds.length)
   return <ManagementDialog open title={`Share ${item.name}`} onOpenChange={open => { if (!open && !save.isPending) onClose() }}
     footer={<><Button variant="ghost" disabled={save.isPending} onClick={onClose}>Cancel</Button>
-      <Button disabled={save.isPending || visibility === item.visibility} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</Button></>}>
-    <BotChoice<Automation["visibility"]> label="Who can use it" value={visibility} disabled={save.isPending} onChange={setVisibility}
-      options={[["private", mine ? "Only me" : "Not shared"], ...(canShareWithTeam || item.visibility === "team" ? [["team", "My team"] as const] : []), ["organization", "Everyone"]]}>
-      {visibility === "private" && !mine ? "Only you and the person it runs as can see or change it." : audienceHelp[visibility]}
-    </BotChoice>
-    {visibility !== "private" && <p className="management-muted">{item.botId
+      <Button disabled={save.isPending || unready} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</Button></>}>
+    <ShareAudience value={audience} disabled={save.isPending} onChange={setAudience} meLabel={mine ? undefined : "Not shared"}
+      help={mine ? audienceHelp : { ...audienceHelp, me: "Only you and the person it runs as can see or change it" }} />
+    {audience.kind !== "me" && <p className="management-muted share-explainer">{item.botId
       ? "Runs keep using the bot and its owner’s access, so other people can’t change the prompt or trigger unless they switch it to Moyai or their own bot."
       : `Runs use ${mine ? "your" : "the same person’s"} access until someone else changes the prompt or setup. After that, they use that person’s access.`}</p>}
     {save.error && <ErrorNotice>{errorMessage(save.error)}</ErrorNotice>}
   </ManagementDialog>
 }
 
-function Detail({ item, actingName, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
-  item: Automation; actingName?: string; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
+function Detail({ item, groups, actingName, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
+  item: Automation; groups?: SharingGroups; actingName?: string; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
   actions: React.ReactNode; error: string; onOpenSession: (id: string) => void
 }) {
   const [all, setAll] = React.useState(false)
@@ -324,7 +337,7 @@ function Detail({ item, actingName, agent, avatar, harness, ownerName, next, ses
       <div><dt>Schedule</dt><dd>{fullSchedule(item)}</dd></div>
       <div><dt>Next run</dt><dd>{next}</dd></div>
       {item.visibility === "private" && !actingName ? ownerName && <div><dt>Created by</dt><dd>{ownerName}</dd></div> : <>
-        <div><dt>Who can use it</dt><dd>{item.visibility === "private" ? "Not shared" : sharedWith[item.visibility]}</dd></div>
+        <div><dt>Shared with</dt><dd>{item.visibility === "private" ? "Nobody" : sharedWith(item, groups)}</dd></div>
         <div><dt>Runs use</dt><dd>{actingName ? `${actingName}’s access` : "Your access"}</dd></div>
       </>}
       <div><dt>Runs with</dt><dd>{avatar}{agent}</dd></div>

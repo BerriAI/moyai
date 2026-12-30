@@ -1,3 +1,4 @@
+import { groupsKey } from "../auth/accounts.js"
 import { wakePrefix } from "../runtime/tasks.js"
 import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
@@ -1905,7 +1906,9 @@ describe("platform tools catalog and conversational automations", () => {
 
     // Bob's agent can pause what Alice shared, but only she can remove it.
     const saved = (await store.getAutomation(created.automation.id))!
-    await store.upsertAutomation({ ...saved, visibility: "organization", sharedBy: saved.ownerId })
+    await store.upsertAutomation({ ...saved, visibility: "organization", organizationId: "acme", sharedBy: saved.ownerId })
+    const bob = (await store.getSession((await store.getRun("run-bob"))!.sessionId))!.userId
+    await store.putSetting(groupsKey(bob), { teams: [], organizationIds: ["acme"], checkedAt: Date.now() })
     assert.equal(parseJson((await call("run-bob", undefined, "update_automation", { id: saved.id, enabled: false })).result).automation.ownerId, saved.ownerId)
     const refused = (await call("run-bob", undefined, "delete_automation", { id: saved.id })).result
     assert.match(refused!.content[0]!.text!, /^Moyai tool error: orchestration.scope_denied/)

@@ -2047,6 +2047,8 @@ export class PostgresStore implements Store {
           avatarColor: b.avatarColor,
           visibility: b.visibility ?? "private",
           chatGuests: b.chatGuests ?? [],
+          sharedTeamIds: b.sharedTeamIds ?? [],
+          sharedOrganizationId: b.sharedOrganizationId ?? null,
           workspaceEdit: b.workspaceEdit ?? null,
           incognito: b.incognito ?? false,
           mcpAccess: b.mcpAccess ?? "all",

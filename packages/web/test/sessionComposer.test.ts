@@ -336,6 +336,7 @@ test("the board says why a session needs you, opens or acknowledges it from the 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
   const requests: object[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/sessions" && init?.method === "POST") {
       requests.push(JSON.parse(String(init.body)))
       return Response.json({ session: { id: "task", title: "Review the release" } })
@@ -791,6 +792,7 @@ test("Sandbox settings refresh and close a stale editor rather than retrying the
   const newRevision = crypto.randomUUID()
   const submissions: Array<{ revision: string }> = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
     if (path === "/api/admin/settings/runtime") {
       return Response.json({
@@ -909,6 +911,7 @@ test("Session execution settings support per-section save/reset and unified blue
   })
 
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
     if (path === "/api/admin/sandboxes/pools") {
       if (init?.method === "PUT") {
@@ -1168,6 +1171,7 @@ test("Session execution settings ignore stale refresh and plugin-action pool rel
   })
 
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/admin/settings/runtime") {
       return Response.json({
         sandboxIdleTimeoutSeconds: 900,
@@ -1361,6 +1365,7 @@ test("generates and rotates a webhook secret without displaying it after dismiss
   const url = "https://moyai.example.test/hooks/github"
   const copied = t.mock.fn(async (_value: string) => {})
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (!path.endsWith("/github/webhook")) return Response.json({ installed: false, available: false })
     if (init?.method !== "POST") return Response.json({ configured, url })
     configured = true
@@ -1398,6 +1403,7 @@ test("generates and rotates a webhook secret without displaying it after dismiss
 
 test("GitHub workspace setup does not attribute personal repositories to the app", async t => {
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path.endsWith("/github/status")) return Response.json({
       configured: true, managedApp: true, installed: true, suspended: false, linkedAccount: "octocat", organizations: ["Example"],
     })
@@ -1959,6 +1965,7 @@ test("Teams settings guide manual connection, then offer install, edit and disco
   const tenantId = "23c50c94-ab2a-4f50-afc4-f5ad09262444"
   const clientSecret = randomBytes(24).toString("hex")
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/integrations/teams") return Response.json({ available: !!status.revision, linked: false })
     assert.equal(path, "/api/admin/integrations/teams")
     if (init?.method === "PUT") {
@@ -2006,6 +2013,7 @@ test("Teams settings offer Microsoft sign-in and an existing bot when available,
   let deployment = false
   const statusPath = "/api/admin/integrations/teams"
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === statusPath) return Response.json({
       revision: null, deployment, oneClick, endpoint: `${oneClick ? "HTTPS" : "http"}://moyai.example.test/hooks/teams/messages`,
     })
@@ -2053,6 +2061,7 @@ for (const result of ["done", "failed", "choose_subscription"] as const) test(`T
   const retry = new Promise<Response>(resolve => { resolveRetry = resolve })
   let checkSetup!: () => void
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === statusPath && init?.method === "PUT") return Response.json({ error: "Verification failed" }, { status: 400 })
     if (path === statusPath) {
       switch (++statusRequests) {
@@ -2150,6 +2159,7 @@ test("Teams settings retain a status refresh failure after closing dialogs and r
   let failing = false
   let endpoint = "not a URL"
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/integrations/teams") return Response.json({ available: false, linked: false })
     assert.equal(path, "/api/admin/integrations/teams")
     if (failing) return Response.json({ error: "Teams status unavailable" }, { status: 503 })
@@ -2187,6 +2197,7 @@ test("the outcome stays closed until asked for, and session details never cover 
   let outcomes: object[] = []
   const today = new Date().toISOString().slice(0, 10)
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/outcomes") return Response.json({ outcomes })
     if (path === "/api/outcomes/goal") return Response.json({ outcome: outcomeOf(bot), botName: bot.name, sessions: [], nextRunAt: null, feed: [], data: { dashboards: [], metrics: [
@@ -2288,6 +2299,7 @@ test("a bot chat says when its work needs an approval, and only a linked approva
     id: "ask", sessionId: child.id, runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: bot.createdAt,
   })
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     return Response.json({ repositories: [], approvals: [] })
   })
@@ -2334,6 +2346,7 @@ test("bot chat identifies the owner without exposing an account ID or offering a
   const { bot, chat } = botChat()
   const patches: Partial<typeof bot>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
       const patch = JSON.parse(String(init.body))
@@ -2394,6 +2407,7 @@ test("an owner can edit a bot without exposing or replacing its saved blueprint"
   const bot = { ...original, blueprintId: "custom-blueprint" }
   const patches: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
       const body = JSON.parse(String(init.body))
@@ -2419,6 +2433,7 @@ test("an owner can edit a bot without exposing or replacing its saved blueprint"
 test("a failed MCP lookup preserves selected tools until the owner clears Manual", async t => {
   let connected = true
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [] })
     if (path === "/api/integrations/mcps") return Response.json({ mcps: [{ id: "files", name: "Files" }] })
     return connected ? Response.json({ tools: [{ name: "Files-read" }, { name: "Files-list" }] })
@@ -2442,33 +2457,68 @@ test("a failed MCP lookup preserves selected tools until the owner clears Manual
   assert.match(dialog.textContent, /No MCP tools selected/)
 })
 
-test("access offers a team only when there is one, and only to the owner", async t => {
-  const { bot, chat } = botChat()
-  let canShareWithTeam = false
-  let visibility = bot.visibility ?? "private"
+const sharingGroups = { teams: [{ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta" }], organizations: [{ id: "org-1", name: "Acme" }] }
+const openAccess = (prefix = "Who can use it") => act(async () => {
+  document.querySelector(`[aria-label^="${prefix}"]`)!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+})
+const accessLevel = () => document.querySelector('[aria-label^="Who can use it, "]')?.getAttribute("aria-label")?.replace("Who can use it, ", "")
+const menuChoice = (label: string) => act(async () => {
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitemcheckbox"]')].find(value => value.textContent === label)
+  assert.ok(item, label)
+  item.click()
+})
+const closeMenu = () => act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+async function chooseAccess(label: string) { await openAccess(); await menuChoice(label) }
+
+test("a bot is shared with chosen teams or an organization, and an older everyone share stays until changed", async t => {
+  const { bot: original, chat } = botChat()
+  let bot = { ...original, visibility: "organization" } as typeof original
+  const patches: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
-    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, visibility }], canShareWithTeam })
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
-      visibility = JSON.parse(String(init.body)).visibility
-      return Response.json({ bot: { ...bot, visibility } })
+      const { expectedUpdatedAt: _, ...body } = JSON.parse(String(init.body))
+      patches.push(body)
+      bot = { ...bot, ...body }
+      return Response.json({ bot })
     }
     return Response.json({ outcomes: [], available: false })
   })
   const { container, render } = await sessionView(t)
-  const choices = () => [...document.querySelectorAll('[role="dialog"] [aria-label="Who can use it"] button')].map(button => button.textContent)
-  await render(false, chat("alex"))
-  await clickButton(container, "Settings")
-  assert.deepEqual(choices(), ["Only me", "Specific people", "Everyone"])
+  const levels = () => [...document.querySelectorAll('[role="menuitemradio"]')].map(item => item.textContent)
   await render(false, chat("sam"))
   await clickButton(container, "Settings")
-  assert.deepEqual(choices(), [])
+  assert.equal(accessLevel(), undefined)
   assert.equal(document.querySelector('[role="dialog"] textarea'), null, "someone it is shared with can't edit it")
-  canShareWithTeam = true
   await render(false, chat("alex"))
   await clickButton(container, "Settings")
-  assert.deepEqual(choices(), ["Only me", "Specific people", "My team", "Everyone"])
-  await clickButton(document, "My team")
-  assert.equal(visibility, "team")
+  assert.equal(accessLevel(), "Everyone")
+  await openAccess()
+  assert.deepEqual(levels(), ["Only me", "Specific people", "Certain teams", "Acme", "Everyone"])
+  await menuChoice("Certain teams")
+  assert.deepEqual(patches, [], "nothing to save before a team is chosen")
+  await openAccess("Teams, none chosen")
+  await menuChoice("Alpha")
+  await menuChoice("Beta")
+  assert.deepEqual(patches, [], "the list saves once, when it closes")
+  await closeMenu()
+  assert.deepEqual(patches, [{ visibility: "groups", sharedTeamIds: ["alpha", "beta"], sharedOrganizationId: null }])
+  await openAccess()
+  assert.deepEqual(levels(), ["Only me", "Specific people", "Certain teams", "Acme"], "Everyone is not offered again")
+  await closeMenu()
+
+  await act(async () => document.querySelector<HTMLInputElement>('.management-check input')!.click())
+  await clickButton(document, "Let them edit")
+  assert.deepEqual(patches.at(-1), { visibility: "groups_edit", sharedTeamIds: ["alpha", "beta"], sharedOrganizationId: null })
+  await chooseAccess("Acme")
+  assert.deepEqual(patches.at(-1), { visibility: "groups_edit", sharedTeamIds: [], sharedOrganizationId: "org-1" }, "a new audience can still edit")
+  await chooseAccess("Only me")
+  assert.match(document.querySelector('[role="dialog"]')!.textContent, /no longer be able to edit/)
+  assert.equal(patches.length, 3)
+  await clickButton(document, "Change access")
+  assert.deepEqual(patches.at(-1), { visibility: "private" })
+  assert.equal(accessLevel(), "Only me")
 })
 
 test("a member's edit of a public bot survives another member saving first", async t => {
@@ -2477,6 +2527,7 @@ test("a member's edit of a public bot survives another member saving first", asy
   const latest = { ...shared, systemPrompt: "Review tests", updatedAt: new Date(Date.parse(bot.updatedAt) + 1000).toISOString() }
   const patches: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [patches.length ? latest : shared] })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
       const body = JSON.parse(String(init.body))
@@ -2511,6 +2562,7 @@ test("the owner's choice between versions names the workspace version shown, and
   let workspaceEdit: typeof member | undefined
   const patches: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [{ ...bot, visibility: "public", workspaceEdit }] })
     if (init?.method !== "PATCH") return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
     patches.push(JSON.parse(String(init.body)))
@@ -2521,7 +2573,7 @@ test("the owner's choice between versions names the workspace version shown, and
   await clickButton(container, "Settings")
   // A member saves after the owner's settings loaded. Leaving Public asks first and shows that edit.
   workspaceEdit = member
-  await clickButton(document, "Only me")
+  await chooseAccess("Only me")
   assert.equal(patches.length, 0)
   assert.match(document.querySelector('[role="dialog"]')!.textContent, /Member text.*Edits you haven’t used are discarded/s)
   for (const label of ["Keep my version for everyone", "Use the workspace version", "Change access"]) await clickButton(document, label)
@@ -2558,6 +2610,7 @@ test("hiding details preserves the repository, PR draft and newly opened PR", as
   const url = "https://example.test/second/pull/1"
   let handoff = false
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path.endsWith("/git")) return Response.json({ repositories, truncated: false })
     if (path.endsWith("/pull-requests")) return Response.json({ url })
     if (path.endsWith("/computer")) return Response.json({ available: true, media: [], request: handoff ? { id: "handoff", reason: "Confirm" } : null })
@@ -2694,6 +2747,7 @@ test("switching People & access tabs keeps an in-progress Entra setup", { timeou
   const finishing = new Promise<AbortSignal>(resolve => { finishStarted = resolve })
   let ssoLoads = 0
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/admin/sso") {
       ssoLoads++
       return Response.json({ configured: false })
@@ -2735,6 +2789,7 @@ test("switching People & access tabs keeps an in-progress Entra setup", { timeou
 test("switching People & access tabs dismisses the SSO confirmation", async t => {
   const { renderSettings, container } = await sessionView(t)
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/admin/sso") return Response.json({ configured: true, issuer: "https://sso.example.test" })
     if (path === "/api/admin/integrations/gateway") return Response.json({ method: "token-exchange" })
     return Response.json({})
@@ -2773,6 +2828,7 @@ test("bot settings save in place, show what the bot saved in chat, and compare w
   let bot = { ...original, systemPrompt: "Original job" }
   const patches: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
       const { expectedUpdatedAt, ...body } = JSON.parse(String(init.body))
@@ -2815,7 +2871,8 @@ test("one access setting covers Moyai and Slack, and says who loses access first
   let access = { revision: null, audience: "shared", members: ["U3"], allowedChannels: ["C1"] }
   const patches: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
-    if (path === "/api/bots") return Response.json({ bots: [bot], canShareWithTeam: true })
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
       const { expectedUpdatedAt: _, ...body } = JSON.parse(String(init.body))
       patches.push(body)
@@ -2831,8 +2888,7 @@ test("one access setting covers Moyai and Slack, and says who loses access first
   await render(false, chat("alex"))
   await clickButton(container, "Settings")
   const dialog = () => window.document.querySelector('[role="dialog"]')!
-  const chosen = () => dialog().querySelector('[aria-label="Who can use it"] [aria-pressed="true"]')?.textContent
-  assert.equal(chosen(), "Specific people")
+  assert.equal(accessLevel(), "Specific people")
   assert.match(dialog().textContent!, /sam@example\.test.*1 person added in Slack/)
   const search = dialog().querySelector<HTMLInputElement>('[aria-label="Add people"]')!
   await act(async () => {
@@ -2846,16 +2902,16 @@ test("one access setting covers Moyai and Slack, and says who loses access first
   assert.deepEqual(patches, [{ chatAccess: { addEmail: "ana@example.test" } }])
 
   patches.length = 0
-  await clickButton(dialog(), "Only me")
+  await chooseAccess("Only me")
   assert.deepEqual(patches, [], "nothing changes before confirming")
   assert.match(dialog().textContent!, /2 people you added will lose access/)
   await clickButton(dialog(), "Change access")
   assert.deepEqual(patches, [{ slack: { revision: null, audience: "shared", members: [], allowedChannels: ["C1"] } }, { chatAccess: { removeEveryone: true } }])
-  assert.equal(chosen(), "Only me")
+  assert.equal(accessLevel(), "Only me")
 
   patches.length = 0
-  await clickButton(dialog(), "Everyone")
-  assert.deepEqual(patches, [{ visibility: "organization" }])
+  await chooseAccess("Acme")
+  assert.deepEqual(patches, [{ visibility: "groups", sharedTeamIds: [], sharedOrganizationId: "org-1" }])
   await clickButton(dialog(), "Incognito")
   assert.equal(patches.length, 1)
   await clickButton(dialog(), "Turn on incognito")
@@ -2867,6 +2923,7 @@ test("Add to Slack is one click, and coming back shows how to use it", async t =
   let status: object = { available: true, linked: true, authorized: true, name: null }
   const posts: unknown[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path.endsWith("/slack") && init?.method === "POST") {
       posts.push(JSON.parse(String(init.body)))
@@ -2897,6 +2954,7 @@ test("Add to Slack is one click, and coming back shows how to use it", async t =
 test("a refused Slack approval opens beside the bot with the reason", async t => {
   const { bot, chat } = botChat()
   t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path.endsWith("/slack")) return Response.json({ available: true, linked: true, authorized: false, name: null, redirectUrl: "https://moyai.example/callback" })
     return Response.json({ outcomes: [] })
@@ -2913,6 +2971,7 @@ test("Bots opens the last bot, and with none yet a ready-made one starts with it
   let bots: object[] = [bot, { ...bot, id: "second", name: "Second" }, { ...bot, id: "theirs", ownerId: "sam", name: "Theirs" }]
   const created: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots" && init?.method === "POST") {
       created.push(JSON.parse(String(init.body)))
       bots = [{ ...bot, id: "made", ...created[0] }]
@@ -2953,6 +3012,7 @@ test("a new bot shared with specific people adds each one, and trying again does
   let refuse = true
   let saved = bot
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (init?.method) calls.push(`${init.method} ${path} ${JSON.parse(String(init.body ?? "{}")).chatAccess?.addEmail ?? ""}`.trim())
     if (path === "/api/bots" && init?.method === "POST") return Response.json({ bot: saved })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
@@ -2970,7 +3030,7 @@ test("a new bot shared with specific people adds each one, and trying again does
   await renderBots()
   await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent.startsWith("Test Bot"))!.click())
   const form = document.querySelector<HTMLFormElement>("#new-bot")!
-  await clickButton(form, "Specific people")
+  await chooseAccess("Specific people")
   const search = form.querySelector<HTMLInputElement>('[aria-label="Add people"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, "ana")
@@ -2995,6 +3055,7 @@ test("the left bar puts bots on top, says which one needs you, and shows Archive
   let bots: object[] = [bot, { ...bot, id: "shared", ownerId: "sam", name: "Shared reviewer", visibility: "organization" }]
   const requests: string[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (init?.method) requests.push(`${init.method} ${path}`)
     if (init?.method === "PATCH") { bots = bots.map(item => ({ ...item, enabled: true })); return Response.json({ bot: bots[0] }) }
     return Response.json({ bots })
@@ -3022,6 +3083,7 @@ test("a bot's menu renames, pauses and archives it, and a shared bot offers no o
   const patches: object[] = []
   let failing = false
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (init?.method !== "PATCH") return Response.json({ bots })
     if (failing) return Response.json({ error: "Could not save." }, { status: 500 })
     const { expectedUpdatedAt: _, ...change } = JSON.parse(String(init.body))
@@ -3114,6 +3176,7 @@ test("an unread Slack list never counts as empty, so access can't look more priv
   const patches: unknown[] = []
   let slackUp = false
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path.includes("/slack") && init?.method === "PATCH") { patches.push("slack"); return Response.json(JSON.parse(String(init.body))) }
     if (path.includes("/slack")) return slackUp ? Response.json({ available: true, linked: true, name: "Scout", access: { revision: null, audience: "shared", members: ["U3"], allowedChannels: [] } })
@@ -3126,11 +3189,11 @@ test("an unread Slack list never counts as empty, so access can't look more priv
   await clickButton(container, "Settings")
   const dialog = () => document.querySelector('[role="dialog"]')!
   const wait = async (done: () => boolean) => { for (let n = 0; n < 300 && !done(); n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) }); assert.ok(done(), dialog().textContent!) }
-  await clickButton(dialog(), "Only me")
+  await chooseAccess("Only me")
   await wait(() => /nothing changed/.test(dialog().textContent!))
   assert.deepEqual(patches, [])
   slackUp = true
-  await clickButton(dialog(), "Only me")
+  await chooseAccess("Only me")
   if (/you added will lose access/.test(dialog().textContent!)) await clickButton(dialog(), "Change access")
   await wait(() => patches.length === 2)
   assert.deepEqual(patches, ["slack", "private"], "Slack first, then Moyai")
@@ -3141,6 +3204,7 @@ test("saving another setting never lets an old draft undo what the bot just wrot
   let bot: typeof original = { ...original, systemPrompt: "Old job", updatedAt: "1" }
   const saved: string[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/bots/scout" && init?.method === "PATCH") {
       const { expectedUpdatedAt, ...body } = JSON.parse(String(init.body))
@@ -3164,8 +3228,8 @@ test("saving another setting never lets an old draft undo what the bot just wrot
   bot = { ...bot, systemPrompt: "New job", updatedAt: "2" }
   await render(false, { ...chat("alex"), status: "running" })
   await render(false, chat("alex"))
-  await clickButton(dialog, "Everyone")
-  assert.equal(bot.visibility, "organization")
+  await chooseAccess("Acme")
+  assert.equal(bot.visibility, "groups")
   await clickButton(dialog, "Save")
   assert.deepEqual(saved, [], "the draft still holds the old job")
   assert.match(dialog.textContent!, /Latest saved version.*New job/)
@@ -3175,6 +3239,7 @@ test("local model choices follow the harness in personal defaults and presets", 
   const { container, renderPersonalDefault, renderProfiles } = await sessionView(t)
   const saved: unknown[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
     if (path.includes("/models/efforts")) return Response.json({ efforts: [] })
     const choice = init?.body ? JSON.parse(String(init.body)).choice : undefined
     if (choice) saved.push(choice)

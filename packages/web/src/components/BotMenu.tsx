@@ -12,8 +12,8 @@ import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./Management
 type Panel = "avatar" | "job" | "share" | "archive" | "about"
 
 /** One bot in the left bar, with the everyday actions behind three dots. */
-export function BotRow({ bot: listed, accountId, state, current, disabled, canShareWithTeam, onOpen, onRefresh, onError }: {
-  bot: Bot; accountId?: string; state?: "Needs you" | "Working"; current: boolean; disabled: boolean; canShareWithTeam: boolean
+export function BotRow({ bot: listed, accountId, state, current, disabled, onOpen, onRefresh, onError }: {
+  bot: Bot; accountId?: string; state?: "Needs you" | "Working"; current: boolean; disabled: boolean
   onOpen: () => void; onRefresh: () => Promise<void>; onError: (message: string) => void
 }) {
   // What the last save returned, until the list has caught up, so the next change builds on it.
@@ -106,7 +106,7 @@ export function BotRow({ bot: listed, accountId, state, current, disabled, canSh
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
     {panel === "share" && <ManagementDialog open title={`Share ${bot.name}`} onOpenChange={close} footer={<Button onClick={close}>Done</Button>}>
-      <div className="bot-general"><BotAccessSettings bot={bot} canShareWithTeam={canShareWithTeam} busy={busy} update={update} refresh={() => void onRefresh()} /></div>
+      <div className="bot-general"><BotAccessSettings bot={bot} busy={busy} update={update} refresh={() => void onRefresh()} /></div>
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
     {panel === "archive" && <ManagementDialog open title={`Archive ${bot.name}?`} onOpenChange={close} footer={<>

@@ -2,13 +2,13 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { z } from "zod"
 import { Cron } from "croner"
-import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, managesAutomation, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
+import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, managesAutomation, SharedOrganizationId, SharedTeamIds, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { canShareWithTeam } from "./bot-access.js"
+import { groupIdsOf, sharedWithGroups, shareRefusal, type GroupIds } from "./sharing-groups.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true,
@@ -27,6 +27,9 @@ const EditableAutomationSchema = AutomationSchema.pick({
   enabled: true,
 }).partial().extend({
   visibility: AutomationVisibility.optional(),
+  // Sent with visibility: the teams for "team", the organization for "organization".
+  teamIds: SharedTeamIds.optional(),
+  organizationId: SharedOrganizationId.optional(),
   // Run it with the saving person's access without changing what it does.
   takeOver: z.literal(true).optional(),
   // The version the person was editing, so two people cannot silently undo each other.
@@ -78,6 +81,11 @@ function normalizedCondition(value: unknown): unknown {
 // harness has since gone can still be edited or paused.
 function assertKnownHarness(id: unknown) {
   if (id != null && !DEFAULT_HARNESSES.some(harness => harness.id === id)) throw serviceError(400, "Choose an available harness.")
+}
+
+// An error can quote what the run was reading with its owner's access.
+function shownTo(auto: Automation, userId: string): Automation {
+  return auto.ownerId === userId ? auto : { ...auto, lastRunSessionId: null, lastRunError: null, lastStartError: null }
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -142,10 +150,10 @@ export class AutomationService {
   }
 
   /** What this person may do with an automation: manage it, edit and run it, or nothing. */
-  private async access(auto: Automation, userId: string, teamId: string | null): Promise<"manage" | "edit" | null> {
+  private async access(auto: Automation, userId: string, groups: () => Promise<GroupIds>): Promise<"manage" | "edit" | null> {
     if (auto.ownerId === userId) return "manage"
-    const audience = auto.visibility === "organization" || (auto.visibility === "team" && !!teamId && auto.teamId === teamId)
-    // Someone who moved to another team leaves the automation behind with the team.
+    const audience = auto.visibility !== "private" && sharedWithGroups(auto, await groups())
+    // Someone who left those teams or that organization leaves the automation behind with them.
     const manages = managesAutomation(auto, userId) && (audience || auto.visibility === "private")
     if (!manages && !audience) return null
     // Nobody but its owner may learn of an incognito bot, whatever was shared before.
@@ -155,7 +163,7 @@ export class AutomationService {
 
   private async reachable(id: string, userId: string, teamId: string | null) {
     const auto = await this.store.getAutomation(id)
-    const access = auto && await this.access(auto, userId, teamId)
+    const access = auto && await this.access(auto, userId, () => groupIdsOf(this.store, userId, teamId))
     if (!auto || !access) throw serviceError(404, "Automation not found")
     return { auto, access }
   }
@@ -181,10 +189,12 @@ export class AutomationService {
       this.store.listAutomations(),
       this.store.sessionWakes({ userId }),
     ])
-    const access = await Promise.all(all.map((auto) => this.access(auto, userId, teamId)))
+    let found: Promise<GroupIds> | undefined
+    const groups = () => found ??= groupIdsOf(this.store, userId, teamId)
+    const access = await Promise.all(all.map((auto) => this.access(auto, userId, groups)))
     const automations = all
       .filter((auto, index) => access[index] && !(auto.botId && hidden.has(auto.botId)))
-      .map((auto) => ({ ...auto, webhookToken: null }))
+      .map((auto) => ({ ...shownTo(auto, userId), webhookToken: null }))
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     const sessionWakes: LiveSessionWake[] = wakes
       .filter((w) => titles.has(w.sessionId))
@@ -256,14 +266,9 @@ export class AutomationService {
     return auto
   }
 
-  canShareWithTeam(user: { id: string; teamId: string | null }) {
-    return canShareWithTeam(this.store, this.config.authMode, user)
-  }
-
-  private async assertShareable(auto: Automation, userId: string, teamId: string | null) {
-    if (auto.visibility === "team" && !await this.canShareWithTeam({ id: userId, teamId })) {
-      throw serviceError(400, "My team is not an available sharing option.")
-    }
+  private async assertShareable(auto: Automation, previous: Automation, userId: string, teamId: string | null) {
+    const refused = await shareRefusal(this.store, { id: userId, teamId }, auto, previous)
+    if (refused) throw serviceError(400, refused)
     if (auto.botId && (await this.store.getBot(auto.botId))?.incognito) {
       throw serviceError(400, "Only you can use an incognito bot, so its automations can’t be shared.")
     }
@@ -279,7 +284,7 @@ export class AutomationService {
     if (!parsed.success) {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
-    const { visibility, takeOver, expectedUpdatedAt, ...patch } = parsed.data
+    const { visibility, teamIds, organizationId, takeOver, expectedUpdatedAt, ...patch } = parsed.data
     if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updatedAt) {
       throw serviceError(409, "This automation changed while you were editing. Close this and open it again to see the latest version.")
     }
@@ -305,9 +310,10 @@ export class AutomationService {
     }
     if (visibility !== undefined) {
       merged.visibility = visibility
-      merged.teamId = visibility === "team" ? teamId : null
+      merged.teamIds = visibility === "team" ? [...new Set(teamIds ?? [])] : []
+      merged.organizationId = visibility === "organization" ? organizationId ?? null : null
       merged.sharedBy = visibility === "private" ? current.sharedBy : current.sharedBy ?? userId
-      if (visibility !== "private") await this.assertShareable(merged, userId, teamId)
+      if (visibility !== "private") await this.assertShareable(merged, current, userId, teamId)
     }
     // Runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
     // does must be the person it runs as, or an edit could borrow that access.
@@ -333,7 +339,7 @@ export class AutomationService {
     if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
     this.scheduler.schedule(saved)
     // Disclose a newly issued credential once, never on ordinary edits.
-    return needsToken && (!wasWebhook || handover) ? saved : { ...saved, webhookToken: null }
+    return needsToken && (!wasWebhook || handover) ? saved : { ...shownTo(saved, userId), webhookToken: null }
   }
 
   /** How each run went, limited to the sessions this request may list. */

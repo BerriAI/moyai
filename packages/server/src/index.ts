@@ -1,3 +1,4 @@
+import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
@@ -397,6 +398,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  const groupSource = gatewayGroupSource(config, store, gateway)
+  if (groupSource) useGroupSource(store, groupSource)
   registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)

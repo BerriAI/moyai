@@ -184,11 +184,8 @@ export function registerAutomationRoutes(
   app.get("/api/automations", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return handleService(reply, async () => ({
-      ...await service.listForUser(user.id, await requestSessions(store, user.id, Boolean(actingUser(request))),
-        actingUser(request) ? await hiddenBots(store) : undefined, user.teamId),
-      canShareWithTeam: await service.canShareWithTeam(user),
-    }))
+    return handleService(reply, async () => service.listForUser(user.id, await requestSessions(store, user.id, Boolean(actingUser(request))),
+      actingUser(request) ? await hiddenBots(store) : undefined, user.teamId))
   })
 
   app.post("/api/automations", async (request, reply) => {

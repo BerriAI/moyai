@@ -97,12 +97,17 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
-// Team and organization shares are chat-only. Team edit and public (the whole
-// organization) also let those people edit general settings and pause scheduled runs.
-export const BotVisibility = z.enum(["private", "team", "team_edit", "organization", "public"])
+// Groups means the gateway teams or the organization named on the bot. The other
+// shared values predate it: the owner's Moyai team, and everyone in the workspace.
+// Groups edit and public also let those people edit general settings and pause scheduled runs.
+export const BotVisibility = z.enum(["private", "groups", "groups_edit", "team", "organization", "public"])
 export type BotChatAccessChange = { addEmail: string } | { removeUserId: string } | { removeEveryone: true }
 /** Someone a bot can be shared with. */
 export interface WorkspacePerson { name: string; email: string }
+/** The gateway teams and organizations a person belongs to, which are what they can share with. */
+export interface SharingGroups { teams: { id: string; name: string }[]; organizations: { id: string; name: string }[] }
+export const SharedTeamIds = z.array(z.string().min(1).max(255)).max(200)
+export const SharedOrganizationId = z.string().min(1).max(255).nullable()
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -144,6 +149,9 @@ export const BotSchema = z.object({
   ...generalSettings,
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
+  // Who a groups bot is shared with: these teams, or everyone in one organization.
+  sharedTeamIds: SharedTeamIds.optional(),
+  sharedOrganizationId: SharedOrganizationId.optional(),
   chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
   // The general settings as members of an editable bot last saved them, with their
   // own version. A member's save never changes the bot's own fields, so nothing
@@ -169,7 +177,7 @@ export type Bot = z.infer<typeof BotSchema>
 
 /** Whether the people this bot is shared with may edit it, not only chat with it. */
 export function membersEditBot(bot: Pick<Bot, "visibility">) {
-  return bot.visibility === "public" || bot.visibility === "team_edit"
+  return bot.visibility === "public" || bot.visibility === "groups_edit"
 }
 
 /** For someone who can already use the bot. The server checks that first. */
@@ -240,8 +248,10 @@ export const AutomationSchema = z.object({
   ownerId: z.string(),
   // Who else can see, edit, pause and run it.
   visibility: AutomationVisibility.default("private"),
-  // The team it is shared with. Kept here so it stays with that team when people move.
-  teamId: z.string().nullable().default(null),
+  // The gateway teams, or the one organization, it is shared with. Kept here so it
+  // stays with them when people move.
+  teamIds: SharedTeamIds.default([]),
+  organizationId: SharedOrganizationId.default(null),
   // Who first shared it. They keep control of sharing and removal after ownerId moves.
   sharedBy: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
