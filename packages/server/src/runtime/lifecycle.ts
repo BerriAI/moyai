@@ -256,6 +256,18 @@ function classifyTerminalFailure(text: string): TerminalFailureReason {
   return "unknown"
 }
 
+/**
+ * A run's failure text when Moyai worded it. Harness and provider errors can quote private
+ * request detail, so only these are safe to repeat outside the session.
+ */
+export function platformFailure(text: string | null | undefined): string | undefined {
+  if (!text) return
+  const reason = classifyTerminalFailure(text)
+  // The runner words an adapter setup timeout, so it is not repeated.
+  const known = reason !== "unknown" && reason !== "acp_setup_timeout"
+  return known || text.startsWith("The turn activity timed out.") ? text : undefined
+}
+
 function isDeletedSandbox(error: unknown): boolean {
   return error instanceof SandboxApiException && error.statusCode === 404 &&
     error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE"
