@@ -15,7 +15,7 @@ import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
-import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
+import { platformFailure, SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { writeSessionPreference } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
@@ -135,10 +135,12 @@ async function setup(
       }
       if (params.prompt === "interrupt") {
         await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
-      } else if (params.prompt === "invalid-model" || params.prompt === "invalid-request") {
+      } else if (params.prompt === "invalid-model" || params.prompt === "invalid-request" || params.prompt === "reclaimed") {
         const error = params.prompt === "invalid-model"
           ? 'Internal error: API Error: 400 litellm.BadRequestError: BedrockException - {"message":"The provided model identifier is invalid."}'
-          : "Internal error: API Error: 400 invalid messages: private request detail"
+          : params.prompt === "reclaimed" ? reclaimed
+          // A harness error that starts like a platform message must not reach Slack.
+          : "The sandbox restarted. Internal error: API Error: 400 invalid messages: private request detail"
         await store.updateRun(run.id, { status: "failed", error, finishedAt: now })
         await store.appendEvent(params.sessionId, run.id, "error", { status: "failed", message: error })
       } else {
@@ -4033,7 +4035,23 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
-test("a rejected model gets a private Slack recovery notice without exposing the raw gateway error", async t => {
+const reclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
+
+test("only a complete platform failure message is repeated outside the session", () => {
+  const oom = "Sandbox ran out of memory (4Gi limit); the process was killed."
+  const restarted = "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+  const timedOut = "The turn activity timed out. Review the workspace and any external actions before retrying."
+  for (const text of [reclaimed, oom, restarted, timedOut]) assert.equal(platformFailure(text), text)
+  for (const text of [
+    `${reclaimed} private request detail`,
+    "Sandbox ran out of memory while sending private request detail; the process was killed.",
+    "The sandbox restarted: private request detail",
+    "The turn activity timed out. private request detail",
+    "",
+  ]) assert.equal(platformFailure(text), undefined)
+})
+
+test("a failed turn's private Slack notice names the turn and gives only a cause Moyai worded", async t => {
   const { send, signIn, link, workspace, store, turns, login, starts } = await setup()
   const notices: { target: SlackTarget; text: string }[] = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
@@ -4044,7 +4062,9 @@ test("a rejected model gets a private Slack recovery notice without exposing the
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   await replica.handleEvent(slackEvent("invalid-model", "channel", "U2", { ts: "1700.101" }))
   await replica.handleEvent(slackEvent("invalid-request", "channel", "U2", { ts: "1700.102" }))
-  assert.deepEqual(starts.map(start => start.prompt), ["invalid-model", "invalid-request"])
+  await replica.handleEvent(slackEvent("reclaimed", "channel", "U2", { ts: "1700.103" }))
+  assert.deepEqual(starts.map(start => start.prompt), ["invalid-model", "invalid-request", "reclaimed"])
+  const started = (await store.listRuns(starts[2].sessionId))[0].startedAt.slice(11, 16)
   assert.deepEqual(notices, [
     {
       target: { channel: "C1", threadTs: "1700.101", senderId: "U2" },
@@ -4052,7 +4072,11 @@ test("a rejected model gets a private Slack recovery notice without exposing the
     },
     {
       target: { channel: "C1", threadTs: "1700.102", senderId: "U2" },
-      text: "The task failed. Open the session in Moyai for details.",
+      text: `The task that started at ${started} UTC failed. Open the session in Moyai for details.`,
+    },
+    {
+      target: { channel: "C1", threadTs: "1700.103", senderId: "U2" },
+      text: `The task that started at ${started} UTC failed. ${reclaimed}`,
     },
   ])
 })

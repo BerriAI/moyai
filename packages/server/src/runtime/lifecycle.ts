@@ -256,6 +256,24 @@ function classifyTerminalFailure(text: string): TerminalFailureReason {
   return "unknown"
 }
 
+const turnTimedOut = "The turn activity timed out. Review the workspace and any external actions before retrying."
+const restartedWithCheckpoint = "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
+const restartedWithoutCheckpoint = "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+const platformFailures = new Set([
+  unavailable, sandboxReclaimed, admissionUnavailable, turnTimedOut, restartedWithCheckpoint, restartedWithoutCheckpoint,
+])
+// The memory limit is the only variable part of a message Moyai words, and it is a Kubernetes quantity.
+const outOfMemory = /^Sandbox ran out of memory(?: \((?:[\w.]+ limit|configured limit: [\w.]+)\))?; the process was killed\.$/
+
+/**
+ * A run's failure text when Moyai worded all of it. Harness and provider errors can quote private
+ * request detail and can start like a platform message, so only a complete match is safe to
+ * repeat outside the session.
+ */
+export function platformFailure(text: string | null | undefined): string | undefined {
+  return text && (platformFailures.has(text) || outOfMemory.test(text)) ? text : undefined
+}
+
 function isDeletedSandbox(error: unknown): boolean {
   return error instanceof SandboxApiException && error.statusCode === 404 &&
     error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE"
@@ -1636,8 +1654,8 @@ export class SessionOrchestrator {
         await tx.updateSession(session.id, lostWorkspace(currentSession, timedOut ? undefined : sandboxReleasedMessage(currentSession)))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
-      const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`,
+      await finish(current, timedOut ? "failed" : "interrupted",
+        timedOut ? turnTimedOut : "The turn activity was cancelled. Review the workspace and any external actions before retrying.",
         { submitted, ...(timedOut && { failureReason: "turn_timeout" as const }) })
     })
   }
@@ -4884,9 +4902,7 @@ function hasRunnerRestarted(previousBootId: Session["sandboxBootId"], activity: 
 }
 
 function sandboxRestartMessage(session: Session): string {
-  return session.latestCheckpointKey
-    ? "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
-    : "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+  return session.latestCheckpointKey ? restartedWithCheckpoint : restartedWithoutCheckpoint
 }
 
 const failedTurnPrefix = "The previous turn stopped before it finished:"
