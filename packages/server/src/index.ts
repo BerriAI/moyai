@@ -1,4 +1,3 @@
-import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
@@ -69,6 +68,7 @@ import { AutomationScheduler, registerAutomationRoutes } from "./routes/automati
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
 import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
+import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"

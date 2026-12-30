@@ -741,7 +741,7 @@ describe("shared automations", () => {
     const share = (as: AuthUser, body: object) => call(as, "PATCH", `/${id}`, body)
     await inGroups("ana", [["support", "acme"], ["design", null]])
     for (const body of [{ visibility: "team" }, { visibility: "team", teamIds: [] }, { visibility: "team", teamIds: ["support", "elsewhere"] },
-      { visibility: "organization" }, { visibility: "organization", organizationId: "other-org" }]) assert.equal((await share(ana, body)).status, 400, JSON.stringify(body))
+      { visibility: "organization" }, { visibility: "organization", organizationId: "other-org" }, { teamIds: ["support"] }, { organizationId: "acme" }]) assert.equal((await share(ana, body)).status, 400, JSON.stringify(body))
     assert.equal((await store.getAutomation(id))?.visibility, "private")
     await inGroups("ben", [["design", null]])
     await inGroups("cam", [["sales", "acme"]])
@@ -800,10 +800,14 @@ describe("shared automations", () => {
     const { store, call, create, ana, ben } = await shared(t)
     const { id } = await create()
     await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
-    await store.recordAutomationOutcome(id, { attempt: 1, lastRunAt: timestamp, lastRunSessionId: "sess", lastRunStatus: "failed", lastRunError: "Private detail" })
+    await store.recordAutomationOutcome(id, { attempt: 1, lastRunAt: timestamp, lastRunSessionId: "sess", lastRunStatus: "failed", lastRunError: "Private detail", lastStartError: "Private start" })
     assert.equal((await call(ana, "GET")).body.automations[0].lastRunError, "Private detail")
     for (const auto of [(await call(ben, "GET")).body.automations[0], (await call(ben, "PATCH", `/${id}`, { name: "Renamed" })).body.automation]) {
-      assert.deepEqual([auto.lastRunStatus, auto.lastRunError, auto.lastRunSessionId], ["failed", null, null])
+      assert.deepEqual([auto.lastRunStatus, auto.lastRunError, auto.lastRunSessionId, auto.lastStartError], ["failed", null, null, null])
+    }
+    // Taking it over does not open them either.
+    for (const auto of [(await call(ben, "PATCH", `/${id}`, { takeOver: true })).body.automation, (await call(ben, "GET")).body.automations[0]]) {
+      assert.deepEqual([auto.ownerId, auto.lastRunStatus, auto.lastRunError, auto.lastRunSessionId, auto.lastStartError], ["ben", null, null, null, null])
     }
   })
 
@@ -837,6 +841,29 @@ describe("shared automations", () => {
       assert.equal((await store.getAutomation(id))?.ownerId, "ana")
       assert.equal((await call(ben, "PATCH", `/${id}`, { enabled: false })).status, 404)
     }
+  })
+
+  it("counts a different bot, event filter or event source as a change to the work", async t => {
+    const { store, call, create, ana, ben } = await shared(t)
+    await store.upsertBot(BotSchema.parse({ id: "ben-bot", name: "Ben's", ownerId: "ben", createdAt: timestamp, updatedAt: timestamp }))
+    const slack = { triggerType: "webhook", webhookProvider: "slack", cronExpression: null, triggerFilter: { channelId: "C1" } }
+    for (const [setup, patch] of [[{}, { botId: "ben-bot" }], [slack, { triggerFilter: { channelId: "C2" } }], [slack, { webhookProvider: "webhook" }]] as const) {
+      const { id } = await create(setup)
+      await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
+      assert.equal((await call(ben, "PATCH", `/${id}`, patch)).status, 200)
+      assert.equal((await store.getAutomation(id))?.ownerId, "ben", JSON.stringify(patch))
+    }
+  })
+
+  it("keeps the first sharer when the new person shares it again, until that sharer leaves the team", async t => {
+    const { store, call, create, ana, ben } = await shared(t)
+    const { id } = await create()
+    await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
+    await call(ben, "PATCH", `/${id}`, { prompt: "Ben's work" })
+    await call(ben, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
+    assert.equal((await store.getAutomation(id))?.sharedBy, "ana")
+    await store.updateUser("ana", { teamId: "beta" })
+    assert.equal((await call(ana, "DELETE", `/${id}`)).status, 404)
   })
 
   it("replaces a webhook token when runs start using someone else's access", async t => {

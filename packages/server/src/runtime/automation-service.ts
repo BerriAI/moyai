@@ -288,6 +288,9 @@ export class AutomationService {
     if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updatedAt) {
       throw serviceError(409, "This automation changed while you were editing. Close this and open it again to see the latest version.")
     }
+    if (visibility === undefined && (teamIds !== undefined || organizationId !== undefined)) {
+      throw serviceError(400, "Send visibility with the teams or organization to share with.")
+    }
     if (visibility !== undefined && access !== "manage") {
       throw serviceError(403, "Only the person who shared this automation, or the one it runs as, can change who it’s shared with.")
     }

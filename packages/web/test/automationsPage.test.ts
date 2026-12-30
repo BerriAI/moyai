@@ -243,6 +243,33 @@ test("an automation picks its own harness and model, and shows them", { timeout:
   await view.settled()
 })
 
+const github = { triggerType: "webhook", webhookProvider: "github", cronExpression: null, botId: "bot-1", triggerFilter: { repository: "acme/app", eventType: "push", textContains: "deploy" } } as const
+for (const [kind, change] of [["schedule", { webhookProvider: "slack" as const }], ["GitHub", github]] as const) {
+  test(`renaming a ${kind} automation sends back no trigger settings, so ones the form does not show stay`, { timeout: 20000 }, async t => {
+    const view = await mount(t, { automations: [make(change)], route: { automationId: "inbox" } })
+    const type = (label: string, value: string) => act(async () => {
+      const input = [...document.querySelectorAll("label")].find(item => item.textContent?.startsWith(label))!.querySelector("input")!
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, value)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+    await edit(view)
+    await type("Name", "Renamed")
+    await view.click("Save changes")
+    await view.until(() => view.requests.length === 1 && !view.page().includes("Edit automation"))
+    const sent = view.requests[0].body!
+    assert.equal(sent.name, "Renamed")
+    for (const key of ["triggerType", "webhookProvider", "triggerFilter"]) assert.ok(!(key in sent), key)
+    await view.settled()
+    if (kind !== "GitHub") return
+    await edit(view)
+    await type("Repository", "acme/other")
+    await view.click("Save changes")
+    await view.until(() => view.requests.length === 2 && !view.page().includes("Edit automation"))
+    assert.deepEqual([view.requests[1].body?.webhookProvider, view.requests[1].body?.triggerFilter], ["github", { repository: "acme/other", eventType: "push" }])
+    await view.settled()
+  })
+}
+
 test("another harness gets a model it can run, and going back returns to the workspace default", { timeout: 20000 }, async t => {
   const view = await mount(t, { automations: [make({})], route: { automationId: "inbox" } })
   await edit(view)

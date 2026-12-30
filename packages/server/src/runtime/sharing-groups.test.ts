@@ -67,6 +67,35 @@ it("names an organization someone is in only through a team, from the service ac
   assert.deepEqual(await names(store), [{ id: "org-1", name: "Acme" }])
 })
 
+it("drops the sign-in team once LiteLLM stops listing it, but not a team LiteLLM never listed", async () => {
+  const store = new MemoryStore()
+  const now = new Date().toISOString()
+  await store.createUser({ id: "ana", email: "ana@example.test", name: "Ana", role: "member", teamId: "t-support", passwordHash: null,
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+  let up = true
+  let teams: string[] = ["t-support"]
+  const fake = gateway(() => ({ user: up ? { user_id: "ana", teams } : undefined, teams: [{ teams: [support], total_pages: 1 }], organizations: [] }))
+  useGroupSource(store, gatewayGroupSource(config, store, fake.value)!)
+  const teamIds = async (minutes: number) => {
+    const last = (await store.getSetting(groupsKey("ana")))?.value
+    if (last) await store.putSetting(groupsKey("ana"), { ...last, checkedAt: Date.now() - minutes * 60_000 })
+    return ids(await groupIdsOf(store, "ana", null))[0]
+  }
+  assert.deepEqual(await teamIds(0), ["t-support"])
+  teams = []
+  assert.deepEqual(await teamIds(6), [], "the directory still names the team")
+  assert.deepEqual(await teamIds(6), [], "and a second answer does not bring it back")
+  up = false
+  assert.deepEqual(await teamIds(25 * 60), [], "nor does losing LiteLLM")
+  await store.updateUser("ana", { teamId: "assigned-here" })
+  assert.deepEqual(await teamIds(25 * 60), ["assigned-here"])
+  up = true
+  teams = ["t-support"]
+  await store.updateUser("ana", { teamId: "t-support" })
+  useGroupSource(store, gatewayGroupSource(config, store, fake.value)!)
+  assert.deepEqual(await teamIds(6), ["t-support"], "rejoining does")
+})
+
 it("rechecks an old answer, and keeps it for at most a day while LiteLLM is unavailable", async () => {
   const store = new MemoryStore()
   let up = true

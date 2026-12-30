@@ -48,7 +48,7 @@ An automation can be shared with certain teams or an organization. Sharing gives
 - **Run with my access** takes over without changing the work, for example when the person it runs as leaves.
 - When the person changes, a run still waiting to start is stopped, so the new person's condition script never runs in the previous person's workspace. A run in progress loses its credentials at its next check, and a webhook gets a new token. The old token could otherwise send tasks to the new person's access.
 - Made private by the person it runs as, it is theirs alone. If the person who shared it stops sharing instead, both keep access until the person it runs as makes it only theirs.
-- A run belongs to the person it ran as, so only they see its session and any error it reported.
+- A run belongs to the person it ran as, so only they see its session and any error it reported. When the person changes, the automation’s last result is cleared.
 - An automation that runs a bot keeps the bot owner's access. Other people can rename, reschedule, pause and run it. To change what it does they must switch it to Moyai or a bot of their own.
 - An automation that runs an incognito bot, or belongs to a bot's outcome, cannot be shared.
 

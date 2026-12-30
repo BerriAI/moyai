@@ -18,7 +18,8 @@ const ORGANIZATION_NAMES_KEY = "gateway-organization-names"
 const Team = z.object({ id: z.string(), name: z.string().nullable(), organizationId: z.string().nullable() })
 const Membership = z.object({ teams: z.array(Team), organizationIds: z.array(z.string()) })
 type Membership = z.infer<typeof Membership>
-const Saved = Membership.extend({ checkedAt: z.number() })
+// `left` names teams LiteLLM once listed for the person and no longer does.
+const Saved = Membership.extend({ checkedAt: z.number(), left: z.array(z.string()).default([]) })
 const Names = z.record(z.string())
 
 type GroupSource = (userId: string) => Promise<Membership>
@@ -35,25 +36,28 @@ async function saved(store: Store, key: string) {
   return Saved.safeParse((await store.getSetting(key))?.value).data
 }
 
-async function membership(store: Store, userId: string, directoryId?: string): Promise<Membership | undefined> {
+async function membership(store: Store, userId: string, directoryId?: string): Promise<{ found?: Membership; left: readonly string[] }> {
   const key = groupsKey(directoryId ?? userId)
   let last = await saved(store, key)
   const refresh = refreshes.get(store)
   if (refresh && !(last && Date.now() - last.checkedAt < FRESH_MS) && !((refresh.retryAt.get(key) ?? 0) > Date.now())) {
     let run = refresh.running.get(key)
     if (!run) {
+      const before = [...last?.left ?? [], ...last?.teams.map(team => team.id) ?? []]
       run = refresh.source(userId)
         .then(async found => {
+          const left = [...new Set(before)].filter(id => !found.teams.some(team => team.id === id))
+          await store.putSetting(key, { ...found, left, checkedAt: Date.now() })
           refresh.retryAt.delete(key)
-          await store.putSetting(key, { ...found, checkedAt: Date.now() })
-        }, () => { refresh.retryAt.set(key, Date.now() + RETRY_MS) })
+        })
+        .catch(() => { refresh.retryAt.set(key, Date.now() + RETRY_MS) })
         .finally(() => refresh.running.delete(key))
       refresh.running.set(key, run)
     }
     await run
     last = await saved(store, key)
   }
-  return last && Date.now() - last.checkedAt < USABLE_MS ? last : undefined
+  return { found: last && Date.now() - last.checkedAt < USABLE_MS ? last : undefined, left: last?.left ?? [] }
 }
 
 export interface GroupIds { teamIds: ReadonlySet<string>; organizationIds: ReadonlySet<string> }
@@ -71,10 +75,15 @@ function idsOf(found: Membership | undefined, teamId: string | null): GroupIds {
  * The teamId a caller passes can come from a session, which keeps the team it was
  * started in. Someone who moved teams must not get back in through an old chat, so
  * the directory's current team wins. The caller's counts only without a directory row.
+ * The directory learns of a move only at the next sign-in, so a team LiteLLM has since
+ * dropped the person from does not count. One it never listed does: an admin can assign
+ * it here, or the identity provider can know it by another ID.
  */
 async function currentGroups(store: Store, userId: string, teamId: string | null) {
   const person = await findDirectoryUser(store, userId)
-  return { found: await membership(store, userId, person?.id), teamId: person ? person.teamId : teamId }
+  const { found, left } = await membership(store, userId, person?.id)
+  const current = person ? person.teamId : teamId
+  return { found, teamId: current && left.includes(current) ? null : current }
 }
 
 export async function groupIdsOf(store: Store, userId: string, teamId: string | null): Promise<GroupIds> {

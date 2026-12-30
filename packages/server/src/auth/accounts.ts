@@ -288,6 +288,8 @@ export class Accounts {
     }
     const updated = await store.updateUser(id, patch)
     if (!updated) throw new AccountError("User not found.", 404)
+    // An admin's assignment outranks what LiteLLM said about the team before.
+    if (change.teamId !== undefined) await store.putSetting(groupsKey(id), null)
     return updated
   }
 

@@ -52,7 +52,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
   const [name, setName] = React.useState(editing?.name ?? "")
   const [prompt, setPrompt] = React.useState(editing?.prompt ?? "")
   const [condition, setCondition] = React.useState(editing?.conditionScript ?? "")
-  const [trigger, setTrigger] = React.useState<Trigger>(editing?.triggerType !== "webhook" ? "schedule" : editing.webhookProvider ?? "webhook")
+  const savedTrigger: Trigger = editing?.triggerType !== "webhook" ? "schedule" : editing.webhookProvider ?? "webhook"
+  const [trigger, setTrigger] = React.useState(savedTrigger)
   const [botId, setBotId] = React.useState(editing?.botId ?? "")
   // Which model fits a harness depends on both lists, so new picks wait for them. They may be loading, failed or
   // empty. Going back to the workspace default needs neither, so a saved model can always be cleared.
@@ -118,15 +119,20 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
     }
     if (trigger === "github" && !botId) { setFormError("GitHub events need a bot. Choose one under Run with."); return }
     setFormError("")
+    // The form does not show everything a trigger can hold. Sending back one nobody
+    // touched would drop the rest and count as changing what a run does.
+    const sameTrigger = editing && trigger === savedTrigger && (trigger !== "github"
+      || repository.trim() === (editing.triggerFilter?.repository ?? "") && events.trim() === (editing.triggerFilter?.eventType ?? ""))
     saveMutation.mutate({
       name: name.trim(), prompt: prompt.trim(), conditionScript: condition.trim() || null, botId: botId || null,
-      triggerType: trigger === "schedule" ? "cron" : "webhook",
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
-      webhookProvider: trigger === "schedule" ? null : trigger,
-      // Only GitHub triggers edit their filter here. Leaving it out keeps a webhook's
-      // API-set filter on ordinary edits; the server clears it when the kind changes.
-      ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
+      ...(sameTrigger ? {} : {
+        triggerType: trigger === "schedule" ? "cron" : "webhook",
+        webhookProvider: trigger === "schedule" ? null : trigger,
+        // Only GitHub triggers edit their filter here. The server clears another kind's.
+        ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
+      }),
       // A bot brings its own harness and model, so leave the saved ones alone while one is chosen.
       ...(botId ? {} : listsReady ? { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null }
         : modelChoice ? { modelId: modelId || null } : {}),

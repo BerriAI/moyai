@@ -47,7 +47,18 @@ for (const backend of ["memory", "postgres"]) {
     const taken = { ...automation, ownerId: "ben", visibility: "team" as const, teamIds: ["alpha", "beta"], organizationId: "org", sharedBy: "ana", updatedAt: second }
     assert.equal(await store.upsertAutomation(taken, "2025-01-01T00:00:00.000Z"), null)
     assert.equal((await store.getAutomation(id))?.ownerId, "ana")
-    await store.upsertAutomation(taken, first)
+    const last = async () => { const auto = await store.getAutomation(id); return [auto?.lastRunAt, auto?.lastRunSessionId, auto?.lastRunStatus, auto?.lastRunError, auto?.lastStartError] }
+    await store.recordAutomationOutcome(id, { attempt: await store.nextAutomationAttempt(), lastRunAt: first, lastRunSessionId: "ana-session", lastRunStatus: "running" })
+    await store.recordAutomationOutcome(id, { attempt: await store.nextAutomationAttempt(), lastRunStatus: "running", lastRunError: "Ana's detail", lastStartError: "Ana's start" })
+    const before = await last()
+    assert.equal(before.includes(null), false)
+    await store.upsertAutomation({ ...automation, name: "Renamed", updatedAt: "2026-01-01T00:00:00.500Z" }, first)
+    assert.deepEqual(await last(), before, "an ordinary edit keeps the last result")
+    await store.upsertAutomation(taken, "2026-01-01T00:00:00.500Z")
+    assert.deepEqual(await last(), [null, null, null, null, null])
+    // Ana's run was still going. Its ending stays hers.
+    await store.recordAutomationOutcome(id, { expectedSessionId: "ana-session", lastRunStatus: "failed", lastRunError: "Ana's late detail" })
+    assert.deepEqual(await last(), [null, null, null, null, null])
     const saved = await store.getAutomation(id)
     assert.deepEqual([saved?.ownerId, saved?.visibility, saved?.teamIds, saved?.organizationId, saved?.sharedBy], ["ben", "team", ["alpha", "beta"], "org", "ana"])
   })
