@@ -239,9 +239,10 @@ describe("management MCP sign-in", () => {
     const { client_id } = await signIn(app, "ana")
     const [a, b] = [await approve(app, "ana", client_id), await approve(app, "ana", client_id)]
     const results = await Promise.all([token(app, a.form), token(app, b.form)])
+    // One of them is the later sign-in and replaces the other, exactly as it would a moment afterwards.
     const working = await Promise.all(results.filter(result => result.statusCode === 200)
       .map(async result => (await rpc(app, result.json().access_token, "tools/list")).statusCode))
-    assert.deepEqual(working.filter(status => status === 200).length, 1, JSON.stringify(results.map(result => result.statusCode)))
+    assert.equal(working.filter(status => status === 200).length, 1, JSON.stringify(results.map(result => result.statusCode)))
     assert.equal((await app.inject({ url: `${MCP_PATH}/connections`, headers: as("ana") })).json().connections.length, 1)
   })
 
@@ -278,11 +279,17 @@ describe("management MCP sign-in", () => {
       now += 60_001
       await assert.rejects(exchange(used), { code: "invalid_grant" })
       assert.equal((await oauth.authenticate(kept.access_token))?.id, user.id)
-      // A newer sign-in is never refused, even when this replica's clock runs behind the one that approved the last.
+      // The latest sign-in replaces the one before it, even when this replica's clock runs behind the one that
+      // approved the last, and even when the approvals are exchanged out of order.
       now -= 120_000
       const behind = await start()
-      assert.equal((await oauth.authenticate(behind.access_token))?.id, user.id)
+      assert.deepEqual([(await oauth.authenticate(behind.access_token))?.id, await oauth.authenticate(kept.access_token)], [user.id, null])
       now += 120_000
+      const [older, newer] = [await approval(), await approval()]
+      const second = await exchange(newer)
+      const first = await exchange(older)
+      assert.deepEqual([await oauth.authenticate(second.access_token), (await oauth.authenticate(first.access_token))?.id], [null, user.id])
+      assert.equal((await oauth.connections(user)).length, 1)
 
       const issued = await start()
       const stranger = (await oauth.register({ redirect_uris: [gatewayCallback] })).client_id

@@ -210,14 +210,20 @@ export class McpOAuth {
       return { ...rest, generation: 1, rotatedAt: now, expiresAt: now + IDLE_MS }
     })
     if (!issued) throw invalidGrant()
-    // Connecting again replaces the client's earlier approvals. Only older ones are removed, so two exchanges
-    // at once cannot remove each other, and this one is never refused over a clock difference between replicas.
-    const live = (await this.grants(ref.owner)).filter(other => other.grant.clientId === client.id && !other.grant.code)
-    const mine = live.find(other => other.id === ref.id)
-    for (const other of live) {
-      const older = mine && (other.grant.createdAt - mine.grant.createdAt || other.id.localeCompare(mine.id)) < 0
-      if (older) await this.update({ owner: ref.owner, id: other.id }, () => null)
-    }
+    // Connecting again replaces the client's earlier approvals. Replacements for one person and client take turns,
+    // so the latest exchange wins whatever the clocks say, and one that was itself replaced meanwhile is refused.
+    const turn = `mcp-oauth-replace:${ref.owner}:${client.id}`
+    let replaced = false
+    await this.store.updateGatewayGrant(turn, async held => {
+      const live = (await this.grants(ref.owner)).filter(other => other.grant.clientId === client.id && !other.grant.code)
+      replaced = !live.some(other => other.id === ref.id)
+      if (replaced) return held
+      for (const other of live) {
+        if (other.id !== ref.id) await this.update({ owner: ref.owner, id: other.id }, () => null)
+      }
+      return held
+    })
+    if (replaced) throw invalidGrant()
     return this.issue(ref, 1)
   }
 

@@ -74,8 +74,8 @@ Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-kno
 
 - The consent page asks the signed-in person to confirm the app name and callback. An agent acting for a person cannot approve.
 - Access tokens last 60 minutes. A refresh token lasts 30 days and rotates on each use. Using a replaced refresh token more than a minute after its replacement, or one older than that at any time, ends the whole approval. So does replaying an authorization code within its one-minute life. Two near-simultaneous refreshes from one client are tolerated.
-- A person can end any approval under **Settings → Connections → Connected apps**. Connecting the same client again replaces its earlier approval.
-- Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`. Changing it signs every client out. Approvals are stored in the existing encrypted `gateway_grants` table, so there is no migration.
+- A person can end any approval under **Settings → Connections → Connected apps**. Connecting the same client again replaces its earlier approval: the latest completed sign-in wins.
+- Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`. Changing it signs every client out and retires every client registration: the token endpoint answers `invalid_client`, on which Claude registers again by itself. The gateway keeps its stored registration, so a gateway admin re-saves the server there to register a new client, and people then connect again. Approvals are stored in the existing encrypted `gateway_grants` table, so there is no migration.
 - Deployments with a user directory (accounts, LiteLLM or proxy sign-in) check the person's directory row on every call. In dev mode the identity stays fixed.
 
 ## Verify
