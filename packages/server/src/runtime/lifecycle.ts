@@ -144,7 +144,7 @@ interface TurnInput {
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean; automationId?: string }
   /** Started by a schedule its owner set, never by a webhook or event (githubPrincipal). */
   ownerSchedule?: boolean
-  /** Someone other than its owner wrote the automation's work (BotPolicy.lentOut). */
+  /** Whether someone other than its owner wrote the automation's work (BotPolicy.lentOut). */
   othersWork?: boolean
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null; ownerTurn?: boolean }
@@ -1305,7 +1305,7 @@ export class SessionOrchestrator {
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         ownerSchedule: automation?.triggerType === "cron",
-        othersWork: !!automation?.editedBy,
+        othersWork: automation ? !!automation.editedBy : undefined,
         mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
@@ -1437,7 +1437,7 @@ export class SessionOrchestrator {
         ...(params.followup && interactive && { interactive: true }),
         ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
         ...(params.ownerSchedule && { ownerSchedule: true }),
-        ...(params.othersWork && { othersWork: true }),
+        ...(params.othersWork !== undefined && { othersWork: params.othersWork }),
         ...(params.reportToParent && { reportToParent: params.reportToParent }),
         ...(params.mentions && { mentions: params.mentions }),
         ...(uploads && { uploads }),

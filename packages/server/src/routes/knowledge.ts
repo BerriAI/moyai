@@ -131,7 +131,7 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
     try {
       ({ memories, unread } = await withinBudget(async budget => {
         const knowledge = await knowledgeFor(store, gateway, senderId, session.botId ?? undefined, revision, false,
-          await readKnowledgeSkips(store, senderId), session.botId ? (await BotPolicy.load(store, session))?.lentOut : undefined)
+          await readKnowledgeSkips(store, senderId), session.botId ? (await BotPolicy.load(store, session))?.lentOut !== false : undefined)
         const memories: KnowledgeEntry[] = []
         let unread = 0
         let read = 0

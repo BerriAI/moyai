@@ -159,10 +159,13 @@ test("a run whose work someone else wrote holds the bot's secrets, and its owner
   for (const othersWork of [true, false]) {
     const key = `task-${othersWork}`
     const on = await session({ automationId: automation.id, taskKey: key })
-    const turn = await run(on, { operationKey: key, initiatorSource: "automation" }, { background: true, ownerSchedule: true, ...(othersWork && { othersWork }) })
+    const turn = await run(on, { operationKey: key, initiatorSource: "automation" }, { background: true, ownerSchedule: true, othersWork })
     assert.deepEqual(await held(on, turn), { API_KEY: botSecret })
     const reply = await run(on)
     assert.equal(await runPrincipal(store, reply), othersWork ? null : "owner")
+    await store.upsertBot({ ...bot, enabled: false })
+    assert.equal(await runPrincipal(store, reply), null, "nor while its bot can't be read")
+    await store.upsertBot(bot)
     assert.deepEqual(await held(on, reply), othersWork ? {} : { MINE: ownerSecret })
     assert.deepEqual(await broker.submittedSecrets(reply), othersWork ? [botSecret] : [ownerSecret, botSecret])
     await store.upsertBot({ ...bot, githubIdentity: "owner" })

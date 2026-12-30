@@ -29,7 +29,14 @@ async function setup() {
   const base = await sessions.createSession({ userId: owner, botId: bot.id })
   const session = async (overrides: Partial<Session>) =>
     store.createSession({ ...base, id: `sess-${randomUUID()}`, ...overrides })
-  return { store, bot, automation, base, session }
+  /** The automation's admitted run, as it is recorded when it starts. */
+  const start = async (taskKey: string, facts: object | null = { othersWork: false }) => {
+    const on = await session({ taskKey, automationId: automation.id })
+    await store.createRun(RunSchema.parse({ id: `run-${taskKey}`, sessionId: on.id, operationKey: taskKey, status: "running", prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, initiatorUserId: owner, initiatorSource: "automation", startedAt: now }))
+    if (facts) await store.appendEvent(on.id, `run-${taskKey}`, "user_message", { text: "work", ...facts })
+    return on
+  }
+  return { store, bot, automation, base, session, start }
 }
 
 describe("BotPolicy", () => {
@@ -68,12 +75,12 @@ describe("BotPolicy", () => {
   })
 
   it("grants each kind only what the table allows", async () => {
-    const { store, base, session } = await setup()
+    const { store, base, session, start } = await setup()
     const load = async (value: Session) => (await BotPolicy.load(store, value))!
     const chat = await load(await session({ isBotChat: true }))
     const thread = await load(base)
     const shared = await load(await session({ isBotChat: true, userId: teammate }))
-    const automation = await load(await session({ taskKey: "auto", automationId: "automation-1" }))
+    const automation = await load(await start("auto"))
     const grants = (policy: BotPolicy, principal: string | null) => ({
       tools: policy.canUseTools(principal),
       models: policy.canCallModels(principal),
@@ -119,16 +126,9 @@ describe("BotPolicy", () => {
   })
 
   it("keeps work someone else wrote for a bot's automation inside that bot", async () => {
-    const { store, bot, automation, session } = await setup()
-    const start = async (taskKey: string, othersWork: boolean) => {
-      const on = await session({ taskKey, automationId: automation.id })
-      const at = new Date().toISOString()
-      await store.createRun(RunSchema.parse({ id: `run-${taskKey}`, sessionId: on.id, operationKey: taskKey, status: "running", prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, initiatorUserId: owner, initiatorSource: "automation", startedAt: at }))
-      await store.appendEvent(on.id, `run-${taskKey}`, "user_message", { text: "work", ...(othersWork && { othersWork }) })
-      return on
-    }
-    const task = await start("auto", true)
-    const mine = await start("mine", false)
+    const { store, bot, automation, session, start } = await setup()
+    const task = await start("auto", { othersWork: true })
+    const mine = await start("mine")
     const child = await session({ taskKey: "child", parentSessionId: task.id })
     const chat = await session({ isBotChat: true })
     const crosses = async () => Promise.all([task, child, mine, chat].map(async on => {
@@ -145,6 +145,18 @@ describe("BotPolicy", () => {
     await store.upsertBot({ ...bot, mcpAccess: "all" })
     assert.deepEqual((await BotPolicy.load(store, task))?.mcpSelection, [], "a bot widened meanwhile lends it nothing more")
     assert.equal((await BotPolicy.load(store, mine))?.mcpSelection, "all")
+  })
+
+  it("treats an automation's run as someone else's when its start can't say", async () => {
+    const { store, automation, session, start } = await setup()
+    const lent = async (on: Session) => (await BotPolicy.load(store, on))?.lentOut
+    assert.equal(await lent(await session({ taskKey: "no-run", automationId: automation.id })), true)
+    assert.equal(await lent(await start("no-start", null)), true)
+    // An older server started this one, so the automation answers.
+    const unsaid = await start("unsaid", {})
+    assert.equal(await lent(unsaid), false)
+    await store.upsertAutomation({ ...automation, editedBy: teammate })
+    assert.equal(await lent(unsaid), true)
   })
 
   it("lends only a bot whose connectors and GitHub identity its owner picked", () => {

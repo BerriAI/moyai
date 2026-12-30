@@ -44,10 +44,14 @@ describe("admitTask cross-bot delegation", () => {
     const now = new Date().toISOString()
     const automation = AutomationSchema.parse({ id: "automation-1", name: "Nightly", ownerId: owner, botId: author.id, triggerType: "cron", prompt: "work", createdAt: now, updatedAt: now })
     await store.upsertAutomation(automation)
+    const own = await session({ automationId: automation.id })
+    const opening = await run(own.id)
+    Object.assign(own, await store.updateSession(own.id, { taskKey: opening.operationKey }))
+    await store.appendEvent(own.id, opening.id, "user_message", { text: "work", othersWork: false })
     const parents = [
       base, // owner's thread
       await session({ isBotChat: true }), // owner's private chat
-      await session({ taskKey: "auto", automationId: "automation-1" }), // automation task
+      own, // automation task
       await session({ taskKey: "t1", parentSessionId: base.id }), // worker under the owner's thread
     ]
     for (const parent of parents) {

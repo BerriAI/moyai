@@ -88,7 +88,11 @@ export async function runPrincipal(store: Store, run: Run) {
   const person = humanRunPrincipal(run)
   if (run.initiatorSource !== "automation" && !person) return null
   const session = await store.getSession(run.sessionId)
-  if (run.initiatorSource !== "automation") return session?.botId && (await BotPolicy.load(store, session))?.lentOut ? null : person
+  if (run.initiatorSource !== "automation") {
+    // Without its bot, a task session can't say whose work it began with.
+    if (!session?.botId || !session.taskKey) return person
+    return (await BotPolicy.load(store, session))?.lentOut === false ? person : null
+  }
   return session && !session.botId && await automationCreator(store, run, session) ? run.initiatorUserId ?? null : null
 }
 

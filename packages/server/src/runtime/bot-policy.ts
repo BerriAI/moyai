@@ -78,8 +78,7 @@ export class BotPolicy {
     const chain = await BotPolicy.originOf(store, session)
     if (!chain) return
     const { origin, ownWork } = chain
-    const opening = origin.automationId && origin.taskKey ? await store.findRunByOperationKey(origin.id, origin.taskKey) : null
-    const lentOut = !!opening && (await store.turnStart(origin.id, opening.id))?.othersWork === true
+    const lentOut = !!origin.automationId && await BotPolicy.startedByOthers(store, origin)
     // Another member's chat runs the text the workspace saved for a public bot.
     return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned), ownWork, lentOut)
   }
@@ -215,6 +214,15 @@ export class BotPolicy {
   /** The gateway grant for an admitted task turn under this bot. */
   taskMcpMode(principal: string | null | undefined): "task" | "owner-task" {
     return this.canDelegateOwnerAccess(principal) ? "owner-task" : "task"
+  }
+
+  // A run with no readable start counts as someone else's. An older server starts
+  // one without saying whose work it is, so the automation answers for it.
+  private static async startedByOthers(store: Store, origin: Session) {
+    const opening = origin.taskKey ? await store.findRunByOperationKey(origin.id, origin.taskKey) : null
+    const start = opening && await store.turnStart(origin.id, opening.id)
+    if (!start) return true
+    return start.othersWork ?? !!(await store.getAutomation(origin.automationId!))?.editedBy
   }
 
   // Walk a task chain up to the session that started it. Stop at any parent
