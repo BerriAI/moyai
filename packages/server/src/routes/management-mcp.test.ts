@@ -250,7 +250,8 @@ describe("management MCP sign-in", () => {
     it(`rotates refresh tokens, tolerates a racing refresh and ends a replayed grant (${kind})`, async t => {
       let store: Store = new MemoryStore()
       if (kind === "postgres") {
-        const pool = new pg.Pool({ connectionString: databaseUrl })
+        // The smallest pool Moyai supports: sign-ins finishing together must not starve each other of a connection.
+        const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
         t.after(() => pool.end())
         store = new PostgresStore(pool)
         await store.init()
@@ -322,6 +323,10 @@ describe("management MCP sign-in", () => {
       now += 60_001
       await assert.rejects(refresh(graced.refresh_token), { code: "invalid_grant" })
       assert.equal(await oauth.authenticate(rotated.access_token), null)
+
+      const together = await Promise.all([start(), start(), start(), start()].map(result => result.catch(() => null)))
+      const alive = await Promise.all(together.map(async tokens => Boolean(tokens && await oauth.authenticate(tokens.access_token))))
+      assert.deepEqual([alive.filter(Boolean).length, (await oauth.connections(user)).length], [1, 1])
 
       const idle = await start()
       now += 31 * 24 * 60 * 60_000

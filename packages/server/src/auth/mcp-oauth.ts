@@ -214,12 +214,13 @@ export class McpOAuth {
     // so the latest exchange wins whatever the clocks say, and one that was itself replaced meanwhile is refused.
     const turn = `mcp-oauth-replace:${ref.owner}:${client.id}`
     let replaced = false
-    await this.store.updateGatewayGrant(turn, async held => {
-      const live = (await this.grants(ref.owner)).filter(other => other.grant.clientId === client.id && !other.grant.code)
+    // Everything inside uses the turn's own connection, so waiting sign-ins cannot starve it of one.
+    await this.store.updateGatewayGrant(turn, async (held, store) => {
+      const live = (await this.grants(ref.owner, store)).filter(other => other.grant.clientId === client.id && !other.grant.code)
       replaced = !live.some(other => other.id === ref.id)
       if (replaced) return held
       for (const other of live) {
-        if (other.id !== ref.id) await this.update({ owner: ref.owner, id: other.id }, () => null)
+        if (other.id !== ref.id) await this.update({ owner: ref.owner, id: other.id }, () => null, store)
       }
       return held
     })
@@ -316,18 +317,19 @@ export class McpOAuth {
   private async update(
     ref: Pick<Reference, "owner" | "id">,
     change: (grant: Grant | null, store: Store) => Grant | null | Promise<Grant | null>,
+    within = this.store,
   ) {
     const key = this.key(ref)
-    await this.store.updateGatewayGrant(key, async (raw, store) => {
+    await within.updateGatewayGrant(key, async (raw, store) => {
       const current = this.box.open<Grant>(key, raw)
       const next = await change(current, store)
       return next === current ? raw : next && this.box.seal(key, next)
     })
   }
 
-  private async grants(owner: string) {
+  private async grants(owner: string, within = this.store) {
     const prefix = `mcp-oauth:${owner}:`
-    return (await this.store.listGatewayGrants(prefix)).flatMap(({ key, encrypted }) => {
+    return (await within.listGatewayGrants(prefix)).flatMap(({ key, encrypted }) => {
       const grant = this.box.open<Grant>(key, encrypted)
       return grant ? [{ id: key.slice(prefix.length), grant }] : []
     })
