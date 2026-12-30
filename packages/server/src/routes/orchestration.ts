@@ -42,6 +42,10 @@ const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_r
 // A multiple of 3, so base64 chunks concatenate without padding in between.
 export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
 
+const CHILD_WITHOUT_OWNER_ACCESS = "This child runs with the bot's own access, not the owner's GitHub account or connectors. "
+  + "It may be unable to push, open or merge pull requests, or call the owner's tools, so do not make those the child's last step. "
+  + "Ask it to commit locally and attach a git format-patch with attach_file, then apply that here with read_attached_file and publish from a turn that can."
+
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
   "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
@@ -758,6 +762,8 @@ export function registerOrchestration(
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
             ...(started.deduplicated && { deduplicated: true }),
+            // Say so now: a brief that ends in a push strands the child's work in its sandbox.
+            ...(!("delegateMcp" in delegation) && { ownerAccess: false, note: CHILD_WITHOUT_OWNER_ACCESS }),
           })
         }
         child = await orchestrator.createSession({

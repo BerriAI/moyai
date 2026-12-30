@@ -1535,6 +1535,8 @@ describe("bot child sessions", () => {
     const created = await invoke("create_session", { prompt: "Collect Linear issues", operationKey: "worker" })
     assert.ok(!created.result?.isError)
     const sessionId = parseJson(created.result).session.id
+    // A worker that acts for the owner needs no warning about publishing.
+    assert.equal(parseJson(created.result).ownerAccess, undefined)
     await wait(() => turns.length === 2)
     assert.equal(turns[1].sessionId, sessionId)
     // The owner's thread turn gets tools; the worker gets only the task MCP grant under the owner.
@@ -1552,6 +1554,9 @@ describe("bot child sessions", () => {
     // Workers cannot pass the owner's principal further down.
     const nested = await toolCaller(app, config, store)(turns[1].runId, undefined, "create_session", { prompt: "Nested" })
     if (!nested.result?.isError) {
+      // The parent learns at creation that this child cannot publish for the owner.
+      assert.equal(parseJson(nested.result).ownerAccess, false)
+      assert.match(parseJson(nested.result).note, /format-patch.*read_attached_file/)
       await wait(() => turns.length === 3)
       assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
       assert.equal(access.mock.calls[2]?.arguments[6], undefined)
