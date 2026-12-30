@@ -37,7 +37,7 @@ const githubToolErrorReasons = new Set<string>([
   "repo_archived", "repo_write_denied", "user_lacks_push", "default_branch_head", "existing_pr_base_mismatch",
   "no_commits", "pr_already_exists", "base_branch_not_found", "automation_initiator", "turn_inactive",
   "workspace_inactive", "workspace_changed", "workspace_changed_before_push", "runner_unreachable",
-  "runner_unauthorized", "request_body_limit", "invalid_rebase_response", "legacy_handoff_grant",
+  "runner_unauthorized", "request_body_limit", "missing_objects", "invalid_rebase_response", "legacy_handoff_grant",
   "original_requester_unverified", "handoff_missing_base_branch", "handoff_invalid", "handoff_only_turn",
   "github_repository_mismatch", "github_installation_token_failed", "installation_not_authorized", "github_oauth_failed", "api_transport_error",
   "log_download_transport_error", "log_download_failed", "invalid_log_download_url",

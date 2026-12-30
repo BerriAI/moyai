@@ -89,6 +89,7 @@ const recoveryHints = new Map([
   ["rebase_conflict", "The remote branch has newer commits and automatic rebase hit conflicts. Fetch the remote branch, rebase onto it, resolve the conflicts, and try again."],
   ["rebase_failed", "The remote branch has newer commits and automatic rebase failed. Fetch the remote branch, rebase onto it, and try again."],
   ["request_body_limit", "Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead."],
+  ["missing_objects", "Objects the push needs are missing from the checkout, for example files a partial clone never downloaded. In the checkout, list them with `git rev-list --objects --missing=print HEAD --not --remotes`, fetch each id on a line that starts with ? using `git fetch origin <id>...`, then try again. Repeating the call without them fails the same way."],
   ["app_permission_missing", "GitHub denied access. Check your repository write access and the GitHub App permissions."],
   ["repo_outside_org", "This repository is outside the configured GitHub organization."],
   ["repo_archived", "This repository is archived, so GitHub rejects writes to it."],
