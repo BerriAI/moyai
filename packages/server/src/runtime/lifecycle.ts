@@ -4016,6 +4016,11 @@ export class SessionOrchestrator {
         if (save && savedSinceLastActive(current)) {
           throw new CheckpointSkipped(`Session ${sessionId} is already saved`, "already_saved")
         }
+        // A save queued behind others may start after the session was used again. A quick follow-up must
+        // not wait for it, so the idle time is checked again here, against the session as it is now.
+        if (save && Date.now() - Date.parse(current.lastActiveAt) < LIVE_SAVE_IDLE_MS) {
+          throw new CheckpointSkipped(`Session ${sessionId} was used too recently to save`, "recently_active")
+        }
         // Or found it too large or slow to save while it runs, which holds for as long as it keeps this sandbox.
         if (save && current.liveSaveRefusedFor === current.sandboxId) {
           throw new CheckpointSkipped(`Session ${sessionId} is saved only on release`, "live_save_refused")

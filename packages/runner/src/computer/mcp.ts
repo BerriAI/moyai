@@ -338,7 +338,8 @@ async function callDesktop(
       return action(display, capture)
     })
     return await (captureAction ? traceComputerCall("capture", captureAction, signal,
-      () => observe ? retryNetworkRead(signal, run) : run()) : run())
+      // A retried screenshot could save the same capture twice.
+      () => captureAction === "inspect" ? retryNetworkRead(signal, run) : run()) : run())
   } catch (error) {
     if (captureAction && !signal.aborted && isNetworkError(error)) {
       return failedTool("computer.capture_network_error", "Could not capture the desktop due to a network error.")
@@ -525,7 +526,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
     description: "Inspect the screen, save a screenshot or record a demo video. Saved captures appear in Computer. " +
       "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data.",
     inputSchema: { action: z.enum(["inspect", "screenshot", "start_recording", "stop_recording"]) },
-  }, ({ action }, extra) => callDesktop(computer, action === "inspect", active(extra.signal), async (_, capture) => {
+  }, ({ action }, extra) => callDesktop(computer, action === "inspect" || action === "screenshot", active(extra.signal), async (_, capture) => {
     if (action === "start_recording") {
       await capture.start("agent")
       return text("Recording the visible desktop.")
