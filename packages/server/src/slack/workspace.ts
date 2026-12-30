@@ -1496,16 +1496,22 @@ export class SlackWorkspace extends AgentChatSurface {
    * agent-authored marker, which grants no destination authority. The inbox
    * admits it in the background with the same retry window as a mention.
    */
-  async startAgentThread(binding: { installation: string; senderId: string }, channel: string, ts: string, text: string) {
+  async startAgentThread(binding: { installation: string; senderId: string }, channel: string, ts: string, text: string, managedBotId?: string) {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId || !settings.botUserId
       || settings.installation !== binding.installation) throw new WorkspaceError("Slack access is no longer available for this turn.", 403)
+    // A thread a bot's own app posted stays that bot's: the session binds to the
+    // bot's conversation, so replies route and deliver through the bot's app.
+    if (managedBotId) {
+      const app = await this.managed.get(settings.installation, managedBotId)
+      if (!app?.botToken || !app.botUserId) throw new WorkspaceError("Slack access is no longer available for this turn.", 403)
+    }
     const request: SlackRequest = {
-      installation: settings.installation, channel, ts, threadTs: ts, userId: binding.senderId,
+      installation: settings.installation, managedBotId, channel, ts, threadTs: ts, userId: binding.senderId,
       direct: false, isMention: true, isChannelReply: false, agentAuthored: true,
       telemetry: { subtype: "agent_thread", channel, ts },
       message: {
-        id: `${channel}:${ts}`, text,
+        id: slackMessageId(channel, ts, managedBotId), text,
         metadata: { team_id: settings.workspaceId, channel_type: "channel", channel, ts },
       },
     }
@@ -1520,7 +1526,7 @@ export class SlackWorkspace extends AgentChatSurface {
    * expires. The payload digest matches deliverOnce's, so a reused request ID
    * can never pair this intent with another action's receipt.
    */
-  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { kind: string; channel: string; text: string }) {
+  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { kind: string; channel: string; text: string; botId?: string }) {
     const key = `slack:agent-thread:${binding.installation}:${digestOf(deliveryKey)}`
     const digest = digestOf(payload)
     let held = false
@@ -1531,7 +1537,7 @@ export class SlackWorkspace extends AgentChatSurface {
         held = true
         return raw
       }
-      return this.box.seal(key, { binding, deliveryKey, digest, text: payload.text, until: Date.now() + agentThreadIntentMs })
+      return this.box.seal(key, { binding, deliveryKey, digest, text: payload.text, botId: payload.botId, until: Date.now() + agentThreadIntentMs })
     })
     // Refuse before anything is posted: a post here could strand its thread,
     // since recovery only settles the receipt matching the stored intent.
@@ -1552,7 +1558,7 @@ export class SlackWorkspace extends AgentChatSurface {
     for (const { key, encrypted } of await this.store.listGatewayGrants("slack:agent-thread:")) {
       if (this.abort.signal.aborted) return
       const intent = this.box.open<{
-        binding: { installation: string; senderId: string }; deliveryKey: string; digest: string; text: string; until: number
+        binding: { installation: string; senderId: string }; deliveryKey: string; digest: string; text: string; botId?: string; until: number
       }>(key, encrypted)
       if (!intent) continue
       try {
@@ -1563,7 +1569,7 @@ export class SlackWorkspace extends AgentChatSurface {
           // Only this action's own confirmed receipt settles. The inbox
           // deduplicates on the posted message, so settling twice is safe.
           if (delivery?.digest === intent.digest && delivery.receipt?.ts) {
-            await this.startAgentThread(intent.binding, delivery.receipt.channel, delivery.receipt.ts, intent.text)
+            await this.startAgentThread(intent.binding, delivery.receipt.channel, delivery.receipt.ts, intent.text, intent.botId)
           } else if (intent.until > Date.now()) continue
         }
         await this.clearAgentThreadIntent(key, intent.digest)

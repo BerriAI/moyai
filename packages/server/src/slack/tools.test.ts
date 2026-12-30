@@ -2895,6 +2895,48 @@ test("recovery settles a posted thread whose session start was interrupted", asy
   assert.deepEqual(sends.map(s => s.channel), ["C5", "C1", "C5"])
 })
 
+test("start_thread from a bot's Slack thread posts through the bot's own app", async t => {
+  const { app, store, workspace, sessions, turns, controls, call } = await fixture(t)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0456", name: "Oncall", ownerId: owner.id, createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  const payload = JSON.stringify({
+    type: "event_callback", api_app_id: "A42", team_id: "T1",
+    event: {
+      type: "app_mention", channel_type: "channel", user: "U2", channel: "C1",
+      ts: "1700.321", thread_ts: "1700.321", text: "<@U42> Start a thread in <#C5> about the alert",
+    },
+  })
+  const timestamp = String(Math.floor(Date.now() / 1000))
+  const sig = createHmac("sha256", "example-bot-signing").update(`v0:${timestamp}:${payload}`).digest("hex")
+  await app.inject({ method: "POST", url: "/hooks/slack/events?bot=" + bot.id, payload, headers: {
+    "content-type": "application/json", "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=" + sig,
+  } })
+  for (let i = 0; i < 200 && !turns.length; i++) await delay(5)
+  assert.equal(turns.length, 1)
+  assert.ok(turns[0].slackToken)
+  const result = await call(1, "start_thread", { channel: "C5", text: "Alert RCA" })
+  assert.equal(result.isError, undefined)
+  const receipt = JSON.parse(result.content[0].text) as { channel: string; ts: string }
+  // The root post went out through the bot's own app, never the workspace app.
+  assert.equal(controls.writers.filter(write => write.method === "chat.postMessage").at(-1)?.token, "example-managed")
+  // The new session binds the bot's own conversation, so its replies and
+  // steering keep routing through the bot's app.
+  for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
+  assert.equal(turns.length, 2)
+  assert.match(turns[1].prompt, /Alert RCA/)
+  const { installation } = (await workspace.current())!
+  const session = await workspace.messages.conversationSession(installation, "U2", actor.userId, `${bot.id}/C5/${receipt.ts}`)
+  assert.ok(session)
+  assert.notEqual(session.id, turns[0].sessionId)
+})
+
 test("a teammate who already joined does not block an owner-tagged cross-post", async t => {
   const { start, call, join, controls, sends } = await fixture(t)
   controls.question = "Post in <#C5>."

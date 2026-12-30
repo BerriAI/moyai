@@ -11,7 +11,7 @@ import { steeringPending } from "../runtime/steering.js"
 import { activeCredentialGrant, automationCreator, delegatedAutomationCreator, turnGrantExpiry } from "../credentials/grants.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
-import type { SlackAuthorship } from "./avatar.js"
+import { withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
 import { slackClient } from "./client.js"
 import { checkMembership, localTeammate } from "./thread.js"
 import type { SlackWorkspace } from "./workspace.js"
@@ -659,20 +659,30 @@ export class SlackToolAccess {
     if (this.wake) throw originOnly()
     if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
     const { bot } = await this.clients()
+    // A bot session posts the new thread through the bot's own app, like every
+    // other post, and the thread's session keeps that identity: its replies and
+    // steering route through the bot's app, never the workspace app.
+    const publisher = await this.publisher(channel)
+    const botId = publisher.managed ? this.grant.botId : undefined
     // The intent outlives a crash between the Slack post and the inbox ticket:
     // recovery settles a confirmed receipt of this exact payload into a session.
     // The kind keeps the digest distinct from send_message's, so only a
     // start_thread delivery can ever settle into a session.
-    const payload = { kind: "start_thread", channel, text }
+    const payload = { kind: "start_thread", channel, text, ...(botId ? { botId } : {}) }
     const digest = digestOf(payload)
     const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), payload)
     let receipt: Receipt
     try {
       receipt = await this.once(requestId, payload, async () => {
-        const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
+        const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
+          ...author, channel, text, unfurl_links: false, unfurl_media: false,
+        }))
         if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
         return { channel, ts: sent.ts }
-      }, () => this.checkPost(bot, channel, requestTs))
+      }, async () => {
+        await this.checkPost(bot, channel, requestTs)
+        await publisher.check()
+      })
     } catch (error) {
       // A definitively rejected post leaves nothing to recover: no receipt for
       // this payload committed. An ambiguous failure keeps the intent so
@@ -683,7 +693,7 @@ export class SlackToolAccess {
     // A committed post keeps its intent through any later failure: recovery
     // finishes the session start instead of stranding the posted thread.
     if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
-    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
+    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text, botId)
     await this.workspace.clearAgentThreadIntent(intent, digest)
     return { channel: receipt.channel, ts: receipt.ts }
   }
