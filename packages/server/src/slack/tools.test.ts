@@ -62,6 +62,7 @@ async function fixture(
     writers: [] as Array<{ method: string; token?: string }>,
     botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
     workspaceAbsent: new Set<string>(), readers: [] as Array<string | undefined>,
+    botUnseen: new Set<string>(), infos: [] as string[],
     managedApproval: false,
     platformError: undefined as { method: string; code: string } | undefined,
     beforeExport: undefined as (() => Promise<void>) | undefined,
@@ -167,6 +168,12 @@ async function fixture(
     if (method.startsWith("files.") || method === "chat.postMessage") controls.writers.push({ method, token: this.token })
     if (managed && controls.botMissingScope && method.startsWith("files.")) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
     if (managed && method === "conversations.info" && controls.botRateLimited) throw new WebAPIRateLimitedError(15)
+    // A managed bot's app has no users:read scope.
+    if (managed && method === "users.info") throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+    if (method === "conversations.info") controls.infos.push(String(args.channel))
+    if (managed && method === "conversations.info" && controls.botUnseen.has(String(args.channel))) {
+      throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
+    }
     if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
       return { ok: true, channel: { id: args.channel, is_member: false } }
     }
@@ -4712,6 +4719,10 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   // Someone invited the bot's app to #alerts. The workspace app is not a member.
   controls.channels.set("C7", { id: "C7", name: "alerts" })
   controls.workspaceAbsent.add("C7")
+  // The bot's app still lists a channel Slack no longer shows it.
+  controls.channels.set("C8", { id: "C8", name: "stale" })
+  controls.workspaceAbsent.add("C8")
+  controls.botUnseen.add("C8")
   await workspace.handleEvent({
     type: "event_callback", team_id: "T1",
     event: { type: "message", channel_type: "im", channel: "D1", user: "U2", ts: "1700.9001", text: "link" },
@@ -4729,6 +4740,11 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   const listed = await call(1, "list_channels", {})
   assert.equal(listed.isError, undefined)
   assert.deepEqual(JSON.parse(listed.content[0].text).channels, [{ id: "C1", name: "dev" }, { id: "C7", name: "alerts" }])
+  // A name filter skips the other channels before any lookup.
+  controls.infos.length = 0
+  const named = await call(4, "list_channels", { query: "aler" })
+  assert.deepEqual(JSON.parse(named.content[0].text).channels, [{ id: "C7", name: "alerts" }])
+  assert.deepEqual(new Set(controls.infos), new Set(["C7"]))
   // Reads in that channel go through the bot's own app.
   const found = await call(2, "search_messages", { query: "evidence", channel: "C7" })
   assert.equal(found.isError, undefined)

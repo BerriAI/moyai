@@ -75,6 +75,8 @@ const roomDenied = (room: SlackRoomDenial) =>
   new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", room)
 
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
+// Marks a list_channels cursor that continues through the bot app's own pages.
+const botCursor = "bot:"
 
 // The workspace app is not a member (public channel) or cannot see the room at
 // all (private channel), so a bot's own app may still reach it by membership.
@@ -445,45 +447,77 @@ export class SlackToolAccess {
       await this.validate()
       return { channels: source.id && source.name && matches(source.name) ? [{ id: source.id, name: source.name }] : [] }
     }
-    const allowed = this.grant.botApp ? await this.botAppChannels() : undefined
-    const page = await bot.users.conversations({
-      types: "public_channel,private_channel", exclude_archived: true, cursor,
-    })
-    const channels = []
-    for (const { id, name } of page.channels ?? []) {
-      if (!id || !name || !/^[CG][A-Z0-9]+$/.test(id) || !matches(name) || (allowed && !allowed.has(id))) continue
-      try {
-        if (source?.id !== id) await this.memberRoom(bot, id, Boolean(source))
-      } catch (error) {
-        if (error instanceof WorkspaceError && error.statusCode === 403) continue
-        throw error
-      }
-      channels.push({ id, name })
-    }
-    // Channels only the bot's own app is in never appear in the workspace
-    // app's pages, so the first page adds them after the same member checks.
-    if (this.grant.botId && !cursor) {
-      const app = await this.botApp().catch(() => undefined)
-      const listed = new Set(channels.map(room => room.id))
-      if (app) for (const id of await this.botAppChannels()) {
-        if (listed.has(id) || !/^[CG][A-Z0-9]+$/.test(id)) continue
-        const seen = await bot.conversations.info({ channel: id }).then(({ channel: room }) => room?.is_member === true, () => false)
-        if (seen) continue
+    const channels: Array<{ id: string; name: string }> = []
+    // The workspace app's pages come first. The bot's own pages follow them
+    // under a prefixed cursor, so each call checks at most one page of each.
+    const own = cursor?.startsWith(botCursor) ? cursor.slice(botCursor.length) : undefined
+    let nextCursor: string | undefined
+    if (own === undefined) {
+      const allowed = this.grant.botApp ? await this.botAppChannels() : undefined
+      const page = await bot.users.conversations({
+        types: "public_channel,private_channel", exclude_archived: true, cursor,
+      })
+      for (const { id, name } of page.channels ?? []) {
+        if (!id || !name || !/^[CG][A-Z0-9]+$/.test(id) || !matches(name) || (allowed && !allowed.has(id))) continue
         try {
-          const room = await memberRoom(app.client, id, this.requesterIds, source ? this.binding.workspaceId : undefined)
-          if (room.name && matches(room.name)) channels.push({ id, name: room.name })
+          if (source?.id !== id) await this.memberRoom(bot, id, Boolean(source))
         } catch (error) {
           if (error instanceof WorkspaceError && error.statusCode === 403) continue
           throw error
         }
+        channels.push({ id, name })
       }
+      nextCursor = page.response_metadata?.next_cursor || undefined
+    }
+    if (!nextCursor && this.grant.botId) {
+      const page = await this.botOnlyChannels(bot, source, matches, own || undefined)
+      channels.push(...page.channels)
+      nextCursor = page.nextCursor && botCursor + page.nextCursor
     }
     if (source && channels.some(room => room.id !== source.id)) {
       const current = await this.sourceRoom(bot)
       if (!current || !localRoom(current, this.binding.workspaceId)) throw denied()
     }
     await this.validate()
-    return { channels, nextCursor: page.response_metadata?.next_cursor || undefined }
+    return { channels, nextCursor }
+  }
+
+  // Channels only the bot's own app is in never appear in the workspace app's
+  // pages. One page of the bot app's channels gets the same member checks,
+  // skipping names that do not match before any lookup.
+  private async botOnlyChannels(bot: WebClient, source: Room | undefined, matches: (name: string) => boolean, cursor?: string) {
+    const channels: Array<{ id: string; name: string }> = []
+    const app = await this.botApp().catch(error => {
+      if (error instanceof SlackAccessDenied) return undefined
+      throw error
+    })
+    if (!app) return { channels }
+    const page = await app.client.users.conversations({
+      types: "public_channel,private_channel", exclude_archived: true, cursor,
+    }).catch(error => {
+      // Older installs cannot list their channels.
+      if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return undefined
+      throw error
+    })
+    for (const { id, name } of page?.channels ?? []) {
+      if (!id || !name || !/^[CG][A-Z0-9]+$/.test(id) || !matches(name)) continue
+      try {
+        // The workspace app's own pages already list the channels it is in.
+        // Only a clear answer that it is not a member leaves the channel here.
+        const shared = await bot.conversations.info({ channel: id }).then(({ channel: room }) => room?.is_member !== false, error => {
+          if (error instanceof WebAPIPlatformError && error.data.error === "channel_not_found") return false
+          throw error
+        })
+        if (shared) continue
+        if (source?.id !== id) await memberRoom(app.client, id, this.requesterIds, source ? this.binding.workspaceId : undefined)
+      } catch (error) {
+        // One channel Slack will not show, or the requester cannot use, never fails the list.
+        if (error instanceof WebAPIPlatformError || (error instanceof WorkspaceError && error.statusCode === 403)) continue
+        throw error
+      }
+      channels.push({ id, name })
+    }
+    return { channels, nextCursor: page?.response_metadata?.next_cursor || undefined }
   }
 
   async channel(channel: string) {
