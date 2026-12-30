@@ -23,8 +23,10 @@ type Identity = Pick<AuthUser, "id" | "email" | "name" | "role" | "teamId" | "su
 interface Client { name: string; redirectUris: string[]; id: string }
 interface Grant {
   user: Identity
-  /** The directory account that approved this. Deleting it, disabling it, moving its team or changing its password ends the grant. */
+  /** The directory account that approved this. Deleting it, disabling it or changing its password ends the grant. */
   account?: string
+  /** That account's directory team. On another team the grant is refused, and it works again once the person is back. */
+  team?: string | null
   clientId: string
   clientName: string
   /** The browser sign-in this was approved from (its start time). Ends when that sign-in is rejected, or replaced by another. */
@@ -72,8 +74,8 @@ function sealingSecret(config: AppConfig): string {
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url")
 /** The parts of a directory row an approval depends on. Nothing about how the person signs in. */
 type Account = Pick<DirectoryUser, "id" | "createdAt" | "sessionEpoch" | "teamId" | "role">
-const accountKey = (row: Account) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch, row.teamId]))
-/** The sign-in behind an approval cannot be read right now. The approval is refused, not ended. */
+const accountKey = (row: Account) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch]))
+/** The sign-in behind an approval cannot be read right now, or its person is on another team. Refused, not ended. */
 const UNAVAILABLE = Symbol("unavailable")
 type SignInState = "ok" | "ended" | "unavailable"
 const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
@@ -156,7 +158,7 @@ export class McpOAuth {
     const now = this.now()
     const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
     await this.save(ref, {
-      user: { id, email, name, role, teamId, subject, emailVerified }, account: account && accountKey(account),
+      user: { id, email, name, role, teamId, subject, emailVerified }, account: account && accountKey(account), team: account?.teamId,
       ...(await this.signedInAt(id)),
       clientId: client.id, clientName: client.name,
       code: { redirectUri: request.redirect_uri, challenge: request.code_challenge },
@@ -203,9 +205,8 @@ export class McpOAuth {
     const live = []
     for (const found of await this.grants(await this.owner(user))) {
       if (found.grant.code || found.grant.expiresAt <= this.now()) continue
-      // One that stopped working, for example after a team move, is ended, not left waiting unseen.
+      // A refused one stays listed: it can work again, so the person must be able to remove it.
       const current = await this.currentUser(found.grant, this.store, await this.signInState(found.grant))
-      if (current === UNAVAILABLE) continue
       if (current) live.push(found)
       else await this.update({ owner: await this.owner(user), id: found.id }, () => null)
     }
@@ -379,6 +380,7 @@ export class McpOAuth {
     const row = await this.account(grant.user, store)
     if (row === undefined) return grant.user
     if (!row || accountKey(row) !== grant.account) return null
+    if (row.teamId !== grant.team) return UNAVAILABLE
     return { ...grant.user, role: row.role, permissions: await resolveRolePermissions(store, row.role) }
   }
 
