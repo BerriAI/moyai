@@ -608,7 +608,7 @@ describe("delegated LiteLLM sign-in", () => {
       method: "POST", url: `/api/internal/gateway${path}`, headers: { authorization: `Bearer ${key}` }, payload: { model: "test", input: "hi", tools },
     })
     const inline = [{ type: "mcp", server_url: "litellm_proxy" }]
-    assert.equal((await infer(usual.gatewayApiKey, "/v1/responses", inline)).statusCode, 200)
+    assert.match((await infer(usual.gatewayApiKey, "/v1/responses", inline)).body, /Use this session's own Moyai tools instead/)
     assert.match((await infer(clean.gatewayApiKey, "/v1/responses", inline)).body, /Connectors are off/)
     assert.match((await infer(clean.gatewayScriptToken, "/scripts/v1/responses", inline)).body, /Connectors are off/)
     assert.equal((await infer(clean.gatewayApiKey, "/v1/responses")).statusCode, 200)
