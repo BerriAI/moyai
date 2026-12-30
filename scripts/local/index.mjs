@@ -34,11 +34,16 @@ mkdirSync(home, { recursive: true })
 chmodSync(home, 0o700)
 // A release installed with the install script keeps itself current: see upgrade.mjs.
 const prefix = packaged ? installPrefix(here) : undefined
-if (args.includes("--upgrade")) process.exit(await upgrade({ home, prefix, release, here, background: args.includes("--background") }))
+if (args.includes("--upgrade")) process.exit(upgrade({ home, prefix, release, here, background: args.includes("--background") }))
 if (prefix && process.env.MOYAI_AUTO_UPGRADE !== "false" && process.stdin.isTTY && process.stdout.isTTY) {
   const launcher = fileURLToPath(import.meta.url)
-  if (applyStaged({ home, prefix, release })) await relaunch(launcher, args)
-  checkLater({ home, launcher })
+  let upgraded
+  // Staying current is a convenience. Whatever goes wrong with it, Moyai still opens.
+  try {
+    upgraded = applyStaged({ home, prefix, release, here })
+    if (!upgraded) checkLater({ home, launcher })
+  } catch {}
+  if (upgraded) await relaunch(launcher, args)
 }
 const settings = await loadSettings(home, args.includes("--setup"), command)
 const connections = settings.harnesses

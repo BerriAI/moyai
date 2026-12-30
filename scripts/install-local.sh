@@ -16,8 +16,9 @@ STAGE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --stage)
-      STAGE="${2:-}"
-      shift 2 || true
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "--stage needs a folder." >&2; exit 1; }
+      STAGE="$2"
+      shift 2
       ;;
     *)
       TAG="$1"
@@ -84,9 +85,10 @@ echo "Building it. This takes a few minutes."
 
 if [[ -n "$STAGE" ]]; then
   mkdir -p "$STAGE"
-  # Moved in under another name first, so a launch never installs half a package.
-  mv "$work"/dist/npm/berriai-moyai-*.tgz "$STAGE/partial"
-  mv "$STAGE/partial" "$STAGE/berriai-moyai-$version.tgz"
+  # Moved in under a name of its own first, so a launch never installs half a package and two builds never share one.
+  partial=$(mktemp "$STAGE/partial.XXXXXX")
+  mv "$work"/dist/npm/berriai-moyai-*.tgz "$partial"
+  mv "$partial" "$STAGE/berriai-moyai-$version.tgz"
   echo "Built Moyai $version. The next launch installs it."
   exit 0
 fi

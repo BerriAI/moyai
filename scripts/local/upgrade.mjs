@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process"
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs"
 import { join, sep } from "node:path"
 
 /**
@@ -7,7 +7,8 @@ import { join, sep } from "node:path"
  *
  * - Once a day a launch starts a hidden `moyai --upgrade --background`. It asks GitHub for the latest release and,
  *   when that is newer, builds it and leaves the package in `<home>/upgrade`. Nothing you are running changes.
- * - The next launch installs that package before it starts and carries on as the new release.
+ * - The next launch installs that package before it starts and carries on as the new release. It waits for a later
+ *   launch while another Moyai is running from this install, whose files it would replace.
  * - `moyai --upgrade` does both at once.
  *
  * `MOYAI_AUTO_UPGRADE=false` turns the first two off. A checkout, npx and Windows are left alone.
@@ -34,6 +35,36 @@ export function installPrefix(here, env = process.env, platform = process.platfo
   return here.slice(0, -tail.length)
 }
 
+/** Takes `path` as a lock that only one process holds. One left behind by a process that died is taken over once it is `stale` old. */
+function claim(path, stale) {
+  for (const retry of [true, false]) {
+    try {
+      mkdirSync(path)
+      return true
+    } catch {
+      try {
+        if (!retry || Date.now() - statSync(path).mtimeMs < stale) return false
+        rmdirSync(path)
+      } catch {
+        return false
+      }
+    }
+  }
+  return false
+}
+
+/** Whether another process runs from this install: a launcher, or the server, runner or terminal app it started. */
+export function othersRunning(prefix, here) {
+  const { status, stdout } = spawnSync("ps", ["-axww", "-o", "pid=", "-o", "command="], { encoding: "utf8" })
+  // Without the list there is no telling, so nothing is replaced.
+  if (status !== 0) return true
+  const paths = [join(prefix, "bin", "moyai"), here + sep]
+  return stdout.split("\n").some(line => {
+    const [, pid, command] = line.match(/^\s*(\d+)\s+(.*)$/) ?? []
+    return pid && Number(pid) !== process.pid && paths.some(path => command.includes(path))
+  })
+}
+
 /** The latest built package waiting in `folder` that is newer than `release`. Older ones are removed. */
 export function staged(folder, release) {
   let found
@@ -48,16 +79,24 @@ export function staged(folder, release) {
   return found
 }
 
-/** Installs a waiting package over this release. Returns its version, or nothing when there is none or npm failed. */
-export function applyStaged({ home, prefix, release }) {
-  const next = staged(join(home, "upgrade"), release)
-  if (!next) return
-  console.error(`Updating Moyai ${release} to ${next.version}`)
-  const { status } = spawnSync("npm", ["install", "--global", "--prefix", prefix, "--no-audit", "--no-fund", "--loglevel=error", next.file],
-    { stdio: ["ignore", "ignore", "inherit"] })
-  rmSync(next.file, { force: true })
-  if (status === 0) return next.version
-  console.error(`Could not update Moyai. Carrying on with ${release}.`)
+/** Installs a waiting package over this release. Returns its version, or nothing when there is none, it has to wait, or npm failed. */
+export function applyStaged({ home, prefix, release, here }) {
+  const folder = join(home, "upgrade")
+  const lock = join(folder, "installing")
+  // Two launches started together must not both install, and an install that hung is given up on after ten minutes.
+  if (!staged(folder, release) || othersRunning(prefix, here) || !claim(lock, 10 * 60 * 1000)) return
+  try {
+    const next = staged(folder, release)
+    if (!next) return
+    console.error(`Updating Moyai ${release} to ${next.version}`)
+    const { status } = spawnSync("npm", ["install", "--global", "--prefix", prefix, "--no-audit", "--no-fund", "--loglevel=error", next.file],
+      { stdio: ["ignore", "ignore", "inherit"] })
+    rmSync(next.file, { force: true })
+    if (status === 0) return next.version
+    console.error(`Could not update Moyai. Carrying on with ${release}.`)
+  } finally {
+    rmSync(lock, { recursive: true, force: true })
+  }
 }
 
 /** Runs the launcher again, now that its files are the new release, and ends with its exit code. */
@@ -73,27 +112,36 @@ export async function relaunch(launcher, args) {
 export function checkLater({ home, launcher }) {
   const folder = join(home, "upgrade")
   const stamp = join(folder, "checked")
-  if (existsSync(stamp) && Date.now() - statSync(stamp).mtimeMs < DAY) return
+  const lock = join(folder, "checking")
   mkdirSync(folder, { recursive: true })
-  writeFileSync(stamp, "")
-  const log = openSync(join(folder, "upgrade.log"), "w")
-  spawn(process.execPath, [launcher, "--upgrade", "--background"], { detached: true, stdio: ["ignore", log, log] }).unref()
-  closeSync(log)
+  // Two launches started together must not both start a build.
+  if (!claim(lock, 60 * 1000)) return
+  let log
+  try {
+    if (existsSync(stamp) && Date.now() - statSync(stamp).mtimeMs < DAY) return
+    writeFileSync(stamp, "")
+    log = openSync(join(folder, "upgrade.log"), "w")
+    spawn(process.execPath, [launcher, "--upgrade", "--background"], { detached: true, stdio: ["ignore", log, log] })
+      .on("error", () => {}).unref()
+  } finally {
+    if (log !== undefined) closeSync(log)
+    rmSync(lock, { recursive: true, force: true })
+  }
 }
 
-async function latestRelease() {
-  // The latest release's page redirects to its tag, which needs no API token.
-  const response = await fetch(LATEST, { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(15_000) })
-  return response.headers.get("location")?.match(/\/tag\/v([^/]+)$/)?.[1]
+/** The latest release's version. Its page redirects to its tag, which needs no API token, and curl follows your proxy settings. */
+function latestRelease() {
+  const { status, stdout } = spawnSync("curl", ["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "20", LATEST], { encoding: "utf8" })
+  return status === 0 ? stdout.match(/\/tag\/v([^/\s]+)$/)?.[1] : undefined
 }
 
 /** `moyai --upgrade`: installs the latest release when it is newer. In the background it only builds it. Returns the exit code. */
-export async function upgrade({ home, prefix, release, here, background }) {
+export function upgrade({ home, prefix, release, here, background }) {
   if (!prefix) {
     console.error("Only a release installed with scripts/install-local.sh upgrades itself. In a checkout, pull the new code.")
     return 1
   }
-  const latest = await latestRelease().catch(() => undefined)
+  const latest = latestRelease()
   if (!latest) {
     console.error("Could not reach GitHub to look for a newer release.")
     return 1
@@ -101,6 +149,10 @@ export async function upgrade({ home, prefix, release, here, background }) {
   if (!newer(latest, release)) {
     console.log(`Moyai ${release} is the latest release.`)
     return 0
+  }
+  if (!background && othersRunning(prefix, here)) {
+    console.error("Quit every running Moyai first, then run this again. Upgrading replaces the files they use.")
+    return 1
   }
   const script = join(here, "install-local.sh")
   const { status } = background

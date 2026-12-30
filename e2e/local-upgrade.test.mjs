@@ -1,10 +1,12 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { test } from "node:test"
-import { applyStaged, checkLater, installPrefix, newer, staged } from "../scripts/local/upgrade.mjs"
+import { applyStaged, checkLater, installPrefix, newer, othersRunning, staged } from "../scripts/local/upgrade.mjs"
 
 function folder(t) {
   const path = mkdtempSync(join(tmpdir(), "moyai-upgrade-"))
@@ -56,16 +58,16 @@ test("a waiting package is installed under the same folder, then removed", t => 
 
   writeFileSync(file, "")
   writeFileSync(join(home, "npm-exit"), "0")
-  assert.equal(applyStaged({ home, prefix: "/prefix", release: "2026.1230.353" }), "2026.1230.360")
+  assert.equal(applyStaged({ home, prefix: "/prefix", here: "/prefix/lib/node_modules/@berriai/moyai/dist", release: "2026.1230.353" }), "2026.1230.360")
   assert.equal(readFileSync(record, "utf8").trim(), `install --global --prefix /prefix --no-audit --no-fund --loglevel=error ${file}`)
   assert.equal(existsSync(file), false)
 
   // A failed install is not tried again on every launch.
   writeFileSync(file, "")
   writeFileSync(join(home, "npm-exit"), "1")
-  assert.equal(applyStaged({ home, prefix: "/prefix", release: "2026.1230.353" }), undefined)
+  assert.equal(applyStaged({ home, prefix: "/prefix", here: "/prefix/lib/node_modules/@berriai/moyai/dist", release: "2026.1230.353" }), undefined)
   assert.equal(existsSync(file), false)
-  assert.equal(applyStaged({ home, prefix: "/prefix", release: "2026.1230.353" }), undefined)
+  assert.equal(applyStaged({ home, prefix: "/prefix", here: "/prefix/lib/node_modules/@berriai/moyai/dist", release: "2026.1230.353" }), undefined)
 })
 
 test("the check for a newer release starts once a day", async t => {
@@ -86,4 +88,36 @@ test("the check for a newer release starts once a day", async t => {
   utimesSync(join(home, "upgrade", "checked"), yesterday, yesterday)
   checkLater({ home, launcher })
   assert.equal(await runs(2), "--upgrade --background\n--upgrade --background\n")
+})
+
+test("a waiting package is left alone while another Moyai runs from the install", async t => {
+  const home = folder(t)
+  const prefix = join(home, "prefix")
+  const here = join(prefix, "lib/node_modules/@berriai/moyai/dist")
+  mkdirSync(here, { recursive: true })
+  mkdirSync(join(home, "upgrade"))
+  const file = join(home, "upgrade", "berriai-moyai-2026.1230.360.tgz")
+  writeFileSync(file, "")
+  assert.equal(othersRunning(prefix, here), false)
+
+  writeFileSync(join(here, "runner.mjs"), "process.stdout.write('up'); setInterval(() => {}, 1000)\n")
+  const other = spawn(process.execPath, [join(here, "runner.mjs")], { stdio: ["ignore", "pipe", "ignore"] })
+  t.after(() => other.kill())
+  await once(other.stdout, "data")
+  assert.equal(othersRunning(prefix, here), true)
+  assert.equal(applyStaged({ home, prefix, here, release: "2026.1230.353" }), undefined)
+  assert.equal(existsSync(file), true)
+
+  other.kill()
+  await once(other, "exit")
+  assert.equal(othersRunning(prefix, here), false)
+})
+
+test("a launch does not install while another one is installing", t => {
+  const home = folder(t)
+  mkdirSync(join(home, "upgrade", "installing"), { recursive: true })
+  const file = join(home, "upgrade", "berriai-moyai-2026.1230.360.tgz")
+  writeFileSync(file, "")
+  assert.equal(applyStaged({ home, prefix: join(home, "prefix"), here: join(home, "prefix/dist"), release: "2026.1230.353" }), undefined)
+  assert.equal(existsSync(file), true)
 })
