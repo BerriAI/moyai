@@ -211,7 +211,10 @@ export function apiTarget(method: string, path: string): { url: string } | { err
   const pathname = url.pathname.toLowerCase()
   if (url.origin !== "http://moyai.invalid" || !pathname.startsWith("/api/")) return { error: "Path must start with /api/." }
   if (/%2e|%2f|%5c|\/\//.test(pathname)) return { error: "Path must not contain encoded separators." }
-  if (blockedApiRoute(method, pathname)) return { error: "This route isn't available to agents. Ask the owner to use the Moyai web app." }
+  // The router decodes the path, so /%73ecrets reaches the same route as /secrets.
+  let decoded = pathname
+  try { decoded = decodeURIComponent(pathname).toLowerCase() } catch { return { error: "Invalid path." } }
+  if (blockedApiRoute(method, decoded)) return { error: "This route isn't available to agents. Ask the owner to use the Moyai web app." }
   return { url: `${url.pathname}${url.search}` }
 }
 
@@ -562,7 +565,7 @@ export function registerOrchestration(
 
       registerTool("moyai_api", {
         title: "Call Moyai API",
-        description: "Call a Moyai web API route as the session owner, exactly as the web app would. Use moyai_api_routes to discover routes. For example, POST /api/bots with {name, description, systemPrompt, modelId} creates a bot.",
+        description: "Call a Moyai web API route as the session owner, exactly as the web app would. Use moyai_api_routes to discover routes. For example, POST /api/bots with {name, description, systemPrompt, modelId} creates a bot. A new bot has no connectors unless you send mcpAccess, and its automations use the Moyai GitHub App unless you send githubIdentity.",
         inputSchema: {
           method: z.enum(MOYAI_API_METHODS),
           path: z.string().trim().min(1).describe("Route path starting with /api/, with any query string, e.g. /api/bots?scope=mine."),

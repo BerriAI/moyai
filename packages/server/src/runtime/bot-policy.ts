@@ -42,6 +42,8 @@ export class BotPolicy {
   private constructor(
     readonly bot: Bot,
     readonly kind: BotSessionKind,
+    /** The chat, thread or automation behind this session belongs to this bot, not to another of the owner's bots. */
+    private readonly startedHere = true,
   ) {}
 
   // A public session request can supply botId and parentSessionId. Only a
@@ -59,7 +61,7 @@ export class BotPolicy {
     const origin = await BotPolicy.originOf(store, session)
     if (!origin) return
     // Another member's chat runs the text the workspace saved for a public bot.
-    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned))
+    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned), origin.botId === bot.id)
   }
 
   /** The bot's own private chat with its owner. */
@@ -134,13 +136,15 @@ export class BotPolicy {
   }
 
   /**
-   * The bot's own secrets: its owner's own chats, and its automation's admitted
-   * task turn. The caller must have verified that turn (automationCreator). A
-   * shared chat, a delegated task and a later turn in an automation's session
-   * never hold them.
+   * The bot's own secrets: its owner's own chats with it, and its automation's
+   * admitted task turn. The caller must have verified that turn
+   * (automationCreator). A shared chat, a task from outside those chats, such as
+   * one another of the owner's bots handed over, and a later turn in an
+   * automation's session never hold them.
    */
   canHoldSecrets(principal: string | null | undefined, admittedAutomation = false) {
-    return this.isOwnerActing(principal) || (admittedAutomation && this.kind === "automation" && this.isOwnedBy(principal))
+    if (admittedAutomation) return this.kind === "automation" && this.isOwnedBy(principal)
+    return this.startedHere && this.isOwnerActing(principal)
   }
 
   /** Image generation stays limited to the private chat. */

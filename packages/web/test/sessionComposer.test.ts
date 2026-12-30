@@ -2940,7 +2940,7 @@ test("only a bot's owner sees its secrets, and saved values are never shown", as
   assert.match(dialog().textContent!, /SECOND/)
   assert.equal(value!.value, "")
   assert.doesNotMatch(dialog().innerHTML, /made-up-value/)
-  await clickButton(dialog(), "Remove")
+  await act(async () => dialog().querySelector<HTMLButtonElement>('[aria-label="Remove API_KEY"]')!.click())
   assert.deepEqual(changes, [{ name: "SECOND", value: "made-up-value" }, { name: "API_KEY", value: null }])
   assert.doesNotMatch(dialog().textContent!, /API_KEY/)
 

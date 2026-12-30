@@ -389,7 +389,17 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(owner, "DELETE", `/api/bots/${bot.id}`)).statusCode, 200)
     assert.equal(await store.getGatewayGrant(`bot-secrets:${bot.id}`), null)
     assert.equal((await call(owner, "PUT", path, { name: "LATE", value: "x" })).statusCode, 404)
-    assert.equal(await store.getGatewayGrant(`bot-secrets:${bot.id}`), null)
+
+    // A save that passed the ownership check before the bot was deleted.
+    const { bot: racing } = (await call(owner, "POST", "/api/bots", { name: "Racing" })).json()
+    const lock = store.withTaskLock.bind(store)
+    const race = t.mock.method(store, "withTaskLock", async (botId: string | null, automationId: string | null, save: Parameters<typeof lock>[2]) => {
+      race.mock.restore()
+      assert.equal((await call(owner, "DELETE", `/api/bots/${racing.id}`)).statusCode, 200)
+      return lock(botId, automationId, save)
+    })
+    assert.equal((await call(owner, "PUT", `/api/bots/${racing.id}/secrets`, { name: "LATE", value: "x" })).statusCode, 404)
+    for (const id of [bot.id, racing.id]) assert.equal(await store.getGatewayGrant(`bot-secrets:${id}`), null)
   })
 
   it("starts new bots without connectors on the Moyai GitHub App and leaves existing bots alone", async t => {

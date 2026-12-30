@@ -11,9 +11,9 @@ const ownerSecret = "made-up-owner-value"
 const teammateSecret = "made-up-teammate-value"
 const now = new Date().toISOString()
 
-async function fixture() {
+async function fixture(authMode = "accounts") {
   const store = new MemoryStore()
-  const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url") })
+  const config = loadConfig({ MOYAI_AUTH_MODE: authMode, MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url") })
   const broker = new CredentialBroker(config, store, {} as never, {} as never)
   for (const id of ["owner", "teammate"]) {
     await store.createUser({
@@ -77,7 +77,7 @@ test("the owner's own chats with the bot hold its secrets, which win over the ow
 })
 
 test("nobody else's turn holds a bot's secrets", async () => {
-  const { session, run, held, task } = await fixture()
+  const { store, broker, bot, session, run, held, task } = await fixture()
   const sharedChat = await session({ userId: "teammate", isBotChat: true })
   assert.deepEqual(await held(sharedChat, await run(sharedChat)), { THEIRS: teammateSecret }, "a teammate's chat with a shared bot")
 
@@ -93,6 +93,16 @@ test("nobody else's turn holds a bot's secrets", async () => {
   assert.equal((await held(ownersTask, await run(ownersTask, { operationKey: "from-elsewhere" }))).API_KEY, undefined, "a task from outside the owner's chats with it")
 
   const chat = await session({ isBotChat: true })
+  await store.upsertBot({ ...bot, id: "bot-2", name: "Deployer" })
+  await broker.botSecrets.change("bot-2", "DEPLOY_KEY", "made-up-other-bot-value")
+  for (const from of [chat, thread]) {
+    const handed = await session({ botId: "bot-2", parentSessionId: from.id, taskKey: `handed-${from.id}` })
+    assert.deepEqual(await held(handed, await run(handed, { operationKey: `handed-${from.id}` })), { MINE: ownerSecret }, "a task another of the owner's bots handed over")
+    const delegated = await session({ parentSessionId: from.id, taskKey: `delegated-${from.id}` })
+    assert.deepEqual(await held(delegated, await run(delegated, { operationKey: `delegated-${from.id}`, initiatorSource: "delegation" })), {}, "a task recorded for the owner without acting as them")
+    const same = await session({ parentSessionId: from.id, taskKey: `same-${from.id}` })
+    assert.equal((await held(same, await run(same, { operationKey: `same-${from.id}` }))).API_KEY, botSecret, "a task the owner's own chat with it started")
+  }
   const worker = await session({ parentSessionId: chat.id, taskKey: "worker" })
   const inherited = await run(worker, { operationKey: "worker" }, { background: true, taskOrigin: { delegateMcp: true } })
   assert.deepEqual(await held(worker, inherited), {}, "a background task that holds only connector access")
@@ -139,6 +149,13 @@ test("a run whose automation, bot or owner stopped being valid holds nothing", a
   assert.equal((await held(chat, timer)).API_KEY, undefined, "even once nobody is left in the directory")
   await store.deleteAutomation(automation.id)
   await check({}, "the automation is gone")
+})
+
+test("a deployment without accounts still gives the owner's chat its bot's secrets", async () => {
+  const { store, session, run, held } = await fixture("dev")
+  for (const id of ["owner", "teammate"]) await store.deleteUser(id)
+  const chat = await session({ isBotChat: true })
+  assert.equal((await held(chat, await run(chat))).API_KEY, botSecret)
 })
 
 test("a turn picked up after a restart redacts the bot's secrets even once they would be withheld", async () => {

@@ -35,7 +35,7 @@ export function SecretList({ load, change }: {
     {names.length > 0 && <div className="settings-card"><table className="settings-table">
       <thead><tr><th>Name</th><th>Action</th></tr></thead>
       <tbody>{names.map(name => <tr key={name}><td><code>{name}</code></td><td>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => void save(name, null)}>Remove</Button>
+        <Button type="button" variant="outline" aria-label={`Remove ${name}`} disabled={busy} onClick={() => void save(name, null)}>Remove</Button>
       </td></tr>)}</tbody>
     </table></div>}
     <form className="settings-card" onSubmit={event => {
@@ -44,7 +44,7 @@ export function SecretList({ load, change }: {
       const data = new FormData(form)
       void save(String(data.get("name")), String(data.get("value")), () => form.reset())
     }}>
-      <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" disabled={busy} /></Field>
+      <Field label="Name" hint="Capital letters, digits and underscores, starting with a letter."><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" disabled={busy} /></Field>
       <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" disabled={busy} /></Field>
       <footer className="settings-card-footer"><Button type="submit" disabled={busy}>Save secret</Button></footer>
     </form>

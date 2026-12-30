@@ -220,7 +220,7 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
     {archiving && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setArchiving(false) }}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setArchiving(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void update({ enabled: false }).then(ok => { if (ok) setArchiving(false) })}>{busy ? "Archiving…" : "Archive bot"}</Button></>}>
-      <p>This stops new work. Its sessions and its Slack app stay in place, and you can restore it from the bots list.</p>{error && <ErrorNotice>{error}</ErrorNotice>}
+      <p>This stops new work. Its sessions, secrets and Slack app stay in place, and you can restore it from the bots list.</p>{error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
   </>
 }

@@ -37,10 +37,10 @@ A bot holds its own access, so its automation needs nothing else from the person
 
 - The bot's own secrets, as `MOYAI_SECRET_<NAME>`. Its owner adds them under **Settings → Secrets** in the bot's chat.
 - The connector tools its owner selected, through the owner's sign-in. A new bot starts with none.
-- GitHub as the Moyai GitHub App, on repositories the owner can see. Changes also need the owner's own write access. This is the default for a new bot.
+- GitHub as the Moyai GitHub App, on repositories the owner can see. Changes also need the owner's own write access. This is the default for a new bot. The App's tools cover issues, comments, reviews and existing pull requests. They can't clone a private repository or open a pull request. For a schedule that does either, set **GitHub for automations** to **Your GitHub account**.
 - Slack through the bot's own Slack app, when it has one.
 
-The bot's secrets go to every admitted run of its automations, whatever triggered it, and to its owner's own chats with it. They never go to a teammate's chat with a shared bot, a task someone else delegates, a later wake or result message in an automation's session, or a run whose automation, bot or owner is no longer valid. Deleting the bot deletes them.
+The bot's secrets go to every admitted run of its automations, whatever triggered it, and to its owner's own chats with it. They never go to a teammate's chat with a shared bot, a task someone else or another bot delegates, a later wake or result message in an automation's session, or a run whose automation, bot or owner is no longer valid. Archiving a bot keeps them, and deleting it deletes them.
 
 Bots made before these defaults keep their saved settings.
 

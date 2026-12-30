@@ -92,10 +92,10 @@ describe("BotPolicy", () => {
     })
     const none = { secrets: false, taskSecrets: false, tools: false, models: false, mcp: false, taskMcp: false, delegate: false, mode: "task" }
     assert.deepEqual(grants(chat, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, slack: true, slackAsBot: false, testServices: true, crossBot: true, wake: true, secrets: true, taskSecrets: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, slack: true, slackAsBot: false, testServices: true, crossBot: true, wake: true, secrets: true, taskSecrets: false,
     })
     assert.deepEqual(grants(thread, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, slack: true, slackAsBot: false, testServices: false, crossBot: true, wake: true, secrets: true, taskSecrets: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, slack: true, slackAsBot: false, testServices: false, crossBot: true, wake: true, secrets: true, taskSecrets: false,
     })
     assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, taskSecrets: true, images: false, manage: false, lookup: false, slack: false, slackAsBot: true, testServices: true, crossBot: true, wake: false })
     assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, lookup: false, slack: false, slackAsBot: false, testServices: false, crossBot: false, wake: false })
