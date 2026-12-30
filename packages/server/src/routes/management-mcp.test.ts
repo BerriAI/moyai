@@ -293,6 +293,62 @@ describe("management MCP sign-in", () => {
     assert.equal(await oauth.authenticate(second.access_token), null)
   })
 
+  it("says when an approval is paused, keeps a lost refresh through the pause, and clears rows nobody can use", async () => {
+    let now = Date.now()
+    const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: "s".repeat(40), MOYAI_PUBLIC_URL: publicUrl })
+    const store = new MemoryStore()
+    const [oauth, accounts] = [new McpOAuth(config, store, async () => [gatewayCallback], () => now), new Accounts(config, store)]
+    const person = async (name: string) => {
+      await store.ensureUser({ id: `user-${name}`, email: `${name}@example.test`, name, emailVerified: true, role: "member", teamId: "team-a",
+        passwordHash: "h", disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date(now).toISOString(), lastSignInAt: null })
+      return { id: `user-${name}`, email: `${name}@example.test`, name, role: "member" as const, teamId: "team-a" }
+    }
+    const [ann, bob] = [await person("ann"), await person("bob")]
+    const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
+    const verifier = "v".repeat(43)
+    const ask = (user: typeof ann) => oauth.decide(user, { response_type: "code", client_id, redirect_uri: gatewayCallback,
+      code_challenge: s256(verifier), code_challenge_method: "S256" }, true)
+    const connect = async (user: typeof ann) => oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback,
+      code_verifier: verifier, code: new URL(await ask(user)).searchParams.get("code")! })
+    const refresh = (refresh_token: string) => oauth.token({ grant_type: "refresh_token", client_id, refresh_token })
+    const paused = async () => (await oauth.connections(ann)).map(connection => connection.paused)
+
+    const first = await connect(ann)
+    assert.deepEqual(await paused(), [false])
+    // The response to this refresh is lost, and the person is on another team before the client retries.
+    await refresh(first.refresh_token)
+    await store.updateUser(ann.id, { teamId: "team-b" })
+    assert.deepEqual(await paused(), [true])
+    await assert.rejects(refresh(first.refresh_token), { code: "invalid_grant" })
+    now += 60 * 60_000
+    await store.updateUser(ann.id, { teamId: "team-a" })
+    const second = await refresh(first.refresh_token)
+    assert.equal((await oauth.authenticate(second.access_token))?.id, ann.id)
+    // That allowance is used once: the replaced token is stale again a minute later, and ends the approval.
+    now += 61_000
+    await assert.rejects(refresh(first.refresh_token), { code: "invalid_grant" })
+    assert.deepEqual(await paused(), [])
+    // A token that was already stale before the pause gets no allowance from it.
+    const third = await connect(ann)
+    await refresh(third.refresh_token)
+    now += 61_000
+    await store.updateUser(ann.id, { teamId: "team-b" })
+    await assert.rejects(refresh(third.refresh_token), { code: "invalid_grant" })
+    await store.updateUser(ann.id, { teamId: "team-a" })
+    await assert.rejects(refresh(third.refresh_token), { code: "invalid_grant" })
+    assert.deepEqual(await paused(), [])
+
+    const rows = async () => (await store.listGatewayGrants("mcp-oauth:")).length
+    await connect(ann)
+    await ask(bob)
+    assert.equal(await rows(), 2)
+    now += 61_000
+    await connect(ann)
+    assert.equal(await rows(), 1, "an unused code is cleared by the next approval, whoever gives it")
+    await accounts.deleteUser(ann.id)
+    assert.equal(await rows(), 0, "deleting an account deletes its approvals")
+  })
+
   it("ends with the single sign-on session behind it, and after ninety days whatever the client does", async () => {
     let now = Date.now()
     let status: { active: boolean; reason?: string } | undefined = { active: true }
@@ -688,7 +744,14 @@ describe("management MCP tools", () => {
   it("starts a standalone session, then reports its status, failure and output", async t => {
     const { app, store } = await fixture(t)
     const { access_token } = await signIn(app, "ana")
-    const created = await tool(app, access_token, "create_session", { prompt: "Fix the flaky test", title: "Flaky test" })
+    const start = { prompt: "Fix the flaky test", title: "Flaky test", operationKey: "start-1" }
+    const created = await tool(app, access_token, "create_session", start)
+    const retried = await tool(app, access_token, "create_session", start)
+    assert.deepEqual([retried.data.session.id, retried.data.turn.id], [created.data.session.id, created.data.turn.id], "a retry starts nothing new")
+    const other = await tool(app, access_token, "create_session", { ...start, operationKey: "start-2" })
+    assert.notEqual(other.data.session.id, created.data.session.id)
+    const refused = await tool(app, access_token, "create_session", { prompt: "x", harnessId: "no-such-harness" })
+    assert.deepEqual([refused.isError, refused.data], [true, "Unknown harness 'no-such-harness'"])
     assert.equal(created.isError, false, JSON.stringify(created.data))
     const { id, url } = created.data.session
     assert.equal(url, `${publicUrl}/sessions/${id}`)
@@ -782,7 +845,9 @@ describe("management MCP tools", () => {
     assert.deepEqual(new Set(listed.map(({ name }: { name: string }) => name)), new Set(["Triage", "Hook"]))
     assert.ok(listed.find(({ id }: { id: string }) => id === automation.id).nextRunAt)
     assert.equal((await tool(app, ana.access_token, "update_automation", { id: automation.id, enabled: false })).data.automation.enabled, false)
-    assert.equal((await tool(app, ana.access_token, "create_automation", { name: "Bad", prompt: "x", cronExpression: "never" })).isError, true)
+    for (const cronExpression of ["never", "* * * * * *", "@hourly", "0 9 * *"]) {
+      assert.equal((await tool(app, ana.access_token, "create_automation", { name: "Bad", prompt: "x", cronExpression })).isError, true, cronExpression)
+    }
 
     assert.deepEqual((await tool(app, ben.access_token, "list_automations")).data.automations, [])
     assert.equal((await tool(app, ben.access_token, "update_automation", { id: automation.id, enabled: true })).isError, true)

@@ -83,11 +83,12 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
 
     server.registerTool("create_session", {
       title: "Start a cloud session",
-      description: "Start a Moyai agent on a task in its own cloud sandbox. Returns the session ID and URL immediately, before the work finishes. A failed call may still have started work, so check search_sessions before retrying.",
+      description: "Start a Moyai agent on a task in its own cloud sandbox. Returns the session ID and URL immediately, before the work finishes. A failed call may still have started work, so pass operationKey and reuse it when retrying.",
       inputSchema: {
         prompt: z.string().trim().min(1).max(200_000).describe("The complete task. The agent cannot see this conversation or local files, so name repositories, branches and expected results."),
         title: z.string().trim().min(1).max(200).optional(),
         harnessId, modelId,
+        operationKey: z.string().trim().min(1).max(200).optional().describe("Reuse the same key when retrying so only one session is started."),
       },
     }, input => attempt(async () => {
       const { session, run } = await call<{ session: Session; run: Run | null }>(user, "POST", "/api/sessions", input)

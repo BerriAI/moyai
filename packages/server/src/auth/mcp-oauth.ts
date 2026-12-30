@@ -36,6 +36,8 @@ interface Grant {
   /** Counts refresh-token rotations. A token from an earlier generation was already used. */
   generation: number
   rotatedAt: number
+  /** The previous refresh token was retried in time but refused by a pause, so it still counts once the pause ends. */
+  held?: boolean
   createdAt: number
   expiresAt: number
 }
@@ -77,6 +79,8 @@ type Account = Pick<DirectoryUser, "id" | "createdAt" | "sessionEpoch" | "teamId
 const accountKey = (row: Account) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch]))
 /** The sign-in behind an approval cannot be read right now, or its person is on another team. Refused, not ended. */
 const UNAVAILABLE = Symbol("unavailable")
+/** Followed by the owner and the approval. `mcpApprovals` builds the same prefix for one account. */
+const APPROVALS = "mcp-oauth:"
 type SignInState = "ok" | "ended" | "unavailable"
 const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
 // Tells a client to register again, for example after the session secret changed.
@@ -154,7 +158,7 @@ export class McpOAuth {
     const account = await this.account(user)
     if (account === null) throw new McpOAuthError("access_denied", "Your Moyai account is unavailable.")
     const owner = sha256(account?.id ?? directoryId(user))
-    await this.removeExpired(owner)
+    await this.removeExpired()
     const now = this.now()
     const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
     await this.save(ref, {
@@ -207,13 +211,13 @@ export class McpOAuth {
       if (found.grant.code || found.grant.expiresAt <= this.now()) continue
       // A refused one stays listed: it can work again, so the person must be able to remove it.
       const current = await this.currentUser(found.grant, this.store, await this.signInState(found.grant))
-      if (current) live.push(found)
+      if (current) live.push({ ...found, paused: current === UNAVAILABLE })
       else await this.update({ owner: await this.owner(user), id: found.id }, () => null)
     }
     return live.sort((a, b) => b.grant.createdAt - a.grant.createdAt)
-      .map(({ id, grant }) => ({
+      .map(({ id, grant, paused }) => ({
         id, clientName: grant.clientName, createdAt: new Date(grant.createdAt).toISOString(),
-        lastRefreshedAt: new Date(grant.rotatedAt).toISOString(),
+        lastRefreshedAt: new Date(grant.rotatedAt).toISOString(), paused,
       }))
   }
 
@@ -289,17 +293,18 @@ export class McpOAuth {
       if (!grant || grant.expiresAt <= now) return null
       if (grant.clientId !== client.id) return grant
       const current = await this.currentUser(grant, store, sso)
-      if (current === UNAVAILABLE) return grant
+      const retried = ref.generation === grant.generation - 1 && (grant.held || now - grant.rotatedAt < ROTATION_GRACE_MS)
+      if (current === UNAVAILABLE) return retried && !grant.held ? { ...grant, held: true } : grant
       if (!current) return null
       if (ref.generation === grant.generation) {
         generation = grant.generation + 1
         until = Math.min(now + IDLE_MS, grant.createdAt + LIFETIME_MS)
-        return { ...grant, generation, rotatedAt: now, expiresAt: until }
+        return { ...grant, generation, rotatedAt: now, expiresAt: until, held: undefined }
       }
-      if (ref.generation === grant.generation - 1 && now - grant.rotatedAt < ROTATION_GRACE_MS) {
+      if (retried) {
         generation = grant.generation
         until = grant.expiresAt
-        return grant
+        return grant.held ? { ...grant, rotatedAt: now, held: undefined } : grant
       }
       // An old refresh token came back: someone else may hold it.
       return null
@@ -391,7 +396,7 @@ export class McpOAuth {
     return token.startsWith(prefix) ? this.box.open<Reference>(kind, token.slice(prefix.length)) : null
   }
 
-  private key({ owner, id }: Pick<Reference, "owner" | "id">) { return `mcp-oauth:${owner}:${id}` }
+  private key({ owner, id }: Pick<Reference, "owner" | "id">) { return `${APPROVALS}${owner}:${id}` }
 
   private async load(ref: Pick<Reference, "owner" | "id">) {
     const key = this.key(ref)
@@ -414,17 +419,21 @@ export class McpOAuth {
   }
 
   private async grants(owner: string, within = this.store) {
-    const prefix = `mcp-oauth:${owner}:`
+    const prefix = `${APPROVALS}${owner}:`
     return (await within.listGatewayGrants(prefix)).flatMap(({ key, encrypted }) => {
       const grant = this.box.open<Grant>(key, encrypted)
       return grant ? [{ id: key.slice(prefix.length), grant }] : []
     })
   }
 
-  private async removeExpired(owner: string) {
-    for (const { id, grant } of await this.grants(owner)) {
+  /** Clears everyone's lapsed approvals and unused codes, so those of people who never return do not pile up. */
+  private async removeExpired() {
+    for (const { key, encrypted } of await this.store.listGatewayGrants(APPROVALS)) {
+      const grant = this.box.open<Grant>(key, encrypted)
+      if (!grant || grant.expiresAt > this.now()) continue
+      const [owner, id] = key.slice(APPROVALS.length).split(":")
       // Decide on the approval as it is now: a code exchanged since the listing made it live.
-      if (grant.expiresAt <= this.now()) await this.update({ owner, id }, current => current && current.expiresAt > this.now() ? current : null)
+      await this.update({ owner, id }, current => current && current.expiresAt > this.now() ? current : null)
     }
   }
 }

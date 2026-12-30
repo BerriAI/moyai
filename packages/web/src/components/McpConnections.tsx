@@ -28,12 +28,13 @@ export function McpConnections() {
     <p className="management-muted">These apps can start and manage Moyai work as you.</p>
     {(error || loadError) && <ErrorNotice>{error || loadError}</ErrorNotice>}
     <div className="connection-list">
-      {data?.connections.map(({ id, clientName, createdAt }) => <div key={id} className="connection-row">
+      {data?.connections.map(({ id, clientName, createdAt, paused }) => <div key={id} className="connection-row">
         <Plug size={21} aria-hidden="true" />
         <span className="connection-copy">
           <strong>{clientName}</strong>
           <span className="management-status">{confirming === id ? "It will need your approval to connect again."
-            : `Connected ${new Date(createdAt).toLocaleDateString()}`}</span>
+            : paused ? "Paused. It can’t act as you with your current team or sign-in."
+              : `Connected ${new Date(createdAt).toLocaleDateString()}`}</span>
         </span>
         {confirming === id ? <>
           <Button variant="ghost" size="sm" disabled={busy !== undefined} onClick={() => setConfirming(undefined)}>Cancel</Button>

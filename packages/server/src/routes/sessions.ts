@@ -431,7 +431,7 @@ export function registerSessionRoutes(
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
-      conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
+      conversation: input.operationKey === undefined ? undefined : { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",

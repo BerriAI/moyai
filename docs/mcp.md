@@ -6,7 +6,7 @@ Moyai serves an MCP endpoint at `<MOYAI_PUBLIC_URL>/api/mcp` (Streamable HTTP). 
 
 | Tool | What it does |
 | --- | --- |
-| `create_session` | Starts an agent on a task in its own sandbox. Returns the session ID and URL at once, before the work finishes. A retry starts a second session, so check `search_sessions` first. |
+| `create_session` | Starts an agent on a task in its own sandbox. Returns the session ID and URL at once, before the work finishes. Pass `operationKey` when retrying so only one session starts. |
 | `get_session` | Status, latest turn, failure reason, final reply once the turn ends, and pending approvals. Poll this, waiting at least 30 seconds between checks. |
 | `search_sessions`, `read_session` | Find sessions by title or conversation text and read their transcripts. |
 | `send_message` | Follow up on, or steer, a session. Pass `operationKey` when retrying so the message arrives once. |

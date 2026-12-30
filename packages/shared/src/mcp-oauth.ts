@@ -18,4 +18,11 @@ export const McpAuthorizationRequest = z.object({
 export type McpAuthorizationRequest = z.infer<typeof McpAuthorizationRequest>
 
 export interface McpConsent { clientName: string; redirectUri: string }
-export interface McpConnection { id: string; clientName: string; createdAt: string; lastRefreshedAt: string }
+export interface McpConnection {
+  id: string
+  clientName: string
+  createdAt: string
+  lastRefreshedAt: string
+  /** Refused for now, for example while the person is on another team. It works again by itself. */
+  paused: boolean
+}

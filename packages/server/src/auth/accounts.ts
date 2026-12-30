@@ -1,4 +1,4 @@
-import { createHmac, hkdfSync, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, hkdfSync, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto"
 import { promisify } from "node:util"
 import type { MoyaiUser, TeamView, UserRole } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
@@ -65,6 +65,9 @@ export interface UserChange { name?: string; role?: UserRole; teamId?: string | 
 export function directoryId(identity: AuthUser): string {
   return identity.subject ?? identity.id
 }
+
+/** Where one person's MCP client approvals are stored, by directory row ID. */
+export const mcpApprovals = (id: string) => `mcp-oauth:${createHash("sha256").update(id).digest("base64url")}:`
 
 export async function isActiveDirectoryUser(store: Store, id: string): Promise<boolean> {
   const user = await findDirectoryUser(store, id)
@@ -320,6 +323,9 @@ export class Accounts {
   private async revokeGrants(user: DirectoryUser) {
     for (const grantId of new Set([user.id, personalKey(user.id), ...user.grantIds])) {
       await this.store.updateGatewayGrant(grantId, async () => null)
+    }
+    for (const { key } of await this.store.listGatewayGrants(mcpApprovals(user.id))) {
+      await this.store.updateGatewayGrant(key, async () => null)
     }
   }
 
