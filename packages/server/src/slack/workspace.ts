@@ -664,7 +664,12 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.slice(prefix.length).split("/")
     if (!channel || !threadTs) return null
-    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+    // A bot's message ids carry its id first, so the timestamp is the last part.
+    const openingTs = binding.openingMessageId?.split(":").at(-1)
+    return {
+      installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId,
+      ...(openingTs && { openingTs }),
+    }
   }
 
   isActiveThread(installation: string, channel: string, threadTs: string) {
@@ -986,11 +991,15 @@ export class SlackWorkspace extends AgentChatSurface {
   async reactToMerge(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session || session.status === "archived") return
-    const thread = await this.threadFor(session)
+    const managed = session.botId ? await this.managedThreadFor(session) : null
+    const thread = managed ?? await this.threadFor(session)
     if (!thread?.threadTs) return
     // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
     const timestamp = thread.openingTs ?? thread.threadTs
-    const bot = await this.botClient(thread.installation)
+    // A bot session's thread belongs to the bot's own Slack app, so it reacts itself.
+    const app = managed && session.botId ? await this.managed.delivery(thread.installation, session.botId) : undefined
+    if (managed && !app) return
+    const bot = app ? slackClient(app.token) : await this.botClient(thread.installation)
     try {
       await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
     } catch (error) {
