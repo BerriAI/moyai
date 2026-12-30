@@ -4277,6 +4277,18 @@ test("a managed bot shares files and channel posts through its own app, and stop
   assert.deepEqual((controls.manifestUpdates.at(-1) as { oauth_config: { scopes: { bot: string[] } } }).oauth_config.scopes.bot
     .filter(scope => scope.startsWith("files:")), ["files:read", "files:write"])
   assert.equal((await workspace.managed.get(installation, bot.id))!.filesEnabled, true)
+
+  // A bot that already shares files but predates the directory scopes needs no
+  // repair: the upload never waits on, or fails with, that separate update.
+  const { directoryEnabled, ...predating } = (await workspace.managed.get(installation, bot.id))!
+  assert.equal(directoryEnabled, true)
+  await store.updateGatewayGrant(key, async () => box.seal(key, predating))
+  controls.managedApproval = true
+  const repaired = controls.manifestUpdates.length
+  assert.equal(await workspace.managed.repairFiles(installation, bot.id), true)
+  assert.equal((await upload({ topLevel: true })).statusCode, 200)
+  assert.equal(controls.manifestUpdates.length, repaired)
+  assert.equal((await workspace.managed.get(installation, bot.id))!.directoryEnabled, undefined)
 })
 
 test("ordinary sessions still post as Moyai", async t => {

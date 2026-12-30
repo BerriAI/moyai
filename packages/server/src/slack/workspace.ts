@@ -664,7 +664,12 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.slice(prefix.length).split("/")
     if (!channel || !threadTs) return null
-    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+    // A bot's message ids carry its id first, so the timestamp is the last part.
+    const openingTs = binding.openingMessageId?.split(":").at(-1)
+    return {
+      installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId,
+      ...(openingTs && { openingTs }),
+    }
   }
 
   isActiveThread(installation: string, channel: string, threadTs: string) {

@@ -4447,8 +4447,9 @@ test("a merged bot session PR gets its check mark from the bot's own app", async
     return { ok: true }
   })
   await workspace.reactToMerge(starts[0].sessionId)
+  // The bot was tagged partway down the thread, so the mention gets the mark, not the root.
   assert.deepEqual(reactions, [{
-    token: "test-managed", args: { channel: "C1", timestamp: "1700.101", name: "white_check_mark" },
+    token: "test-managed", args: { channel: "C1", timestamp: "1700.102", name: "white_check_mark" },
   }])
 })
 

@@ -57,6 +57,8 @@ export function managedConversation(botId: string, channel: string, threadTs?: s
 
 // Permissions are added only when the owner approves an update.
 const upgraded = (app: ManagedApp) => !!app.messagesEnabled && !!app.filesEnabled && !!app.directoryEnabled
+// File sharing needs only its own scopes, not every later permission update.
+const sharesFiles = (app?: ManagedApp | null) => !!app?.botToken && !!app.messagesEnabled && !!app.filesEnabled && !app.reinstall
 
 function botManifest(name: string, requestUrl: string): AppsManifestCreateArguments["manifest"] {
   return {
@@ -157,6 +159,10 @@ export class ManagedApps {
     // An in-flight migration may not add scopes. Wait it out, then run our own
     // upgrade; install() returns without touching Slack when nothing is needed.
     await this.migrations.get(key)?.then(() => {}, () => {})
+    // An app that already shares files is left alone. Its other missing
+    // permissions wait for the owner's update and must not fail an upload.
+    const installed = await this.get(installation, botId)
+    if (installed && sharesFiles(installed) && !this.needsMigration(installed, botId)) return true
     let repair = this.migrations.get(key)
     if (!repair) {
       repair = this.install({ settings, bot, managerKey }, grant.token, { upgrade: true, waitForMigration: true })
@@ -165,8 +171,7 @@ export class ManagedApps {
     }
     const result = await repair.catch(() => null)
     if (!result || "url" in result) return false
-    const app = await this.get(installation, botId)
-    return !!app?.botToken && upgraded(app) && !app.reinstall
+    return sharesFiles(await this.get(installation, botId))
   }
 
   async avatar(botId: string, signature: unknown) {
