@@ -420,6 +420,24 @@ describe("bot customization and delegation", () => {
     }
   })
 
+  it("won't widen a bot that runs someone else's text until its owner has checked it", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const { bot } = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reporter" } })).json()
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload })
+    const { automation } = (await app.inject({ method: "POST", url: "/api/automations", payload: { name: "Weekly", prompt: "Report", cronExpression: "0 9 * * 1", botId: bot.id } })).json()
+    await store.upsertAutomation({ ...automation, editedBy: "ben" })
+    for (const wider of [{ mcpAccess: "all" }, { githubIdentity: "owner" }]) {
+      const refused = await patch(wider)
+      assert.equal(refused.statusCode, 409)
+      assert.match(refused.json().error, /Someone else last changed “Weekly”/)
+    }
+    assert.partialDeepStrictEqual(await store.getBot(bot.id), { mcpAccess: [], githubIdentity: "app" })
+    assert.equal((await patch({ mcpAccess: [{ serverId: "notion", tools: ["notion-search"] }], name: "Renamed" })).statusCode, 200)
+    await store.upsertAutomation({ ...automation, editedBy: null })
+    assert.equal((await patch({ mcpAccess: "all", githubIdentity: "owner" })).statusCode, 200)
+  })
+
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {
     const { app, store, close } = await fixture()
     t.after(close)

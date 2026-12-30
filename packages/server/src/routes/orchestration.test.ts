@@ -2740,6 +2740,35 @@ describe("platform tools catalog and conversational automations", () => {
     })
   }
 
+  it("shows a run whose work someone else wrote only its own bot", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev")
+    t.after(close)
+    const now = new Date().toISOString()
+    for (const id of ["lent", "other"]) await store.upsertBot(BotSchema.parse({ id, name: id, ownerId: "alex", createdAt: now, updatedAt: now }))
+    const automation = AutomationSchema.parse({ id: "auto-lent", name: "Lent work", ownerId: "alex", botId: "lent", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now })
+    await store.upsertAutomation(automation)
+    await store.upsertAutomation({ ...automation, id: "auto-private", name: "Private work", botId: null })
+    for (const botId of ["lent", "other"]) await store.upsertOutcome({ id: `outcome-${botId}`, botId, ownerId: "alex", statement: `About ${botId}`, state: "active", automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now })
+    const base = await orchestrator.createSession({ userId: "alex", title: "Run", botId: "lent" })
+    const session = await store.createSession({ ...base, id: "sess-lent-run", automationId: automation.id, taskKey: "op-run-lent" })
+    await activeRun(store, session.id, "run-lent", "automation")
+    await store.appendEvent(session.id, "run-lent", "user_message", { text: "work", background: true })
+    const call = toolCaller(app, config, store)
+    const seen = async () => ({
+      bots: parseJson((await call("run-lent", undefined, "list_bots")).result).bots.map((bot: { id: string }) => bot.id).sort(),
+      automations: parseJson((await call("run-lent", undefined, "list_automations")).result).automations.map((auto: { id: string }) => auto.id).sort(),
+      outcomes: parseJson((await call("run-lent", undefined, "list_outcomes")).result).outcomes.map((outcome: { id: string }) => outcome.id).sort(),
+      other: (await call("run-lent", undefined, "outcome_state", { outcomeId: "outcome-other" })).result?.isError === true,
+    })
+    assert.deepEqual(await seen(), { bots: ["lent", "other"], automations: ["auto-lent", "auto-private"], outcomes: ["outcome-lent", "outcome-other"], other: false })
+    await store.upsertAutomation({ ...automation, editedBy: "ben" })
+    assert.deepEqual(await seen(), { bots: ["lent"], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
+    const delegated = (await call("run-lent", undefined, "delegate_to_bot", { botId: "other", prompt: "Use what you have" })).result
+    assert.equal(delegated?.isError, true)
+    assert.match(delegated.content.at(-1)!.text, /cannot delegate to another bot/)
+    assert.equal((await store.listSessions("alex")).some(item => item.botId === "other"), false)
+  })
+
   it("lists and calls an external agent with the live turn grant, without creating a local child", async t => {
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)

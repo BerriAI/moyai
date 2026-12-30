@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { describe, it } from "node:test"
-import { BotSchema, type Session } from "@moyai/shared"
+import { AutomationSchema, BotSchema, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -24,10 +24,12 @@ async function setup() {
     id: randomUUID(), ownerId: owner, name: "What If", visibility: "organization", createdAt: now, updatedAt: now,
   })
   await store.upsertBot(bot)
+  const automation = AutomationSchema.parse({ id: "automation-1", name: "Nightly", ownerId: owner, botId: bot.id, triggerType: "cron", prompt: "work", createdAt: now, updatedAt: now })
+  await store.upsertAutomation(automation)
   const base = await sessions.createSession({ userId: owner, botId: bot.id })
   const session = async (overrides: Partial<Session>) =>
     store.createSession({ ...base, id: `sess-${randomUUID()}`, ...overrides })
-  return { store, bot, base, session }
+  return { store, bot, automation, base, session }
 }
 
 describe("BotPolicy", () => {
@@ -113,6 +115,30 @@ describe("BotPolicy", () => {
         // The bot's own Slack app serves only its owner's automation task turn.
         assert.equal(slackAsBot, false)
       }
+    }
+  })
+
+  it("keeps work someone else wrote for a bot's automation inside that bot", async () => {
+    const { store, automation, session } = await setup()
+    const task = await session({ taskKey: "auto", automationId: automation.id })
+    const child = await session({ taskKey: "child", parentSessionId: task.id })
+    const chat = await session({ isBotChat: true })
+    const crosses = async () => Promise.all([task, child, chat].map(async on => {
+      const policy = await BotPolicy.load(store, on)
+      return [policy?.lentOut, policy?.canDelegateAcrossBots]
+    }))
+    assert.deepEqual(await crosses(), [[false, true], [false, true], [false, true]])
+    await store.upsertAutomation({ ...automation, editedBy: teammate })
+    assert.deepEqual(await crosses(), [[true, false], [true, false], [false, true]])
+    await store.deleteAutomation(automation.id)
+    assert.deepEqual(await crosses(), [[true, false], [true, false], [false, true]], "a sharer can delete it mid-run")
+  })
+
+  it("lends only a bot whose connectors and GitHub identity its owner picked", () => {
+    const tools = [{ serverId: "notion", tools: ["notion-search"] }]
+    for (const mcpAccess of [tools, []]) assert.equal(BotPolicy.lends({ mcpAccess, githubIdentity: "app" }), true)
+    for (const settings of [{ mcpAccess: "all", githubIdentity: "app" }, { githubIdentity: "app" }, { mcpAccess: tools, githubIdentity: "owner" }, { mcpAccess: tools }] as const) {
+      assert.equal(BotPolicy.lends(settings as Parameters<typeof BotPolicy.lends>[0]), false)
     }
   })
 

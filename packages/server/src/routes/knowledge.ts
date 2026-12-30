@@ -49,11 +49,12 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
   // the owner's knowledge connector must not attach to it.
   if (run.initiatorSource === "delegation") return
   if (run.initiatorSource === "automation" && !await automationCreator(store, run, session)) return
-  if (session.botId && !await BotPolicy.load(store, session)) return
+  const policy = session.botId ? await BotPolicy.load(store, session) : undefined
+  if (session.botId && !policy) return
   const account = await gateway.login.account(principal, revision, "task")
   if (account.user.teamId !== session.teamId) return
   const knowledge = await knowledgeFor(store, gateway, principal, session.botId ?? undefined, account.revision, session.incognito,
-    await readKnowledgeSkips(store, principal))
+    await readKnowledgeSkips(store, principal), policy?.lentOut)
   return { knowledge, revision: account.revision }
 }
 

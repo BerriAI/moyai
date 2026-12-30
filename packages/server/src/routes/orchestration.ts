@@ -303,6 +303,8 @@ export function registerOrchestration(
     const restricted = background || !!caller.botId || delegated
     // The web API reads the owner's saved memory and past sessions, which an unpersonalized chat leaves out.
     const canCallApi = !!turn && !restricted && !caller.unpersonalized
+    // Work someone else wrote for a bot's automation sees that bot, not the owner's other bots, automations and outcomes.
+    const lentOut = !!caller.botId && (await BotPolicy.load(store, caller))?.lentOut === true
     // A child session works with the same permissions as the turn that spawned
     // it. A calling turn that holds the owner's gateway MCP grant — the
     // owner's live turn anywhere in the tree, an owner-authorized interactive
@@ -442,7 +444,7 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
         return {
           // What others share ends with the account, even for a run that goes on.
-          automations: result.automations.filter((auto) => active || auto.ownerId === caller.userId).map((auto) => ({
+          automations: result.automations.filter((auto) => (active || auto.ownerId === caller.userId) && (!lentOut || auto.botId === caller.botId)).map((auto) => ({
             // A turn that can edit automations may read what it edits.
             ...(restricted && !ownerAutomationWake && !(ownBotChat && auto.botId === caller.botId) ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
@@ -500,7 +502,7 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule, concurrency or pause makes later runs use this user's access instead, so confirm that with them first, read the prompt and condition script you would take on, and send expectedUpdatedAt.",
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule, concurrency or pause makes later runs use this user's access instead, so confirm that with them first, read the prompt and condition script you would take on, and send expectedUpdatedAt. The exception is one that runs a bot its owner lends: there the prompt, condition script, trigger and filter can change while runs keep using that bot.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
@@ -521,7 +523,7 @@ export function registerOrchestration(
           modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
           maxConcurrency: z.number().int().min(1).optional(),
           enabled: z.boolean().optional(),
-          expectedUpdatedAt: z.string().optional().describe("The updatedAt list_automations returned. Needed when the edit makes runs use this user's access."),
+          expectedUpdatedAt: z.string().optional().describe("The updatedAt list_automations returned. Needed when changing what someone else's automation does."),
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
         await assertAutomation(id)
@@ -1212,7 +1214,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot))
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot) && (!lentOut || bot.id === caller.botId))
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -1398,7 +1400,7 @@ export function registerOrchestration(
         try {
           const target = id ? await store.getOutcome(id) : await service.forSession(caller)
           if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
-          if (id && (target.ownerId !== caller.userId || (await hiddenBots(store, caller)).has(target.botId))) {
+          if (id && (target.ownerId !== caller.userId || (lentOut && target.botId !== caller.botId) || (await hiddenBots(store, caller)).has(target.botId))) {
             return reject("orchestration.target_access_denied")
           }
           outcome = target
@@ -1415,7 +1417,7 @@ export function registerOrchestration(
         inputSchema: {},
       }, async () => outcomeTool(async () => {
         const hidden = await hiddenBots(store, caller)
-        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId)) }
+        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId) && (!lentOut || outcome.botId === caller.botId)) }
       }))
 
       registerTool("outcome_state", {

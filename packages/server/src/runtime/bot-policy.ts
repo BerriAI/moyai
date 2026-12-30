@@ -44,7 +44,23 @@ export class BotPolicy {
     readonly kind: BotSessionKind,
     /** The chat, thread or automation behind this session belongs to this bot, not to another of the owner's bots. */
     private readonly startedHere = true,
+    /**
+     * The work was written by someone the bot's automation is shared with, not
+     * by the owner. It reaches only what the bot itself holds: its secrets,
+     * selected connectors, GitHub App, Slack app and memory.
+     */
+    readonly lentOut = false,
   ) {}
+
+  /**
+   * Whether people an automation is shared with may change what it does while
+   * it keeps running this bot. They get everything the bot can reach, so its
+   * owner must have picked that: a connector list, and the Moyai GitHub App. A
+   * bot on every connector or the owner's GitHub account was never lent.
+   */
+  static lends(bot: Pick<Bot, "mcpAccess" | "githubIdentity">) {
+    return Array.isArray(bot.mcpAccess) && bot.githubIdentity === "app"
+  }
 
   // A public session request can supply botId and parentSessionId. Only a
   // server-created chat, an owner-created bot session, or a task chain under
@@ -60,8 +76,11 @@ export class BotPolicy {
     if (isRoot) return owned ? new BotPolicy(bot, "owner-thread") : undefined
     const origin = await BotPolicy.originOf(store, session)
     if (!origin) return
+    // Whoever shares an automation can also delete it while it runs, so a missing one counts as lent.
+    const automation = origin.automationId ? await store.getAutomation(origin.automationId) : undefined
+    const lentOut = automation === null || !!automation?.editedBy
     // Another member's chat runs the text the workspace saved for a public bot.
-    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned), origin.botId === bot.id)
+    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned), origin.botId === bot.id, lentOut)
   }
 
   /** The bot's own private chat with its owner. */
@@ -82,7 +101,7 @@ export class BotPolicy {
    * another user's session never routes work into the owner's other bots.
    */
   get canDelegateAcrossBots() {
-    return this.kind === "private-chat" || this.kind === "owner-thread" || this.kind === "automation"
+    return this.kind === "private-chat" || this.kind === "owner-thread" || (this.kind === "automation" && !this.lentOut)
   }
 
   /** The bot's MCP tool selection; `undefined` means every connected tool. */

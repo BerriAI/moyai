@@ -530,7 +530,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
         visibility: "private" as const,
         teamIds: [],
         organizationId: null,
-        sharedBy: null,
+        sharedBy: null, editedBy: null,
         botId: null,
         triggerType: "cron" as const,
         cronExpression: "0 * * * *",

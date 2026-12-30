@@ -2,15 +2,19 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { z } from "zod"
 import { Cron } from "croner"
-import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, SharedOrganizationId, SharedTeamIds, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
+import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, SharedOrganizationId, SharedTeamIds, type Automation, type BotReach, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import { botSecretsKey } from "../credentials/personal-secrets.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { BotPolicy } from "./bot-policy.js"
 import { groupIdsOf, sharedWithGroups, shareRefusal, type GroupIds } from "./sharing-groups.js"
 import { titleLine } from "./tasks.js"
+
+const NOT_LENT = "This automation runs with someone else’s bot, and that bot isn’t set up for others to change its work. Its owner can allow it by choosing the bot’s connectors and setting its GitHub to the Moyai GitHub App. To run this with your own access, choose Moyai or one of your bots under Run with."
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true,
@@ -128,7 +132,7 @@ export class AutomationService {
     private readonly scheduler: AutomationScheduler,
   ) {}
 
-  private save(auto: Automation, previous?: Automation, pauseOnly = false): Promise<Automation | null> {
+  private save(auto: Automation, previous?: Automation, pauseOnly = false, lent = false): Promise<Automation | null> {
     const botId = auto.botId
     // A GitHub event run has no human principal, so only a bot acting as the
     // Moyai GitHub App gets GitHub tools. Refuse triggers that could never act.
@@ -142,6 +146,8 @@ export class AutomationService {
       if (botId && !pauseOnly) {
         const bot = await tx.getBot(botId)
         if (bot?.ownerId !== auto.ownerId) throw serviceError(404, "Bot not found")
+        // Its owner may have changed the bot since this edit was allowed.
+        if (lent && !BotPolicy.lends(bot)) throw serviceError(403, NOT_LENT)
         if (auto.enabled && !bot.enabled) {
           throw serviceError(400, "Choose an available bot.")
         }
@@ -149,6 +155,21 @@ export class AutomationService {
       }
       return tx.upsertAutomation(auto, previous?.updatedAt)
     })
+  }
+
+  /** What each listed automation's runs reach through its bot. Others learn it only where they may use it. */
+  private async botReach(automations: Automation[], userId: string): Promise<Record<string, BotReach>> {
+    const ids = [...new Set(automations.flatMap((auto) => auto.botId ? [auto.botId] : []))]
+    return Object.fromEntries((await Promise.all(ids.map(async (id): Promise<[string, BotReach][]> => {
+      const bot = await this.store.getBot(id)
+      if (!bot) return []
+      const lends = BotPolicy.lends(bot)
+      if (!lends && bot.ownerId !== userId) return [[id, { lends }]]
+      return [[id, {
+        lends, github: bot.githubIdentity ?? "owner", secrets: await this.store.getGatewayGrant(botSecretsKey(id)) !== null,
+        tools: Array.isArray(bot.mcpAccess) ? bot.mcpAccess.flatMap((entry) => entry.tools) : "all",
+      }]]
+    }))).flat())
   }
 
   /** What this person may do with an automation: manage it, edit and run it, or nothing. */
@@ -183,6 +204,8 @@ export class AutomationService {
     automations: Automation[]
     /** Names for the people on shared automations, by user ID. */
     people: Record<string, string>
+    /** What runs can reach through each bot, by bot ID. */
+    botReach: Record<string, BotReach>
     schedulerTimezone: string
     nextRuns: Record<string, string | null>
     sessionWakes: LiveSessionWake[]
@@ -211,7 +234,7 @@ export class AutomationService {
         watch: w.watch,
         destination: w.slack ? "slack" : "session",
       }))
-    const others = new Set(automations.flatMap((auto) => auto.visibility === "private" && auto.ownerId === userId ? [] : [auto.ownerId, auto.sharedBy ?? auto.ownerId]))
+    const others = new Set(automations.flatMap((auto) => auto.visibility === "private" && auto.ownerId === userId ? [] : [auto.ownerId, auto.sharedBy ?? auto.ownerId, auto.editedBy ?? auto.ownerId]))
     const people = Object.fromEntries((await Promise.all([...others].map(async (id) => {
       const person = await findDirectoryUser(this.store, id)
       return person ? [[id, person.name || person.email]] : []
@@ -219,6 +242,7 @@ export class AutomationService {
     return {
       automations,
       people,
+      botReach: await this.botReach(automations, userId),
       schedulerTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       nextRuns: Object.fromEntries(automations.map((auto) => [auto.id, this.scheduler.nextRun(auto.id, auto)])),
       sessionWakes,
@@ -326,26 +350,51 @@ export class AutomationService {
       }
       if (visibility !== "private") await this.assertShareable(merged, current, userId, teamId)
     }
-    // Runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
+    const others = current.ownerId !== userId
+    const changed = !isDeepStrictEqual(runContent(current), runContent(merged))
+    // A bot its owner set up to be lent holds only what they chose, so others may
+    // change the work and leave it running as before.
+    const bot = others && changed && !takeOver && merged.botId === current.botId && current.botId ? await this.store.getBot(current.botId) : null
+    const lent = bot?.ownerId === current.ownerId && BotPolicy.lends(bot)
+    // Otherwise runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
     // does must be the person it runs as, or an edit could borrow that access.
-    const handover = current.ownerId !== userId && (takeOver === true || !isDeepStrictEqual(runContent(current), runContent(merged)))
-    if (!handover && current.ownerId !== userId) {
+    const handover = others && !lent && (takeOver === true || changed)
+    if (others && !changed) {
       // Only whitespace differs, and bash reads some of it as part of a command.
       merged.prompt = current.prompt
       merged.conditionScript = current.conditionScript
     }
     if (handover) {
       if (merged.botId && (await this.store.getBot(merged.botId))?.ownerId !== userId) {
-        throw serviceError(403, "This automation runs with someone else’s bot, so only the bot’s owner can change what it does. To run it with your own access, choose Moyai or one of your bots under Run with.")
+        throw serviceError(403, NOT_LENT)
       }
       // Everything else in it comes along too, such as a condition script someone just added.
       if (expectedUpdatedAt === undefined) {
         throw serviceError(400, "This change makes later runs use your access. Read the automation’s current version, then send its updatedAt as expectedUpdatedAt.")
       }
       merged.ownerId = userId
+      merged.editedBy = null
+    } else if (lent) {
+      if (expectedUpdatedAt === undefined) {
+        throw serviceError(400, "Read the automation’s current version, then send its updatedAt as expectedUpdatedAt.")
+      }
+      // The bot brings its own, and these would apply again if its owner stopped using it.
+      Object.assign(merged, { harnessId: current.harnessId, modelId: current.modelId, blueprintId: current.blueprintId })
+      merged.editedBy = userId
+    } else if (!others && current.editedBy) {
+      const moved = merged.botId !== current.botId
+      if (moved && expectedUpdatedAt === undefined) {
+        throw serviceError(400, "Someone else last changed what this does. Read the automation’s current version, then send its updatedAt as expectedUpdatedAt to run it with something else.")
+      }
+      // They saved the version they were shown, so the work is theirs again.
+      if (expectedUpdatedAt !== undefined && (moved || patch.prompt !== undefined)) merged.editedBy = null
     }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
+    // Only the person it runs as is ever shown the token, and a webhook nobody holds the token for can't be called.
+    if (lent && needsToken && !wasWebhook) {
+      throw serviceError(403, "Only the person this runs as can turn on its webhook, because only they are shown its token. Choose a schedule or a GitHub event, or ask them.")
+    }
     const auto: Automation = pauseOnly ? merged : {
       ...merged,
       webhookToken: needsToken
@@ -355,7 +404,7 @@ export class AutomationService {
     }
     const error = pauseOnly ? null : validateAutomationSchedule(auto)
     if (error) throw serviceError(400, error)
-    const saved = await this.save(auto, current, pauseOnly)
+    const saved = await this.save(auto, current, pauseOnly, lent)
     if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
     this.scheduler.schedule(saved)
     // Disclose a newly issued credential once, never on ordinary edits.

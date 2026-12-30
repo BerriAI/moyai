@@ -44,7 +44,7 @@ for (const backend of ["memory", "postgres"]) {
     const automation = AutomationSchema.parse({ id, name: "Sweep", ownerId: "ana", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: first, updatedAt: first })
     await store.upsertAutomation(automation)
     assert.deepEqual([(await store.getAutomation(id))?.visibility, (await store.getAutomation(id))?.teamIds, (await store.getAutomation(id))?.organizationId], ["private", [], null])
-    const taken = { ...automation, ownerId: "ben", visibility: "team" as const, teamIds: ["alpha", "beta"], organizationId: "org", sharedBy: "ana", updatedAt: second }
+    const taken = { ...automation, ownerId: "ben", visibility: "team" as const, teamIds: ["alpha", "beta"], organizationId: "org", sharedBy: "ana", editedBy: "cam", updatedAt: second }
     assert.equal(await store.upsertAutomation(taken, "2025-01-01T00:00:00.000Z"), null)
     assert.equal((await store.getAutomation(id))?.ownerId, "ana")
     const last = async () => { const auto = await store.getAutomation(id); return [auto?.lastRunAt, auto?.lastRunSessionId, auto?.lastRunStatus, auto?.lastRunError, auto?.lastStartError] }
@@ -60,7 +60,7 @@ for (const backend of ["memory", "postgres"]) {
     await store.recordAutomationOutcome(id, { expectedSessionId: "ana-session", lastRunStatus: "failed", lastRunError: "Ana's late detail" })
     assert.deepEqual(await last(), [null, null, null, null, null])
     const saved = await store.getAutomation(id)
-    assert.deepEqual([saved?.ownerId, saved?.visibility, saved?.teamIds, saved?.organizationId, saved?.sharedBy], ["ben", "team", ["alpha", "beta"], "org", "ana"])
+    assert.deepEqual([saved?.ownerId, saved?.visibility, saved?.teamIds, saved?.organizationId, saved?.sharedBy, saved?.editedBy], ["ben", "team", ["alpha", "beta"], "org", "ana", "cam"])
   })
 
   it(`keeps an automation's harness and model, and an unset model as null (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {

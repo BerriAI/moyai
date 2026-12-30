@@ -1,10 +1,11 @@
 import React from "react"
-import { modelAvailableForHarness, workspaceDefaultModel, type Automation, type Bot, type HarnessEntry } from "@moyai/shared"
+import { modelAvailableForHarness, workspaceDefaultModel, type Automation, type Bot, type BotReach, type HarnessEntry } from "@moyai/shared"
 import { useMutation } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { modelAfterHarnessChange, modelLabel, suggestedModels } from "../modelSelection"
 import { automationScheduleLabel, DAYS } from "./automationState"
+import { BotReachNote } from "./BotReachNote"
 import { HarnessLogo } from "./HarnessLogo"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
@@ -36,7 +37,7 @@ function modelForChangedHarness(models: ModelItem[], harnessId: string, wanted: 
 }
 
 /** Creates or edits one automation, run by Moyai or one of `bots`. Mount it to open it. */
-export function AutomationEditor({ bots, harnesses, models, defaults, editing, actingName, onClose, onSaved }: {
+export function AutomationEditor({ bots, harnesses, models, defaults, editing, actingName, editorName, reach, onClose, onSaved }: {
   bots?: Bot[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
@@ -45,6 +46,10 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
   editing?: Automation
   /** Whose access runs use now, when that is someone else. */
   actingName?: string
+  /** Who last changed what it does, when that is not the person it runs as. */
+  editorName?: string
+  /** What the automation's bot can reach. */
+  reach?: BotReach
   onClose: () => void
   onSaved: (automation: Automation, credential?: WebhookCredential) => void
 }) {
@@ -55,6 +60,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
   const savedTrigger: Trigger = editing?.triggerType !== "webhook" ? "schedule" : editing.webhookProvider ?? "webhook"
   const [trigger, setTrigger] = React.useState(savedTrigger)
   const [botId, setBotId] = React.useState(editing?.botId ?? "")
+  // Runs keep using the bot its owner lends, whoever changes the work.
+  const lent = !!editing?.botId && botId === editing.botId && reach?.lends === true
   // Which model fits a harness depends on both lists, so new picks wait for them. They may be loading, failed or
   // empty. Going back to the workspace default needs neither, so a saved model can always be cleared.
   const listsReady = !!defaults && models.length > 0
@@ -149,7 +156,10 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
       </Button>
     </>}>
     <form id={formId} className="management-form" onSubmit={save}>
-      {actingName && <p className="management-muted">{editing?.botId
+      {actingName && lent && <p className="management-muted">You can change what this does. It keeps running with {actingName}’s bot.</p>}
+      {!actingName && editorName && <p className="management-muted">{editorName} last changed what this does. Read the prompt and script first: saving makes this version yours.</p>}
+      {lent && (actingName || editing.visibility !== "private") && <BotReachNote reach={reach} owner={actingName} />}
+      {actingName && !lent && <p className="management-muted">{editing?.botId && !reach?.lends
         ? `This runs with ${actingName}’s bot. You can change its name and schedule. To change anything else, choose Moyai or your own bot under Run with, and later runs use your access.`
         : `Runs use ${actingName}’s access. If you change anything except the name or schedule times, later runs use yours instead, and a run in progress loses its access.`}</p>}
       {!editing && !name && !prompt && trigger === "schedule" && <div className="automation-starters">
@@ -161,7 +171,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
         value={name} onChange={event => setName(event.target.value)} /></Field>
       <Field label="Trigger">
         <SearchSelect<Trigger> label="Trigger" value={trigger} onChange={setTrigger} options={[
-          { value: "schedule", label: "Schedule" }, { value: "webhook", label: "Webhook" }, { value: "github", label: "GitHub event" },
+          { value: "schedule", label: "Schedule" }, // Only the person it runs as is shown a webhook's token, so only they can turn one on.
+          ...(actingName && lent && savedTrigger !== "webhook" ? [] : [{ value: "webhook" as const, label: "Webhook" }]), { value: "github", label: "GitHub event" },
           // Slack triggers are set up elsewhere. Editing one must not turn it into something else.
           ...(editing?.webhookProvider === "slack" ? [{ value: "slack" as const, label: "Slack mention" }] : []),
         ]} />

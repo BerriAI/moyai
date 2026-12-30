@@ -257,6 +257,9 @@ export const AutomationSchema = z.object({
   // Who last chose that audience. They keep control of sharing and removal after ownerId moves, while
   // they are in one of those groups.
   sharedBy: z.string().nullable().default(null),
+  // Who last changed what a run does, when that is not the person it runs as. Only
+  // a bot set up to be lent allows it. Cleared once that person saves the version they see.
+  editedBy: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
@@ -288,6 +291,16 @@ export type Automation = z.infer<typeof AutomationSchema>
 /** Who may change an automation's sharing or remove it. */
 export function managesAutomation(auto: Pick<Automation, "ownerId" | "sharedBy">, userId: string) {
   return auto.ownerId === userId || auto.sharedBy === userId
+}
+
+/** What an automation's runs can reach through its bot, for the people deciding who may edit it. */
+export interface BotReach {
+  /** Whether others may change what a run does while it keeps using the bot. The rest is only sent to them when they may. */
+  lends: boolean
+  /** Connector tools, by name, through the bot owner's sign-in. */
+  tools?: "all" | string[]
+  secrets?: boolean
+  github?: BotGitHubIdentity
 }
 
 export const LiveSessionWakeSchema = z.object({

@@ -1,5 +1,5 @@
 import React from "react"
-import { managesAutomation, type Automation, type HarnessEntry, type LiveSessionWake, type Session, type SharingGroups } from "@moyai/shared"
+import { managesAutomation, type Automation, type BotReach, type HarnessEntry, type LiveSessionWake, type Session, type SharingGroups } from "@moyai/shared"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2, UserRoundCheck, Users,
@@ -11,6 +11,7 @@ import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { AutomationEditor, WebhookCredentials, type WebhookCredential } from "./AutomationEditor"
 import { automationAgent, automationScheduleLabel, lastRun, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
 import { BotAvatar } from "./BotAvatar"
+import { BotReachNote } from "./BotReachNote"
 import { EmptyState, ErrorNotice, errorMessage, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
 import { MuteAction, MutedBell } from "./Notifications"
 import { organizationName, sameAudience, ShareAudience, teamNames, useSharingGroups, type Audience } from "./ShareAudience"
@@ -86,6 +87,9 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   const manages = (item: Automation) => !accountId || managesAutomation(item, accountId)
   /** Whose access runs use, when that is someone else. */
   const actingName = (item: Automation) => mine(item) ? undefined : automations.data?.people?.[item.ownerId] ?? "someone else"
+  const reachOf = (item: Automation) => item.botId ? automations.data?.botReach?.[item.botId] : undefined
+  /** Who last changed what it does, when that is not the person it runs as. */
+  const editorName = (item: Automation) => !item.editedBy ? undefined : item.editedBy === accountId ? "You" : automations.data?.people?.[item.editedBy] ?? "Someone else"
   // Only the signed-in person's own bots are listed here.
   const agentOf = (item: Automation) => {
     const agent = automationAgent(item, bots)
@@ -172,7 +176,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
       <Button className="automation-back" variant="ghost" size="sm" onClick={() => openList()}><ArrowLeft />Automations</Button>
       {loadError}
       {selected ? <Detail key={selected.id} item={selected} agent={agentOf(selected).name} avatar={<BotAvatar bot={agentOf(selected)} />}
-        groups={groups} actingName={actingName(selected)}
+        groups={groups} actingName={actingName(selected)} editorName={editorName(selected)}
         harness={harnesses.find(harness => harness.id === selected.harnessId)?.name ?? selected.harnessId}
         ownerName={ownerName} next={nextOf(selected)} sessions={sessions} onOpenSession={onOpenSession}
         error={action.error ? errorMessage(action.error) : ""}
@@ -232,7 +236,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
             </button></li>)}</ul>
         </div>}
     </div>}
-    {editor && <AutomationEditor bots={bots} harnesses={harnesses} models={models} defaults={defaults} editing={editor.item} actingName={editor.item && actingName(editor.item)} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
+    {editor && <AutomationEditor bots={bots} harnesses={harnesses} models={models} defaults={defaults} editing={editor.item} actingName={editor.item && actingName(editor.item)} editorName={editor.item && editorName(editor.item)} reach={editor.item && reachOf(editor.item)} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
       if (credential) setCredentials(credential)
       applyWrite(saved.id, list => list.some(item => item.id === saved.id) ? list.map(item => item.id === saved.id ? saved : item) : [saved, ...list])
       setNotice(`${saved.name} ${editor.item ? "updated" : "created"}.`)
@@ -240,7 +244,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
       if (!editor.item) navigate({ ...route, automationId: saved.id })
     }} />}
     {credentials && <WebhookCredentials {...credentials} onClose={() => setCredentials(undefined)} />}
-    {sharing && <ShareDialog item={sharing} mine={mine(sharing)} onClose={() => setSharing(undefined)} onSaved={saved => {
+    {sharing && <ShareDialog item={sharing} mine={mine(sharing)} reach={reachOf(sharing)} owner={actingName(sharing)} onClose={() => setSharing(undefined)} onSaved={saved => {
       setSharing(undefined)
       applyWrite(saved.id, list => list.map(item => item.id === saved.id ? saved : item))
       setNotice(saved.visibility === "private" ? `${saved.name} is no longer shared.` : `${saved.name} is shared.`)
@@ -287,8 +291,8 @@ function sharedWith(item: Automation, groups?: SharingGroups) {
   return audience.kind === "teams" ? teamNames(audience.teamIds, groups) : audience.kind === "organization" ? organizationName(audience.id, groups) : "Not shared"
 }
 
-function ShareDialog({ item, mine, onClose, onSaved }: {
-  item: Automation; mine: boolean; onClose: () => void; onSaved: (saved: Automation) => void
+function ShareDialog({ item, mine, reach, owner, onClose, onSaved }: {
+  item: Automation; mine: boolean; reach?: BotReach; owner?: string; onClose: () => void; onSaved: (saved: Automation) => void
 }) {
   const [audience, setAudience] = React.useState(() => audienceOf(item))
   const save = useMutation({
@@ -304,15 +308,13 @@ function ShareDialog({ item, mine, onClose, onSaved }: {
       <Button disabled={save.isPending || unready} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</Button></>}>
     <ShareAudience value={audience} disabled={save.isPending} onChange={setAudience} meLabel={mine && !sharerStays ? undefined : "Not shared"}
       help={sharerStays ? { ...audienceHelp, me: "The person who shared it can still see and change it while they’re in a team or organization it was shared with. Save to make it only yours" } : mine ? audienceHelp : { ...audienceHelp, me: "Only you and the person it runs as can see or change it" }} />
-    {audience.kind !== "me" && <p className="management-muted share-explainer">{item.botId
-      ? "Runs keep using the bot and its owner’s access, so other people can’t change the prompt or trigger unless they switch it to Moyai or their own bot."
-      : `Runs use ${mine ? "your" : "the same person’s"} access until someone else changes the prompt or setup. After that, they use that person’s access.`}</p>}
+    {audience.kind !== "me" && (item.botId ? <BotReachNote reach={reach ?? { lends: false }} owner={owner} /> : <p className="management-muted share-explainer">{`Runs use ${mine ? "your" : "the same person’s"} access until someone else changes the prompt or setup. After that, they use that person’s access.`}</p>)}
     {save.error && <ErrorNotice>{errorMessage(save.error)}</ErrorNotice>}
   </ManagementDialog>
 }
 
-function Detail({ item, groups, actingName, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
-  item: Automation; groups?: SharingGroups; actingName?: string; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
+function Detail({ item, groups, actingName, editorName, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
+  item: Automation; groups?: SharingGroups; actingName?: string; editorName?: string; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
   actions: React.ReactNode; error: string; onOpenSession: (id: string) => void
 }) {
   const [all, setAll] = React.useState(false)
@@ -342,6 +344,7 @@ function Detail({ item, groups, actingName, agent, avatar, harness, ownerName, n
         <div><dt>Shared with</dt><dd>{item.visibility === "private" ? "Nobody" : sharedWith(item, groups)}</dd></div>
         <div><dt>Runs use</dt><dd>{actingName ? `${actingName}’s access` : "Your access"}</dd></div>
       </>}
+      {editorName && <div><dt>Last changed by</dt><dd>{editorName}</dd></div>}
       <div><dt>Runs with</dt><dd>{avatar}{agent}</dd></div>
       {!item.botId && <div><dt>Harness</dt><dd>{harness}</dd></div>}
       {!item.botId && <div><dt>Model</dt><dd>{item.modelId ?? "Workspace default"}</dd></div>}

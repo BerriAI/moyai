@@ -144,6 +144,7 @@ export const automationsTable = pgTable("automations", {
   teamIds: text("team_ids").array().notNull().default([]),
   organizationId: text("organization_id"),
   sharedBy: text("shared_by"),
+  editedBy: text("edited_by"),
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
@@ -666,6 +667,7 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS team_ids TEXT[] NOT NULL DEFAULT '{}'`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS organization_id TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS shared_by TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS edited_by TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
