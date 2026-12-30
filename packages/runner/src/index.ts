@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
+import { createHash, createPublicKey, randomUUID, timingSafeEqual, verify } from "node:crypto"
 import { execFile } from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { lstatSync } from "node:fs"
@@ -11,6 +11,7 @@ import websocket from "@fastify/websocket"
 import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
+  TEST_PASSWORD_TOOL,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
@@ -32,6 +33,8 @@ import {
   automationConditionPayload,
   workspacePreparationPayload,
   hasVisibleText,
+  supportsLocalHarnessAuth,
+  CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   toolFirstProgressMessage,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
@@ -39,7 +42,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
+import { agentIsolation, browserUid, isolatedHarness, resetAgent, resetBrowser, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -52,6 +55,7 @@ import { registerRunnerPreview } from "./preview.js"
 import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
+import { registerLocalComputer } from "./computer/local.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { harnessSettingsWrites } from "./harness-settings.js"
@@ -76,7 +80,10 @@ import {
   withRunnerSpan,
 } from "./telemetry.js"
 import {
+  CheckpointArchiveDeadlineExceeded,
   CheckpointObjectMissing,
+  CheckpointTooLarge,
+  checkpointOmissionsNotice,
   clearWorkspace,
   createWorkspaceBundle,
   downloadBundle,
@@ -106,6 +113,13 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  /**
+   * The runner serves a person's own machine instead of a sandbox: it only answers
+   * loopback requests, and the workspace folder outlives it. Defaults to MOYAI_RUNNER_LOCAL.
+   */
+  local?: boolean
+  /** The `x-moyai-local-key` header a local runner requires, except on routes with a token of their own. Defaults to MOYAI_RUNNER_LOCAL_KEY. */
+  localKey?: string
   /** Test seam: replaces fs.rm for restore workspace cleanup. */
   removeWorkspaceEntry?: typeof rm
   preparationTimeoutMs?: number
@@ -121,6 +135,20 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 }
 
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
+
+// Also catches a password copied out of a larger secret, such as a database URL or JSON credentials.
+// Short values are skipped because they turn up inside unrelated secrets by chance.
+function matchesSecret(value: string, secrets: readonly string[]) {
+  const quoted = JSON.stringify(value).slice(1, -1)
+  return secrets.some(secret => {
+    if (!secret) return false
+    if (value.includes(secret)) return true
+    const decoded = secret.replace(/(?:%[0-9a-f]{2})+/gi, part => {
+      try { return decodeURIComponent(part) } catch { return part }
+    })
+    return value.length >= 8 && [secret, decoded].some(text => text.includes(value) || text.includes(quoted))
+  })
+}
 
 function collectTurnSecrets(req: {
   nativeStateKey?: string
@@ -218,6 +246,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
+  const localRunner = options.local ?? process.env.MOYAI_RUNNER_LOCAL === "true"
+  const localKey = options.localKey ?? process.env.MOYAI_RUNNER_LOCAL_KEY
+  // Agents inherit this environment.
+  delete process.env.MOYAI_RUNNER_LOCAL_KEY
+  // No network boundary surrounds a local runner, so another user of the computer or a web page
+  // could otherwise reach it directly, or by pointing its own hostname at loopback.
+  if (localRunner) app.addHook("onRequest", async (request, reply) => {
+    const loopback = (value?: string) => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(value ?? "")
+    const { host, origin } = request.headers
+    if (!loopback(host) || (origin !== undefined && !loopback(origin.replace(/^https?:\/\//, "")))) {
+      return reply.status(403).send({ error: "Forbidden" })
+    }
+    if (request.routeOptions.config.ownToken) return
+    const supplied = Buffer.from(String(request.headers["x-moyai-local-key"] ?? ""))
+    const expected = Buffer.from(localKey ?? "")
+    if (localKey !== undefined && (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))) {
+      return reply.status(401).send({ error: "Unauthorized" })
+    }
+  })
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url
     const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
@@ -238,6 +285,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
+    if (agentIsolation) await resetBrowser()
     memoryMonitor = startMemoryMonitor({
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
@@ -245,8 +293,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     })
     const runnerUid = process.getuid?.()
     oomGuard = startOomGuard({
-      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
-      protectUid: agentIsolation ? runnerUid : undefined,
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers and the desktop browser alone.
+      protectUids: agentIsolation && runnerUid !== undefined ? [runnerUid, browserUid] : [],
       harnessPids: () => bridge.harnessPids(),
       protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
@@ -271,7 +319,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
-    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true")
+      ? localRunner ? (process.platform === "darwin" ? registerLocalComputer(app) : undefined) : registerComputer(app, workspaceDir)
+      : undefined
   const publications = registerPublications(app, workspaceDir, computer?.readCapture)
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
@@ -327,6 +377,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof CheckpointArchiveDeadlineExceeded) {
+      return reply.status(500).send({ error: err.message, code: CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED })
+    }
+    if (err instanceof CheckpointTooLarge) return reply.status(413).send({ error: err.message })
     if (err instanceof StaleWriterError) {
       return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
@@ -358,6 +412,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
+      supportsLiveCheckpoint: true,
       ...(publicKey && { supportsWorkspacePreparation: true, supportsConditionScripts: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
@@ -383,6 +438,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.get("/activity", async () => activityState())
 
   let resetting = false
+  // A save that keeps the agent running only reads the workspace, so previews and git reads stay available.
+  let savingLive = false
   app.post("/acp/prewarm", async (_request, reply) => {
     if (process.env.MOYAI_ACP_PREWARM !== "true") return reply.code(404).send()
     const state = activity.getActivity()
@@ -408,7 +465,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const body = request.body as {
       runId?: unknown; sessionId?: unknown; writerEpoch?: unknown
-      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; slackToken?: unknown
+      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; adminMcp?: unknown; slackToken?: unknown
       admissionScope?: unknown
     } | null | undefined
     if (!body || typeof body.runId !== "string" || !body.runId
@@ -441,7 +498,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       attached: bridge.earlyAttachPreparedMcp({
         ...binding,
         gatewayBaseUrl: body.gatewayBaseUrl,
-        gatewayMcpToken,
+        gatewayMcpToken, adminMcp: body.adminMcp === true,
         slack, slackFiles: files,
       }),
       expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
@@ -483,9 +540,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   let pushing = false
   let workspaceGeneration = 0
-  const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
+  const ownsGitWorkspace = (sessionId: string, writerEpoch: number, exclusive = false) => {
     const state = activity.getActivity()
-    return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
+    return (!resetting || (savingLive && !exclusive)) && !isRestorePending() &&
+      state.sessionId === sessionId && state.writerEpoch === writerEpoch
   }
   const preview = registerRunnerPreview(app, ownsGitWorkspace)
 
@@ -655,7 +713,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch, true)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
       return conflict("run_inactive", "This run is no longer active.")
     }
@@ -700,7 +758,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch, true)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
       return conflict("run_inactive", "This run is no longer active.")
     }
@@ -845,29 +903,41 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.raw.once("close", abortCheckpoint)
     if (reply.raw.destroyed) abortCheckpoint()
     resetting = true
+    savingLive = parsed.keepRunning === true
     try {
-      if (preparedMcp) await dropPreparedMcp(preparedMcp)
-      await bridge.clear()
-      await resetAgent({ preserveHome: true })
+      if (!parsed.keepRunning) {
+        if (preparedMcp) await dropPreparedMcp(preparedMcp)
+        await bridge.clear()
+        await resetAgent({ preserveHome: true })
+      }
       const bytes = await withRunnerSpan(
         "moyai.runner.checkpoint",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
         async (span) => {
           return createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths, async bundle => {
             span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
-            await withRunnerSpan(
-              "moyai.runner.bundle_upload",
-              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
-            )
+            if (parsed.maxBytes !== undefined && bundle.bytes > parsed.maxBytes) {
+              throw new CheckpointTooLarge(bundle.bytes, parsed.maxBytes)
+            }
+            const startedAt = performance.now()
+            try {
+              await withRunnerSpan(
+                "moyai.runner.bundle_upload",
+                { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+                () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
+              )
+            } finally {
+              span.setAttribute("moyai.checkpoint.upload.duration_ms", performance.now() - startedAt)
+            }
             return bundle.bytes
-          }, archiveDeadline, nativeStateKey, controller.signal)
+          }, archiveDeadline, nativeStateKey, controller.signal, span)
         },
       )
       return reply.send({ ok: true, bytes })
     } finally {
       reply.raw.off("close", abortCheckpoint)
       resetting = false
+      savingLive = false
     }
   })
 
@@ -896,6 +966,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    if (!bridge.mayDecide(approvalId, request.headers["x-moyai-computer"])) return reply.status(403).send({ ok: false })
     // A replay must match the whole decision, including Always allow, to be acknowledged.
     const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
@@ -938,6 +1009,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/turns", async (request, reply) => {
     const runnerStartedAt = performance.now()
     const parsed = RunnerTurnRequestSchema.parse(request.body)
+    if (parsed.localHarnessAuth && (!localRunner || !supportsLocalHarnessAuth(parsed.harness))) {
+      return reply.code(403).send({ error: "Existing harness authentication is only available for supported local harnesses." })
+    }
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
     assertTurnAdmissionScope(scope, scoped)
@@ -1017,6 +1091,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       clearTimeout(pending.expiry)
       controller.signal.addEventListener("abort", () => pending.cancel.abort(), { once: true })
     }
+    let adoptedPreparedMcp = false
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const slack = slackServer(parsed.slackToken)
@@ -1127,7 +1202,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           previousPrincipal = parsed.initiatorUserId ?? null
           nativeStateKey = parsed.nativeStateKey
           if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
-          if (parsed.restoreUrl) {
+          // A local session folder outlives its runner and holds files no checkpoint has,
+          // so it is the workspace. Only an empty or half-restored folder is restored.
+          const keepFolder = localRunner && !isRestorePending() &&
+            (await readdir(workspaceDir).catch(() => [])).length > 0
+          if (parsed.restoreUrl && !keepFolder) {
             if (!principalChanged) await resetAgent()
             await bridge.clear()
             let nativeRestored = false
@@ -1152,13 +1231,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = false
                 }
                 try {
-                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async body => {
+                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async (body, timing) => {
                     await restore(async () => {
                       const key = agentIsolation && parsed.nativeSessionId ? nativeStateKey : undefined
-                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal)
+                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal, timing)
                       span.setAttribute("moyai.checkpoint.bytes", result.bytes)
+                      span.setAttribute("moyai.checkpoint.codec", result.codec)
                       span.setAttribute("moyai.restore.extract_ms", result.extractMs)
                       span.setAttribute("moyai.restore.native_ms", result.nativeMs)
+                      span.setAttribute("moyai.restore.response_headers_ms", result.responseHeadersMs)
+                      span.setAttribute("moyai.restore.first_byte_ms", result.firstByteMs)
+                      span.setAttribute("moyai.restore.stream_read_wait_ms", result.streamReadWaitMs)
+                      span.setAttribute("moyai.restore.tar_write_wait_ms", result.tarWriteWaitMs)
+                      span.setAttribute("moyai.restore.tar_finalize_ms", result.tarFinalizeMs)
                       nativeRestored = result.nativeRestored
                     })
                   }, controller.signal)
@@ -1222,7 +1307,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
-          if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          const omissionsNotice = await checkpointOmissionsNotice(wsRoot)
+          const notices = [omissionsNotice, preparationNotice].filter(Boolean)
+          if (notices.length) parsed.prompt = `${notices.join("\n\n")}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
           const conditionOutcome = await runAutomationCondition(parsed, wsRoot, controller.signal, options.preparationTimeoutMs)
           if (conditionOutcome?.notMet) {
@@ -1240,7 +1327,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           // cloned, otherwise the workspace root). Runs even without a
           // document so a cleared one gets unapplied from this workspace.
           const settingsWrites = await harnessSettingsWrites(
-            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.harnessSettings)
+            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.localHarnessAuth ? undefined : parsed.harnessSettings)
           if (settingsWrites.length > 0) await writeWorkspaceFiles(settingsWrites)
           controller.signal.throwIfAborted()
           const preparingResume = resumePreparation && !workspaceLost
@@ -1266,19 +1353,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             message => stream.emit({ type: "status", message }, secrets))
           if (slack) {
             additionalServers.slack = slack
-            if (parsed.slackScope !== "wake") {
-              let files
-              if (reuseFiles && pending) {
-                const attached = await pending.attached.then(result => result.attached, () => false)
-                if (attached && !pending.cancel.signal.aborted) files = pending.files
-                else await dropPreparedMcp(pending)
-              }
-              controller.signal.throwIfAborted()
-              files ??= attachments.begin(slack, controller.signal)
-              if (files) {
-                attachments.setOrigin(parsed.slackOrigin)
-                additionalServers.slack_files = files
-              }
+            let files
+            if (reuseFiles && pending?.files && !pending.cancel.signal.aborted) {
+              files = pending.files
+              adoptedPreparedMcp = true
+              if (preparedMcp === pending) preparedMcp = undefined
+            }
+            controller.signal.throwIfAborted()
+            files ??= attachments.begin(slack, controller.signal)
+            if (files) {
+              attachments.setTurn({ origin: parsed.slackOrigin, sendOnly: parsed.slackScope === "wake" })
+              additionalServers.slack_files = files
             }
           }
           controller.signal.throwIfAborted()
@@ -1292,7 +1377,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           delete parsed.publication
           const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
-          const local = computer?.begin(parsed, controller.signal)
+          const local = computer?.begin(parsed, controller.signal, {
+            isSecret: password => matchesSecret(password, secrets),
+            ask: (site, password, signal, timeoutMs) => bridge.askOwner({
+              toolName: TEST_PASSWORD_TOOL,
+              summary: `Type ${JSON.stringify(password)} into the password field on ${site}. Approve it only if this password is fake. ` +
+                "The agent can then use it on this site again without asking.",
+            }, {
+              sessionId: parsed.sessionId, runId: parsed.runId, ownerKey: parsed.computerKey!, signal: controller.signal, emit,
+              onExpiry: approvalId => stream.trackApprovalExpiry(approvalId),
+            }, signal, timeoutMs),
+          })
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
           if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")
@@ -1350,10 +1445,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
         })
-        if (pending && preparedMcp === pending) await dropPreparedMcp(pending)
+        if (pending && (adoptedPreparedMcp || preparedMcp === pending)) await dropPreparedMcp(pending)
         attachments.end()
-        await computer?.end().catch(() => {
-          stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
+        await computer?.end().catch(error => {
+          stream.emit({ type: "status", message: localRunner
+            ? error instanceof Error ? error.message : "Could not finish the local computer action."
+            : "Could not finish the screen recording." }, secrets)
         })
         if (controller.signal.aborted) {
           terminal = { type: "interrupted", ...(controller.signal.reason === sandboxShutdown ? { reason: "sandbox_shutdown" } : {}) }

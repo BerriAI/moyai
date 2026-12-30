@@ -1,5 +1,5 @@
 import { getSystemErrorMap } from "node:util"
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, knowledgeToolErrorClasses, knowledgeToolNames, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
@@ -22,6 +22,16 @@ const imageClasses = new Set<string>([
 ].map(reason => "image." + reason))
 const slackFileClasses = new Set<string>(slackFileErrorClasses)
 const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
+
+// Publication failures split validation (the caller can fix the request),
+// auth (the grant was refused) and delivery (Moyai chat did not store it).
+const publicationErrorClasses = [
+  "publication.invalid_path", "publication.unreadable", "publication.too_large", "publication.unsupported_type",
+  "publication.invalid_metadata", "publication.file_changed", "publication.unavailable", "publication.auth_failed",
+  "publication.rejected", "publication.delivery_unconfirmed", "publication.transfer_failed",
+] as const
+export type PublicationErrorClass = typeof publicationErrorClasses[number]
+const publicationClasses = new Set<string>(publicationErrorClasses)
 
 const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
 export type WaitErrorClass = typeof waitErrorClasses[number]
@@ -51,7 +61,7 @@ const slackAvatarErrorClasses = [
 const browserErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed", "computer.browser_network_error",
-  "computer.browser_locator_timeout", "computer.browser_locator_ambiguous", "computer.browser_element_detached",
+  "computer.browser_locator_timeout", "computer.browser_locator_not_found", "computer.browser_locator_ambiguous", "computer.browser_element_detached",
   "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
   "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
 ] as const
@@ -92,12 +102,13 @@ const computerErrorClasses = [
   "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
   "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
+  "computer.desktop_app_unavailable", "computer.desktop_state_required", "computer.desktop_invalid_arguments",
 ] as const
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass | PublicationErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
@@ -120,6 +131,8 @@ const toolClasses = new Map([
     [["mcp__skills__" + name, skillsClasses], ["skills: " + name, skillsClasses], ["skills · " + name, skillsClasses]] as const),
   ...["list_onepassword", "use_onepassword_field"].flatMap(name =>
     [["mcp__onepassword__" + name, onePasswordClasses], ["onepassword: " + name, onePasswordClasses], ["onepassword · " + name, onePasswordClasses]] as const),
+  ...["attach_file", "send_file", "publish_preview"].flatMap(name =>
+    [["mcp__publications__" + name, publicationClasses], ["publications: " + name, publicationClasses], ["publications · " + name, publicationClasses]] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
@@ -133,12 +146,26 @@ for (const name of Object.values(slackToolNames)) {
   toolClasses.set("slack: " + name, slackClasses)
 }
 
+const knowledgeClasses = new Set<string>(knowledgeToolErrorClasses)
+for (const name of knowledgeToolNames) {
+  toolClasses.set("mcp__knowledge__" + name, knowledgeClasses)
+  toolClasses.set("knowledge: " + name, knowledgeClasses)
+  toolClasses.set("knowledge · " + name, knowledgeClasses)
+}
+
 const orchestrationClasses = new Set<string>(orchestrationToolErrorClasses)
 for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
   for (const { name } of feature.tools) {
     toolClasses.set("mcp__orchestration__" + name, orchestrationClasses)
     toolClasses.set("orchestration: " + name, orchestrationClasses)
   }
+}
+
+// The user or the end of the turn stopped these calls. The tool did not fail.
+const cancelledClasses = new Set<string>(["computer.cancelled", "onepassword.cancelled", "image.cancelled", "wait.watch_cancelled"])
+
+export function isCancelledToolClass(errorClass: string | undefined) {
+  return !!errorClass && cancelledClasses.has(errorClass)
 }
 
 const maxClassLength = 128
@@ -247,13 +274,22 @@ export function invalidArgumentFields(text: string) {
     const issue = invalidArgumentIssue.exec(line.trimEnd())
     if (!issue || issue[2].length > 64) break
     const types = /^Expected (\w{1,32}), received (\w{1,32})$/.exec(issue[1])
+    const bound = /^Number must be (less|greater) than (or equal to )?(-?\d{1,16})$/.exec(issue[1])
     fields.push(schemaFieldPath(issue[2]) + ": " + (issue[1] === "Required" ? "required"
-      : types ? `expected ${types[1]}, received ${types[2]}` : "invalid"))
+      : types ? `expected ${types[1]}, received ${types[2]}`
+      : bound ? `expected ${bound[1] === "less" ? "<" : ">"}${bound[2] ? "=" : ""}${bound[3]}` : "invalid"))
   }
   return fields.length ? fields.join("; ") : undefined
 }
 
-export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "TaskStop", text: string) {
+  if (name === "TaskStop") {
+    // The harness refuses to stop a background task that already ended or that
+    // it no longer tracks. Nothing was left running, but the call did fail.
+    if (/\b(?:is not running|not (?:currently )?running|already (?:completed|stopped|finished|exited|killed))\b/i.test(text)) return "task_stop.not_running"
+    if (/\bno (?:task|shell|agent) found\b/i.test(text)) return "task_stop.not_found"
+    return
+  }
   if (name === "Read") {
     if (/\b(?:ENOENT|no such file or directory|file (?:does not exist|not found))\b/i.test(text)) return "read.not_found"
     if (/\b(?:EISDIR|is a directory)\b/i.test(text)) return "read.is_directory"

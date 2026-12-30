@@ -45,6 +45,20 @@ export const HarnessEntrySchema = z.object({
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
+/** Local harnesses can keep their existing sign-in, provider and model configuration. */
+export const NATIVE_DEFAULT_MODEL = "native-default"
+export function supportsLocalHarnessAuth(harness: Pick<HarnessEntry, "id" | "command" | "args">): boolean {
+  const launch: Record<string, { commands: string[]; args: string[] }> = {
+    "claude-code": { commands: ["claude-code-acp", "claude-agent-acp"], args: [] },
+    codex: { commands: ["codex-acp"], args: [] },
+    antigravity: { commands: ["agy"], args: ["acp"] },
+    copilot: { commands: ["copilot"], args: ["--acp"] },
+  }
+  const expected = Object.hasOwn(launch, harness.id) ? launch[harness.id] : undefined
+  return Boolean(expected && expected.commands.includes(harness.command)
+    && JSON.stringify(expected.args) === JSON.stringify(harness.args))
+}
+
 export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
 
 export const BlueprintSchema = z.object({
@@ -98,6 +112,7 @@ export type Blueprint = z.infer<typeof BlueprintSchema>
 // Edit harnesses.json to change a harness's default permission mode or launch env. Current env defaults:
 // - claude-code MCP_TOOL_TIMEOUT=900000: a user sign-in can outlive the one-minute default tool timeout.
 // - claude-code CLAUDE_CODE_EFFORT_LEVEL=medium.
+// - claude-code CLAUDE_CODE_DISABLE_AUTO_MEMORY=1: use Moyai Knowledge instead of harness-local memory.
 // - codex CODEX_CONFIG enables network in workspace-write; OpenSandbox still constrains egress.
 export const DEFAULT_HARNESSES: HarnessEntry[] = z.array(HarnessEntrySchema).parse(rawHarnesses)
 

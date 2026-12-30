@@ -629,7 +629,7 @@ export function SessionView({
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
                 onOpenTab={selectTab} openArtifact={artifact}
-                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} yoloAllowed={yoloAllowed} />}
+                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">
@@ -666,7 +666,7 @@ export function SessionView({
             onCheckpoint={() => void perform(onCheckpoint)} onSelectSession={onSelectSession}
             onOpenPullRequest={shared ? undefined : openPullRequest} />
         </React.Activity>}
-        {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
+        {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
         {active && <div className="artifact-panel-slot" hidden={!filesOpen}>
           <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
               expanded={panelExpanded} onSelect={selectTab} onAdd={() => { openFileList.current = true; setActiveTab(undefined) }}

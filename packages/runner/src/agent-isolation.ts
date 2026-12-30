@@ -3,7 +3,7 @@ import { accessSync, constants } from "node:fs"
 import { delimiter, isAbsolute, join } from "node:path"
 import { promisify } from "node:util"
 
-const control = "/usr/local/bin/moyai-agent-isolation"
+export const control = "/usr/local/bin/moyai-agent-isolation"
 const exec = promisify(execFile)
 export const agentIsolation = process.env.MOYAI_ISOLATE_HARNESS === "true"
 export const agentFileMode = agentIsolation ? 0o640 : 0o600
@@ -40,5 +40,33 @@ export function signalIsolatedHarness(group: number, signal: "SIGTERM" | "SIGKIL
     return true
   } catch {
     return false
+  }
+}
+
+// The agent drives the desktop browser, but same-principal agent resets must keep its tabs.
+export const browserUid = 1003
+export const browserExecutable = "/usr/local/bin/moyai-agent-chromium"
+export const browserProfile = "/home/moyai-browser/profile"
+export const browserDownloads = "/home/moyai-browser/downloads"
+
+export async function prepareBrowser() {
+  await exec(control, ["browser", "stop"], { timeout: 10_000, env: {} })
+  await exec(control, ["browser", "exec", "/bin/mkdir", "-p", "-m", "700", browserProfile, browserDownloads], { timeout: 10_000, env: {} })
+}
+
+export async function resetBrowser() {
+  try {
+    await exec(control, ["browser", "reset"], { timeout: 10_000, env: {} })
+  } catch {
+    throw new Error("Could not clear the desktop browser UID and home.")
+  }
+}
+
+// Clear the personal subscription CLI, its browser and its home.
+export async function resetSubscription() {
+  try {
+    await exec(control, ["subscription", "reset"], { timeout: 10_000, env: {} })
+  } catch {
+    throw new Error("Could not clear the subscription UID and home.")
   }
 }

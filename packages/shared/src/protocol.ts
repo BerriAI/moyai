@@ -146,12 +146,15 @@ export const RunnerTurnRequestSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  // Only a local runner may use an installed harness's existing credentials and model configuration.
+  localHarnessAuth: z.boolean().optional(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
   workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
   workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
+  adminMcp: z.boolean().optional(),
   gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   gatewayScriptToken: z.string().min(1).optional(),
@@ -177,6 +180,8 @@ export const RunnerTurnRequestSchema = z.object({
   personalSecrets: z.record(z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
+  // The control plane explicitly grants the owner's interactive web/CLI turn access to a local host computer.
+  localComputer: z.boolean().optional(),
   steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
@@ -230,8 +235,12 @@ export const RunnerCheckpointRequestSchema = z.object({
   uploadUrl: z.string(),
   nativeStatePaths: z.array(z.string()).default([]),
   archiveBudgetMs: z.number().int().nonnegative().optional(),
+  // Save between turns: leave the agent's processes running, and give up on an archive over maxBytes.
+  keepRunning: z.boolean().optional(),
+  maxBytes: z.number().int().positive().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
+export const CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED = "archive_deadline_exceeded"
 
 export const RunnerRestoreRequestSchema = z.object({
   sessionId: z.string(),
@@ -256,6 +265,7 @@ export const RunnerActivitySchema = z.object({
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsConditionScripts: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
+  supportsLiveCheckpoint: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 

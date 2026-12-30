@@ -4,6 +4,7 @@ import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
+import { BotRow } from "./BotMenu"
 import { botExamples, type BotExample } from "./botExamples"
 import { botState } from "./botWorkState"
 import { NewBot } from "./NewBot"
@@ -177,7 +178,8 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   /** The selected bot's sessions. */
   children: React.ReactNode
 }) {
-  const { bots, canShareWithTeam, error } = useBots()
+  const { bots, canShareWithTeam, error, load } = useBots()
+  const [actionError, setActionError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
   const [search, setSearch] = React.useState<string>()
   const chat = useBotChat(onOpenSession)
@@ -186,12 +188,9 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   const mine = found.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = found.filter(bot => accountId && bot.ownerId !== accountId)
   const row = (bot: Bot) => {
-    const state = botState(bot.id, sessions)
-    return <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
-      aria-current={inChat && botId === bot.id ? "page" : undefined} onClick={() => void chat.open(bot)}>
-      <BotAvatar bot={bot} /><span className="bot-sidebar-copy"><span className="session-title">{bot.name}</span>
-        {state && <small data-tone={state === "Needs you" ? "attention" : "working"}>{state}</small>}</span>
-    </button>
+    return <BotRow key={bot.id} bot={bot} accountId={accountId} state={botState(bot.id, sessions)}
+      current={inChat && botId === bot.id} disabled={Boolean(chat.opening)} canShareWithTeam={canShareWithTeam === true} onOpen={() => void chat.open(bot)}
+      onRefresh={load} onError={setActionError} />
   }
   return <>
     <header>
@@ -203,7 +202,7 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
     {search !== undefined && <label className="sidebar-link sidebar-search"><Search size={14} aria-hidden />
       <input type="search" autoFocus aria-label="Search bots" placeholder="Search bots" value={search} onChange={event => setSearch(event.target.value)}
         onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setSearch(undefined) } }} /></label>}
-    {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
+    {(actionError || error || chat.error) && <ErrorNotice>{actionError || error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">
       {mine.map(row)}
       {shared.length > 0 && <><h3>Shared with me</h3>{shared.map(row)}</>}

@@ -1,5 +1,6 @@
 import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
+import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
@@ -224,6 +225,7 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null>
   getSession(id: string, lock?: "update"): Promise<Session | null>
+  sessionExists(id: string): Promise<boolean>
   listFolders(userId: string): Promise<SessionFolder[]>
   setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
@@ -1278,6 +1280,11 @@ export class PostgresStore implements Store {
     return row ? mapSession(row) : null
   }
 
+  async sessionExists(id: string): Promise<boolean> {
+    const [row] = await this.db.select({ id: sessionsTable.id }).from(sessionsTable).where(eq(sessionsTable.id, id))
+    return Boolean(row)
+  }
+
   async listFolders(userId: string) {
     return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault"
       FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
@@ -1800,10 +1807,10 @@ export class PostgresStore implements Store {
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
       SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
         kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
-          'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
+          'harnessId', COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text),
           'harnessName', COALESCE(payload->>'harnessName', CASE
-            WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
-            THEN ${harnessName}::text ELSE payload->>'harnessId' END)
+            WHEN COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text) = ${source.harnessId}
+            THEN ${harnessName}::text ELSE COALESCE(payload->>'harnessId', author.harness_id) END)
         ) || CASE WHEN kind = 'assistant_delta' AND run_id IS NOT NULL AND EXISTS (
           SELECT 1 FROM session_events completed
           WHERE completed.session_id = original.session_id AND completed.run_id = original.run_id
@@ -1812,6 +1819,8 @@ export class PostgresStore implements Store {
         || CASE WHEN run_id IS NOT NULL THEN jsonb_build_object('sourceRunId', run_id) ELSE '{}'::jsonb END,
         created_at
       FROM session_events original
+      LEFT JOIN (SELECT id AS author_run, harness_id FROM runs WHERE session_id = ${source.id}) author
+        ON author.author_run = original.run_id
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
@@ -2051,6 +2060,7 @@ export class PostgresStore implements Store {
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
           githubIdentity: b.githubIdentity ?? "owner",
+          schedulePaused: b.schedulePaused ?? false,
           enabled: b.enabled,
           updatedAt: new Date(b.updatedAt),
         },
@@ -2550,6 +2560,52 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  /** Data only: local persistence never saves promises, listeners or in-flight ownership claims. */
+  snapshot() {
+    return {
+      folders: this.folders,
+      grants: this.grants,
+      attempt: this.attempt,
+      lastAttempts: this.lastAttempts,
+      sessions: this.sessions,
+      runs: this.runs,
+      runTimings: this.runTimings,
+      runGitHubDenials: this.runGitHubDenials,
+      runApiDenials: this.runApiDenials,
+      sidebarMessages: this.sidebarMessages,
+      memberPins: this.memberPins,
+      events: this.events,
+      images: this.images,
+      localHandoffs: this.localHandoffs,
+      approvals: this.approvals,
+      bots: this.bots,
+      outcomes: this.outcomes,
+      outcomeData: this.outcomeData,
+      outcomeCounts: this.outcomeCounts,
+      outcomePosts: this.outcomePosts,
+      automations: this.automations,
+      connections: this.connections,
+      sandboxPlugins: this.sandboxPlugins,
+      webhooks: this.webhooks,
+      wakes: this.wakes,
+      goals: this.goals,
+      pullRequests: this.pullRequests,
+      users: this.users,
+      settings: this.settings,
+      consumedPreviewTickets: this.consumedPreviewTickets,
+      attachments: this.attachments.snapshot(), media: this.media.snapshot(),
+    }
+  }
+
+  restore(snapshot: unknown) {
+    assertSnapshot(this.snapshot(), snapshot)
+    const { attachments, media, ...data } = snapshot
+    this.attachments.restore(attachments)
+    this.media.restore(media)
+    Object.assign(this, data)
+  }
+
+
   async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }
@@ -2839,6 +2895,9 @@ export class MemoryStore implements Store {
   async getSession(id: string): Promise<Session | null> {
     const s = this.sessions.get(id)
     return s ? { ...s } : null
+  }
+  async sessionExists(id: string): Promise<boolean> {
+    return this.sessions.has(id)
   }
   async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
     const sessions = [...this.sessions.values()]
@@ -3154,7 +3213,8 @@ export class MemoryStore implements Store {
         if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
       }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
-        const harnessId = String(payload.harnessId ?? source.harnessId)
+        const author = event.runId ? this.runs.get(event.runId) : undefined
+        const harnessId = String(payload.harnessId ?? (author?.sessionId === source.id ? author.harnessId : source.harnessId))
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
       }
       if (event.kind === "assistant_delta" && event.runId && completed.has(event.runId)) {

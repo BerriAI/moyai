@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline/promises"
 import { parseArgs } from "node:util"
-import { version } from "../package.json"
+import { version as packageVersion } from "../package.json"
 import { Client, SignedOut, type Me } from "./client"
 import { repl } from "./repl"
 import { createTheme, lightBackground } from "./theme"
@@ -24,12 +24,15 @@ Options:
   -v, --version
   -h, --help
 
-MOYAI_URL overrides the saved address. MOYAI_NO_BROWSER=1 prints the sign-in link without opening it.
+In the interactive terminal, /ui opens the browser UI without closing the CLI.
+MOYAI_URL overrides the saved address. MOYAI_NO_BROWSER=1 prints browser links without opening them.
 The sign-in is kept in ~/.config/moyai/cli.json.
 `
 
 const client = new Client()
 const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY)
+// Started from Moyai's launcher, the version is Moyai's release rather than this package's.
+const version = process.env.MOYAI_VERSION || packageVersion
 const theme = createTheme(interactive && !process.env.NO_COLOR, lightBackground(process.env))
 
 async function question(prompt: string): Promise<string> {
@@ -49,7 +52,8 @@ async function signedIn(address?: string, force = false): Promise<Me> {
   }
   if (!force) {
     try { return await client.me() } catch (error) { if (!(error instanceof SignedOut)) throw error }
-    if (!interactive) throw new SignedOut()
+    // The local launcher may request sign-in even when the command's output is piped.
+    if (!interactive && process.env.MOYAI_SIGN_IN_PIPED !== "true") throw new SignedOut()
   }
   const done = await client.signIn(url => process.stderr.write(`Opening your browser to sign in to ${client.host}.\nIf it doesn’t open, visit:\n\n  ${theme.accent(url)}\n\nWaiting for you to approve…\n`))
   if (!done) throw new Error("Sign-in timed out. Run `moyai login` to try again.")

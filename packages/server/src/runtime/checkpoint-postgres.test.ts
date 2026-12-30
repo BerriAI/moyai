@@ -9,14 +9,15 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
 import { fileURLToPath } from "node:url"
+import Fastify from "fastify"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { CheckpointArchiveGone, PostgresStore } from "../db/store.js"
 import { checkpointBackend, createCheckpointStorage } from "./storage.js"
 import { checkpointMigrationErrorMessage, migrateLocalCheckpoints } from "./checkpoint-migrate-local.js"
-import { PostgresCheckpointStore, validCheckpointKey, CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
-import { CHECKPOINT_URL_TTL_MS } from "./checkpoint-auth.js"
+import { PostgresCheckpointStore, registerPostgresCheckpointRelay, validCheckpointKey, CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
+import { CHECKPOINT_URL_TTL_MS, signCheckpointUrl } from "./checkpoint-auth.js"
 import {
   CHECKPOINT_RECOVERY_MARGIN_MS, CHECKPOINT_RUNNER_BUDGET_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
@@ -103,12 +104,12 @@ describe("checkpoint migration CLI", () => {
 
 describe("PostgreSQL checkpoint read batches", () => {
   const key = "checkpoints/session/epoch-1.tar.gz"
-  const fixture = (chunks: number, getRows: (start: number, end: number) => Array<{ seq: number; data: Buffer }>) => {
+  const fixture = (chunks: number, getRows: (start: number, end: number) => Array<{ seq: number; data: Buffer }>, bytes = chunks) => {
     const ranges: number[][] = []
     const client = Object.assign(new EventEmitter(), {
       release: () => { releases++ },
       async query(sql: string, args: [string, string, number, number]) {
-        if (sql.startsWith("SELECT generation")) return { rows: [{ generation: "generation", bytes: String(chunks), chunks }] }
+        if (sql.startsWith("SELECT generation")) return { rows: [{ generation: "generation", bytes: String(bytes), chunks }] }
         if (sql.startsWith("BEGIN") || sql === "ROLLBACK") return { rows: [] }
         assert.equal(sql, "SELECT seq, data FROM checkpoint_chunks WHERE key = $1 AND generation = $2 AND seq >= $3 AND seq < $4 ORDER BY seq ASC")
         const [actualKey, generation, start, end] = args
@@ -130,6 +131,30 @@ describe("PostgreSQL checkpoint read batches", () => {
     assert.deepEqual(await read(archive.stream), Buffer.from(rows(0, 19).map(row => row.seq)))
     assert.deepEqual(ranges, [[0, 8], [8, 16], [16, 19]])
     assert.equal(releases(), 1)
+  })
+
+  it("logs chunk read and HTTP drain waits when serving a checkpoint", async t => {
+    const chunk = Buffer.alloc(1024 * 1024, 7)
+    const { store, ranges } = fixture(2, () => [{ seq: 0, data: chunk }, { seq: 1, data: chunk }], 2 * chunk.length)
+    const app = Fastify()
+    t.after(() => app.close())
+    const secret = randomBytes(32).toString("hex")
+    registerPostgresCheckpointRelay(app, store, secret)
+    const info = t.mock.method(console, "info", () => {})
+    const origin = await app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(signCheckpointUrl(origin, key, "GET", secret))
+    assert.equal(response.status, 200)
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.concat([chunk, chunk]))
+    assert.deepEqual(ranges, [[0, 2]])
+    const args: readonly unknown[] | undefined = info.mock.calls.find(call => (call.arguments as unknown[])[0] === "[moyai-checkpoint] served")?.arguments
+    assert.ok(args)
+    const timing = args[1] as { key: string; bytes: number; durationMs: number; dbReadMs: number; writeWaitMs: number }
+    assert.equal(timing.key, key)
+    assert.equal(timing.bytes, 2 * chunk.length)
+    assert.ok(timing.dbReadMs > 0)
+    assert.ok(timing.writeWaitMs > 0)
+    assert.ok(timing.durationMs >= timing.dbReadMs)
+    assert.ok(timing.durationMs >= timing.writeWaitMs)
   })
 
   it("rejects missing or out-of-order chunks before yielding the batch", async () => {

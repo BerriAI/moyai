@@ -118,6 +118,10 @@ export const SessionSchema = z.object({
   checkpointStartedAt: z.string().nullable().optional(),
   // Whether the session was failed when its latest checkpoint started, since "checkpointing" hides that.
   checkpointAfterFailure: z.boolean().optional(),
+  // Whether the checkpoint in progress is a save that leaves the sandbox and the agent's processes running.
+  checkpointKeepsSandbox: z.boolean().optional(),
+  // The sandbox whose workspace was too large or slow to save while it runs. Shared by every server replica.
+  liveSaveRefusedFor: z.string().nullable().optional(),
   // Backoff after a failed idle checkpoint, shared by every server replica. It applies only while the
   // session keeps this sandbox and has not been active since.
   idleCheckpointRetry: z.object({
@@ -125,7 +129,7 @@ export const SessionSchema = z.object({
     lastActiveAt: z.string(),
     failures: z.number().int().min(1),
     retryAt: z.string(),
-    reason: z.enum(["workspace_too_large"]).optional(),
+    reason: z.enum(["workspace_too_large", "archive_deadline_exceeded"]).optional(),
   }).nullable().optional(),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
@@ -257,6 +261,7 @@ export const SendMessageInputSchema = z.object({
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 
 export const SwitchHarnessInputSchema = z.object({
+  inPlace: z.boolean().optional(),
   harnessId: z.string().min(1),
   modelId: z.string().optional(),
   fallbackModelId: z.string().optional(),

@@ -32,6 +32,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   modelId: true,
   maxChildSessions: true,
   githubIdentity: true,
+  schedulePaused: true,
   enabled: true,
   visibility: true,
   incognito: true,

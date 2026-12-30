@@ -304,6 +304,7 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   const [legacyPr] = (await call(legacy, true)).tools
   assert.match(legacyPr.description, /^Open a ready-for-review pull request/)
   assert.match(legacyPr.inputSchema.properties.baseBranch.description, /Required when asOriginalRequester is true/)
+  assert.match(legacyPr.inputSchema.properties.branch.description, /checked out at path.*once per branch, not in parallel/)
   const emptyGrantPr = (await call(current.token, true)).tools.find((tool: { name: string }) => tool.name === "open_pull_request")
   assert.ok(emptyGrantPr)
   assert.match(emptyGrantPr.description, /No GitHub repositories are granted on this turn.*will be rejected/)
@@ -1011,7 +1012,10 @@ it("records a checkout mismatch without changing the checkout conflict reason", 
     headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
     payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
   })
-  assert.match(response.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_checkout_changed\n/)
+  const text = response.json().result.content[0].text
+  assert.match(text, /^Moyai tool error: github\.open_pull_request_checkout_changed\n/)
+  assert.match(text, /The checkout is on a different branch than the one requested\./)
+  assert.doesNotMatch(text, /The checkout changed\./)
   const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
   assert.equal(span?.attributes["moyai.pull_request.push_reason"], "checkout_changed")
   assert.equal(span?.attributes["moyai.pull_request.checkout_mismatch"], "checkout_branch")
