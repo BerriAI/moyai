@@ -62,6 +62,8 @@ rmSync(nothing)
 rmSync(noSharp)
 chmodSync(join(dist, "moyai.mjs"), 0o755)
 cpSync(entries.cli, join(dist, "cli.cjs"))
+// An installed release upgrades itself with the script that installed it.
+cpSync(join(root, "scripts/install-local.sh"), join(dist, "install-local.sh"))
 cpSync(join(root, "packages/web/dist"), join(dist, "web"), { recursive: true })
 cpSync(join(root, "LICENSE"), join(out, "LICENSE"))
 
