@@ -14,6 +14,7 @@ import { terminalSessionLookup, terminalSessionLookupInstruction } from "./sessi
 const SNIPPET_CHARS = 200
 const MESSAGE_CHARS = 2000
 const TRANSCRIPT_BUDGET_CHARS = 24_000
+const readOnly = { readOnlyHint: true, openWorldHint: false }
 
 function clip(text: string, max: number): string {
   const suffix = "… [truncated]"
@@ -51,6 +52,7 @@ export function registerSessionLookupTools(
       query: z.string().trim().min(1).max(200).optional(),
       limit: z.number().int().min(1).max(50).optional(),
     },
+    annotations: readOnly,
   }, async ({ query, limit = 20 }) => {
     try {
       const reachable = await reachableSessions()
@@ -77,6 +79,7 @@ export function registerSessionLookupTools(
       limit: z.number().int().min(1).max(200).optional(),
       beforeSeq: z.number().int().min(1).optional(),
     },
+    annotations: readOnly,
   }, async ({ sessionId, limit = 40, beforeSeq }) => {
     try {
       const target = (await reachableSessions()).find(session => session.id === sessionId)

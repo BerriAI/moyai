@@ -26,7 +26,7 @@
     "mcp": {
       "type": "object",
       "properties": {
-        "redirectUris": { "type": "array", "items": { "type": "string", "pattern": "^https://" } }
+        "redirectUris": { "type": "array", "items": { "type": "string", "pattern": "^https://[^\\s,]+$" } }
       }
     },
     "a2a": {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash, randomBytes } from "node:crypto"
+import { once } from "node:events"
+import { createServer as createNetServer, type AddressInfo } from "node:net"
 import { describe, it, type TestContext } from "node:test"
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -8,6 +10,7 @@ import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprot
 import { SessionSchema } from "@moyai/shared"
 import pg from "pg"
 import { injectAsUser } from "../auth/auth.js"
+import { Accounts } from "../auth/accounts.js"
 import { MCP_PATH, McpOAuth } from "../auth/mcp-oauth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
@@ -180,6 +183,13 @@ describe("management MCP sign-in", () => {
     assert.equal((await app.inject({ url: MCP_PATH, headers: { authorization: `Bearer ${access_token}` } })).statusCode, 405)
     assert.equal((await rpc(app, access_token, "tools/list", {}, { "x-moyai-session-id": "sess-1" })).statusCode, 403)
 
+    // A client that names its own origin is still served: these endpoints read no cookie. Consent does, so it is not.
+    const elsewhere = { origin: "https://client.example.test" }
+    assert.equal((await rpc(app, access_token, "tools/list", {}, elsewhere)).statusCode, 200)
+    assert.equal((await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/register`, headers: elsewhere,
+      payload: { redirect_uris: [gatewayCallback] } })).statusCode, 201)
+    assert.equal((await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/consent`, headers: { ...as("ana"), ...elsewhere }, payload: {} })).statusCode, 403)
+
     // Made-up tokens share the caller's address budget, and each approval has its own.
     const left = async (bearer: string) => Number((await rpc(app, bearer, "tools/list")).headers["x-ratelimit-remaining"])
     const first = await left("moyai_mcp_access_made-up-1")
@@ -218,6 +228,7 @@ describe("management MCP sign-in", () => {
     const moved = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { teamId: "team-other" })
     assert.equal(await works(moved.access_token), false)
+    assert.deepEqual((await app.inject({ url: `${MCP_PATH}/connections`, headers: as("ana") })).json().connections, [])
     const third = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { disabled: true })
     assert.equal(await works(third.access_token), false)
@@ -232,6 +243,33 @@ describe("management MCP sign-in", () => {
     const ben = await token(app, (await approve(app, "ben", first.client_id)).form)
     assert.deepEqual(await Promise.all([first.access_token, again.json().access_token, ben.json().access_token]
       .map(async access => (await rpc(app, access, "tools/list")).statusCode)), [401, 200, 200])
+  })
+
+  it("keeps one person's approvals together across their password and single sign-on logins", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: "s".repeat(40), MOYAI_PUBLIC_URL: publicUrl })
+    const store = new MemoryStore()
+    const [oauth, accounts] = [new McpOAuth(config, store, async () => [gatewayCallback]), new Accounts(config, store)]
+    const at = new Date().toISOString()
+    await store.ensureUser({ id: "user-ann", email: "ann@example.test", name: "Ann", emailVerified: true, role: "member", teamId: "team-a",
+      passwordHash: "h", disabled: false, sessionEpoch: 0, grantIds: [], createdAt: at, lastSignInAt: null })
+    const identity = { id: "oidc-ann", subject: "sub-ann", email: "ann@example.test", emailVerified: true, name: "Ann", role: "member" as const, teamId: "team-a" }
+    await accounts.recordSignIn(identity)
+    assert.equal((await store.listUsers()).length, 1)
+    const password = { id: "user-ann", email: "ann@example.test", name: "Ann", role: "member" as const, teamId: "team-a" }
+    const sso = await accounts.resolve(identity)
+    const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
+    const verifier = "v".repeat(43)
+    const connect = async (user: Parameters<McpOAuth["decide"]>[0]) => {
+      const code = new URL(await oauth.decide(user, { response_type: "code", client_id, redirect_uri: gatewayCallback,
+        code_challenge: s256(verifier), code_challenge_method: "S256" }, true)).searchParams.get("code")!
+      return oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
+    }
+    const [first, second] = [await connect(password), await connect(sso)]
+    assert.deepEqual([await oauth.authenticate(first.access_token), (await oauth.authenticate(second.access_token))?.id], [null, "oidc-ann"])
+    const [listed] = await oauth.connections(password)
+    assert.deepEqual([(await oauth.connections(password)).length, (await oauth.connections(sso)).length], [1, 1])
+    assert.equal(await oauth.disconnect(password, listed.id), true)
+    assert.equal(await oauth.authenticate(second.access_token), null)
   })
 
   it("keeps exactly one approval when two sign-ins for one client finish together", async t => {
@@ -336,7 +374,10 @@ describe("management MCP sign-in", () => {
   }
 
   it("connects the MCP SDK client that Claude Code builds on, from discovery to a tool call", async t => {
-    const port = 20_000 + Math.floor(Math.random() * 20_000)
+    const probe = createNetServer().listen(0, "127.0.0.1")
+    await once(probe, "listening")
+    const { port } = probe.address() as AddressInfo
+    await new Promise(resolve => probe.close(resolve))
     const origin = `http://127.0.0.1:${port}`
     const { app } = await fixture(t, { MOYAI_PUBLIC_URL: origin })
     await app.listen({ host: "127.0.0.1", port })
@@ -411,6 +452,10 @@ describe("management MCP tools", () => {
     await store.appendEvent(id, created.data.turn.id, "assistant_message", { text: "Pinned the clock." })
     await store.updateRun(created.data.turn.id, { status: "completed", error: null })
     assert.equal((await check()).output, "Pinned the clock.")
+    // A long reply is cut on a whole character.
+    await store.appendEvent(id, created.data.turn.id, "assistant_message", { text: "x".repeat(7999) + "😀".repeat(50) })
+    assert.equal((await check()).output, `${"x".repeat(7999)}… [truncated]`)
+    await store.appendEvent(id, created.data.turn.id, "assistant_message", { text: "Pinned the clock." })
 
     const waiting = { ...(await store.getRun(created.data.turn.id))!, id: "run-waiting", operationKey: "op-waiting", status: "running" as const,
       startedAt: new Date(Date.now() + 60_000).toISOString(), finishedAt: null }
@@ -425,7 +470,8 @@ describe("management MCP tools", () => {
     const stopped = await check()
     assert.deepEqual([stopped.latestTurn.id, stopped.latestTurn.error, stopped.output], [waiting.id, "Stopped.", null])
     const transcript = (await tool(app, access_token, "read_session", { sessionId: id })).data
-    assert.deepEqual(transcript.messages.map((message: { text: string }) => message.text), ["Fix the flaky test", "Pinned the clock."])
+    assert.deepEqual(transcript.messages.map((message: { text: string }) => message.text), ["Fix the flaky test", "Pinned the clock.", "x".repeat(7999) + "😀".repeat(50), "Pinned the clock."]
+      .map(text => text.length > 2000 ? `${text.slice(0, 1987)}… [truncated]` : text))
   })
 
   it("denies a second person every session tool, and hides incognito sessions from their owner's client", async t => {

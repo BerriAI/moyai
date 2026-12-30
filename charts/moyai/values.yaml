@@ -30,7 +30,7 @@ a2a:
   advertisedBaseUrl: ""
 
 mcp:
-  # HTTPS OAuth callbacks MCP clients may use besides loopback addresses and the AI gateway's own.
+  # HTTPS OAuth callbacks MCP clients may use besides loopback addresses and the AI gateway's own. No commas or spaces in a URL.
   redirectUris: []
 
 global:

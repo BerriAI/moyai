@@ -127,7 +127,7 @@ export class McpOAuth {
     const { id, email, name, role, teamId, subject, emailVerified } = user
     const account = await this.account(user)
     if (account === null) throw new McpOAuthError("access_denied", "Your Moyai account is unavailable.")
-    const owner = this.owner(user)
+    const owner = sha256(account?.id ?? directoryId(user))
     await this.removeExpired(owner)
     const now = this.now()
     const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
@@ -170,8 +170,12 @@ export class McpOAuth {
   }
 
   async connections(user: AuthUser): Promise<McpConnection[]> {
-    return (await this.grants(this.owner(user))).filter(({ grant }) => !grant.code && grant.expiresAt > this.now())
-      .sort((a, b) => b.grant.createdAt - a.grant.createdAt)
+    const live = []
+    for (const found of await this.grants(await this.owner(user))) {
+      // One that stopped working, for example after a team move, is not a connection any more.
+      if (!found.grant.code && found.grant.expiresAt > this.now() && await this.currentUser(found.grant)) live.push(found)
+    }
+    return live.sort((a, b) => b.grant.createdAt - a.grant.createdAt)
       .map(({ id, grant }) => ({
         id, clientName: grant.clientName, createdAt: new Date(grant.createdAt).toISOString(),
         lastRefreshedAt: new Date(grant.rotatedAt).toISOString(),
@@ -180,7 +184,7 @@ export class McpOAuth {
 
   async disconnect(user: AuthUser, id: string): Promise<boolean> {
     let found = false
-    await this.update({ owner: this.owner(user), id }, grant => {
+    await this.update({ owner: await this.owner(user), id }, grant => {
       found = Boolean(grant)
       return null
     })
@@ -282,7 +286,8 @@ export class McpOAuth {
       "Moyai only accepts callbacks on this computer or on its AI gateway. An admin can allow others with MOYAI_MCP_REDIRECT_URIS.")
   }
 
-  private owner(user: AuthUser) { return sha256(directoryId(user)) }
+  /** One person's approvals live together, whichever of their sign-in methods approved them. */
+  private async owner(user: AuthUser) { return sha256((await this.account(user))?.id ?? directoryId(user)) }
 
   /** The person's directory row, undefined when this deployment has no directory, or null when it is gone or disabled. */
   private async account(user: Identity, store = this.store): Promise<DirectoryUser | null | undefined> {

@@ -92,7 +92,8 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
       const output = latest?.finishedAt ? await store.runReply(session.id, latest.id, OUTPUT_CHARS + 1) : null
       return {
         session: summary(session), latestTurn: latest ? turn(latest) : null,
-        output: output && output.length > OUTPUT_CHARS ? `${output.slice(0, OUTPUT_CHARS)}… [truncated]` : output,
+        // Never end on half of a character that takes two code units.
+        output: output && output.length > OUTPUT_CHARS ? `${output.slice(0, OUTPUT_CHARS).replace(/[\uD800-\uDBFF]$/, "")}… [truncated]` : output,
         needsYou: session.needsYou ?? null,
         pendingApprovals: approvals.filter(approval => approval.status === "pending")
           .map(({ id, toolName, summary, createdAt }) => ({ id, toolName, summary, createdAt })),
