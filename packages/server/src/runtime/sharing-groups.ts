@@ -71,6 +71,7 @@ function idsOf(found: Membership | undefined, teamId: string | null): GroupIds {
  */
 async function currentGroups(store: Store, userId: string, teamId: string | null) {
   const person = await findDirectoryUser(store, userId)
+  if (person?.disabled) return { found: undefined, teamId: null }
   const { found, left } = await membership(store, userId, person?.id)
   const current = person ? person.teamId : teamId
   return { found, teamId: current && left.includes(current) ? null : current }

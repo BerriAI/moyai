@@ -316,11 +316,19 @@ describe("bot customization and delegation", () => {
     await store.updateUser("owner", { disabled: true })
     assert.equal((await call(outsider, "GET", path)).statusCode, 404)
     await store.updateUser("owner", { disabled: false })
-    // Removing the owner must not open again what disabling them closed.
-    const account = (await store.getUser("owner"))!
-    await store.deleteUser("owner")
-    assert.equal((await call(outsider, "GET", path)).statusCode, 404)
-    await store.createUser(account)
+    // Removing the owner must not open again what disabling them closed, and neither
+    // account's old chats and timers may outlast it.
+    const theirs = (await call(outsider, "POST", path + "/chat")).json().session
+    assert.ok(await BotPolicy.load(store, theirs))
+    const accounts = [(await store.getUser("owner"))!, (await store.getUser("outsider"))!]
+    for (const gone of [[accounts[0]], [accounts[1]], accounts]) {
+      for (const { id } of gone) await store.deleteUser(id)
+      assert.equal(await BotPolicy.load(store, theirs), undefined)
+      for (const account of gone) await store.createUser(account)
+    }
+    await store.updateUser("outsider", { disabled: true })
+    assert.equal(await BotPolicy.load(store, theirs), undefined)
+    await store.updateUser("outsider", { disabled: false })
     const closed = (await call(owner, "PATCH", path, { visibility: "private" })).json().bot
     assert.deepEqual([closed.sharedTeamIds, closed.sharedOrganizationId], [[], null])
   })

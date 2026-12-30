@@ -281,7 +281,8 @@ export function registerOrchestration(
     const principal = run.initiatorUserId
     if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
     // A turn can outlive its person's account. Scheduled runs go on without the owner's credentials.
-    if (usesDirectory(config) && run.initiatorSource !== "automation" && !await isActiveDirectoryUser(store, principal)) return reply.code(403).send()
+    const active = !usesDirectory(config) || await isActiveDirectoryUser(store, principal)
+    if (!active && run.initiatorSource !== "automation") return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -434,7 +435,7 @@ export function registerOrchestration(
         description: "List the standalone automations the session owner owns or that are shared with them, with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), active ? caller.teamId : null)
         return {
           automations: result.automations.map((auto) => ({
             // A turn that can edit automations may read what it edits.

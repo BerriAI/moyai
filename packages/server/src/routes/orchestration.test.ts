@@ -269,6 +269,21 @@ describe("control plane orchestration MCP", () => {
     const scheduled = await orchestrator.createSession({ userId: "alex" })
     await activeRun(store, scheduled.id, "run-scheduled", "automation")
     assert.equal((await call("run-scheduled", undefined, "list_sessions")).statusCode, 200)
+    // It no longer sees what others shared with them, whether they were disabled or removed.
+    const auto = AutomationSchema.parse({ id: "auto-shared", name: "Shared", ownerId: "ana", visibility: "team", teamIds: ["alpha"], triggerType: "cron", cronExpression: "0 9 * * *",
+      prompt: "work", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })
+    await store.upsertAutomation(auto)
+    await store.updateSession(scheduled.id, { teamId: "alpha" })
+    await store.updateUser("alex", { teamId: "alpha", disabled: false })
+    const listed = async () => parseJson((await call("run-scheduled", undefined, "list_automations")).result).automations.length
+    await store.appendEvent(scheduled.id, "run-scheduled", "user_message", { text: "go", background: true })
+    assert.equal(await listed(), 1)
+    await store.updateUser("alex", { disabled: true })
+    assert.equal(await listed(), 0)
+    const account = (await store.getUser("alex"))!
+    await store.deleteUser("alex")
+    assert.equal(await listed(), 0)
+    await store.createUser(account)
     await store.updateUser("alex", { disabled: false })
 
     // moyai_api acts as the owner's directory account, with that account's role.
