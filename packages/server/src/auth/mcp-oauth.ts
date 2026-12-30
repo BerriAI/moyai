@@ -65,7 +65,7 @@ const processSecret = randomBytes(32).toString("base64url")
  * secret a proxy deployment uses its proxy secret, and anything else a secret that lasts until restart.
  */
 function sealingSecret(config: AppConfig): string {
-  if (config.sessionSecret !== DEFAULT_SESSION_SECRET && config.sessionSecret.length >= 32) return config.sessionSecret
+  if (config.sessionSecret !== DEFAULT_SESSION_SECRET) return config.sessionSecret
   return config.authMode === "proxy" && config.authProxySecret ? config.authProxySecret : processSecret
 }
 
@@ -73,6 +73,8 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("bas
 /** The parts of a directory row an approval depends on. Nothing about how the person signs in. */
 type Account = Pick<DirectoryUser, "id" | "createdAt" | "sessionEpoch" | "teamId" | "role">
 const accountKey = (row: Account) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch, row.teamId]))
+/** The sign-in behind an approval cannot be read right now. The approval is refused, not ended. */
+const UNAVAILABLE = Symbol("unavailable")
 const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
 // Tells a client to register again, for example after the session secret changed.
 const invalidClient = () => new McpOAuthError("invalid_client", "This app isn’t registered with Moyai. Register it again.")
@@ -177,6 +179,7 @@ export class McpOAuth {
     const grant = await this.load(ref)
     if (!grant || grant.code || grant.expiresAt <= this.now()) return null
     const user = await this.currentUser(grant)
+    if (user === UNAVAILABLE) return null
     // The account changed under the approval. End it, so undoing the change later cannot bring it back.
     if (!user) await this.update(ref, () => null)
     return user
@@ -198,7 +201,9 @@ export class McpOAuth {
     for (const found of await this.grants(await this.owner(user))) {
       if (found.grant.code || found.grant.expiresAt <= this.now()) continue
       // One that stopped working, for example after a team move, is ended, not left waiting unseen.
-      if (await this.currentUser(found.grant)) live.push(found)
+      const current = await this.currentUser(found.grant)
+      if (current === UNAVAILABLE) continue
+      if (current) live.push(found)
       else await this.update({ owner: await this.owner(user), id: found.id }, () => null)
     }
     return live.sort((a, b) => b.grant.createdAt - a.grant.createdAt)
@@ -234,12 +239,13 @@ export class McpOAuth {
       if (!grant.code) return ref.expiresAt > now ? null : grant
       if (ref.expiresAt <= now) return null
       if (grant.clientId !== client.id || grant.code.redirectUri !== input.redirect_uri
-        || grant.code.challenge !== sha256(input.code_verifier) || !await this.currentUser(grant, store)) return grant
+        || grant.code.challenge !== sha256(input.code_verifier) || !(await this.currentUser(grant, store))) return grant
       issued = true
       const { code: _code, ...rest } = grant
       return { ...rest, generation: 1, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, rest.createdAt + LIFETIME_MS) }
     })
     if (!issued) throw invalidGrant()
+    const until = (await this.load(ref))?.expiresAt ?? 0
     // Connecting again replaces the client's earlier approvals. Replacements for one person and client take turns,
     // so the latest exchange wins whatever the clocks say, and one that was itself replaced meanwhile is refused.
     const turn = `mcp-oauth-replace:${ref.owner}:${client.id}`
@@ -255,7 +261,7 @@ export class McpOAuth {
       return held
     })
     if (replaced) throw invalidGrant()
-    return this.issue(ref, 1)
+    return this.issue(ref, 1, until)
   }
 
   private async refresh(body: unknown) {
@@ -267,31 +273,38 @@ export class McpOAuth {
     if (!ref) throw invalidGrant()
     const now = this.now()
     let generation = 0
+    let until = 0
     await this.update(ref, async (grant, store) => {
       if (!grant || grant.expiresAt <= now) return null
       if (grant.clientId !== client.id) return grant
-      if (!await this.currentUser(grant, store)) return null
+      const current = await this.currentUser(grant, store)
+      if (current === UNAVAILABLE) return grant
+      if (!current) return null
       if (ref.generation === grant.generation) {
         generation = grant.generation + 1
-        return { ...grant, generation, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, grant.createdAt + LIFETIME_MS) }
+        until = Math.min(now + IDLE_MS, grant.createdAt + LIFETIME_MS)
+        return { ...grant, generation, rotatedAt: now, expiresAt: until }
       }
       if (ref.generation === grant.generation - 1 && now - grant.rotatedAt < ROTATION_GRACE_MS) {
         generation = grant.generation
+        until = grant.expiresAt
         return grant
       }
       // An old refresh token came back: someone else may hold it.
       return null
     })
     if (!generation) throw invalidGrant()
-    return this.issue(ref, generation)
+    return this.issue(ref, generation, until)
   }
 
-  private issue({ owner, id }: Pick<Reference, "owner" | "id">, generation: number) {
+  /** Neither token claims more life than the approval has left, so a client sees its real deadline. */
+  private issue({ owner, id }: Pick<Reference, "owner" | "id">, generation: number, until: number) {
     const now = this.now()
+    const access = Math.max(0, Math.min(now + ACCESS_SECONDS * 1000, until))
     return {
-      access_token: this.seal("access", { owner, id, generation, expiresAt: now + ACCESS_SECONDS * 1000 }),
-      refresh_token: this.seal("refresh", { owner, id, generation, expiresAt: now + IDLE_MS }),
-      token_type: "Bearer", expires_in: ACCESS_SECONDS,
+      access_token: this.seal("access", { owner, id, generation, expiresAt: access }),
+      refresh_token: this.seal("refresh", { owner, id, generation, expiresAt: Math.min(now + IDLE_MS, until) }),
+      token_type: "Bearer", expires_in: Math.floor((access - now) / 1000),
     }
   }
 
@@ -324,12 +337,14 @@ export class McpOAuth {
     return { id, createdAt, sessionEpoch, teamId, role }
   }
 
-  private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null> {
+  private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null | typeof UNAVAILABLE> {
     if (grant.signIn) {
-      // Removed at the identity provider, or signed out for good: the browser stopped working too. A sign-in
-      // that only lapsed or was interrupted renews itself, so it is not a reason to end anything.
-      const status = await this.signIn?.(grant.user.id)
-      if (!status || (!status.active && status.reason === "rejected")) return null
+      // Rejected by the identity provider: the browser stopped working too, so the approval ends. A sign-in that
+      // is gone, or that cannot be read, refuses the approval for now. That can be a settings change in
+      // progress, so it is not ended. One that only lapsed or was interrupted renews itself.
+      const status = await this.signIn?.(grant.user.id).catch(() => undefined)
+      if (status && !status.active && status.reason === "rejected") return null
+      if (!status || !status.active && status.reason !== "expired" && status.reason !== "interrupted") return UNAVAILABLE
     }
     const row = await this.account(grant.user, store)
     if (row === undefined) return grant.user

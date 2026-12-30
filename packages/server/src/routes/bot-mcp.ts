@@ -6,22 +6,56 @@ import { EventSourceParserStream } from "eventsource-parser/stream"
 // server, registered on the gateway as `moyai`, would act with all of its owner's.
 export const isManagementTool = (name: unknown) => typeof name === "string" && name.startsWith("moyai-")
 
-const MANAGEMENT_SERVER = /(^|[/:])moyai($|[/?#])/i
+const MANAGEMENT_SERVER = "moyai"
+
+function decoded(value: string) {
+  try { return decodeURIComponent(value) } catch { return value }
+}
+
+/** The gateway server names a URL selects: `.../mcp/a,b/...` or `litellm_proxy/mcp/a`, and `.../<name>/mcp`. */
+function selectedServers(url: string) {
+  const [path] = decoded(url).trim().replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "").split(/[?#]/, 1)
+  // `litellm_proxy` stands for the gateway itself, so it is the front of a path, not a server.
+  const segments = path.split("/").map(segment => segment.trim()).filter(Boolean).filter((segment, at) => !(at === 0 && segment === "litellm_proxy"))
+  const mcp = segments.findIndex(segment => segment.toLowerCase() === "mcp")
+  if (mcp < 0) return []
+  const named = [segments[mcp + 1], mcp === segments.length - 1 ? segments[mcp - 1] : undefined]
+  return named.flatMap(name => name?.split(",").map(item => item.trim().toLowerCase()) ?? [])
+}
+
+function declarations(body: unknown): Record<string, unknown>[] {
+  if (!body || typeof body !== "object") return []
+  const listed = (key: string) => key in body && Array.isArray(Reflect.get(body, key)) ? Reflect.get(body, key) as unknown[] : []
+  return [...listed("mcp_servers"), ...listed("tools").filter(tool => !!tool && typeof tool === "object" && "type" in tool
+    && (tool.type === "mcp" || tool.type === "mcp_toolset"))].filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
+}
+
+const words = (value: unknown) => typeof value === "string" ? decoded(value).split(",").map(item => item.trim().toLowerCase()) : []
 
 /**
- * Whether an inline MCP declaration points LiteLLM at Moyai's external server, by its gateway path or label.
- * LiteLLM would run those tools itself, so `isManagementTool` never sees the calls.
+ * Whether an inline MCP declaration points LiteLLM at Moyai's external server: by its gateway path, label or
+ * name, by a server-selection header, or by asking for one of its tools. LiteLLM would run those tools itself,
+ * so `isManagementTool` never sees the calls.
  */
 export function namesManagementServer(body: unknown) {
-  if (!body || typeof body !== "object") return false
-  const declared = [..."mcp_servers" in body && Array.isArray(body.mcp_servers) ? body.mcp_servers : [],
-    ...("tools" in body && Array.isArray(body.tools) ? body.tools : []).filter((tool: unknown) =>
-      !!tool && typeof tool === "object" && "type" in tool && (tool.type === "mcp" || tool.type === "mcp_toolset"))]
-  return declared.some((entry: unknown) => !!entry && typeof entry === "object"
-    && ["server_url", "url", "server_label", "name", "mcp_server_name"].some(key => {
-      const value: unknown = Reflect.get(entry, key)
-      return typeof value === "string" && (MANAGEMENT_SERVER.test(value) || value.trim().toLowerCase() === "moyai")
-    }))
+  return declarations(body).some(entry => {
+    const headers = Reflect.get(entry, "headers")
+    const selected = headers && typeof headers === "object"
+      ? Object.entries(headers).filter(([name]) => name.toLowerCase() === "x-mcp-servers").flatMap(([, value]) => words(value)) : []
+    const allowed = ["allowed_tools", "tools"].flatMap(key => { const list = Reflect.get(entry, key); return Array.isArray(list) ? list : [] })
+    return ["server_url", "url"].some(key => { const value = Reflect.get(entry, key); return typeof value === "string" && selectedServers(value).includes(MANAGEMENT_SERVER) })
+      || ["server_label", "name", "mcp_server_name"].some(key => words(Reflect.get(entry, key)).includes(MANAGEMENT_SERVER))
+      || selected.includes(MANAGEMENT_SERVER)
+      || allowed.some(tool => isManagementTool(typeof tool === "string" ? tool : tool && typeof tool === "object" ? Reflect.get(tool, "name") : undefined))
+  })
+}
+
+/** An inline declaration that does not pick servers, so it covers every server the gateway offers, Moyai's included. */
+export function declaresEveryServer(body: unknown) {
+  return declarations(body).some(entry => {
+    const url = ["server_url", "url"].map(key => Reflect.get(entry, key)).find((value): value is string => typeof value === "string")
+    return !url || (selectedServers(url).length === 0 && !/\/mcp\/[^/?#\s]/i.test(url))
+  })
 }
 
 type Selection = Exclude<BotMcpAccess, "all">

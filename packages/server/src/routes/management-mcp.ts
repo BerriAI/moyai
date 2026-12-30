@@ -4,7 +4,7 @@ import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { actingUser, getRequestUser, injectAsUser, type AuthUser } from "../auth/auth.js"
-import { MCP_PATH, McpOAuthError, type McpOAuth } from "../auth/mcp-oauth.js"
+import { MCP_PATH, McpOAuth, McpOAuthError } from "../auth/mcp-oauth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { requestSessions } from "../runtime/incognito.js"
@@ -29,6 +29,14 @@ const result = (data: unknown) => ({ content: [{ type: "text" as const, text: JS
 class RouteRefused extends Error {}
 
 /** Lets a person's own MCP client, such as Claude Code, start and manage their Moyai work. */
+/** The OAuth server for `/api/mcp`. A deployment with a stored sign-in session lets approvals end with it. */
+export function createMcpOAuth(
+  config: AppConfig, store: Store, callbacks: () => Promise<string[]>,
+  login?: { senderLogin: { grantStatus?: (userId: string) => Promise<{ active: boolean; reason?: string } | undefined> } },
+) {
+  return new McpOAuth(config, store, callbacks, undefined, login?.senderLogin.grantStatus)
+}
+
 export function registerManagementMcp(app: FastifyInstance, config: AppConfig, store: Store, oauth: McpOAuth) {
   // Every change goes through the route the web app uses, so its permission, policy and rate checks apply.
   // Acting as the person also keeps incognito chats and bots out of reach, as it does for agents inside Moyai.

@@ -20,7 +20,7 @@ Rules the tools keep:
 - **Approvals.** A tool approval stays with the person. `get_session` lists `pendingApprovals` and the session URL, and nothing in this server can decide one.
 - **Incognito.** Incognito sessions and bots are invisible here, as they are to any agent acting for a person.
 - **Other people.** A session that belongs to someone else reads as `not_found_or_inaccessible`, exactly like one that does not exist.
-- **No recursion.** A Moyai agent has its own session tools and is refused here. Moyai hides and blocks `moyai-` tools on its MCP relay, refuses a model request that declares this server as an inline MCP tool, and this server refuses any request that carries Moyai's `x-moyai-session-id` header. The gateway only passes that header on when the registration lists it in `extra_headers`, so keep that line.
+- **No recursion.** A Moyai agent has its own session tools and is refused here. Moyai hides and blocks `moyai-` tools on its MCP relay, refuses a model request that declares this server, or a whole gateway without picking servers for a bot, as an inline MCP tool, and this server refuses any request that carries Moyai's `x-moyai-session-id` header. The gateway only passes that header on when the registration lists it in `extra_headers`, so keep that line.
 
 ## Connect through the LiteLLM gateway (recommended)
 
@@ -72,14 +72,13 @@ Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-kno
 
 ## Sign-in, tokens and revoking
 
-- Clients that run inside a web page, such as the MCP Inspector in direct mode, are not supported: a deployment with sign-in does not allow other sites to call it from a browser. Clients that call from a program or a server are.
-- A person's approvals are listed together under Connected apps whichever way they signed in, password or single sign-on.
-
+- Clients that run inside a web page, such as the MCP Inspector in direct mode, are not supported: a deployment with sign-in answers browsers only for the Moyai site, so another site's page cannot read its replies. Clients that call from a program or a server are.
+- A person's approvals are listed together under Connected apps whichever way they signed in, password or single sign-on, in deployments that keep a user directory.
 - The consent page asks the signed-in person to confirm the app name and callback. An agent acting for a person cannot approve.
-- Access tokens last 60 minutes. A refresh token lasts 30 days and rotates on each use. An approval ends 90 days after it was given, however often the client refreshes, and the person approves again.
-- An approval given from a single sign-on session ends when that sign-in is rejected by the identity provider or removed, the same moment the browser stops working. Signing out of the browser, or a sign-in that merely lapsed, does not end it. Using a replaced refresh token more than a minute after its replacement, or one older than that at any time, ends the whole approval. So does replaying an authorization code within its one-minute life. Two near-simultaneous refreshes from one client are tolerated.
+- Access tokens last 60 minutes. A refresh token lasts 30 days and rotates on each use. An approval ends 90 days after it was given, however often the client refreshes, and the person approves again. Near that deadline the tokens report only the time that is left.
+- An approval given from a single sign-on session ends when the identity provider rejects that sign-in, the same moment the browser stops working. Signing out of the browser, or a sign-in that merely lapsed, does not end it. If the stored sign-in cannot be found or read, the approval is refused until it can be, but not deleted, so a settings change in progress does not disconnect everyone. Using a replaced refresh token more than a minute after its replacement, or one older than that at any time, ends the whole approval. So does replaying an authorization code within its one-minute life. Two near-simultaneous refreshes from one client are tolerated.
 - A person can end any approval under **Settings → Connections → Connected apps**. Connecting the same client again replaces its earlier approval: the latest completed sign-in wins.
-- Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`, which must be a private value of at least 32 characters. Without one, a proxy deployment seals with its proxy secret, and any other deployment with a secret that lasts only until the server restarts, so everyone signs in again after a restart. Changing it signs every client out and retires every client registration. A client that still holds tokens gets `invalid_client` from the token endpoint and registers again by itself. One that goes straight to sign-in sees "This app isn't registered" and has to be removed and added again in Claude. The gateway keeps its stored registration, so a gateway admin re-saves the server there to register a new client, and people then connect again. Approvals are stored in the existing encrypted `gateway_grants` table, so there is no migration.
+- Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`. Set it to a private value of at least 32 characters. Any private value works and is shared by every replica, but the built-in development default is never used: a proxy deployment without a private value seals with its proxy secret, and any other deployment with a secret that lasts only until the server restarts, so everyone signs in again after a restart.
 - Deployments with a user directory (accounts, LiteLLM or proxy sign-in) check the person's directory row on every call. In dev mode the identity stays fixed.
 
 ## Verify
