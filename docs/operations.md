@@ -84,6 +84,31 @@ opensandbox:
 
 A memory-only override keeps the default `500m` CPU request for `portable-default`.
 
+### Reserve node disk for sandboxes
+
+By default a sandbox carries no `ephemeral-storage` request or limit, so Kubernetes schedules
+sandboxes without accounting for the disk their writable layer and `emptyDir` volumes use. When
+a node then runs low on disk, the kubelet evicts sandbox Pods and the affected sessions fall back
+to their last checkpoint. To make the scheduler reserve disk per sandbox, set
+`ephemeralStorageRequest` for the blueprint in the runtime settings API
+(`PUT /api/admin/settings/runtime`):
+
+```json
+{ "blueprints": { "portable-default": { "ephemeralStorageRequest": "20Gi" } } }
+```
+
+Quantities need a unit (`512Mi`, `20Gi`). Send `null` to clear an override. Size the request to
+what a typical sandbox writes, and check it against the allocatable `ephemeral-storage` of your
+sandbox nodes: a request larger than any node can offer leaves sandboxes unschedulable, and each
+request lowers how many sandboxes fit on a node.
+
+`ephemeralStorageLimit` is optional and unset by default. It is a hard cap: the kubelet evicts
+any sandbox that writes more than the limit, and that session falls back to its last checkpoint.
+Set it only if you want a runaway sandbox evicted on its own before it puts the whole node under
+disk pressure. A request must not exceed the limit, and a limit without a request reserves the
+full limit. Both settings apply to sandboxes created after the change. Check the effective values
+with `GET /api/blueprints`.
+
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
 
