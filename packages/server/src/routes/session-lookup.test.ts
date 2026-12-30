@@ -229,6 +229,11 @@ for (const mode of ["memory", "postgres"] as const) {
     assert.equal(last.text, "aaaaaaaaaa")
     const older = await store.conversationPage("sess-search-b", last.seq, 2, 100)
     assert.deepEqual(older.map(message => message.text), ["Please fix the HELM values file"])
+    // Only a queued user message carries the mark; typed messages and replies do not.
+    await store.appendEvent("sess-search-b", null, "user_message", { text: "Scheduled check", automatic: true })
+    await store.appendEvent("sess-search-b", null, "assistant_message", { text: "Checked", automatic: true })
+    const marks = (await store.conversationPage("sess-search-b", undefined, 4, 100)).map(message => [message.text.slice(0, 15), message.automatic])
+    assert.deepEqual(marks, [["Checked", undefined], ["Scheduled check", true], ["a".repeat(15), undefined], ["Please fix the ", undefined]])
 
     const results = await store.searchSessions("alex", "helm", 10)
     assert.deepEqual(results.map(r => r.session.id).sort(), ["sess-search-a", "sess-search-b"])
