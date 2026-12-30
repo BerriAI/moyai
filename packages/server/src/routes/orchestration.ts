@@ -5,7 +5,7 @@ import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, type Outcome, OutcomeMetricSchema, OutcomePointSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
-  type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
+  type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Run, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -41,6 +41,13 @@ const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_r
 // Bounded so one read_attached_file result can't crowd out the caller's context.
 // A multiple of 3, so base64 chunks concatenate without padding in between.
 export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
+
+const CHILD_WITHOUT_OWNER_ACCESS = "This child runs with the bot's own access, not the owner's GitHub account or connectors. "
+  + "It may be unable to push, open or merge pull requests, or call the owner's tools, so do not make those the child's last step. "
+  + "Ask it to commit locally and attach a git format-patch with attach_file, then apply that here with read_attached_file and publish from a turn that can."
+
+/** Read from the started run, not the caller: a retried call can return a run an earlier turn started with other access. */
+const botChildAccess = (run: Run) => run.initiatorUserId ? {} : { ownerAccess: false, note: CHILD_WITHOUT_OWNER_ACCESS }
 
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
@@ -759,6 +766,8 @@ export function registerOrchestration(
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
             ...(started.deduplicated && { deduplicated: true }),
+            // Say so now: a brief that ends in a push strands the child's work in its sandbox.
+            ...botChildAccess(started.run),
           })
         }
         child = await orchestrator.createSession({
@@ -1011,6 +1020,8 @@ export function registerOrchestration(
           return textResult({ error: "Could not start a turn on the target session." }, "orchestration.operation_failed")
         }
         return textResult({
+          // A worker prepared without a prompt gets its access here, when its first turn starts.
+          ...(target.parentSessionId === caller.id && !!target.taskKey && botChildAccess(started.run)),
           delivery: "started",
           sessionId: target.id,
           run: { id: started.run.id, status: started.run.status },
