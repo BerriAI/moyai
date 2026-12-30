@@ -6,18 +6,18 @@
 # It downloads that release's source, builds the same package `npx @berriai/moyai` would fetch, and installs it
 # with npm. Without a tag it installs the latest release. Needs Node.js 22 or later, npm, curl and tar.
 #
-# An installed Moyai runs this itself to stay current. With `--stage <folder>` it builds the package and leaves it
-# in that folder for the next launch to install, so nothing that is running changes.
+# An installed Moyai runs this itself to stay current. With `--into <folder>` it installs the release in that
+# folder alone, beside the one you are running, and leaves your npm folders as they are.
 set -euo pipefail
 
 REPO="${MOYAI_REPO:-BerriAI/moyai}"
 TAG=""
-STAGE=""
+INTO=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --stage)
-      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "--stage needs a folder." >&2; exit 1; }
-      STAGE="$2"
+    --into)
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "--into needs a folder." >&2; exit 1; }
+      INTO="$2"
       shift 2
       ;;
     *)
@@ -60,7 +60,7 @@ prefix="${MOYAI_INSTALL_PREFIX:-$(npm prefix -g)}"
 if [[ -z "${MOYAI_INSTALL_PREFIX:-}" ]] && ! writable "$prefix"; then
   prefix="$HOME/.local"
 fi
-[[ -n "$STAGE" ]] || writable "$prefix" || fail "Cannot write to $prefix. Set MOYAI_INSTALL_PREFIX to a folder you own."
+[[ -n "$INTO" ]] || writable "$prefix" || fail "Cannot write to $prefix. Set MOYAI_INSTALL_PREFIX to a folder you own."
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -83,13 +83,8 @@ echo "Building it. This takes a few minutes."
   fail "The build failed."
 }
 
-if [[ -n "$STAGE" ]]; then
-  mkdir -p "$STAGE"
-  # Moved in under a name of its own first, so a launch never installs half a package and two builds never share one.
-  partial=$(mktemp "$STAGE/partial.XXXXXX")
-  mv "$work"/dist/npm/berriai-moyai-*.tgz "$partial"
-  mv "$partial" "$STAGE/berriai-moyai-$version.tgz"
-  echo "Built Moyai $version. The next launch installs it."
+if [[ -n "$INTO" ]]; then
+  npm install --prefix "$INTO" --no-audit --no-fund --loglevel=error "$work"/dist/npm/berriai-moyai-*.tgz >/dev/null
   exit 0
 fi
 
