@@ -1,7 +1,7 @@
 import React from "react"
 import { Check, ChevronDown, FileCode, Terminal, Wrench, Zap } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
-import { approvalReference, type Approval } from "@moyai/shared"
+import { approvalReference, TEST_PASSWORD_TOOL, type Approval } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
@@ -87,6 +87,7 @@ export function ApprovalRequest({ approval, onDecide, yoloAllowed = true }: {
 
   const { summary, input } = approval
   const { title, Icon } = approvalTitle(approval)
+  const testPassword = approval.toolName === TEST_PASSWORD_TOOL
   const description = !TOOL_KINDS.has(summary) && summary !== approval.toolName && summary !== title
     && summary !== "Harness requested tool permission"
   // Enter allows and Escape denies while the card itself has focus, as in terminal harnesses.
@@ -113,8 +114,8 @@ export function ApprovalRequest({ approval, onDecide, yoloAllowed = true }: {
         Deny<kbd aria-hidden>Esc</kbd>
       </Button>
       <div className="approval-allow" role="group" aria-label="Allow">
-        <Button size="sm" disabled={busy} aria-keyshortcuts="Enter" onClick={() => void decide(true)}>Allow once<kbd aria-hidden>⏎</kbd></Button>
-        {yoloAllowed && <DropdownMenu.Root>
+        <Button size="sm" disabled={busy} aria-keyshortcuts="Enter" onClick={() => void decide(true)}>{testPassword ? "Approve" : "Allow once"}<kbd aria-hidden>⏎</kbd></Button>
+        {yoloAllowed && !testPassword && <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
             <Button size="icon-sm" disabled={busy} aria-label="More allow options"><ChevronDown size={15} /></Button>
           </DropdownMenu.Trigger>

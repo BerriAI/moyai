@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, TEST_PASSWORD_TOOL, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
 import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
@@ -782,6 +782,8 @@ test("A failed gateway refresh retains the account’s catalog and never enables
   assert.equal(extraApprovals(), null)
   await render({ ...next, gatewayRevision: "allowed" })
   assert.ok(extraApprovals())
+  await render({ ...next, gatewayRevision: "allowed", approval: { ...props.approval, toolName: TEST_PASSWORD_TOOL } })
+  assert.equal(extraApprovals(), null, "a fake password is approved on its own, never by switching the session to YOLO")
 })
 
 test("Sandbox settings refresh and close a stale editor rather than retrying the save", async t => {
@@ -3167,4 +3169,39 @@ test("saving another setting never lets an old draft undo what the bot just wrot
   await clickButton(dialog, "Save")
   assert.deepEqual(saved, [], "the draft still holds the old job")
   assert.match(dialog.textContent!, /Latest saved version.*New job/)
+})
+
+test("local model choices follow the harness in personal defaults and presets", async t => {
+  const { container, renderPersonalDefault, renderProfiles } = await sessionView(t)
+  const saved: unknown[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path.includes("/models/efforts")) return Response.json({ efforts: [] })
+    const choice = init?.body ? JSON.parse(String(init.body)).choice : undefined
+    if (choice) saved.push(choice)
+    return Response.json({ sessionPreference: choice })
+  })
+  const models = [
+    { id: "native-default", provider: "local", harnessIds: ["claude-code"] },
+    { id: "openai/gpt-5.4", provider: "openai", harnessIds: ["codex"] },
+  ]
+  const harnesses = [computerHarness("claude-code"), computerHarness("codex")]
+  await renderPersonalDefault({ account: signedIn, defaultLoading: false, onAccountChange: () => {}, models, harnesses,
+    defaults: { harnessId: "claude-code", modelId: "native-default" } })
+  assert.deepEqual(pickerValues(container), ["claude-code", "Agent’s configured model"])
+  await clickButton(container, "Agent’s configured model")
+  assert.deepEqual([...document.querySelectorAll('[role="option"]')].map(option => option.textContent), ["Agent’s configured model"])
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await clickButton(container, "claude-code")
+  await clickButton(document.body, "codex")
+  assert.deepEqual(saved.at(-1), { kind: "pair", harnessId: "codex", modelId: "openai/gpt-5.4" })
+
+  await renderProfiles({ profiles: { local: { harnessId: "claude-code", modelId: "native-default" } }, models, harnesses })
+  await clickButton(container, "Edit")
+  await clickButton(document.body, "claude-code")
+  await clickButton(document.body, "codex")
+  assert.ok(document.querySelector('[aria-label="Model, openai/gpt-5.4"]'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await clickButton(document.body, "openai/gpt-5.4")
+  assert.deepEqual([...document.querySelectorAll('[role="option"]')].map(option => option.textContent), ["openai/gpt-5.4"])
 })

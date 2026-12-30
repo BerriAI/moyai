@@ -2,7 +2,7 @@ import { addAbortListener } from "node:events"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { SpanStatusCode } from "@opentelemetry/api"
-import { errors, type Frame, type Page } from "playwright-core"
+import { errors, type Frame, type Locator, type Page } from "playwright-core"
 import { z } from "zod"
 import { isNetworkError, isNetworkStatus, NetworkHttpError, retryNetworkRead } from "../network-errors.js"
 import { getRunnerTracer } from "../telemetry.js"
@@ -20,6 +20,7 @@ const BROWSER_TIMEOUT_MESSAGE = "Browser operation timed out."
 const PASSWORD_CHECK_TIMEOUT_MS = 3_000
 const SNAPSHOT_RECOVERY = "The browser action completed, but the snapshot could not be refreshed. Take a fresh snapshot without replaying the action."
 const HANDOFF_TIMEOUT_MS = 240_000
+const PRIVATE_SIGN_IN = "Request a private sign-in."
 
 function handoffTimeoutMs() {
   const timeout = Number(process.env.MOYAI_HANDOFF_TIMEOUT_MS)
@@ -38,8 +39,18 @@ class BrowserActionError extends Error {
   override readonly name = "BrowserActionError"
 }
 class BrowserHandoffRequired extends Error {}
+class TestPasswordRequest extends Error {
+  constructor(readonly site: string, readonly password: string) { super("This test password needs approval.") }
+}
 class BrowserDeadlineError extends Error {}
 class PasswordCheckTimeoutError extends Error {}
+
+export interface TestPasswords {
+  /** Whether this is, or is part of, one of the session's current secrets. */
+  isSecret(password: string): boolean
+  /** Asks the session owner whether this is fake and may be typed on this site. */
+  ask(site: string, password: string, signal: AbortSignal, timeoutMs: number): Promise<"approved" | "denied" | "expired">
+}
 
 type BrowserStep = <T>(name: BrowserOperation, work: () => Promise<T>) => Promise<T>
 type BrowserInput = z.infer<typeof browserInput>
@@ -58,7 +69,29 @@ function validateBrowserInput({ action, url, ref }: BrowserInput) {
   }
 }
 
-async function checkPasswordFields(page: Page) {
+// Only an app inside this sandbox can take a test password. Read the frame's own
+// address, so a real sign-in page framed by a local app stays private.
+function sandboxSite(frame: Frame) {
+  if (!URL.canParse(frame.url())) return
+  const { protocol, hostname, origin } = new URL(frame.url())
+  if (/^https?:$/.test(protocol) && /^(?:(?:[\w-]+\.)*localhost|127(?:\.\d+){3}|\[::1\])$/.test(hostname)) return origin
+}
+
+async function fillPassword(computer: Computer, passwords: TestPasswords | undefined, element: Locator, password: string, signal: AbortSignal) {
+  // Keep the element that was checked. A handle cannot follow the frame to another site.
+  const field = await element.elementHandle({ signal })
+  const frame = await field.ownerFrame()
+  const site = frame ? sandboxSite(frame) : undefined
+  if (!passwords || !site || !password) throw new BrowserHandoffRequired(PRIVATE_SIGN_IN)
+  // Check on every fill. A value approved earlier can be saved as a secret since.
+  if (passwords.isSecret(password)) {
+    throw new BrowserHandoffRequired("That matches a saved secret, so nothing was typed. Use a made-up password instead. For a real one: " + PRIVATE_SIGN_IN)
+  }
+  if (!computer.testPasswordsFor(site).includes(password)) throw new TestPasswordRequest(site, password)
+  await field.fill(password, { signal })
+}
+
+async function checkPasswordFields(page: Page, computer: Computer, passwords?: TestPasswords) {
   const checked = new Set<Frame>()
   const detachedSubframe = (frame: Frame) => frame.isDetached() && frame !== page.mainFrame()
   let finished = false
@@ -68,9 +101,14 @@ async function checkPasswordFields(page: Page) {
   })
   const checkFrame = async (frame: Frame) => {
     let hasPassword: boolean
+    // An approved value stops counting as a test password once it is saved as a secret.
+    const approved = computer.testPasswordsFor(sandboxSite(frame)).filter(password => passwords && !passwords.isSecret(password))
     try {
-      hasPassword = await frame.locator('input[type="password" i]').evaluateAll(fields =>
-        fields.some(field => !!(field as { value?: string }).value))
+      hasPassword = await frame.locator('input[type="password" i]').evaluateAll((fields, approved) =>
+        fields.some(field => {
+          const { value } = field as { value?: string }
+          return !!value && !approved.includes(value)
+        }), approved)
     } catch (error) {
       if (detachedSubframe(frame)) return
       throw error
@@ -96,8 +134,8 @@ async function checkPasswordFields(page: Page) {
 }
 
 async function browser(
-  display: Display, input: BrowserInput, target: URL | undefined, signal: AbortSignal, step: BrowserStep,
-  completeAction: () => void,
+  computer: Computer, display: Display, input: BrowserInput, target: URL | undefined, signal: AbortSignal, step: BrowserStep,
+  completeAction: () => void, passwords?: TestPasswords,
 ) {
   let page = await step("display.page", () => display.page(signal))
   const ctx = page.context()
@@ -129,14 +167,14 @@ async function browser(
     if (action === "click") await step("locator.click", () => element.click({ signal }))
     if (action === "fill") {
       const type = await step("locator.getAttribute", () => element.getAttribute("type", { signal }))
-      if (type?.toLowerCase() === "password") throw new BrowserHandoffRequired("Request a private sign-in.")
-      await step("locator.fill", () => element.fill(value ?? "", { signal }))
+      await step("locator.fill", () => type?.toLowerCase() === "password"
+        ? fillPassword(computer, passwords, element, value ?? "", signal) : element.fill(value ?? "", { signal }))
     }
     if (action === "select") await step("locator.selectOption", () => element.selectOption({ label: value ?? "" }, { signal }))
   }
   if (action !== "snapshot") completeAction()
   if (action === "close_tab") page = await step("display.page", () => display.page(signal))
-  await step("locator.evaluateAll", () => checkPasswordFields(page))
+  await step("locator.evaluateAll", () => checkPasswordFields(page, computer, passwords))
   const tabs = await step("page.title", () => Promise.all(ctx.pages().map(async (p, i) =>
     `${i + 1}${page === p ? "*" : ""} ${await p.title()}`)))
   const tree = await step("page.ariaSnapshot", () => page.ariaSnapshot({ mode: "ai", signal }))
@@ -311,7 +349,7 @@ async function callDesktop(
   }
 }
 
-async function callBrowser(computer: Computer, signal: AbortSignal, input: BrowserInput) {
+async function callBrowser(computer: Computer, signal: AbortSignal, input: BrowserInput, passwords?: TestPasswords) {
   const span = getRunnerTracer().startSpan("moyai.runner.computer.browser", {
     attributes: { "moyai.tool.name": "browser", "moyai.tool.action": input.action },
   })
@@ -342,7 +380,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
       stage.operation = "desktop.acquire"
       return computer.agent(input.action === "snapshot", active, display => {
         started = true
-        return browser(display, input, target, active, step, () => { actionCompleted = true })
+        return browser(computer, display, input, target, active, step, () => { actionCompleted = true }, passwords)
       })
     }
     const task = input.action === "snapshot"
@@ -355,6 +393,11 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
   } catch (error) {
     const { operation } = stage
     const cancelled = signal.aborted && error === signal.reason
+    if (!cancelled && error instanceof TestPasswordRequest) {
+      span.setAttribute("moyai.tool.outcome", "approval_required")
+      span.setStatus({ code: SpanStatusCode.OK })
+      return error
+    }
     if (!cancelled && error instanceof BrowserHandoffRequired) {
       span.setAttribute("moyai.tool.outcome", "handoff_required")
       span.setStatus({ code: SpanStatusCode.OK })
@@ -396,6 +439,22 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     clearTimeout(timer)
     listener?.[Symbol.dispose]()
     span.end()
+  }
+}
+
+// Never hold the desktop while waiting for a person. Ask between two attempts at the same fill.
+async function browserWithApproval(computer: Computer, signal: AbortSignal, input: BrowserInput, passwords?: TestPasswords) {
+  for (;;) {
+    const result = await callBrowser(computer, signal, input, passwords)
+    if (!(result instanceof TestPasswordRequest)) return result
+    const answer = await passwords!.ask(result.site, result.password, signal, handoffTimeoutMs())
+    if (answer === "expired") {
+      return text("Nobody answered the approval request, so nothing was typed. Tell the user what you need, then try again when they reply.")
+    }
+    if (answer === "denied") {
+      return failedTool("computer.cancelled", "The user did not approve this password, so nothing was typed. Do not enter it another way.")
+    }
+    computer.allowTestPassword(result.site, result.password)
   }
 }
 
@@ -442,7 +501,7 @@ async function native(display: Display, { action, ...args }: z.infer<typeof desk
   return { content, isError: !!result.isError }
 }
 
-export function computerMcp(computer: Computer, signal: AbortSignal) {
+export function computerMcp(computer: Computer, signal: AbortSignal, passwords?: TestPasswords) {
   const server = new McpServer({ name: "computer", version: "1.0.0" }, {
     instructions: "For a screen recording or demo video, use the computer browser or desktop with capture " +
       "(start_recording before the steps, stop_recording when finished). This publishes a downloadable MP4 " +
@@ -450,9 +509,11 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   })
   const active = (request: AbortSignal) => AbortSignal.any([signal, request])
   server.registerTool("browser", {
-    description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Work directly in the browser; use request_handoff only for private sign-in or a step that requires the user.",
+    description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Work directly in the browser; use request_handoff only for private sign-in or a step that requires the user. " +
+      "On an app running in this sandbox (localhost), you can fill a password field with a made-up test password. " +
+      "The user is asked to approve it first. Never do this with a real credential.",
     inputSchema: browserInput.shape,
-  }, (input, extra) => callBrowser(computer, active(extra.signal), input))
+  }, (input, extra) => browserWithApproval(computer, active(extra.signal), input, passwords))
 
   server.registerTool("desktop", {
     description: "Operate a native Linux app using Open Computer Use on the shared desktop. Open the editor or list apps, then get_app_state and use the app name for actions.",

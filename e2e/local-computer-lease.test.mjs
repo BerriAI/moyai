@@ -1,0 +1,97 @@
+import assert from "node:assert/strict"
+import { EventEmitter } from "node:events"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test } from "node:test"
+import { ComputerLease } from "../scripts/local/computer-lease.mjs"
+import { LocalSandboxes } from "../scripts/local/sandboxes.mjs"
+
+function child(lease) {
+  const runner = Object.assign(new EventEmitter(), {
+    connected: true,
+    replies: [],
+    send(message, callback) { this.replies.push(message); callback() },
+    claim(requestId = "request") {
+      this.emit("message", { type: "moyai:computer:claim", requestId })
+      return this.replies.at(-1)?.granted
+    },
+  })
+  lease.attach(runner)
+  return runner
+}
+
+test("the launcher grants one desktop lease and only its owner can release it", () => {
+  const lease = new ComputerLease()
+  const first = child(lease), second = child(lease)
+  assert.equal(first.claim("one"), true)
+  assert.deepEqual(first.replies[0], { type: "moyai:computer:lease", requestId: "one", granted: true })
+  assert.equal(second.claim(), false)
+  second.emit("message", { type: "moyai:computer:release" })
+  assert.equal(second.claim(), false)
+  assert.equal(first.claim(), true)
+  first.emit("message", { type: "moyai:computer:release" })
+  assert.equal(second.claim(), true)
+  second.connected = false
+  second.emit("disconnect")
+  assert.equal(first.claim(), true)
+  assert.equal(second.listenerCount("message"), 0)
+  first.emit("exit")
+  const third = child(lease)
+  assert.equal(third.claim(), true)
+  lease.close()
+  assert.equal(third.claim(), false)
+})
+
+test("a lost claim reply cannot leave the desktop permanently owned", () => {
+  const lease = new ComputerLease()
+  const first = child(lease), second = child(lease)
+  first.send = (_message, callback) => callback(new Error("Channel closed"))
+  first.claim()
+  assert.equal(second.claim(), true)
+  second.emit("message", { type: "moyai:computer:release" })
+  first.send = () => { throw new Error("Channel closed") }
+  first.claim()
+  assert.equal(second.claim(), true)
+})
+
+test("separate local runner processes share the launcher's desktop lease", { timeout: 10000 }, async t => {
+  const home = await mkdtemp(join(tmpdir(), "moyai-computer-lease-"))
+  const runner = join(home, "runner.mjs")
+  await writeFile(runner, `import { createServer } from "node:http"
+import { randomUUID } from "node:crypto"
+createServer((req, res) => {
+  if (req.url === "/claim") {
+    const requestId = randomUUID()
+    const timer = setTimeout(() => { process.off("message", answer); res.writeHead(504).end() }, 1000)
+    function answer(message) {
+      if (message.type !== "moyai:computer:lease" || message.requestId !== requestId) return
+      clearTimeout(timer)
+      process.off("message", answer)
+      res.end(JSON.stringify(message))
+    }
+    process.on("message", answer)
+    process.send({ type: "moyai:computer:claim", requestId })
+  } else {
+    if (req.url === "/release") process.send({ type: "moyai:computer:release" })
+    if (req.url === "/disconnect") process.disconnect()
+    res.end("{}")
+  }
+}).listen(process.env.PORT, "127.0.0.1")`)
+  const sandboxes = new LocalSandboxes(runner, home)
+  t.after(async () => {
+    await sandboxes.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const first = await sandboxes.allocate("first")
+  const second = await sandboxes.allocate("second")
+  const claim = async target => (await (await fetch(target.endpoint + "/claim")).json()).granted
+  assert.equal(await claim(first), true)
+  assert.equal(await claim(second), false)
+  await fetch(second.endpoint + "/release")
+  assert.equal(await claim(second), false)
+  await fetch(first.endpoint + "/release")
+  assert.equal(await claim(second), true)
+  await fetch(second.endpoint + "/disconnect")
+  assert.equal(await claim(first), true)
+})

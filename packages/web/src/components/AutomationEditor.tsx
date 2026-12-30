@@ -1,9 +1,9 @@
 import React from "react"
-import type { Automation, Bot, HarnessEntry } from "@moyai/shared"
+import { modelAvailableForHarness, workspaceDefaultModel, type Automation, type Bot, type HarnessEntry } from "@moyai/shared"
 import { useMutation } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
-import { modelAfterHarnessChange, suggestedModels } from "../modelSelection"
+import { modelAfterHarnessChange, modelLabel, suggestedModels } from "../modelSelection"
 import { automationScheduleLabel, DAYS } from "./automationState"
 import { HarnessLogo } from "./HarnessLogo"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
@@ -96,13 +96,14 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
     : time ? automationScheduleLabel({ triggerType: "cron", webhookProvider: null, cronExpression: scheduleExpression }) : "Choose a time for this schedule"
   const scheduleTimezone = editing?.triggerType === "cron" ? editing.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone
 
-  const offered = listsReady ? models : []
+  const offered = listsReady ? models.filter(model => modelAvailableForHarness(model, harnessId)) : []
   const suggested = suggestedModels(offered, harnessId)
+  const defaultModel = defaults && workspaceDefaultModel(defaults.modelId, harnessId, models)
   const modelOptions = [
-    { value: "", label: defaults?.modelId ? `Workspace default (${defaults.modelId})` : "Workspace default" },
-    ...[...new Set([modelId, editing?.modelId ?? ""])].filter(id => id && !offered.some(model => model.id === id)).map(id => ({ value: id, label: id })),
-    ...suggested.map(({ id }) => ({ value: id, label: id, group: "Suggested" })),
-    ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: id, group: "All models" })),
+    { value: "", label: defaultModel ? `Workspace default (${modelLabel(defaultModel)})` : "Workspace default" },
+    ...[...new Set([modelId, editing?.modelId ?? ""])].filter(id => id && !models.some(model => model.id === id)).map(id => ({ value: id, label: modelLabel(id) })),
+    ...suggested.map(({ id }) => ({ value: id, label: modelLabel(id), group: "Suggested" })),
+    ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: modelLabel(id), group: "All models" })),
   ]
 
   function save(event: React.FormEvent) {

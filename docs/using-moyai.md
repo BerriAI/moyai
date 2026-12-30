@@ -2,9 +2,24 @@
 
 Everyday features for people working in Moyai sessions: watching the sandbox desktop, skills and connectors, session search, bot chats and automations, and calling other models from scripts.
 
+Start local Moyai in your terminal with `npm run moyai`. The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
+
+Chats, history, preferences, and valid gateway sign-ins survive restarts in `~/.moyai` (or your `MOYAI_HOME`). A turn interrupted by shutdown stays interrupted; send a message to continue it.
+
+Local Moyai remembers your agents, their connections, and your default agent. First-run setup offers **Claude Code**, **Codex**, **Antigravity**, and **GitHub Copilot**. Choose any combination, then choose how each agent connects:
+
+- **Keep its current setup** uses that CLI's existing sign-in, subscription, or custom endpoint. The CLI must be installed on your `PATH`; detecting it does not verify sign-in or account access. Sign in with the CLI first if needed.
+- **Use Moyai gateway settings** connects that agent to a shared AI gateway or to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` from your environment. Moyai includes the Claude Code and Codex adapters for a fresh setup; install Antigravity (`agy`) or GitHub Copilot (`copilot`) separately.
+
+You can keep an existing Claude Code subscription while using a gateway for Codex, or use the gateway for an already installed agent's Moyai sessions. A gateway is optional, and setup asks for its connection details only once when needed. Run `npm run moyai -- --setup` to change your choices.
+
+With an SSO gateway in use, the browser opens its sign-in flow directly and the first signed-in person becomes the local workspace owner automatically. There is no separate **Become admin** step. Your gateway may still ask you to sign in, choose a team, or approve access.
+
 ## Computer
 
-In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, take control, and return it to the harness. [Try a handoff or test the runner image](computer.md).
+In a Codex or Claude Code chat, **Computer** uses the machine where Moyai runs. Starting Moyai locally on macOS 14 or later lets it operate your actual apps and existing browser. Open **Computer → Set up computer access** to grant **Open Computer Use** Accessibility and Screen Recording permissions, then choose **Check access**. The terminal command `npm run moyai -- --computer-setup` opens the same setup. This also enables computer tools in the terminal interface.
+
+Hosted sandbox sessions have a separate Linux desktop you can watch, take control of, and return to the harness. [Set up local access, try a sandbox handoff, or test the runner image](computer.md).
 
 ## Skills and connectors
 

@@ -16,6 +16,8 @@ import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { LocalStore } from "./db/local-store.js"
+import { recoverLocalSessions } from "./runtime/local-recovery.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
@@ -95,6 +97,10 @@ import {
 export interface ServerDeps {
   config?: AppConfig
   store?: Store
+  /** The local launcher's private data folder; hosted deployments use DATABASE_URL. */
+  localDataDir?: string
+  /** Original provider environment, delegated only to explicitly selected local existing agents. */
+  localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
   storage?: CheckpointStorage
   github?: GitHubAccess
@@ -124,7 +130,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     connectionString: config.databaseUrl,
     max: config.databasePoolMax,
   }) : undefined
-  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
+  const localStore = !deps.store && !mainPool && deps.localDataDir
+    ? await LocalStore.open(resolve(deps.localDataDir, "store.bin")) : undefined
+  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : localStore ?? new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
   const postHogFeedback = new PostHogFeedback(config, store)
@@ -150,6 +158,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  if (localStore) await recoverLocalSessions(store)
   const runtimeSettings = new RuntimeSettings(config, store)
   await runtimeSettings.load().catch(err => {
     console.warn("Failed to load runtime settings at startup; using defaults:", err instanceof Error ? err.message : String(err))
@@ -210,6 +219,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     workloadIdentity,
     sandboxRegistry,
     runtimeSettings,
+    config.localWorkspace ? deps.localHarnessEnv : undefined,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(

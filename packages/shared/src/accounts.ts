@@ -63,6 +63,8 @@ export type EntraConnectResult = { status: "pending" } | { status: "connected"; 
 
 export interface AuthOptions {
   mode: string
+  /** A local launcher opens the configured gateway sign-in directly. */
+  localWorkspace?: boolean
   setupRequired: boolean
   passwordSignIn: boolean
   ssoSignIn: boolean

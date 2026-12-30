@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import { createServer } from "node:net"
 import { join } from "node:path"
+import { ComputerLease } from "./computer-lease.mjs"
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -27,6 +28,7 @@ const RUNNER_SETTING = /^MOYAI_(INTERNAL_URL|PUBLIC_URL|ALLOWED_GATEWAY_HOSTS|AL
 export class LocalSandboxes {
   #runners = new Map()
   #children = new Set()
+  #computer = new ComputerLease()
 
   /** `quiet` keeps runner warnings off a terminal that an app is drawing on. */
   constructor(runner, home, quiet = false) {
@@ -47,8 +49,9 @@ export class LocalSandboxes {
       const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !SERVER_SETTING.test(name) || RUNNER_SETTING.test(name)))
       const child = spawn(process.execPath, [this.runner], {
         env: { ...inherited, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true", MOYAI_RUNNER_LOCAL_KEY: key },
-        stdio: ["ignore", "ignore", this.quiet ? "ignore" : "inherit"],
+        stdio: ["ignore", "ignore", this.quiet ? "ignore" : "inherit", "ipc"],
       })
+      this.#computer.attach(child)
       this.#children.add(child)
       child.once("exit", () => {
         this.#children.delete(child)
@@ -105,11 +108,13 @@ export class LocalSandboxes {
 
   /** Signals every runner at once, for when the process is already exiting. */
   kill() {
+    this.#computer.close()
     for (const child of this.#children) child.kill()
   }
 
   /** Stops every runner and waits for each to exit. */
   async close() {
+    this.#computer.close()
     const runners = [...this.#runners.values()]
     this.#runners.clear()
     await Promise.all(runners.map(async starting => {

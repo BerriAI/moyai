@@ -24,7 +24,8 @@ Options:
   -v, --version
   -h, --help
 
-MOYAI_URL overrides the saved address. MOYAI_NO_BROWSER=1 prints the sign-in link without opening it.
+In the interactive terminal, /ui opens the browser UI without closing the CLI.
+MOYAI_URL overrides the saved address. MOYAI_NO_BROWSER=1 prints browser links without opening them.
 The sign-in is kept in ~/.config/moyai/cli.json.
 `
 
@@ -51,7 +52,7 @@ async function signedIn(address?: string, force = false): Promise<Me> {
   }
   if (!force) {
     try { return await client.me() } catch (error) { if (!(error instanceof SignedOut)) throw error }
-    // Local Moyai forgets sign-ins when it stops, so it asks for one even when output is piped.
+    // The local launcher may request sign-in even when the command's output is piped.
     if (!interactive && process.env.MOYAI_SIGN_IN_PIPED !== "true") throw new SignedOut()
   }
   const done = await client.signIn(url => process.stderr.write(`Opening your browser to sign in to ${client.host}.\nIf it doesn’t open, visit:\n\n  ${theme.accent(url)}\n\nWaiting for you to approve…\n`))

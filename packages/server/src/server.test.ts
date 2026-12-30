@@ -14,7 +14,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES } from "@moyai/shared"
+import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES, TEST_PASSWORD_TOOL } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -1248,6 +1248,99 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await store.getRun(run.id))?.status, "completed")
     const events = await store.listEvents(sessionId)
     assert.ok(events.some(event => event.runId === run.id && event.kind === "sandbox_resumed"))
+  })
+
+  it("saves an idle workspace while its sandbox keeps running, and restores it when the sandbox is lost", async t => {
+    let checkpoints = 0
+    const { server, createSource, send, workspaceFor } = await harnessSwitchFixture(t, async () => { checkpoints++ })
+    const sessionId = await createSource("Start work")
+    const workspace = await workspaceFor(sessionId)
+    await writeFile(join(workspace, "ticket-notes.md"), "The customer's exact words")
+    const before = (await server.store.getSession(sessionId))!
+
+    // Too soon after the turn: a quick follow-up should not have to wait for a save.
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(checkpoints, 0)
+
+    const lastActiveAt = new Date(Date.now() - 60_000).toISOString()
+    await server.store.updateSession(sessionId, { lastActiveAt })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(checkpoints, 1)
+    const saved = (await server.store.getSession(sessionId))!
+    assert.ok(saved.latestCheckpointKey)
+    assert.equal(saved.status, "idle")
+    assert.equal(saved.sandboxId, before.sandboxId)
+    assert.equal(saved.nativeSessionId, before.nativeSessionId)
+    assert.equal(saved.checkpointNativeSessionId ?? null, before.nativeSessionId)
+    // The save is not activity, so it does not postpone the release.
+    assert.equal(saved.lastActiveAt, lastActiveAt)
+
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(checkpoints, 1, "an unchanged session is saved once")
+
+    // The sandbox dies before the idle timeout, taking its files with it.
+    await rm(join(workspace, "ticket-notes.md"))
+    await server.store.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, sandboxBootId: null, status: "paused" })
+    await send(sessionId, "What did the customer ask for?")
+    assert.equal(await readFile(join(await workspaceFor(sessionId), "ticket-notes.md"), "utf8"), "The customer's exact words")
+  })
+
+  it("stops live saves of a workspace that is too large and still releases it on the idle timeout", async t => {
+    let checkpoints = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async reply => {
+      if (++checkpoints <= 1) await reply.status(413).send({ error: "too large" })
+    })
+    const sessionId = await createSource("Start work")
+    for (const idleMs of [90_000, 60_000]) {
+      await server.store.updateSession(sessionId, { lastActiveAt: new Date(Date.now() - idleMs).toISOString() })
+      assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+      const current = (await server.store.getSession(sessionId))!
+      assert.equal(current.status, "idle")
+      assert.equal(current.idleCheckpointRetry ?? null, null, "a failed live save must not delay the release")
+      // Kept with the session, so another server or a restarted one does not build the archive again.
+      assert.equal(current.liveSaveRefusedFor, current.sandboxId)
+      assert.equal(checkpoints, 1)
+    }
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    assert.equal(await server.orchestrator.reapIdleSessions(), 1)
+    assert.equal((await server.store.getSession(sessionId))?.status, "paused")
+  })
+
+  it("retries a live save the runner refused as busy, and keeps the workspace reachable during one", async t => {
+    let checkpoints = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async reply => {
+      if (++checkpoints <= 1) await reply.status(409).send({ error: "Workspace busy", code: "STALE_WRITER" })
+    })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(Date.now() - 60_000).toISOString() })
+    await server.orchestrator.reapIdleSessions()
+    assert.equal((await server.store.getSession(sessionId))?.latestCheckpointKey ?? null, null)
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(checkpoints, 2)
+    const saved = (await server.store.getSession(sessionId))!
+    assert.ok(saved.latestCheckpointKey)
+
+    // The desktop stays reachable during a live save, which leaves the agent's processes running.
+    const saving = { ...saved, status: "checkpointing" as const }
+    assert.ok(await server.orchestrator.computerTarget({ ...saving, checkpointKeepsSandbox: true }))
+    assert.equal(await server.orchestrator.computerTarget({ ...saving, checkpointKeepsSandbox: false }), undefined)
+  })
+
+  it("does not delay the release after a live save is abandoned", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const abandoned = { status: "checkpointing" as const, checkpointStartedAt: new Date(Date.now() - 60 * 60_000).toISOString() }
+    await server.store.updateSession(sessionId, { ...abandoned, checkpointKeepsSandbox: true })
+    await server.orchestrator.reapIdleSessions()
+    let current = (await server.store.getSession(sessionId))!
+    assert.equal(current.status, "idle")
+    assert.equal(current.idleCheckpointRetry ?? null, null)
+
+    await server.store.updateSession(sessionId, { ...abandoned, checkpointKeepsSandbox: false })
+    await server.orchestrator.reapIdleSessions()
+    current = (await server.store.getSession(sessionId))!
+    assert.equal(current.status, "idle")
+    assert.equal(current.idleCheckpointRetry?.failures, 1)
   })
 
   it("renews without reaping a zero-idle-timeout sandbox while a durable turn is queued", async t => {
@@ -4594,7 +4687,9 @@ describe("stale approval expiry", () => {
 
   it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {
     let approvalId = "ap-always"
-    const turns: Array<{ permissionMode?: string }> = []
+    let toolName = "bash"
+    const turns: Array<{ permissionMode?: string; computerKey?: string }> = []
+    const ownerKeys: unknown[] = []
     const decisions: Array<Record<string, unknown>> = []
     let stream: ServerResponse | undefined
     const runner = createHttpServer(async (req, res) => {
@@ -4603,6 +4698,7 @@ describe("stale approval expiry", () => {
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}
       if (req.url === `/approvals/${approvalId}/decide`) {
         decisions.push(body)
+        ownerKeys.push(req.headers["x-moyai-computer"])
         res.end(JSON.stringify({ ok: true }))
         stream?.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
         return
@@ -4612,7 +4708,7 @@ describe("stale approval expiry", () => {
       res.writeHead(200, { "content-type": "application/x-ndjson" })
       if (body.permissionMode !== "ask") return void res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
       stream = res
-      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName: "bash", summary: "execute", input: {} }) + "\n")
+      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName, summary: "execute made-up", input: {} }) + "\n")
     })
     await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
     t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
@@ -4640,6 +4736,27 @@ describe("stale approval expiry", () => {
 
     const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
     assert.equal(patched.statusCode, 200, patched.body)
+
+    // Always allow on a fake password approves that password and nothing else.
+    approvalId = "ap-test-password"
+    toolName = TEST_PASSWORD_TOOL
+    const password = await send("password")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const narrowed = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(narrowed.statusCode, 200, narrowed.body)
+    assert.deepEqual([decisions.at(-1)?.approved, decisions.at(-1)?.always], [true, false])
+    assert.ok(turns.at(-1)?.computerKey)
+    assert.equal(ownerKeys.at(-1), turns.at(-1)?.computerKey, "the decision proves it came from the control plane")
+    assert.equal((await server.store.getSession(session.id))?.permissionMode, "ask")
+    await settle(password)
+    // Teammates in a shared session can read its events, but not its approvals.
+    assert.match((await server.store.getApproval(approvalId))!.summary, /made-up/)
+    const log = JSON.stringify(await server.store.listEvents(session.id))
+    assert.match(log, /ap-test-password/)
+    assert.doesNotMatch(log, /made-up/)
+
+    approvalId = "ap-always"
+    toolName = "bash"
     const asking = await send("ask")
     for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
     assert.equal(turns.at(-1)?.permissionMode, "ask")
@@ -4666,6 +4783,16 @@ describe("stale approval expiry", () => {
     assert.equal(decisions.at(-1)?.always, false)
     assert.equal((await server.store.getApproval(approvalId))?.always, false, "Allow once never records Always allow")
     await settle(governed)
+
+    // A client that still offers Always allow must not lose the approval of a fake password where YOLO is off.
+    approvalId = "ap-governed-password"
+    toolName = TEST_PASSWORD_TOOL
+    const governedPassword = await send("governed password")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const allowed = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(allowed.statusCode, 200, allowed.body)
+    assert.deepEqual([decisions.at(-1)?.approved, decisions.at(-1)?.always], [true, false])
+    await settle(governedPassword)
   })
 
   for (const race of ["no decision", "late 404", "early 404"]) it(race === "no decision"

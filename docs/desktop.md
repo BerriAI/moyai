@@ -2,9 +2,37 @@
 
 The Moyai desktop app opens your existing deployment in its own macOS window. It loads the web UI from the server, so web changes reach the app when you deploy. It adds notifications, a badge, keyboard shortcuts and `moyai://sessions/<id>` links.
 
+## Install it on your Mac
+
+You need Git and Node.js 22 or later.
+
+```sh
+git clone https://github.com/BerriAI/moyai.git
+cd moyai
+npm run desktop:install
+```
+
+This builds the app on your Mac, puts it in `/Applications` and opens it. Enter your Moyai address when the app asks. After that, open Moyai like any other app.
+
+If you cannot write to `/Applications`, install to your own folder:
+
+```sh
+mkdir -p ~/Applications
+MOYAI_INSTALL_DIR=~/Applications npm run desktop:install
+```
+
+To update, quit Moyai with Cmd+Q, then run this in the same `moyai` folder:
+
+```sh
+git pull
+npm run desktop:install
+```
+
+To uninstall, quit Moyai and move it from the Applications folder to the Trash.
+
 ## Run it from source
 
-On a Mac with Node.js 22 or later, from the repository root:
+To try the app without installing it, on a Mac with Node.js 22 or later, from the repository root:
 
 ```sh
 npm run desktop

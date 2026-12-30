@@ -31,7 +31,7 @@ const openPullRequestInputSchema = {
     invalid_type_error: `Expected a string (use ${prPathGuidance})`,
   }).min(1, `Expected a nonempty path (use ${prPathGuidance})`).describe(`Use ${prPathGuidance}.`),
   repository: GitRepoName.describe("Repository from .moyai/repositories.json: GitHub owner/name, or GitLab host/group/project"),
-  branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
+  branch: z.string().min(1).describe("The branch checked out at path (must not be the default branch). To publish several branches, switch the checkout and call once per branch, not in parallel."),
   commit: z.string({
     errorMap: (issue, ctx) => {
       if (issue.code === "invalid_type") {

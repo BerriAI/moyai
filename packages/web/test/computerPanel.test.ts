@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { createServer } from "vite"
 
@@ -8,7 +8,7 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-test("a hidden Computer panel never restarts a subscription session", async t => {
+async function panel(t: TestContext) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
@@ -45,6 +45,11 @@ test("a hidden Computer panel never restarts a subscription session", async t =>
   const container = document.querySelector("#root")!
   const root = createRoot(container)
   cleanup.push(() => act(async () => root.unmount()))
+  return { streams, container, root, ComputerPanel }
+}
+
+test("a hidden Computer panel never restarts a subscription session", async t => {
+  const { streams, container, root, ComputerPanel } = await panel(t)
   let release = (_: boolean) => {}
   const released = new Promise<boolean>(resolve => { release = resolve })
   const computer = {
@@ -96,4 +101,71 @@ test("a hidden Computer panel never restarts a subscription session", async t =>
   await act(async () => release(true))
   assert.equal(button("Claude via Claude Code")!.disabled, false)
   assert.equal(container.querySelector("[role=status]")!.textContent, "View only")
+})
+
+
+test("the local Computer panel sets up access to this Mac without starting a remote desktop", async t => {
+  const { streams, container, root, ComputerPanel } = await panel(t)
+  const actions: string[] = []
+  const changes: boolean[] = []
+  const computer = {
+    state: {
+      subscriptions: true, available: true, running: true, controlled: false, recording: false, request: null,
+      media: [{ id: "capture", kind: "screenshot", createdAt: "2026-01-01T12:00:00Z" }],
+      local: { platform: "macos", permissions: "unknown", message: "" },
+    },
+    supported: true, open: true, show(value: boolean) { changes.push(value) }, expanded: false, setExpanded() {}, error: "", busy: false,
+    async sync(action?: { action: string }) { if (action) actions.push(action.action); return true },
+  }
+  const render = () => act(async () => {
+    const props = { computer, session: { id: "session", writerEpoch: 1 } } as unknown as Parameters<typeof ComputerPanel>[0]
+    root.render(React.createElement(ComputerPanel, props))
+  })
+  const button = (label: string) => [...container.querySelectorAll("button")].find(item => item.textContent === label)
+
+  await render()
+  assert.match(container.textContent!, /This Mac/)
+  assert.match(container.textContent!, /apps running on this Mac, including your current browser/)
+  assert.match(container.textContent!, /hasn’t been checked yet/)
+  assert.match(container.textContent!, /Screenshot at/)
+  assert.deepEqual(streams, [])
+  assert.equal(container.querySelector(".desktop-stage"), null)
+  assert.equal(container.querySelector("[aria-label='Personal subscriptions']"), null)
+  for (const label of ["Take control", "Open desktop", "Screenshot", "Record", "Claude via Claude Code", "ChatGPT via Codex"]) {
+    assert.equal(button(label), undefined, label)
+  }
+  assert.deepEqual(actions, [], "rendering the local panel must not request native permissions")
+  await act(async () => button("Set up computer access")!.click())
+  await act(async () => button("Check access")!.click())
+  assert.deepEqual(actions, ["permissions", "open"])
+
+  computer.state.local.permissions = "required"
+  computer.state.local.message = "Enable Screen Recording for Open Computer Use."
+  await render()
+  assert.match(container.querySelector("[role=status]")!.textContent!, /needs permission/)
+  assert.match(container.textContent!, /Enable Screen Recording for Open Computer Use/)
+  assert.ok(button("Set up computer access"))
+
+  computer.busy = true
+  await render()
+  assert.equal(button("Set up computer access")!.disabled, true)
+  assert.equal(button("Check access")!.disabled, true)
+  assert.match(container.querySelector("[role=status]")!.textContent!, /Updating computer access/)
+
+  computer.busy = false
+  computer.error = "Could not check access. Try again."
+  await render()
+  assert.equal(container.querySelector("[role=alert]")!.textContent, computer.error)
+  assert.equal(button("Check access")!.disabled, false)
+
+  computer.error = ""
+  computer.state.local.permissions = "granted"
+  computer.state.local.message = ""
+  await render()
+  assert.match(container.querySelector("[role=status]")!.textContent!, /access is ready/)
+  assert.equal(button("Set up computer access"), undefined)
+  assert.ok(button("Check access"))
+  assert.deepEqual(streams, [])
+  await act(async () => (container.querySelector("[aria-label='Close computer']") as HTMLButtonElement).click())
+  assert.deepEqual(changes, [false])
 })

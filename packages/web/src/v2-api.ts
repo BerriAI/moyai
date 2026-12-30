@@ -106,6 +106,7 @@ export interface GitProviderAdminInput {
 }
 
 export interface ModelItem {
+  harnessIds?: string[]
   id: string
   provider: string
   /** True for LiteLLM auto routers, which pick the underlying model per request. */
@@ -308,7 +309,7 @@ export const api = {
   saveA2AGatewayOptions: (body: A2AGatewayOptionsInput) =>
     req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway", { method: "PUT", body: JSON.stringify(body) }),
   resetA2AGatewayOptions: () => req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway", { method: "DELETE" }),
-  startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
+  startGatewayLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/litellm/start", { method: "POST", signal }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {
     signingOut = true
