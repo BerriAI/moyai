@@ -69,6 +69,16 @@ export const SandboxNetworkSchema = z.object({
 })
 export type SandboxNetwork = z.infer<typeof SandboxNetworkSchema>
 
+/** What an allowlist can say in place of the hosts a tool needs. */
+const NETWORK_PRESETS: Readonly<Record<string, readonly string[]>> = {
+  github: ["github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com"],
+  npm: ["registry.npmjs.org"],
+  pypi: ["pypi.org", "files.pythonhosted.org"],
+}
+
+export const allowedHosts = ({ egressAllowlist }: SandboxNetwork): string[] =>
+  egressAllowlist.flatMap(entry => Object.hasOwn(NETWORK_PRESETS, entry) ? NETWORK_PRESETS[entry]! : [entry])
+
 export const SandboxLifecycleSchema = z.object({
   cleanupMode: z.enum(["idle_timeout", "after_turn"]).default("idle_timeout"),
   idleTimeoutSeconds: z.number().int().min(30).default(900),

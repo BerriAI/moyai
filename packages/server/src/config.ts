@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, SandboxNetworkSchema, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -135,6 +135,8 @@ const ConfigSchema = z.object({
   // compatible ready warm sandbox appears; create falls back to one per turn.
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   sandboxImage: z.string().optional(),
+  // The network rules of every sandbox type that has none of its own.
+  sandboxNetwork: SandboxNetworkSchema.strict().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
@@ -301,6 +303,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
+    sandboxNetwork: env.MOYAI_SANDBOX_NETWORK ? JSON.parse(env.MOYAI_SANDBOX_NETWORK) : undefined,
     sandboxTestServices: sandboxTestServices(env),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,

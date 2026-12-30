@@ -77,6 +77,12 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Optional sandbox image ref override; empty uses the resolved server image.
   sandboxImage: ""
+  # What every sandbox may reach, unless its sandbox type has its own network rules. Moyai and LiteLLM are
+  # always reachable. Empty allows everything. An entry is a host, a CIDR, or one of github, npm, and pypi.
+  # network:
+  #   mode: restricted
+  #   egressAllowlist: [github, npm, pypi, internal-api.example.com]
+  network: {}
   # Enable only after all server replicas and the rollback target send sandbox IDs.
   requireRunnerSandboxId: false
   # Set to at least 17 when the cluster can hold two reserves during a rollout.

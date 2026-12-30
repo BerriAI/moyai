@@ -206,6 +206,10 @@ spec:
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ include "moyai.sandboxImage" . | quote }}
+            {{- with .Values.opensandbox.network }}
+            - name: MOYAI_SANDBOX_NETWORK
+              value: {{ toJson . | quote }}
+            {{- end }}
             {{- if ne .Values.opensandbox.readyReserve nil }}
             - name: MOYAI_OPENSANDBOX_READY_RESERVE
               value: {{ .Values.opensandbox.readyReserve | quote }}

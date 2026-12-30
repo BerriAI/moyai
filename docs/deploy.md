@@ -166,7 +166,18 @@ EOF
 
 Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. The Moyai and sandbox Pods both need access to `ghcr.io` to pull the published image.
 
-If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
+To limit what sandboxes can reach, state it once in the Moyai values. OpenSandbox then blocks every other host, by name and by IP address:
+
+```yaml
+opensandbox:
+  network:
+    mode: restricted
+    egressAllowlist: [github, npm, pypi, internal-api.example.com]
+```
+
+Moyai, LiteLLM, and the checkpoint store are always allowed. A sandbox type with its own `network` rules uses those instead. See [Sandbox Plugins](sandbox-plugins.md) for the entries. New sandboxes get a changed rule, and a running one keeps the rule it started with. This needs `[egress]` in the OpenSandbox server config, which its chart sets. It doesn't apply to static runners (`opensandbox.staticEndpoints`).
+
+If you restrict sandbox egress outside Moyai instead, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
 
 #### Pull runner images from a private registry
 

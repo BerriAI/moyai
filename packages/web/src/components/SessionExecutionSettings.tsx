@@ -1461,8 +1461,8 @@ function CreateSandboxDialog({ open, templates, onClose, onCreated }: {
       <Field label="Node pool (optional)">
         <input placeholder="finance-sandboxes" value={nodePool} onChange={e => setNodePool(e.target.value)} />
       </Field>
-      <Field label="Egress allowlist (optional)" hint="Comma-separated hostnames or CIDRs. Leave blank for default egress.">
-        <input placeholder="internal-api.corp.local, pypi.org" value={egress} onChange={e => setEgress(e.target.value)} />
+      <Field label="Egress allowlist (optional)" hint="Comma-separated hosts, CIDRs, or github, npm, and pypi. Leave blank to use this deployment’s rules.">
+        <input placeholder="github, npm, internal-api.corp.local" value={egress} onChange={e => setEgress(e.target.value)} />
       </Field>
     </form>
   </ManagementDialog>
