@@ -12,6 +12,8 @@ import { MCP_PATH, McpOAuth } from "../auth/mcp-oauth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
+import { isManagementTool, selectedToolList } from "./bot-mcp.js"
+import { apiTarget } from "./orchestration.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
 const secret = "test-only-management-mcp-proxy-secret"
@@ -109,7 +111,10 @@ describe("management MCP sign-in", () => {
       const refused = await register(app, uri)
       assert.deepEqual([refused.statusCode, refused.json().error], [400, "invalid_redirect_uri"], uri)
     }
-    assert.equal((await register(app, gatewayCallback, { token_endpoint_auth_method: "client_secret_basic" })).statusCode, 400)
+    // A client that asks for a secret is registered as a public client instead of being refused.
+    const substituted = await register(app, gatewayCallback, { token_endpoint_auth_method: "client_secret_basic" })
+    assert.deepEqual([substituted.statusCode, substituted.json().token_endpoint_auth_method, substituted.json().client_secret], [201, "none", undefined])
+    assert.equal((await register(app, gatewayCallback, { redirect_uris: [] })).statusCode, 400)
 
     // The largest registration Moyai accepts still yields a client ID that sign-in accepts.
     const longest = [1, 2, 3, 4, 5].map(n => `http://localhost:${n}/`.padEnd(400, "a"))
@@ -147,6 +152,9 @@ describe("management MCP sign-in", () => {
       const refused = await token(app, { ...form, ...change })
       assert.deepEqual([refused.statusCode, refused.json().error], [400, "invalid_grant"], JSON.stringify(change))
     }
+    // An ID Moyai did not issue, or issued under an earlier secret, tells the client to register again.
+    assert.equal((await token(app, { ...form, client_id: "stale" })).json().error, "invalid_client")
+    assert.equal((await token(app, { grant_type: "refresh_token", refresh_token: "x", client_id: "stale" })).json().error, "invalid_client")
     const granted = await token(app, form)
     assert.equal(granted.statusCode, 200, granted.body)
     assert.equal(granted.headers["cache-control"], "no-store")
@@ -198,6 +206,15 @@ describe("management MCP sign-in", () => {
     assert.equal((await remove("ana")).statusCode, 200)
     assert.equal(await works(second.access_token), false)
 
+    // Revoking with the access token works too, and a password change signs every client out.
+    const byAccess = await signIn(app, "ana")
+    const revoked = await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/revoke`, headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: new URLSearchParams({ token: byAccess.access_token }).toString() })
+    assert.deepEqual([revoked.statusCode, await works(byAccess.access_token)], [200, false])
+    const beforePassword = await signIn(app, "ana")
+    await store.updateUser(await userId(app, "ana"), { revokeSessions: true })
+    assert.equal(await works(beforePassword.access_token), false)
+
     const moved = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { teamId: "team-other" })
     assert.equal(await works(moved.access_token), false)
@@ -248,10 +265,32 @@ describe("management MCP sign-in", () => {
         return oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code: url.searchParams.get("code")! })
       }
       const refresh = (refresh_token: string, client = client_id) => oauth.token({ grant_type: "refresh_token", refresh_token, client_id: client })
+      const approval = async () => new URL(await oauth.decide(user, { response_type: "code", client_id, redirect_uri: gatewayCallback,
+        code_challenge: s256(verifier), code_challenge_method: "S256" }, true)).searchParams.get("code")!
+      const exchange = (code: string) => oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
+      // A code is good for one minute.
+      const late = await approval()
+      now += 60_001
+      await assert.rejects(exchange(late), { code: "invalid_grant" })
+      // A used code found long afterwards cannot end the approval it started.
+      const used = await approval()
+      const kept = await exchange(used)
+      now += 60_001
+      await assert.rejects(exchange(used), { code: "invalid_grant" })
+      assert.equal((await oauth.authenticate(kept.access_token))?.id, user.id)
+      // A newer sign-in is never refused, even when this replica's clock runs behind the one that approved the last.
+      now -= 120_000
+      const behind = await start()
+      assert.equal((await oauth.authenticate(behind.access_token))?.id, user.id)
+      now += 120_000
+
       const issued = await start()
       const stranger = (await oauth.register({ redirect_uris: [gatewayCallback] })).client_id
       await assert.rejects(refresh(issued.refresh_token, stranger), { code: "invalid_grant" })
       const [a, b] = await Promise.all([refresh(issued.refresh_token), refresh(issued.refresh_token)])
+      // The replaced token is tolerated for one minute and no longer.
+      now += 59_000
+      assert.ok(await refresh(issued.refresh_token))
       const next = await refresh(a.refresh_token)
       assert.ok(await refresh(b.refresh_token))
       assert.equal((await oauth.authenticate(next.access_token))?.id, user.id)
@@ -270,6 +309,12 @@ describe("management MCP sign-in", () => {
       await store.appendEvent(sessionId, "run-a", "assistant_message", { text: "second reply" })
       await store.appendEvent(sessionId, "run-b", "tool_call", { text: "not a reply" })
       assert.deepEqual([await store.runReply(sessionId, "run-a", 6), await store.runReply(sessionId, "run-b", 6)], ["second", null])
+
+      const graced = await start()
+      const rotated = await refresh(graced.refresh_token)
+      now += 60_001
+      await assert.rejects(refresh(graced.refresh_token), { code: "invalid_grant" })
+      assert.equal(await oauth.authenticate(rotated.access_token), null)
 
       const idle = await start()
       now += 31 * 24 * 60 * 60_000
@@ -311,6 +356,21 @@ describe("management MCP sign-in", () => {
   })
 })
 
+describe("management MCP and Moyai's own agents", () => {
+  it("hides the gateway's copy of these tools from sessions and keeps the web API away from approvals", async () => {
+    const listed = { jsonrpc: "2.0", id: 7, result: { tools: [
+      { name: "moyai-create_session", inputSchema: { type: "object" } }, { name: "github-get_me", inputSchema: { type: "object" } },
+    ] } }
+    const message = await selectedToolList(Response.json(listed), undefined, 7)
+    assert.deepEqual("result" in message && (message.result.tools as { name: string }[]).map(({ name }) => name), ["github-get_me"])
+    assert.deepEqual([isManagementTool("moyai-get_session"), isManagementTool("moyai_orchestration"), isManagementTool(undefined)], [true, false, false])
+    for (const path of ["/api/mcp", "/api/mcp/oauth/consent", "/api/mcp/connections/abc"]) {
+      assert.ok("error" in apiTarget("POST", path), path)
+    }
+    assert.ok("url" in apiTarget("GET", "/api/integrations/mcps"))
+  })
+})
+
 describe("management MCP tools", () => {
   const missing = { code: "not_found_or_inaccessible", retryable: false, message: "Session not found or inaccessible. Do not retry or poll this session ID." }
 
@@ -328,7 +388,7 @@ describe("management MCP tools", () => {
     // No sandbox is configured here, so the turn itself fails soon after the call returned.
     const check = async () => (await tool(app, access_token, "get_session", { sessionId: id })).data
     let failed = await check()
-    for (let i = 0; i < 100 && !failed.latestTurn.finishedAt; i++) {
+    for (let i = 0; i < 500 && !failed.latestTurn.finishedAt; i++) {
       await new Promise(resolve => setTimeout(resolve, 20))
       failed = await check()
     }

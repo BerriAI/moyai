@@ -45,8 +45,8 @@ export class McpOAuthError extends Error {
 const Registration = z.object({
   client_name: z.string().optional(),
   redirect_uris: z.array(z.string().max(REDIRECT_URI_CHARS)).min(1).max(5),
-  // LiteLLM relays an empty value when its own caller left this out.
-  token_endpoint_auth_method: z.enum(["none", ""]).optional(),
+  // Whatever a client asks for, it is registered as a public client (RFC 7591, section 3.2.1).
+  token_endpoint_auth_method: z.string().max(64).optional(),
 })
 const Exchange = z.object({
   code: z.string().max(4096), client_id: z.string().max(MCP_CLIENT_ID_CHARS), redirect_uri: z.string().max(2048),
@@ -57,6 +57,8 @@ const Refresh = z.object({ refresh_token: z.string().max(4096), client_id: z.str
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url")
 const accountKey = (row: DirectoryUser) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch, row.teamId]))
 const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
+// Tells a client to register again, for example after the session secret changed.
+const invalidClient = () => new McpOAuthError("invalid_client", "This app isn’t registered with Moyai. Register it again.")
 
 function loopback(value: string): URL | null {
   if (!URL.canParse(value)) return null
@@ -191,13 +193,16 @@ export class McpOAuth {
     const input = parsed.data
     const ref = this.open("code", input.code)
     const client = this.box.open<Client>("client", input.client_id)
-    if (!ref || !client) throw invalidGrant()
+    if (!client) throw invalidClient()
+    if (!ref) throw invalidGrant()
     const now = this.now()
     let issued = false
     await this.update(ref, async (grant, store) => {
       if (!grant) return null
-      // A second exchange means the code leaked, so the tokens from the first one stop working too.
-      if (!grant.code || ref.expiresAt <= now) return null
+      // A second exchange while the code is still fresh means it leaked, so the tokens from the first one stop
+      // working too. An old code found later in a log or a browser history must not end a working approval.
+      if (!grant.code) return ref.expiresAt > now ? null : grant
+      if (ref.expiresAt <= now) return null
       if (grant.clientId !== client.id || grant.code.redirectUri !== input.redirect_uri
         || grant.code.challenge !== sha256(input.code_verifier) || !await this.currentUser(grant, store)) return grant
       issued = true
@@ -205,17 +210,14 @@ export class McpOAuth {
       return { ...rest, generation: 1, rotatedAt: now, expiresAt: now + IDLE_MS }
     })
     if (!issued) throw invalidGrant()
-    // One live approval per client: connecting again replaces the earlier one. Two exchanges at once agree on
-    // which approval is newer, so exactly one survives.
-    const newer = (a: { id: string; grant: Grant }, b: { id: string; grant: Grant }) =>
-      a.grant.createdAt - b.grant.createdAt || a.id.localeCompare(b.id)
+    // Connecting again replaces the client's earlier approvals. Only older ones are removed, so two exchanges
+    // at once cannot remove each other, and this one is never refused over a clock difference between replicas.
     const live = (await this.grants(ref.owner)).filter(other => other.grant.clientId === client.id && !other.grant.code)
     const mine = live.find(other => other.id === ref.id)
-    const winner = live.reduce<typeof mine>((best, other) => !best || newer(other, best) > 0 ? other : best, undefined)
     for (const other of live) {
-      if (other.id !== winner?.id) await this.update({ owner: ref.owner, id: other.id }, () => null)
+      const older = mine && (other.grant.createdAt - mine.grant.createdAt || other.id.localeCompare(mine.id)) < 0
+      if (older) await this.update({ owner: ref.owner, id: other.id }, () => null)
     }
-    if (!mine || winner?.id !== ref.id) throw invalidGrant()
     return this.issue(ref, 1)
   }
 
@@ -224,7 +226,8 @@ export class McpOAuth {
     if (!parsed.success) throw new McpOAuthError("invalid_request", "Expected a refresh token and client.")
     const ref = this.open("refresh", parsed.data.refresh_token)
     const client = this.box.open<Client>("client", parsed.data.client_id)
-    if (!ref || !client) throw invalidGrant()
+    if (!client) throw invalidClient()
+    if (!ref) throw invalidGrant()
     const now = this.now()
     let generation = 0
     await this.update(ref, async (grant, store) => {

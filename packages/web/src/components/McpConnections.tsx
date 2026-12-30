@@ -9,6 +9,7 @@ export function McpConnections() {
   const { data, error: loadError, refresh } = useLoad(api.mcpConnections)
   const [busy, setBusy] = React.useState<string>()
   const [error, setError] = React.useState("")
+  const [confirming, setConfirming] = React.useState<string>()
 
   async function disconnect(id: string) {
     setBusy(id)
@@ -18,6 +19,7 @@ export function McpConnections() {
       await refresh()
     } catch (err) { setError(errorMessage(err)) }
     setBusy(undefined)
+    setConfirming(undefined)
   }
 
   if (!data?.connections.length && !loadError && !error) return null
@@ -30,10 +32,15 @@ export function McpConnections() {
         <Plug size={21} aria-hidden="true" />
         <span className="connection-copy">
           <strong>{clientName}</strong>
-          <span className="management-status">Connected {new Date(createdAt).toLocaleDateString()}</span>
+          <span className="management-status">{confirming === id ? "It will need your approval to connect again."
+            : `Connected ${new Date(createdAt).toLocaleDateString()}`}</span>
         </span>
-        <Button variant="outline" size="sm" disabled={busy !== undefined} aria-label={`Disconnect ${clientName}`}
-          onClick={() => void disconnect(id)}>{busy === id ? "Disconnecting…" : "Disconnect"}</Button>
+        {confirming === id ? <>
+          <Button variant="ghost" size="sm" disabled={busy !== undefined} onClick={() => setConfirming(undefined)}>Cancel</Button>
+          <Button variant="destructive" size="sm" disabled={busy !== undefined} aria-label={`Confirm disconnecting ${clientName}`}
+            onClick={() => void disconnect(id)}>{busy === id ? "Disconnecting…" : "Disconnect"}</Button>
+        </> : <Button variant="outline" size="sm" disabled={busy !== undefined} aria-label={`Disconnect ${clientName}`}
+          onClick={() => setConfirming(id)}>Disconnect</Button>}
       </div>)}
     </div>
   </section>

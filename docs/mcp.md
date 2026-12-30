@@ -20,11 +20,11 @@ Rules the tools keep:
 - **Approvals.** A tool approval stays with the person. `get_session` lists `pendingApprovals` and the session URL, and nothing in this server can decide one.
 - **Incognito.** Incognito sessions and bots are invisible here, as they are to any agent acting for a person.
 - **Other people.** A session that belongs to someone else reads as `not_found_or_inaccessible`, exactly like one that does not exist.
-- **No recursion.** A Moyai agent that reaches this server through the gateway is refused. It has its own session tools.
+- **No recursion.** A Moyai agent has its own session tools and is refused here. Moyai hides and blocks `moyai-` tools on its MCP relay, and this server refuses any request that carries Moyai's `x-moyai-session-id` header. The gateway only passes that header on when the registration lists it in `extra_headers`, so keep that line.
 
 ## Connect through the LiteLLM gateway (recommended)
 
-This is how LiteCS is set up: the gateway holds each user's Moyai approval and forwards it, so people sign in once and the gateway applies its own access rules.
+The gateway holds each user's Moyai approval and forwards it, so people sign in once and the gateway applies its own access rules.
 
 1. Deploy Moyai and make `<MOYAI_PUBLIC_URL>/api/mcp` reachable by the gateway. Behind an access proxy, allow the gateway's requests to `/api/mcp`, `/api/mcp/oauth/*` and `/.well-known/*` without a browser login. Moyai authenticates them itself.
 2. As a gateway admin, register the server (`POST /v1/mcp/server`, or MCP Servers in the dashboard):
@@ -37,12 +37,13 @@ This is how LiteCS is set up: the gateway holds each user's Moyai approval and f
      "authorization_url": "https://moyai.example.com/connect/mcp",
      "token_url": "https://moyai.example.com/api/mcp/oauth/token",
      "registration_url": "https://moyai.example.com/api/mcp/oauth/register",
+     "extra_headers": ["x-moyai-session-id"],
      "allow_all_keys": false, "mcp_access_groups": ["<group that may start Moyai work>"]
    }
    ```
 
-   Keep the alias `moyai`: the gateway prefixes tools as `moyai-create_session`, and Moyai refuses `moyai-` tools from its own agents. Leaving the three URLs out also works when the gateway can reach Moyai's discovery documents. Explicit URLs avoid that dependency.
-3. The gateway registers itself with Moyai on first use and sends `<gateway>/callback`. Moyai accepts that callback for the AI gateway configured in **Settings → AI Gateway** (or `LITELLM_API_BASE`). Allow other HTTPS callbacks with `MOYAI_MCP_REDIRECT_URIS` or Helm `mcp.redirectUris`.
+   Keep the alias `moyai` and the `extra_headers` entry: the gateway prefixes tools as `moyai-create_session`, and Moyai refuses `moyai-` tools from its own agents. Leaving the three URLs out also works when the gateway can reach Moyai's discovery documents. Explicit URLs avoid that dependency.
+3. The gateway registers itself with Moyai on first use and sends `<gateway>/callback`. Moyai accepts that callback for the AI gateway URL configured in **Settings → AI Gateway** (or `LITELLM_API_BASE`). The gateway sends its own public URL, so when Moyai reaches the gateway at a different address, such as an in-cluster service name, add `https://<gateway public host>/callback` to `MOYAI_MCP_REDIRECT_URIS` or Helm `mcp.redirectUris`. Entries must be HTTPS.
 4. Each person opens the gateway's **My Connections**, connects **moyai**, and approves on Moyai's consent page. The gateway refreshes their token and forwards it as `Authorization: Bearer`.
 
 ### Claude Code
@@ -72,7 +73,7 @@ Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-kno
 ## Sign-in, tokens and revoking
 
 - The consent page asks the signed-in person to confirm the app name and callback. An agent acting for a person cannot approve.
-- Access tokens last 60 minutes. A refresh token lasts 30 days and rotates on each use. Using an older token a minute after its replacement ends the whole approval, and so does replaying an authorization code. Two near-simultaneous refreshes from one client are tolerated.
+- Access tokens last 60 minutes. A refresh token lasts 30 days and rotates on each use. Using a replaced refresh token more than a minute after its replacement, or one older than that at any time, ends the whole approval. So does replaying an authorization code within its one-minute life. Two near-simultaneous refreshes from one client are tolerated.
 - A person can end any approval under **Settings → Connections → Connected apps**. Connecting the same client again replaces its earlier approval.
 - Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`. Changing it signs every client out. Approvals are stored in the existing encrypted `gateway_grants` table, so there is no migration.
 - Deployments with a user directory (accounts, LiteLLM or proxy sign-in) check the person's directory row on every call. In dev mode the identity stays fixed.
