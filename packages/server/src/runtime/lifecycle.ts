@@ -63,7 +63,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
-import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
+import { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -581,6 +581,8 @@ export class SessionOrchestrator {
       const resources = config.blueprintResources?.[blueprint.id]
       const memoryLimit = resources?.memory ?? blueprint.memoryLimit
       const memoryRequest = resources?.memoryRequest ?? blueprint.memoryRequest
+      const ephemeralStorageLimit = resources?.ephemeralStorageLimit ?? blueprint.ephemeralStorageLimit
+      const ephemeralStorageRequest = resources?.ephemeralStorageRequest ?? blueprint.ephemeralStorageRequest
       this.blueprints.set(blueprint.id, {
         ...blueprint,
         cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
@@ -590,6 +592,11 @@ export class SessionOrchestrator {
         memoryRequest: memoryRequest !== undefined && memoryRequestExceedsLimit(memoryRequest, memoryLimit)
           ? memoryLimit
           : memoryRequest,
+        ephemeralStorageLimit,
+        ephemeralStorageRequest: ephemeralStorageRequest !== undefined && ephemeralStorageLimit !== undefined
+          && ephemeralStorageRequestExceedsLimit(ephemeralStorageRequest, ephemeralStorageLimit)
+          ? ephemeralStorageLimit
+          : ephemeralStorageRequest,
       })
     }
     this.bus.setMaxListeners(500)
