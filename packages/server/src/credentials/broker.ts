@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto"
 import type { Run, Session } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
+import { usesDirectory } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
@@ -54,12 +55,11 @@ export class CredentialBroker {
     gatewayMcpToken: typeof gateway.gatewayMcpToken) {
     const userId = await runPrincipal(this.store, run)
     const { env, redactions } = await this.github.workspaceEnv(session, run, repositories)
-    const botId = await secretsBot(this.store, run)
+    const botId = await secretsBot(this.store, run, usesDirectory(this.config))
+    const own = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
+    const bots = botId ? await this.botSecrets.read(botId) : {}
     // The runner takes one list. A bot's own secret wins over its owner's of the same name.
-    const personalSecrets = {
-      ...(userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}),
-      ...(botId ? await this.botSecrets.read(botId) : {}),
-    }
+    const personalSecrets = { ...own, ...bots }
     const { sessionSecret } = this.config
     const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32
       ? createHmac("sha256", sessionSecret)
@@ -76,7 +76,8 @@ export class CredentialBroker {
       },
       workspaceFiles: repositories.workspaceFiles,
       env,
-      redactions: [...Object.values(personalSecrets), ...redactions, ...(nativeStateKey ? [nativeStateKey] : [])],
+      // Both values of a shared name: the workspace may still hold the other from an earlier turn.
+      redactions: [...Object.values(own), ...Object.values(bots), ...redactions, ...(nativeStateKey ? [nativeStateKey] : [])],
     }
   }
 }

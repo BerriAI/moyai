@@ -111,8 +111,10 @@ export async function githubPrincipal(store: Store, run: Run) {
  * automation that still runs that bot, or a turn its owner is behind in their
  * own chat with it. The automation, bot and owner are read again here, so a run
  * that waited while one of them stopped being valid starts without the secrets.
+ * `directory` says whether everyone who signs in has an account, so a missing
+ * one was removed.
  */
-export async function secretsBot(store: Store, run: Run) {
+export async function secretsBot(store: Store, run: Run, directory: boolean) {
   const session = await store.getSession(run.sessionId)
   const policy = session && await BotPolicy.load(store, session)
   if (!policy) return null
@@ -122,9 +124,9 @@ export async function secretsBot(store: Store, run: Run) {
     return automation && automation.botId === bot.id && policy.canHoldSecrets(run.initiatorUserId, true) ? bot.id : null
   }
   if (!policy.canHoldSecrets(humanRunPrincipal(run)) || await inheritedTaskScope(store, run)) return null
-  // A saved timer can outlast its owner's account. Without sign-in the directory is empty.
+  // A saved timer can outlast its owner's account.
   const owner = await findDirectoryUser(store, bot.ownerId)
-  return (owner ? owner.disabled : (await store.listUsers()).length) ? null : bot.id
+  return (owner ? owner.disabled : directory) ? null : bot.id
 }
 
 /**

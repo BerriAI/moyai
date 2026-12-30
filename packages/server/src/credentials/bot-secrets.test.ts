@@ -13,7 +13,7 @@ const now = new Date().toISOString()
 
 async function fixture() {
   const store = new MemoryStore()
-  const config = loadConfig({ MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url") })
+  const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url") })
   const broker = new CredentialBroker(config, store, {} as never, {} as never)
   for (const id of ["owner", "teammate"]) {
     await store.createUser({
@@ -64,15 +64,16 @@ test("a bot's automation run holds the bot's secrets, redacted, and none of its 
 })
 
 test("the owner's own chats with the bot hold its secrets, which win over the owner's of the same name", async () => {
-  const { broker, bot, session, run, held } = await fixture()
+  const { broker, session, run, bundle, held } = await fixture()
   const chat = await session({ isBotChat: true })
   const thread = await session({})
   for (const on of [chat, thread]) {
     assert.deepEqual(await held(on, await run(on)), { API_KEY: botSecret, MINE: ownerSecret })
   }
-  await broker.personalSecrets.change("owner", "API_KEY", ownerSecret)
-  assert.equal((await held(chat, await run(chat))).API_KEY, botSecret)
-  assert.equal(bot.ownerId, "owner")
+  await broker.personalSecrets.change("owner", "API_KEY", "made-up-hidden-value")
+  const { credentials, redactions } = await bundle(chat, await run(chat))
+  assert.equal(credentials.personalSecrets.API_KEY, botSecret)
+  assert.ok(redactions.includes(botSecret) && redactions.includes("made-up-hidden-value"), "an earlier turn may have left the other value behind")
 })
 
 test("nobody else's turn holds a bot's secrets", async () => {
@@ -132,9 +133,10 @@ test("a run whose automation, bot or owner stopped being valid holds nothing", a
   assert.equal((await held(chat, timer)).API_KEY, undefined, "a saved timer outlasts the owner's account")
   await store.updateUser("owner", { disabled: false })
   await check({ API_KEY: botSecret }, "valid again")
+  await store.deleteUser("teammate")
   await store.deleteUser("owner")
   await check({}, "the owner is gone")
-  assert.equal((await held(chat, timer)).API_KEY, undefined)
+  assert.equal((await held(chat, timer)).API_KEY, undefined, "even once nobody is left in the directory")
   await store.deleteAutomation(automation.id)
   await check({}, "the automation is gone")
 })
