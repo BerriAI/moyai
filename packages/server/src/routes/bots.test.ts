@@ -131,19 +131,26 @@ describe("bot customization and delegation", () => {
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)
     const now = new Date().toISOString()
-    const person = async (id: string, teamId: string) => {
-      const account = { id, email: `${id}@example.org`, name: id, role: "member", teamId } satisfies AuthUser
-      await store.createUser({ ...account, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+    // Single sign-on gives a person one sign-in ID per team and one directory row.
+    const person = async (id: string, teamId: string, signInId = id) => {
+      const account = { id: signInId, email: `${id}@example.org`, name: id, role: "member", teamId } satisfies AuthUser
+      await store.createUser({
+        ...account, id, passwordHash: null, disabled: false, sessionEpoch: 0,
+        grantIds: signInId === id ? [] : [signInId], createdAt: now, lastSignInAt: null,
+      })
       return account
     }
-    const [owner, mover, stayer, leaver] = [await person("owner", "alpha"), await person("mover", "alpha"),
-      await person("stayer", "alpha"), await person("leaver", "alpha")]
-    await person("other", "beta")
+    const [owner, mover, stayer, leaver, other] = [await person("owner", "alpha"), await person("mover", "alpha", "mover-alpha"),
+      await person("stayer", "alpha"), await person("leaver", "alpha"), await person("other", "beta")]
     const call = (as: AuthUser, method: "GET" | "POST" | "PATCH", url: string, payload?: object) => app.inject({
       method, url, headers: { authorization: `Bearer ${signSessionToken(as, config.sessionSecret)}` }, payload,
     })
-    const { bot } = (await call(owner, "POST", "/api/bots", { name: "Scout" })).json()
-    assert.equal((await call(owner, "PATCH", `/api/bots/${bot.id}`, { visibility: "team" })).statusCode, 200)
+    const share = async (as: AuthUser, name: string) => {
+      const { bot } = (await call(as, "POST", "/api/bots", { name })).json()
+      assert.equal((await call(as, "PATCH", `/api/bots/${bot.id}`, { visibility: "team" })).statusCode, 200)
+      return bot
+    }
+    const [bot, betaBot] = [await share(owner, "Scout"), await share(other, "Beta scout")]
     const open = async (as: AuthUser): Promise<Session> => (await call(as, "POST", `/api/bots/${bot.id}/chat`)).json().session
     const [old, kept, left] = [await open(mover), await open(stayer), await open(leaver)]
     const switchModel = (as: AuthUser, chat: Session, modelId: string) =>
@@ -151,13 +158,14 @@ describe("bot customization and delegation", () => {
     assert.ok(await BotPolicy.load(store, old), "a teammate can use it")
     assert.equal((await switchModel(mover, old, "first-model")).statusCode, 200)
 
-    await store.updateUser(mover.id, { teamId: "beta" })
+    await store.updateUser("mover", { teamId: "beta" })
     // The chat keeps the team it was started in, so the check must not rely on it.
     assert.equal((await store.getSession(old.id))?.teamId, "alpha")
     assert.equal(await BotPolicy.load(store, old), undefined)
     await assert.rejects(orchestrator.startTurn({ sessionId: old.id, userId: mover.id, prompt: "still there?" }), /Bot not found/)
-    assert.equal((await switchModel({ ...mover, teamId: "beta" }, old, "second-model")).statusCode, 404)
+    assert.equal((await switchModel(mover, old, "second-model")).statusCode, 404)
     assert.deepEqual(await store.listRuns(old.id), [])
+    assert.equal((await call(mover, "GET", `/api/bots/${betaBot.id}`)).statusCode, 404, "the old sign-in does not gain the new team's bots")
     await store.updateUser(leaver.id, { teamId: null })
     assert.equal(await BotPolicy.load(store, left), undefined, "a person with no team does not keep the chat's team")
 
@@ -166,8 +174,6 @@ describe("bot customization and delegation", () => {
     const unlisted = { ...stayer, id: "unlisted", email: "unlisted@example.org" }
     assert.equal(await store.getUser(unlisted.id), null)
     assert.equal((await call(unlisted, "GET", `/api/bots/${bot.id}`)).statusCode, 200, "a sign-in with no directory row keeps its own team")
-    await store.updateUser(owner.id, { teamId: null })
-    assert.equal(await BotPolicy.load(store, left), undefined, "two people with no team do not share one")
   })
 
   it("grants private chat to a verified directory user across SSO sign-ins and revokes existing chats", async t => {

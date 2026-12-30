@@ -61,11 +61,10 @@ export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: 
     const account = await viewer()
     return !!account && bot.chatGuests.some(guest => guest.userId === account.id && guest.email === verifiedEmail(account))
   }
-  if (bot.visibility !== "team") return false
-  // A session keeps the team it was started in, so the directory's current team wins.
+  if (bot.visibility !== "team" || !teamId) return false
+  // A session keeps the team it was started in, so the person must still be on that team in the directory.
   const person = await viewer()
-  const team = person ? person.teamId : teamId
-  if (!team) return false
+  if (person && person.teamId !== teamId) return false
   const owner = await findDirectoryUser(store, bot.ownerId)
-  return owner?.disabled === false && owner.teamId === team
+  return owner?.disabled === false && owner.teamId === teamId
 }
