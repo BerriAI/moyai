@@ -29,7 +29,7 @@ const json = (body: unknown, status = 200) =>
 type GraphqlBody = { query?: string; variables?: Record<string, unknown> }
 
 async function createLiveFixture(
-  respond?: (path: string, body: GraphqlBody, init?: RequestInit, search?: string) => Response | undefined | Promise<Response>,
+  respond?: (path: string, body: GraphqlBody, init?: RequestInit) => Response | undefined | Promise<Response>,
   download?: typeof fetch,
 ) {
   const secret = randomBytes(32).toString("base64url")
@@ -98,7 +98,7 @@ async function createLiveFixture(
       } else {
         assert.ok(Object.keys(permissions).length > 0 && Object.values(permissions).every(level => level === "read"))
       }
-      const override = respond?.(url.pathname, body, init, url.search)
+      const override = respond?.(url.pathname, body, init)
       if (override) return override
     }
     if (url.pathname === "/installation/repositories") {
@@ -359,26 +359,36 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     }
   })
 
-  const discussionThread = (total: number, repliesTo: Record<number, number>) => (path: string, body: GraphqlBody, _init?: RequestInit, search = "") => {
-    if (path === "/graphql" && body.query?.includes("addDiscussionComment")) {
+  // Serves a discussion the way GitHub does: comments and their replies page separately.
+  const discussionThread = (repliesTo: Record<number, number[]>) => (path: string, { query = "", variables = {} }: GraphqlBody) => {
+    if (path !== "/graphql") return
+    const entry = (id: number) => ({
+      id: `DC_${id}`, databaseId: id, body: `comment ${id}`, createdAt: "2026-01-01T00:00:00Z", author: { login: "bob" },
+      url: `https://github.com/Example/repo-1/discussions/7#discussioncomment-${id}`,
+    })
+    const page = <T>(items: T[], size: string | undefined, after: unknown) => {
+      const start = Number(after ?? 0)
+      const end = start + Number(size)
+      return { nodes: items.slice(start, end), pageInfo: { hasNextPage: end < items.length, endCursor: String(end) } }
+    }
+    const replySize = /replies\(first:(\d+)/.exec(query)?.[1]
+    const replies = (id: number, after?: unknown) => page((repliesTo[id] ?? []).map(entry), replySize, after)
+    if (query.includes("addDiscussionComment")) {
       return json({ data: { addDiscussionComment: { comment: { databaseId: 900, url: "https://github.com/Example/repo-1/discussions/7#discussioncomment-900" } } } })
     }
-    if (path === "/repos/Example/repo-1/discussions/7") {
-      return json({
-        number: 7, node_id: "D_7", title: "Artifacts", body: "Feedback", state: "open", locked: false, answer_html_url: null,
-        comments: total, html_url: "https://github.com/Example/repo-1/discussions/7", user: { login: "alice" }, category: { name: "General" },
-      })
-    }
-    if (path === "/repos/Example/repo-1/discussions/7/comments") {
-      const params = new URLSearchParams(search)
-      const perPage = Number(params.get("per_page"))
-      const start = (Number(params.get("page")) - 1) * perPage
-      return json(Array.from({ length: total }, (_, index) => index + 1).slice(start, start + perPage).map(id => ({
-        id, node_id: `DC_${id}`, parent_id: repliesTo[id] ?? null, body: `comment ${id}`, created_at: "2026-01-01T00:00:00Z",
-        user: { login: "bob" }, html_url: `https://github.com/Example/repo-1/discussions/7#discussioncomment-${id}`,
-      })))
-    }
+    if (query.includes("node(id:")) return json({ data: { node: { replies: replies(Number(String(variables.id).slice(3)), variables.after) } } })
+    if (variables.number !== 7) return json({ data: { repository: { discussion: null } } })
+    const comments = Object.keys(repliesTo).map(id => ({ ...entry(Number(id)), isAnswer: false, replies: replies(Number(id)) }))
+    return json({ data: { repository: { discussion: {
+      id: "D_7", number: 7, title: "Artifacts", body: "Feedback", url: "https://github.com/Example/repo-1/discussions/7",
+      closed: false, locked: false, author: { login: "alice" }, category: { name: "General" },
+      comments: page(comments, /comments\(first:(\d+)/.exec(query)?.[1], variables.after),
+    } } } })
   }
+  const longThread = () => discussionThread({
+    ...Object.fromEntries(Array.from({ length: 60 }, (_, index) => [index + 1, []])),
+    55: Array.from({ length: 250 }, (_, index) => 1000 + index),
+  })
 
   it("searches only the granted repository's discussions", async t => {
     const found = (nameWithOwner: string, number: number) => ({
@@ -402,20 +412,25 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(requests.filter(request => request.path === "/graphql").length, 1)
   })
 
-  it("reads a discussion one page of comments at a time and marks replies", async t => {
-    const { app, run, mcpToken } = await createLiveFixture(discussionThread(3, { 3: 1 }))
+  it("reads every comment and reply of a long discussion", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(longThread())
     t.after(() => app.close())
-    const view = async (page: number) => {
-      const result = await callMcpTool(app, run.id, mcpToken, "github_view_discussion", { repository: "Example/repo-1", discussionNumber: 7, perPage: 2, page })
-      assert.equal(result.commentCount, 3)
-      return result.comments.map((c: { id: number; replyTo?: number }) => [c.id, c.replyTo])
-    }
-    assert.deepEqual(await view(1), [[1, undefined], [2, undefined]])
-    assert.deepEqual(await view(2), [[3, 1]])
+    const seen: number[] = []
+    let commentsAfter: string | undefined
+    do {
+      const page = await callMcpTool(app, run.id, mcpToken, "github_view_discussion",
+        { repository: "Example/repo-1", discussionNumber: 7, ...(commentsAfter && { commentsAfter }) })
+      for (const comment of page.comments as Array<{ id: number; replies: Array<{ id: number }> }>) {
+        seen.push(comment.id, ...comment.replies.map(reply => reply.id))
+      }
+      commentsAfter = page.commentsPageInfo.hasNextPage ? page.commentsPageInfo.endCursor : undefined
+    } while (commentsAfter)
+    assert.equal(seen.length, 310)
+    assert.equal(new Set(seen).size, 310)
   })
 
   it("posts discussion comments and replies only to targets found under the granted repository", async t => {
-    const { app, run, mcpToken, requests } = await createLiveFixture(discussionThread(150, { 140: 5 }))
+    const { app, run, mcpToken, requests } = await createLiveFixture(longThread())
     t.after(() => app.close())
     const posted = () => requests.flatMap(request => {
       const body = request.body as GraphqlBody | undefined
@@ -425,35 +440,34 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       { repository: "Example/repo-1", discussionNumber: 7, body: "Fixed", ...args }, error)
 
     assert.equal((await comment({})).id, 900)
-    await comment({ replyTo: 120 })
-    await comment({ replyTo: 140 })
+    await comment({ replyTo: 60 })
+    await comment({ replyTo: 1249 })
     assert.deepEqual(posted(), [
       { discussionId: "D_7", body: "Fixed" },
-      { discussionId: "D_7", replyToId: "DC_120", body: "Fixed" },
-      { discussionId: "D_7", replyToId: "DC_5", body: "Fixed" },
+      { discussionId: "D_7", replyToId: "DC_60", body: "Fixed" },
+      { discussionId: "D_7", replyToId: "DC_55", body: "Fixed" },
     ])
 
     await comment({ replyTo: 999 }, /no comment with that ID/)
-    await comment({ discussionNumber: 8 }, /not_found/)
+    await comment({ discussionNumber: 8 }, /could not find this discussion/)
     assert.equal(posted().length, 3)
   })
 
   it("names the missing Discussions permission when GitHub refuses a search, read or comment", async t => {
-    const refused = "Resource not accessible by integration"
-    const thread = discussionThread(1, {})
+    const refused = json({ data: null, errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] })
     let readable = true
-    const { app, run, mcpToken } = await createLiveFixture((path, body, init, search) => {
-      if (path === "/graphql") return json({ data: null, errors: [{ type: "FORBIDDEN", message: refused }] })
-      if (!readable && path.includes("/discussions/")) return json({ message: refused }, 403)
-      return thread(path, body, init, search)
+    const { app, run, mcpToken } = await createLiveFixture((path, body) => {
+      if (path !== "/graphql") return
+      return readable && !/addDiscussionComment|search\(/.test(body.query ?? "") ? discussionThread({ 1: [] })(path, body) : refused.clone()
     })
     t.after(() => app.close())
     const repository = "Example/repo-1"
+    const comment = { repository, discussionNumber: 7, body: "Fixed" }
     await callMcpTool(app, run.id, mcpToken, "github_list_discussions", { repository }, /GitHub requires Discussions: read/)
-    await callMcpTool(app, run.id, mcpToken, "github_comment_on_discussion", { repository, discussionNumber: 7, body: "Fixed" }, /GitHub requires Discussions: write/)
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_discussion", comment, /GitHub requires Discussions: write/)
     readable = false
-    const denied = await callMcpTool(app, run.id, mcpToken, "github_view_discussion", { repository, discussionNumber: 7 })
-    assert.equal(denied.permission, "Discussions: read")
+    await callMcpTool(app, run.id, mcpToken, "github_view_discussion", { repository, discussionNumber: 7 }, /GitHub requires Discussions: read/)
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_discussion", comment, /GitHub requires Discussions: read/)
   })
 
   it("lists the moyai tools for Claude Code to load with their schemas up front", async t => {

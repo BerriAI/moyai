@@ -531,44 +531,6 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   })
 }
 
-type Discussion = {
-  number: number; node_id: string; title: string; body: string; html_url: string; state: string; locked: boolean
-  answer_html_url: string | null; comments: number; user: { login: string } | null; category: { name: string }
-}
-type DiscussionComment = {
-  id: number; node_id: string; parent_id: number | null; html_url: string; body: string; created_at: string
-  user: { login: string } | null
-}
-
-async function discussionComments(
-  github: GitHubAccess, userId: string, repository: string, discussionNumber: number, page: number, perPage: number,
-) {
-  const res = await github.apiRequest(userId,
-    `${repoPath(repository)}/discussions/${discussionNumber}/comments?per_page=${perPage}&page=${page}`, { repository })
-  return readApiJson<DiscussionComment[]>(res, "Discussions: read")
-}
-
-// The mutation only takes a global node ID, so find the comment under the granted discussion first.
-// GitHub nests replies one level deep, so answering a reply posts to the comment above it. Comments
-// come oldest first, which puts every parent before its replies.
-async function discussionReplyTarget(
-  github: GitHubAccess, userId: string, repository: string, discussionNumber: number, replyTo: number,
-): Promise<string> {
-  const parents = new Map<number, string>()
-  for (let page = 1; ; page++) {
-    const comments = await discussionComments(github, userId, repository, discussionNumber, page, 100)
-    for (const comment of comments) {
-      if (comment.parent_id === null) parents.set(comment.id, comment.node_id)
-      if (comment.id !== replyTo) continue
-      const target = parents.get(comment.parent_id ?? comment.id)
-      if (!target) throw new GitHubAccessError("GitHub returned a reply without its parent comment.")
-      return target
-    }
-    if (comments.length < 100) break
-  }
-  throw new GitHubToolGuidanceError("This discussion has no comment with that ID. Read the comment IDs with view_discussion.", 404, "not_found")
-}
-
 // GraphQL reports a missing App permission as an error on a 200 response, without naming it.
 async function discussionGraphql<T>(permission: string, request: Promise<T>): Promise<T> {
   try {
@@ -579,6 +541,74 @@ async function discussionGraphql<T>(permission: string, request: Promise<T>): Pr
     }
     throw error
   }
+}
+
+type Page<T> = { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } }
+type DiscussionReply = {
+  id: string; databaseId: number | null; url: string; body: string; createdAt: string; author: { login: string } | null
+}
+type DiscussionComment = DiscussionReply & { isAnswer: boolean; replies: Page<DiscussionReply> }
+type Discussion = {
+  id: string; number: number; title: string; body: string; url: string; closed: boolean; locked: boolean
+  author: { login: string } | null; category: { name: string }; comments: Page<DiscussionComment>
+}
+
+const discussionReplyFields = "id databaseId url body createdAt author{login}"
+const discussionReplies = `pageInfo{ hasNextPage endCursor } nodes{ ${discussionReplyFields} }`
+
+/** One page of a discussion's comments, each with all of its replies. */
+async function readDiscussion(github: GitHubAccess, userId: string, repository: string, discussionNumber: number, after?: string) {
+  const read = <T>(query: string, variables: Record<string, unknown>) => discussionGraphql("Discussions: read",
+    github.graphql<T>(userId, query, variables, repository, undefined, "Discussions: read"))
+  const data = await read<{ repository?: { discussion?: Discussion | null } }>(
+    `query($owner:String!,$name:String!,$number:Int!,$after:String){
+      repository(owner:$owner,name:$name){
+        discussion(number:$number){
+          id number title body url closed locked author{login} category{name}
+          comments(first:50,after:$after){
+            pageInfo{ hasNextPage endCursor }
+            nodes{ ${discussionReplyFields} isAnswer replies(first:100){ ${discussionReplies} } }
+          }
+        }
+      }
+    }`, { ...splitRepo(repository), number: discussionNumber, after })
+  const discussion = data.repository?.discussion
+  if (!discussion) {
+    throw new GitHubToolGuidanceError("GitHub could not find this discussion. Check the repository and discussion number.", 404, "not_found")
+  }
+  for (const comment of discussion.comments.nodes) {
+    let { hasNextPage, endCursor } = comment.replies.pageInfo
+    while (hasNextPage && endCursor) {
+      const more = await read<{ node?: { replies?: Page<DiscussionReply> } | null }>(
+        `query($id:ID!,$after:String){ node(id:$id){ ... on DiscussionComment { replies(first:100,after:$after){ ${discussionReplies} } } } }`,
+        { id: comment.id, after: endCursor })
+      const replies = more.node?.replies
+      if (!replies) throw new GitHubAccessError("GitHub returned an incomplete discussion reply page.")
+      comment.replies.nodes.push(...replies.nodes)
+      if (replies.pageInfo.endCursor === endCursor) break
+      ;({ hasNextPage, endCursor } = replies.pageInfo)
+    }
+  }
+  return discussion
+}
+
+// The mutation only takes global node IDs, so find both under the granted repository before writing.
+// GitHub nests replies one level deep, so answering a reply posts to the comment above it.
+async function discussionTarget(
+  github: GitHubAccess, userId: string, repository: string, discussionNumber: number, replyTo?: number,
+): Promise<{ discussionId: string; replyToId?: string }> {
+  let after: string | undefined
+  for (;;) {
+    const { id: discussionId, comments } = await readDiscussion(github, userId, repository, discussionNumber, after)
+    if (replyTo === undefined) return { discussionId }
+    const parent = comments.nodes.find(comment => comment.databaseId === replyTo ||
+      comment.replies.nodes.some(reply => reply.databaseId === replyTo))
+    if (parent) return { discussionId, replyToId: parent.id }
+    const { hasNextPage, endCursor } = comments.pageInfo
+    if (!hasNextPage || !endCursor || endCursor === after) break
+    after = endCursor
+  }
+  throw new GitHubToolGuidanceError("This discussion has no comment with that ID. Read the comment IDs with view_discussion.", 404, "not_found")
 }
 
 const actionsWriteUnavailable = "Rerunning and dispatching workflows is not available for this repository: " +
@@ -1435,7 +1465,7 @@ export async function registerGitHubTools(
     return { id: c.id, htmlUrl: c.html_url }
   })
 
-  // --- Discussions (search and commenting exist only in GitHub's GraphQL API) ---
+  // --- Discussions (GitHub documents these only in its GraphQL API) ---
 
   register("list_discussions", {
     description: "List or search discussions in a repository, most recently updated first.",
@@ -1478,32 +1508,26 @@ export async function registerGitHubTools(
   })
 
   register("view_discussion", {
-    description: "View a GitHub discussion and a page of its comments, oldest first. A comment with replyTo is a reply in that comment's thread. commentCount is the total across pages.",
+    description: "View a GitHub discussion with a page of its comments and all of their replies. When commentsPageInfo.hasNextPage is true, pass its endCursor as commentsAfter for the next page.",
     inputSchema: {
       repository: GitHubRepoName,
       discussionNumber: z.number().int().positive(),
-      perPage: z.number().int().min(1).max(100).optional().default(100),
-      page: z.number().int().min(1).optional().default(1),
+      commentsAfter: z.string().min(1).optional(),
     },
-  }, async ({ repository, discussionNumber, perPage, page }) => {
-    const res = await github.apiRequest(userId, `${repoPath(repository)}/discussions/${discussionNumber}`, { repository })
-    const d = await readApiJson<Discussion>(res, "Discussions: read")
-    const comments = await discussionComments(github, userId, repository, discussionNumber, page, perPage)
+  }, async ({ repository, discussionNumber, commentsAfter }) => {
+    const d = await readDiscussion(github, userId, repository, discussionNumber, commentsAfter)
+    const entry = (c: DiscussionReply) => ({ id: c.databaseId, author: c.author?.login, body: c.body, createdAt: c.createdAt, htmlUrl: c.url })
     return {
       number: d.number,
       title: d.title,
       body: d.body,
-      state: d.state,
+      closed: d.closed,
       locked: d.locked,
-      author: d.user?.login,
+      author: d.author?.login,
       category: d.category.name,
-      answerUrl: d.answer_html_url,
-      htmlUrl: d.html_url,
-      commentCount: d.comments,
-      comments: comments.map(c => ({
-        id: c.id, ...(c.parent_id !== null && { replyTo: c.parent_id }), author: c.user?.login,
-        body: c.body, createdAt: c.created_at, htmlUrl: c.html_url,
-      })),
+      htmlUrl: d.url,
+      comments: d.comments.nodes.map(c => ({ ...entry(c), isAnswer: c.isAnswer, replies: c.replies.nodes.map(entry) })),
+      commentsPageInfo: d.comments.pageInfo,
     }
   })
 
@@ -1516,17 +1540,14 @@ export async function registerGitHubTools(
       replyTo: z.number().int().positive().optional().describe("Comment ID to reply to, as in a #discussioncomment-<id> link"),
     },
   }, async ({ repository, discussionNumber, body, replyTo }) => {
-    const res = await github.apiRequest(userId, `${repoPath(repository)}/discussions/${discussionNumber}`, { repository })
-    const { node_id: discussionId } = await readApiJson<Discussion>(res, "Discussions: read")
-    const replyToId = replyTo === undefined ? undefined
-      : await discussionReplyTarget(github, userId, repository, discussionNumber, replyTo)
+    const target = await discussionTarget(github, userId, repository, discussionNumber, replyTo)
     const data = await discussionGraphql("Discussions: write",
       github.graphql<{ addDiscussionComment?: { comment?: { databaseId: number | null; url: string } | null } }>(
         userId,
         `mutation($discussionId:ID!,$replyToId:ID,$body:String!){
           addDiscussionComment(input:{discussionId:$discussionId,replyToId:$replyToId,body:$body}){ comment{ databaseId url } }
         }`,
-        { discussionId, replyToId, body },
+        { ...target, body },
         repository,
         "discussions",
       ))
