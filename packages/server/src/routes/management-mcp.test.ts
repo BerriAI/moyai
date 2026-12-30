@@ -354,8 +354,7 @@ describe("management MCP sign-in", () => {
       code_challenge: s256(verifier), code_challenge_method: "S256" }, true)).searchParams.get("code")!
     const tokens = await oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
     assert.equal((await oauth.authenticate(tokens.access_token))?.id, "oidc-rae")
-    // Rejected, then the person signs in again before anything calls the server: the old approval stays gone.
-    status = { active: false, reason: "rejected", signedInAt: 1000 }
+    // The person signs in again before anything calls the server, as after an unseen rejection: the approval stays gone.
     status = { active: true, signedInAt: 2000 }
     assert.equal(await oauth.authenticate(tokens.access_token), null)
     assert.equal(await oauth.authenticate(tokens.access_token), null)
@@ -381,6 +380,46 @@ describe("management MCP sign-in", () => {
     renewed.length = 0
     assert.equal((await oauth.authenticate(tokens.access_token))?.id, "oidc-uma")
     assert.deepEqual(renewed, ["oidc-uma"])
+  })
+
+  it("checks the sign-in outside the approval's transaction, and refuses without ending while it is unreadable", async () => {
+    const store = new MemoryStore()
+    let inside = 0
+    let readable = true
+    const update = store.updateGatewayGrant.bind(store)
+    store.updateGatewayGrant = ((key, change) => update(key, async (...held) => {
+      inside++
+      try { return await change(...held) } finally { inside-- }
+    })) as typeof store.updateGatewayGrant
+    const subjects: string[] = []
+    const login = { senderLogin: {
+      accountForSubject: async (subject: string) => { assert.equal(inside, 0); subjects.push(subject); return undefined },
+      grantStatus: async () => {
+        assert.equal(inside, 0)
+        if (!readable) throw new Error("database unavailable")
+        return { active: true, signedInAt: 7 }
+      },
+    } }
+    const oauth = createMcpOAuth(loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: publicUrl }), store, async () => [gatewayCallback], login)
+    const user = { id: "oidc-noa", email: "", name: "", role: "member" as const, teamId: null, subject: "sub-noa" }
+    const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
+    const verifier = "v".repeat(43)
+    const code = new URL(await oauth.decide(user, { response_type: "code", client_id, redirect_uri: gatewayCallback,
+      code_challenge: s256(verifier), code_challenge_method: "S256" }, true)).searchParams.get("code")!
+    const exchange = () => oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
+    readable = false
+    await assert.rejects(exchange(), { code: "invalid_grant" })
+    readable = true
+    const tokens = await exchange()
+    assert.ok(subjects.length && subjects.every(subject => subject === "sub-noa"))
+    readable = false
+    assert.equal(await oauth.authenticate(tokens.access_token), null)
+    assert.equal((await oauth.connections(user)).length, 0)
+    await assert.rejects(oauth.token({ grant_type: "refresh_token", client_id, refresh_token: tokens.refresh_token }), { code: "invalid_grant" })
+    readable = true
+    assert.equal((await oauth.authenticate(tokens.access_token))?.id, "oidc-noa")
+    assert.equal((await oauth.connections(user)).length, 1)
+    assert.ok((await oauth.token({ grant_type: "refresh_token", client_id, refresh_token: tokens.refresh_token })).access_token)
   })
 
   it("hands the deployment's stored sign-in to the approvals it creates", async () => {
@@ -600,7 +639,7 @@ describe("management MCP and Moyai's own agents", () => {
       { tools: [{ type: "mcp", server_label: "moyai_orchestration", server_url: "litellm_proxy/mcp/moyai-knowledge" }] },
       { tools: [{ type: "function", name: "moyai" }], mcp_servers: [] }, {}, null,
     ]) assert.equal(namesManagementServer(declared), false, JSON.stringify(declared))
-    // A declaration that picks no server covers all of them, which a bot with narrower access may not do.
+    // A declaration that picks no server covers all of them, Moyai's included.
     for (const declared of [{ tools: [{ type: "mcp", server_label: "all", server_url: "litellm_proxy" }] },
       { tools: [{ type: "mcp", server_label: "all", server_url: "litellm_proxy/mcp" }] }, { tools: [{ type: "mcp" }] }]) {
       assert.equal(declaresEveryServer(declared), true, JSON.stringify(declared))
@@ -612,6 +651,15 @@ describe("management MCP and Moyai's own agents", () => {
       assert.equal(declaresEveryServer(declared, "https://gateway.example.test"), false, JSON.stringify(declared))
     }
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp_toolset" }] }), true)
+    // The gateway's header picks servers too, and a host is the same host with a trailing dot or another scheme.
+    assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github" } }] }), false)
+    assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github,moyai" } }] }), true)
+    for (const url of ["https://gateway.example.test./mcp", "http://gateway.example.test:4000/mcp", "https://gateway.example.test/a/../mcp", "https://gateway.example.test/./mcp"]) {
+      assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: url }] }, "https://gateway.example.test/v1"), true, url)
+    }
+    for (const url of ["https://gateway.example.test/mcp/x/../moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai"]) {
+      assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: url }] }), true, url)
+    }
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] },
       "https://gateway.example.test"), true)
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] }), false)

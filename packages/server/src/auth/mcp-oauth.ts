@@ -111,7 +111,7 @@ export class McpOAuth {
     /** The stored single sign-on session behind an identity, when the deployment keeps one. */
     private readonly signIn?: (userId: string) => Promise<{ active: boolean; reason?: string; signedInAt?: number } | undefined>,
     /** Renews the stored single sign-on session when it is due, which is where the identity provider's rejection is recorded. */
-    private readonly renew?: (userId: string) => Promise<unknown>,
+    private readonly renew?: (user: Identity) => Promise<unknown>,
   ) {
     this.origin = applicationOrigin(config)
     this.resource = this.origin + MCP_PATH
@@ -245,7 +245,9 @@ export class McpOAuth {
       if (!grant.code) return ref.expiresAt > now ? null : grant
       if (ref.expiresAt <= now) return null
       if (grant.clientId !== client.id || grant.code.redirectUri !== input.redirect_uri
-        || grant.code.challenge !== sha256(input.code_verifier) || !(await this.currentUser(grant, store, sso))) return grant
+        || grant.code.challenge !== sha256(input.code_verifier)) return grant
+      const current = await this.currentUser(grant, store, sso)
+      if (!current || current === UNAVAILABLE) return grant
       issued = true
       const { code: _code, ...rest } = grant
       return { ...rest, generation: 1, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, rest.createdAt + LIFETIME_MS) }
@@ -348,7 +350,7 @@ export class McpOAuth {
   /** The browser sign-in behind an approval, renewed first when it is due. Runs outside any transaction. */
   private async signInState(grant: Grant): Promise<SignInState> {
     if (grant.signIn === undefined) return "ok"
-    await this.renew?.(grant.user.id).catch(() => undefined)
+    await this.renew?.(grant.user).catch(() => undefined)
     const status = await this.signIn?.(grant.user.id).catch(() => undefined)
     // A different browser sign-in since approval, rejected or not, may be a sign-in that was rejected and
     // renewed. The client asks for approval again.

@@ -28,20 +28,23 @@ const result = (data: unknown) => ({ content: [{ type: "text" as const, text: JS
 
 class RouteRefused extends Error {}
 
-/** Lets a person's own MCP client, such as Claude Code, start and manage their Moyai work. */
 /** The OAuth server for `/api/mcp`. A deployment with a stored sign-in session lets approvals end with it. */
 export function createMcpOAuth(
   config: AppConfig, store: Store, callbacks: () => Promise<string[]>,
   login?: { senderLogin: {
     account?: (userId: string, revision?: string, scope?: "sender") => Promise<unknown>
+    accountForSubject?: (subject: string) => Promise<unknown>
     grantStatus?: (userId: string) => Promise<{ active: boolean; reason?: string; signedInAt?: number } | undefined>
   } },
 ) {
   const sender = login?.senderLogin
-  return new McpOAuth(config, store, callbacks, undefined, sender?.grantStatus,
-    sender?.account && (userId => sender.account!(userId, undefined, "sender")))
+  // A linked subject renews past the browser session's own deadline, which a bare account lookup refuses.
+  const renew = async (user: { id: string; subject?: string }) => user.subject && sender?.accountForSubject
+    ? sender.accountForSubject(user.subject) : sender?.account?.(user.id, undefined, "sender")
+  return new McpOAuth(config, store, callbacks, undefined, sender?.grantStatus, sender && renew)
 }
 
+/** Lets a person's own MCP client, such as Claude Code, start and manage their Moyai work. */
 export function registerManagementMcp(app: FastifyInstance, config: AppConfig, store: Store, oauth: McpOAuth) {
   // Every change goes through the route the web app uses, so its permission, policy and rate checks apply.
   // Acting as the person also keeps incognito chats and bots out of reach, as it does for agents inside Moyai.
