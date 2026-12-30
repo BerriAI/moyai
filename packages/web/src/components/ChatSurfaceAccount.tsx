@@ -1,5 +1,5 @@
 import React from "react"
-import { MessagesSquare } from "lucide-react"
+import { ExternalLink, MessagesSquare } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ApiError, api } from "../v2-api"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
@@ -41,7 +41,7 @@ export function useChatSharing(surface: string, sessionId: string | undefined) {
  * routes (`/api/integrations/<surface>`). Hidden when the surface isn't set up.
  */
 export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: ChatSurfaceAccessProps) {
-  const [status, setStatus] = React.useState<{ available: boolean; linked: boolean } | null>()
+  const [status, setStatus] = React.useState<{ available: boolean; linked: boolean; openUrl?: string } | null>()
   const [failed, setFailed] = React.useState(false)
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
   const [open, setOpen] = React.useState(false)
@@ -71,7 +71,7 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: Cha
     try {
       await api.linkChatSurface(surface, String(form.get("code")), Boolean(allowToolChoice && form.has("allowTools")))
       setOpen(false)
-      setStatus({ available: true, linked: true })
+      setStatus(prior => ({ ...prior, available: true, linked: true }))
     } catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
@@ -88,8 +88,11 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: Cha
             : `Send “link” to Moyai in a ${name} chat, then enter the code here.`}</p>
       </div>
       {failed ? <Button variant="outline" onClick={refresh}>Retry</Button>
-        : status && <Button variant="outline" onClick={() => { setError(""); setOpen(true) }}>
-          {linked ? "Link another account" : `Link ${name}`}</Button>}
+        : status && <div className="management-actions">
+          {status.openUrl && <Button asChild><a href={status.openUrl} target="_blank" rel="noreferrer">Open in {name}<ExternalLink /></a></Button>}
+          <Button variant="outline" onClick={() => { setError(""); setOpen(true) }}>
+            {linked ? "Link another account" : `Link ${name}`}</Button>
+        </div>}
     </section>
     <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title={`Link ${name}`}
       description={`Send “link” in a direct chat with Moyai in ${name}. Enter the code from that chat to start sessions as you.`}

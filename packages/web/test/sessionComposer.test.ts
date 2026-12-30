@@ -129,6 +129,10 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: MicrosoftTeams } = await server.ssrLoadModule("/components/MicrosoftTeams.tsx") as typeof import("../src/components/MicrosoftTeams")
     await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
   }
+  const renderTeamsAccount = async () => {
+    const { ChatSurfaceAccess } = await server.ssrLoadModule("/components/ChatSurfaceAccount.tsx") as typeof import("../src/components/ChatSurfaceAccount")
+    await act(() => root.render(React.createElement(ChatSurfaceAccess, { surface: "teams", name: "Microsoft Teams" })))
+  }
   const renderSandboxes = () => act(() => root.render(React.createElement(SessionExecutionSettings)))
   const renderCustomizations = async (hasAccount: boolean, children: React.ReactNode = null) => {
     const { Customizations } = await server.ssrLoadModule("/components/Customizations.tsx") as typeof import("../src/components/Customizations")
@@ -164,7 +168,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -1954,7 +1958,8 @@ function clickButton(container: ParentNode, text: string) {
 test("Teams settings guide manual connection, then offer install, edit and disconnect", async t => {
   const endpoint = "https://moyai.example.test/hooks/teams/messages"
   const base = { endpoint, deployment: false, oneClick: false }
-  let status: { revision: string | null; clientId?: string; tenantId?: string } = { revision: null }
+  let status: { revision: string | null; clientId?: string; tenantId?: string; openUrl?: string } = { revision: null }
+  const openUrl = "https://teams.microsoft.com/l/chat/0/0?tenantId=tenant&users=28%3Abot"
   const clientId = "264fd1c5-f80a-487b-9328-6b48db2d5550"
   const tenantId = "23c50c94-ab2a-4f50-afc4-f5ad09262444"
   const clientSecret = randomBytes(24).toString("hex")
@@ -1963,7 +1968,7 @@ test("Teams settings guide manual connection, then offer install, edit and disco
     assert.equal(path, "/api/admin/integrations/teams")
     if (init?.method === "PUT") {
       assert.deepEqual(JSON.parse(String(init.body)), { revision: null, clientId, tenantId, clientSecret })
-      status = { revision: "saved", clientId, tenantId }
+      status = { revision: "saved", clientId, tenantId, openUrl }
     } else if (init?.method === "DELETE") {
       assert.deepEqual(JSON.parse(String(init.body)), { revision: "saved" })
       status = { revision: null }
@@ -1990,6 +1995,7 @@ test("Teams settings guide manual connection, then offer install, edit and disco
   assert.match(container.textContent, new RegExp(clientId))
   await clickButton(container, "Install in Teams")
   assert.equal(dialog().querySelector("a[download]")?.getAttribute("href"), "/api/admin/integrations/teams/package")
+  assert.equal([...dialog().querySelectorAll("a")].find(link => link.textContent === "Open in Teams")?.href, openUrl)
   await act(async () => dialog().querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')!.click())
   await clickButton(container, "Edit credentials")
   assert.equal(dialog().querySelector<HTMLInputElement>('[name="clientId"]')?.value, clientId)
@@ -1999,6 +2005,23 @@ test("Teams settings guide manual connection, then offer install, edit and disco
   assert.match(dialog().textContent, /If your deployment provides a Teams bot, Moyai will use it instead/)
   await submitCredentials()
   assert.match(container.textContent, /Not connected/)
+})
+
+test("Members open Moyai in Teams from their account settings, before and after linking", async t => {
+  const openUrl = "https://teams.microsoft.com/l/chat/0/0?tenantId=tenant&users=28%3Abot"
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path === "/api/integrations/teams" ? { available: true, linked: false, openUrl } : { linked: true }))
+  const { window, container, renderTeamsAccount } = await sessionView(t)
+  await renderTeamsAccount()
+  const link = () => [...container.querySelectorAll("a")].find(link => link.textContent === "Open in Microsoft Teams")
+  assert.equal(link()?.href, openUrl)
+  assert.equal(link()?.target, "_blank")
+  await clickButton(container, "Link Microsoft Teams")
+  await act(async () => {
+    document.querySelector('[role="dialog"] form')!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }))
+  })
+  assert.match(container.textContent, /Account linked/)
+  assert.equal(link()?.href, openUrl)
 })
 
 test("Teams settings offer Microsoft sign-in and an existing bot when available, and explain the HTTPS prerequisite", async t => {
