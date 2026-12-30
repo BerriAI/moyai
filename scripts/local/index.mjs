@@ -9,7 +9,7 @@ import { LocalSandboxes } from "./sandboxes.mjs"
 import { loadSettings, sessionSecret } from "./settings.mjs"
 import { setupComputer } from "./computer-setup.mjs"
 import { detectLocalHarnesses, LOCAL_HARNESSES } from "./harnesses.mjs"
-import { checkLater, installedByScript, installedByUpgrade, newestUpgrade, prune, relaunch, upgrade } from "./upgrade.mjs"
+import { checkLater, installedByScript, newestUpgrade, prune, relaunch, upgrade } from "./upgrade.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 // Installed from npm, the server, runner, web app and terminal app are prebuilt beside this file. A checkout builds them on first run.
@@ -28,14 +28,14 @@ const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
 // It hands over to the newest release an upgrade added beside it.
 const autoUpgrade = process.env.MOYAI_AUTO_UPGRADE !== "false"
 const base = packaged && installedByScript(here)
-const upgradable = base || (packaged && installedByUpgrade(here))
-if (base && autoUpgrade) {
-  let next
+// Set by the installed release for the one it handed over to. Nothing this one starts should inherit it.
+const upgraded = packaged && process.env.MOYAI_UPGRADED === "1"
+delete process.env.MOYAI_UPGRADED
+if (base && !upgraded && autoUpgrade) {
   // Staying current is a convenience. Whatever goes wrong with it, Moyai still opens.
-  try {
-    prune(home, release)
-    next = newestUpgrade(home, release)
-  } catch {}
+  try { prune(home, release) } catch {}
+  let next
+  try { next = newestUpgrade(home, release) } catch {}
   if (next) await relaunch(next.launcher, args)
 }
 if (args[0] === "--version" || args[0] === "-v") {
@@ -46,9 +46,9 @@ if (args.includes("--computer-setup")) process.exit(setupComputer())
 mkdirSync(home, { recursive: true })
 // It holds keys, session files and commands Moyai runs, so on a shared computer nobody else may read or change it.
 chmodSync(home, 0o700)
-if (args.includes("--upgrade")) process.exit(upgrade({ home, release, here, managed: upgradable }))
-if (upgradable && autoUpgrade && process.stdin.isTTY && process.stdout.isTTY) {
-  try { checkLater({ home, launcher: fileURLToPath(import.meta.url) }) } catch {}
+if (args.includes("--upgrade")) process.exit(upgrade({ home, release, here, managed: base || upgraded, auto: autoUpgrade }))
+if ((base || upgraded) && autoUpgrade && process.stdin.isTTY && process.stdout.isTTY) {
+  try { checkLater({ home, launcher: fileURLToPath(import.meta.url), upgraded }) } catch {}
 }
 const settings = await loadSettings(home, args.includes("--setup"), command)
 const connections = settings.harnesses

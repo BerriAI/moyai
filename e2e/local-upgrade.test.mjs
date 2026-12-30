@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { test } from "node:test"
-import { checkLater, installedByScript, installedByUpgrade, newer, newestUpgrade, prune } from "../scripts/local/upgrade.mjs"
+import { checkLater, installedByScript, newer, newestUpgrade, prune } from "../scripts/local/upgrade.mjs"
 
 function folder(t) {
   const path = mkdtempSync(join(tmpdir(), "moyai-upgrade-"))
@@ -29,16 +29,13 @@ test("a release is newer only when its numbers are later", () => {
   assert.equal(newer(undefined, "2026.1230.353"), false)
 })
 
-test("only a release from the install script or an upgrade keeps itself current", () => {
+test("only a release from the install script keeps itself current", () => {
   const dist = "/home/me/.local/lib/node_modules/@berriai/moyai/dist"
   assert.equal(installedByScript(dist, {}, "linux"), true)
   assert.equal(installedByScript(dist, { npm_command: "exec" }, "linux"), false)
   assert.equal(installedByScript(dist, {}, "win32"), false)
   assert.equal(installedByScript("/project/node_modules/@berriai/moyai/dist", {}, "linux"), false)
 
-  assert.equal(installedByUpgrade("/home/me/.moyai/upgrade/versions/2026.1230.360/node_modules/@berriai/moyai/dist"), true)
-  assert.equal(installedByUpgrade("/project/node_modules/@berriai/moyai/dist"), false)
-  assert.equal(installedByUpgrade(dist), false)
 })
 
 test("a launch hands over to the newest whole release an upgrade added", t => {
