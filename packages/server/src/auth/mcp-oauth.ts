@@ -55,7 +55,9 @@ const Exchange = z.object({
 const Refresh = z.object({ refresh_token: z.string().max(4096), client_id: z.string().max(MCP_CLIENT_ID_CHARS) })
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url")
-const accountKey = (row: DirectoryUser) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch, row.teamId]))
+/** The parts of a directory row an approval depends on. Nothing about how the person signs in. */
+type Account = Pick<DirectoryUser, "id" | "createdAt" | "sessionEpoch" | "teamId" | "role">
+const accountKey = (row: Account) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch, row.teamId]))
 const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
 // Tells a client to register again, for example after the session secret changed.
 const invalidClient = () => new McpOAuthError("invalid_client", "This app isn’t registered with Moyai. Register it again.")
@@ -155,7 +157,11 @@ export class McpOAuth {
     const ref = this.open("access", token)
     if (!ref || ref.expiresAt <= this.now()) return null
     const grant = await this.load(ref)
-    return grant && !grant.code && grant.expiresAt > this.now() ? this.currentUser(grant) : null
+    if (!grant || grant.code || grant.expiresAt <= this.now()) return null
+    const user = await this.currentUser(grant)
+    // The account changed under the approval. End it, so undoing the change later cannot bring it back.
+    if (!user) await this.update(ref, () => null)
+    return user
   }
 
   /** Names the approval behind a token Moyai sealed, without a lookup. Not proof that it still works. */
@@ -172,8 +178,10 @@ export class McpOAuth {
   async connections(user: AuthUser): Promise<McpConnection[]> {
     const live = []
     for (const found of await this.grants(await this.owner(user))) {
-      // One that stopped working, for example after a team move, is not a connection any more.
-      if (!found.grant.code && found.grant.expiresAt > this.now() && await this.currentUser(found.grant)) live.push(found)
+      if (found.grant.code || found.grant.expiresAt <= this.now()) continue
+      // One that stopped working, for example after a team move, is ended, not left waiting unseen.
+      if (await this.currentUser(found.grant)) live.push(found)
+      else await this.update({ owner: await this.owner(user), id: found.id }, () => null)
     }
     return live.sort((a, b) => b.grant.createdAt - a.grant.createdAt)
       .map(({ id, grant }) => ({
@@ -290,10 +298,12 @@ export class McpOAuth {
   private async owner(user: AuthUser) { return sha256((await this.account(user))?.id ?? directoryId(user)) }
 
   /** The person's directory row, undefined when this deployment has no directory, or null when it is gone or disabled. */
-  private async account(user: Identity, store = this.store): Promise<DirectoryUser | null | undefined> {
+  private async account(user: Identity, store = this.store): Promise<Account | null | undefined> {
     if (!usesDirectory(this.config)) return undefined
     const row = await findDirectoryUser(store, user.subject ?? user.id)
-    return row && !row.disabled ? row : null
+    if (!row || row.disabled) return null
+    const { id, createdAt, sessionEpoch, teamId, role } = row
+    return { id, createdAt, sessionEpoch, teamId, role }
   }
 
   private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null> {

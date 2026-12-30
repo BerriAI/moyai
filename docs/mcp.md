@@ -72,7 +72,7 @@ Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-kno
 
 ## Sign-in, tokens and revoking
 
-- Clients that run inside a web page, such as the MCP Inspector in direct mode, are not supported: Moyai does not allow other sites to call it from a browser. Clients that call from a program or a server are.
+- Clients that run inside a web page, such as the MCP Inspector in direct mode, are not supported: a deployment with sign-in does not allow other sites to call it from a browser. Clients that call from a program or a server are.
 - A person's approvals are listed together under Connected apps whichever way they signed in, password or single sign-on.
 
 - The consent page asks the signed-in person to confirm the app name and callback. An agent acting for a person cannot approve.

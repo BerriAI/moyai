@@ -188,6 +188,11 @@ describe("management MCP sign-in", () => {
     assert.equal((await rpc(app, access_token, "tools/list", {}, elsewhere)).statusCode, 200)
     assert.equal((await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/register`, headers: elsewhere,
       payload: { redirect_uris: [gatewayCallback] } })).statusCode, 201)
+    for (const path of ["token", "revoke"]) {
+      const answered = await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/${path}`,
+        headers: { ...elsewhere, "content-type": "application/x-www-form-urlencoded" }, payload: "token=x&grant_type=x" })
+      assert.notEqual(answered.statusCode, 403, path)
+    }
     assert.equal((await app.inject({ method: "POST", url: `${MCP_PATH}/oauth/consent`, headers: { ...as("ana"), ...elsewhere }, payload: {} })).statusCode, 403)
 
     // Made-up tokens share the caller's address budget, and each approval has its own.
@@ -228,7 +233,15 @@ describe("management MCP sign-in", () => {
     const moved = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { teamId: "team-other" })
     assert.equal(await works(moved.access_token), false)
+    await store.updateUser(await userId(app, "ana"), { teamId: "team-default" })
+    assert.equal(await works(moved.access_token), false, "moving back does not revive an ended approval")
+    assert.equal((await token(app, { grant_type: "refresh_token", refresh_token: moved.refresh_token, client_id: moved.client_id })).statusCode, 400)
+    const unseen = await signIn(app, "ana")
+    await store.updateUser(await userId(app, "ana"), { teamId: "team-other" })
     assert.deepEqual((await app.inject({ url: `${MCP_PATH}/connections`, headers: as("ana") })).json().connections, [])
+    await store.updateUser(await userId(app, "ana"), { teamId: "team-default" })
+    assert.equal(await works(unseen.access_token), false, "listing connections ends the ones that stopped working")
+    await store.updateUser(await userId(app, "ana"), { teamId: "team-other" })
     const third = await signIn(app, "ana")
     await store.updateUser(await userId(app, "ana"), { disabled: true })
     assert.equal(await works(third.access_token), false)
