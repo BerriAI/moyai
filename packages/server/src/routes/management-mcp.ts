@@ -173,22 +173,30 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
       return { automations: automations.map(saved => ({ ...automation(saved), nextRunAt: nextRuns[saved.id] ?? null })) }
     }))
 
-    const automationNote = "The person can copy a webhook automation's private URL from Moyai."
+    // A generic webhook's token is shown once, to whoever sets the trigger. Here that would be the agent, or nobody.
+    const automationNote = "Generic webhook triggers are set up in Moyai, which shows the person their private token once."
+    const refuseWebhook = (input: { triggerType?: string; webhookProvider?: string | null }) => {
+      if (input.webhookProvider === "webhook" || (input.triggerType === "webhook" && !input.webhookProvider)) {
+        throw new RouteRefused("Set up a generic webhook trigger in Moyai under Automations, where its private token is shown once. Schedules, Slack and GitHub triggers work here.")
+      }
+    }
     server.registerTool("create_automation", {
       title: "Create an automation",
       description: `Create a scheduled (five-field cronExpression and IANA timezone) or event-driven automation that starts a new session on each run. ${automationNote}`,
       inputSchema: createAutomationInput,
-    }, input => attempt(async () => ({
-      automation: automation((await call<{ automation: Automation }>(user, "POST", "/api/automations", input)).automation),
-    })))
+    }, input => attempt(async () => {
+      refuseWebhook(input)
+      return { automation: automation((await call<{ automation: Automation }>(user, "POST", "/api/automations", input)).automation) }
+    }))
 
     server.registerTool("update_automation", {
       title: "Update an automation",
       description: `Change an automation's name, instructions, schedule, model or harness, or pause and resume it with enabled. ${automationNote}`,
       inputSchema: updateAutomationInput,
-    }, ({ id, ...patch }) => attempt(async () => ({
-      automation: automation((await call<{ automation: Automation }>(user, "PATCH", `/api/automations/${encodeURIComponent(id)}`, patch)).automation),
-    })))
+    }, ({ id, ...patch }) => attempt(async () => {
+      refuseWebhook(patch)
+      return { automation: automation((await call<{ automation: Automation }>(user, "PATCH", `/api/automations/${encodeURIComponent(id)}`, patch)).automation) }
+    }))
     return server
   }
 

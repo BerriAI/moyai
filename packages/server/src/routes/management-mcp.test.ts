@@ -104,6 +104,11 @@ describe("management MCP sign-in", () => {
     assert.deepEqual(metadata.code_challenge_methods_supported, ["S256"])
   })
 
+  it("lets a deployment with a malformed public URL start", async t => {
+    const { app } = await fixture(t, { MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: "moyai.local" })
+    assert.equal((await app.inject({ url: "/api/sessions" })).statusCode, 200)
+  })
+
   it("registers loopback, gateway and configured callbacks only", async t => {
     const { app } = await fixture(t, { MOYAI_MCP_REDIRECT_URIS: "https://claude.example.test/cb" })
     for (const uri of [gatewayCallback, "http://localhost:4312/callback", "http://127.0.0.1:9/cb", "https://claude.example.test/cb"]) {
@@ -127,6 +132,13 @@ describe("management MCP sign-in", () => {
     const request = { response_type: "code", client_id: big.json().client_id, redirect_uri: longest[4], code_challenge: s256("x"), code_challenge_method: "S256" }
     assert.equal((await consent(app, "ana", request)).statusCode, 200)
     assert.equal((await register(app, gatewayCallback, { redirect_uris: [longest[0] + "a"] })).statusCode, 400)
+    assert.equal((await register(app, gatewayCallback, { redirect_uris: [...longest, "http://localhost:6/"] })).statusCode, 400)
+
+    // A loopback client may come back on another port, but only to the path it registered.
+    const local = (await register(app, "http://localhost:1/callback")).json().client_id
+    const back = (redirect_uri: string) => consent(app, "ana", { ...request, client_id: local, redirect_uri })
+    assert.deepEqual([(await back("http://localhost:2/callback")).statusCode, (await back("http://localhost:2/other")).statusCode,
+      (await back("http://127.0.0.1:1/callback")).statusCode], [200, 400, 400])
   })
 
   it("asks the signed-in person and never redirects an unregistered callback", async t => {
@@ -387,6 +399,11 @@ describe("management MCP sign-in", () => {
     status = { active: true }
     assert.equal(await works(unread), true, "it comes back when the sign-in can be read again")
     assert.equal((await oauth.connections(user)).length, 1)
+
+    // Thirty days without a refresh ends it, counted from the last refresh and not only from the approval.
+    const idle = await refresh((await connect()).refresh_token)
+    now += 30 * 24 * 60 * 60_000 + 1
+    await assert.rejects(refresh(idle.refresh_token), { code: "invalid_grant" })
 
     // Refreshing every few weeks keeps a client connected, but not past ninety days from the approval.
     status = { active: true }
@@ -729,7 +746,7 @@ describe("management MCP tools", () => {
     assert.equal(hidden.statusCode, 201, hidden.body)
     assert.notEqual((await tool(app, access_token, "create_session", { prompt: "Secret", operationKey: "same" })).data.session.id, hidden.json().session.id)
     // Only the tool's own keys bind: the same key sent on the person's behalf by anything else starts a new chat each time,
-    // and nobody else can send one of the tool's keys.
+    // and one of the tool's keys is accepted only from a request made on that person's behalf.
     const owner = (await store.getSession(created.data.session.id))!
     const acting = (operationKey: string, prompt = "Secret") => injectAsUser({ id: owner.userId, email: "ana@example.test", name: "ana", role: "member", teamId: owner.teamId },
       headers => app.inject({ method: "POST", url: "/api/sessions", headers, payload: { prompt, operationKey } }))
@@ -831,8 +848,17 @@ describe("management MCP tools", () => {
     const { automation } = (await tool(app, ana.access_token, "create_automation", {
       name: "Triage", prompt: "Triage new issues", cronExpression: "0 9 * * 1-5", timezone: "Europe/Madrid",
     })).data
-    const hook = await tool(app, ana.access_token, "create_automation", { name: "Hook", prompt: "Run", triggerType: "webhook", webhookProvider: "webhook" })
-    assert.equal("webhookToken" in hook.data.automation, false)
+    // A generic webhook's token is shown once, so it is never minted where nobody would see it.
+    for (const [name, input] of [["create_automation", { name: "Bad", prompt: "Run", triggerType: "webhook", webhookProvider: "webhook" }],
+      ["update_automation", { id: automation.id, triggerType: "webhook", webhookProvider: "webhook" }], ["update_automation", { id: automation.id, triggerType: "webhook" }]] as const) {
+      const refused = await tool(app, ana.access_token, name, input)
+      assert.deepEqual([refused.isError, /private token is shown once/.test(refused.data)], [true, true])
+    }
+    const hook = await app.inject({ method: "POST", url: "/api/automations", headers: as("ana"), payload: { name: "Hook", prompt: "Run", triggerType: "webhook", webhookProvider: "webhook" } })
+    const secretToken = hook.json().automation.webhookToken as string
+    assert.ok(secretToken, hook.body)
+    const renamed = await tool(app, ana.access_token, "update_automation", { id: hook.json().automation.id, prompt: "Run it" })
+    assert.deepEqual([renamed.isError, JSON.stringify(renamed.data).includes(secretToken), "webhookToken" in renamed.data.automation], [false, false, false])
     const listed = (await tool(app, ana.access_token, "list_automations")).data.automations
     assert.deepEqual(new Set(listed.map(({ name }: { name: string }) => name)), new Set(["Triage", "Hook"]))
     assert.ok(listed.find(({ id }: { id: string }) => id === automation.id).nextRunAt)

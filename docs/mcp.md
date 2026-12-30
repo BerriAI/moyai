@@ -20,7 +20,7 @@ Rules the tools keep:
 - **Approvals.** A tool approval stays with the person. `get_session` lists `pendingApprovals` and the session URL, and nothing in this server can decide one.
 - **Incognito.** Incognito sessions and bots are invisible here, as they are to any agent acting for a person.
 - **Other people.** A session that belongs to someone else reads as `not_found_or_inaccessible`, exactly like one that does not exist.
-- **No recursion.** A Moyai agent has its own session tools and is refused here. Moyai hides and blocks `moyai-` tools on its MCP relay, refuses a model request whose inline MCP tool addresses this server by name, or the whole gateway without picking a server, in any session, and this server refuses any request that carries Moyai's `x-moyai-session-id` header. That last check is the lock: it holds however the gateway was told to reach this server, by ID or access group included. It depends on `extra_headers` in the registration, because the gateway only passes the header on when it is listed there. Never remove that line.
+- **No recursion.** A Moyai agent has its own session tools and is refused here. Moyai hides and blocks `moyai-` tools on its MCP relay, refuses a model request whose inline MCP tool is addressed to `litellm_proxy` without a server or to `…/mcp/moyai`, in any session, and this server refuses any request that carries Moyai's `x-moyai-session-id` header. That last check is the lock: it holds however the gateway was told to reach this server, by ID or access group included. It depends on `extra_headers` in the registration, because the gateway only passes the header on when it is listed there. Never remove that line.
 
 ## Connect through the LiteLLM gateway (recommended)
 

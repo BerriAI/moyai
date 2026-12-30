@@ -9,7 +9,7 @@ import { applicationOrigin, usesDirectory, type AuthUser } from "./auth.js"
 import { resolveRolePermissions } from "./roles.js"
 
 export const MCP_PATH = "/api/mcp"
-export const ACCESS_SECONDS = 60 * 60
+const ACCESS_SECONDS = 60 * 60
 // Five callbacks of this length still seal into a client ID the authorization request accepts.
 const REDIRECT_URI_CHARS = 400
 const CODE_MS = 60_000
@@ -101,8 +101,6 @@ function sameRedirect(registered: string, requested: string) {
  * and every token resolves to that person's current account and role.
  */
 export class McpOAuth {
-  readonly origin: string
-  readonly resource: string
   private readonly box: SecretBox
 
   constructor(
@@ -115,10 +113,12 @@ export class McpOAuth {
     /** Renews the stored single sign-on session when it is due, which is where the identity provider's rejection is recorded. */
     private readonly renew?: (user: Identity) => Promise<unknown>,
   ) {
-    this.origin = applicationOrigin(config)
-    this.resource = this.origin + MCP_PATH
     this.box = new SecretBox(sealingSecret(config), "moyai-mcp-oauth-v1")
   }
+
+  // Read when needed: a deployment with a malformed public URL still starts, as it did without this feature.
+  get origin() { return applicationOrigin(this.config) }
+  get resource() { return this.origin + MCP_PATH }
 
   /** Clients are public and carry their own sealed registration, so anonymous requests store nothing. */
   async register(body: unknown) {
@@ -212,8 +212,7 @@ export class McpOAuth {
     }
     return live.sort((a, b) => b.grant.createdAt - a.grant.createdAt)
       .map(({ id, grant, paused }) => ({
-        id, clientName: grant.clientName, createdAt: new Date(grant.createdAt).toISOString(),
-        lastRefreshedAt: new Date(grant.rotatedAt).toISOString(), paused,
+        id, clientName: grant.clientName, createdAt: new Date(grant.createdAt).toISOString(), paused,
       }))
   }
 
