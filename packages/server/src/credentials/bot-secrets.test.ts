@@ -98,6 +98,8 @@ test("nobody else's turn holds a bot's secrets", async () => {
   for (const from of [chat, thread]) {
     const handed = await session({ botId: "bot-2", parentSessionId: from.id, taskKey: `handed-${from.id}` })
     assert.deepEqual(await held(handed, await run(handed, { operationKey: `handed-${from.id}` })), { MINE: ownerSecret }, "a task another of the owner's bots handed over")
+    const back = await session({ parentSessionId: handed.id, taskKey: `back-${from.id}` })
+    assert.deepEqual(await held(back, await run(back, { operationKey: `back-${from.id}` })), { MINE: ownerSecret }, "a task the other bot hands back")
     const delegated = await session({ parentSessionId: from.id, taskKey: `delegated-${from.id}` })
     assert.deepEqual(await held(delegated, await run(delegated, { operationKey: `delegated-${from.id}`, initiatorSource: "delegation" })), {}, "a task recorded for the owner without acting as them")
     const same = await session({ parentSessionId: from.id, taskKey: `same-${from.id}` })
