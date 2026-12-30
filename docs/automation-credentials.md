@@ -16,7 +16,7 @@ There is no list of tools that automations may use. A tool that works in the cre
 | 2 | The creator is the one saved on the automation. Nothing in a webhook body or event can change who the run acts as. | Incoming data is not identity. |
 | 3 | The creator is rechecked when the run starts and on every use of a credential that acts for them: gateway, Slack, GitHub, session search, 1Password and cloud tokens. | A person who leaves, is disabled or changes team stops having runs act for them, including a run already in progress. |
 | 4 | Only the automation's own run qualifies. A later wake-up or a result message in the same session gets no credentials. | Those turns were not started by the automation and carry text the creator never wrote. |
-| 5 | An automation that runs a bot stays on the bot's rules: the connector tools the bot's owner selected, and none of the creator's other credentials. One exception: on a schedule, a bot set to **Your GitHub account** uses its owner's GitHub, so it can open pull requests. | The bot's tool list is a limit its owner chose. Picking a bot is how you run an automation with less access. A schedule runs only text its owner wrote, and the same job already had GitHub access as a recurring task in the bot's chat. A run started by a webhook or event never gets it, because other people can write that text. |
+| 5 | An automation that runs a bot stays on the bot's rules: the connector tools the bot's owner selected, which run on the owner's sign-in, and the bot's own secrets. It gets none of the creator's other credentials, including their personal secrets. One exception: on a schedule, a bot set to **Your GitHub account** uses its owner's GitHub, so it can open pull requests. | The bot's tool list is a limit its owner chose. Picking a bot is how you run an automation with less access. A schedule runs only text its owner wrote, and the same job already had GitHub access as a recurring task in the bot's chat. A run started by a webhook or event never gets it, because other people can write that text. |
 | 6 | Model calls stay on the shared service credential, not the creator's own gateway login. | A scheduled job keeps running when the creator's sign-in has expired. Without a current sign-in the run still starts, but without connector tools, skills or image generation. |
 | 7 | Child sessions an automation starts keep today's behavior: the creator's connector tools, not their secrets or GitHub access. | Unchanged by this decision. Revisit separately if a job needs it. |
 | 8 | Accepted risk: an automation started by an outside event reads outside text while holding its creator's secrets, GitHub access and Slack. | The owner chose one rule for all triggers over a second, limited mode. The guidance below covers how to reduce the exposure. |
@@ -30,6 +30,19 @@ With a valid creator and no bot:
 - Slack tools, when the creator has linked their Slack profile
 - Skills Hub skills, image generation and calls to other models
 - Connector (MCP) tools, session search, browser and desktop use, 1Password, cloud access, knowledge
+
+## What a bot's run gets
+
+A bot holds its own access, so its automation needs nothing else from the person who made it:
+
+- The bot's own secrets, as `MOYAI_SECRET_<NAME>`. Its owner adds them under **Settings → Secrets** in the bot's chat.
+- The connector tools its owner selected, through the owner's sign-in. A new bot starts with none.
+- GitHub as the Moyai GitHub App, on repositories the owner can see. Changes also need the owner's own write access. This is the default for a new bot.
+- Slack through the bot's own Slack app, when it has one.
+
+The bot's secrets go to every admitted run of its automations, whatever triggered it, and to its owner's own chats with it. They never go to a teammate's chat with a shared bot, a task someone else delegates, a later wake or result message in an automation's session, or a run whose automation, bot or owner is no longer valid. Deleting the bot deletes them.
+
+Bots made before these defaults keep their saved settings.
 
 ## Posting to Slack from an automation
 
@@ -56,12 +69,13 @@ An automation can be shared with certain teams or an organization. Sharing gives
 ## Reducing access
 
 - For work on untrusted input, such as a webhook anyone can call or events from a public repository, choose a bot for the automation and select only the tools it needs under **Settings → Tools → Manual** in that bot's chat.
-- Keep secrets you would not want an unattended run to hold out of your personal secrets, or run the job from a bot.
+- Keep secrets you would not want an unattended run to hold out of your personal secrets, or run the job from a bot and give the bot only the secrets that job needs. A bot's secrets reach its webhook and event runs too, which read text other people can write.
 - Disable or delete an automation to stop it. Disabling the creator's account stops their automations from holding credentials.
 
 ## For contributors
 
 - Ask `runPrincipal(store, run)` in `packages/server/src/credentials/grants.ts` whose credentials a run may use. Do not branch on `run.initiatorSource === "automation"` to withhold a capability, and do not add a per-tool exception for automations.
+- Ask `secretsBot(store, run)` which bot's own secrets a run holds. The rule itself is `BotPolicy.canHoldSecrets`.
 - `automationCreator` is the creator check. `activeCredentialGrant` calls it for every run-scoped grant, so a route that validates its grant there gets the recheck for free. A route with its own liveness check must call it on each request.
 - A new tool that is given to a person's turn needs no extra work to reach automations. If it should not reach them, write the reason here first.
 - Tests: `runs an automation's task turn with its creator's credentials and nothing after it` in `gateway/login.test.ts`, and `an automation's task turn posts to Slack as its creator, only where the creator belongs` in `slack/tools.test.ts`. They cover the grants and the cases that must still be refused.

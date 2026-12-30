@@ -133,6 +133,16 @@ export class BotPolicy {
     return this.kind === "automation" && this.isOwnedBy(principal)
   }
 
+  /**
+   * The bot's own secrets: its owner's own chats, and its automation's admitted
+   * task turn. The caller must have verified that turn (automationCreator). A
+   * shared chat, a delegated task and a later turn in an automation's session
+   * never hold them.
+   */
+  canHoldSecrets(principal: string | null | undefined, admittedAutomation = false) {
+    return this.isOwnerActing(principal) || (admittedAutomation && this.kind === "automation" && this.isOwnedBy(principal))
+  }
+
   /** Image generation stays limited to the private chat. */
   get canGenerateImages() {
     return this.isPrivateChat

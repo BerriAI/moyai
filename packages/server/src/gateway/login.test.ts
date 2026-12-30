@@ -675,6 +675,7 @@ describe("delegated LiteLLM sign-in", () => {
 
   it("grants only MCP to bot automation and delegated task runs and rechecks the bot's selection", async t => {
     const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
+    await orchestrator.credentials.personalSecrets.change(userId, "MINE", "made-up-owner-value")
     const defaultTurn = await automate()
     assert.ok(defaultTurn.gatewayMcpToken)
     assert.equal((await call(defaultTurn, "files-read")).statusCode, 200)
@@ -705,7 +706,7 @@ describe("delegated LiteLLM sign-in", () => {
 
   it("preserves the signed-in owner's credentials for delegated and prepared tasks in a private bot chat", async t => {
     const { store, orchestrator, userId, post, task } = await taskMcpFixture(t)
-    const { bot } = await post("/api/bots", { name: "Private reviewer", maxChildSessions: 2 })
+    const { bot } = await post("/api/bots", { name: "Private reviewer", maxChildSessions: 2, mcpAccess: "all" })
     const { session: parent } = await post(`/api/bots/${bot.id}/chat`, {})
     t.mock.method(orchestrator.credentials.personalSecrets, "read", async (principal: string) => {
       assert.equal(principal, userId)
@@ -759,7 +760,7 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   it("brokers scheduled and webhook turns through the stored creator, not the event actor", async t => {
-    const { app, store, scheduler, userId, post, task, call } = await taskMcpFixture(t)
+    const { app, store, orchestrator, scheduler, userId, post, task, call, bot } = await taskMcpFixture(t)
     const { automation: cron } = await post("/api/automations", {
       name: "Scheduled read", prompt: "Read", cronExpression: "0 9 * * *", timezone: "UTC",
     })
@@ -786,6 +787,20 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal((await call(turn, "files-read")).statusCode, 200)
       // Both triggers act as the stored creator, with the creator's own tools.
       assert.ok(turn.skills?.token && turn.delegation && turn.sessionLookup)
+    }
+
+    // Set to run a bot, each kind of trigger holds that bot's secrets and not the creator's.
+    await orchestrator.credentials.personalSecrets.change(userId, "MINE", "made-up-owner-value")
+    await orchestrator.credentials.botSecrets.change(bot.id, "API_KEY", "made-up-bot-value")
+    const { automation: botCron } = await post("/api/automations", { botId: bot.id, name: "Bot schedule", prompt: "Read", cronExpression: "0 9 * * *" })
+    await scheduler.fire(botCron.id, botCron.updatedAt, "occurrence", new Date("2026-01-01T09:00:00Z"))
+    const { automation: botHook } = await post("/api/automations", { botId: bot.id, name: "Bot webhook", prompt: "Read", triggerType: "webhook", webhookProvider: "webhook" })
+    const hooked = await app.inject({ method: "POST", url: `/hooks/automations/${botHook.id}`, headers: { authorization: `Bearer ${botHook.webhookToken}` }, payload: {} })
+    const { automation: botManual } = await post("/api/automations", { botId: bot.id, name: "Bot run now", prompt: "Read", cronExpression: "0 9 * * *" })
+    const manual = await post(`/api/automations/${botManual.id}/run`, {})
+    for (const sessionId of [(await store.getAutomation(botCron.id))?.lastRunSessionId, hooked.json().triggeredSessions[0], manual.sessionId]) {
+      assert.ok(sessionId)
+      assert.deepEqual((await task(sessionId)).personalSecrets, { API_KEY: "made-up-bot-value" })
     }
   })
 

@@ -10,6 +10,7 @@ import type { AppConfig } from "../config.js"
 import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
+import { botSecretsKey } from "../credentials/personal-secrets.js"
 import { groupIdsOf, shareRefusal, sharingGroups } from "../runtime/sharing-groups.js"
 import { applyEdit, canShareWithTeam, canUseBot, changeChatAccess, searchPeople } from "../runtime/bot-access.js"
 import { requestSessions } from "../runtime/incognito.js"
@@ -18,6 +19,7 @@ import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { Email } from "./auth.js"
+import { SecretChange } from "./credentials.js"
 
 const GeneralSettings = BotSchema.pick({
   name: true,
@@ -149,7 +151,7 @@ export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint"> & {
+  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint" | "credentials"> & {
     sandboxRegistry?: Pick<SessionOrchestrator["sandboxRegistry"], "refreshIfStale">
   },
   skills: SkillsHub,
@@ -232,13 +234,13 @@ export function registerBotRoutes(
       visibility: body.incognito === true ? "private" : body.visibility ?? "private",
       ...(sharesGroups(body.visibility) && body.incognito !== true && { sharedTeamIds: body.sharedTeamIds ?? [], sharedOrganizationId: body.sharedOrganizationId ?? null }),
       ...(body.incognito !== undefined && { incognito: body.incognito }),
-      mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
+      mcpAccess: body.mcpAccess === undefined ? [] : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
       modelId: body.modelId ?? defaults?.modelId,
       systemPrompt: body.systemPrompt ?? "",
       maxChildSessions: body.maxChildSessions ?? 5,
-      githubIdentity: body.githubIdentity ?? "owner",
+      githubIdentity: body.githubIdentity ?? "app",
       enabled: body.enabled ?? true,
       createdAt: now,
       updatedAt: now,
@@ -324,6 +326,32 @@ export function registerBotRoutes(
     return { bot: visibleBot(bot, user.id) }
   })
 
+  // Anyone but the owner gets the same answer as for a bot that does not exist.
+  const secretsPath = "/api/bots/:id/secrets"
+  app.get<{ Params: { id: string } }>(secretsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    reply.header("cache-control", "no-store")
+    const { id } = request.params
+    if ((await store.getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
+    return { names: Object.keys(await orchestrator.credentials.botSecrets.read(id)).sort() }
+  })
+  app.put<{ Params: { id: string } }>(secretsPath, { bodyLimit: 32_768 }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params
+    if ((await store.getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
+    const parsed = SecretChange.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid secret name or value." })
+    // Under the lock that deletes the bot, so a late save cannot leave its secrets behind.
+    const saved = await store.withTaskLock(id, null, async tx => {
+      if (!await tx.getBot(id)) return false
+      await orchestrator.credentials.botSecrets.change(id, parsed.data.name, parsed.data.value, tx)
+      return true
+    })
+    return saved ? { ok: true } : reply.status(404).send({ error: "Bot not found" })
+  })
+
   app.post("/api/bots/:id/chat", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -366,6 +394,7 @@ export function registerBotRoutes(
     const result = await store.withTaskLock(id, null, async tx => {
       if ((await tx.getBot(id))?.ownerId !== user.id) return "missing"
       if (await tx.botInUse(id)) return "in-use"
+      await tx.updateGatewayGrant(botSecretsKey(id), async () => null)
       return await tx.deleteBot(id) ? "deleted" : "missing"
     })
     if (result === "missing") return reply.status(404).send({ error: "Bot not found" })

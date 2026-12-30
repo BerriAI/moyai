@@ -2892,8 +2892,7 @@ export class SessionOrchestrator {
       let firstDeltaAt: number | undefined
       // An entity still arriving may turn out blank, so it does not count as visible yet.
       const settled = (text: string) => text.replace(/&#?\w*$/, "")
-      const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
-      const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
+      const secrets = recovery?.submitted ? await this.credentials.submittedSecrets(run) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
       let progressDeadline: number | undefined

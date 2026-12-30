@@ -513,6 +513,9 @@ export const api = {
       method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
+  botSecretNames: (id: string) => req<{ names: string[] }>(`/api/bots/${encodeURIComponent(id)}/secrets`),
+  changeBotSecret: (id: string, name: string, value: string | null) =>
+    req<{ ok: true }>(`/api/bots/${encodeURIComponent(id)}/secrets`, { method: "PUT", body: JSON.stringify({ name, value }) }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
 
   listOutcomes: () => req<{ outcomes: OutcomeSummary[] }>("/api/outcomes"),

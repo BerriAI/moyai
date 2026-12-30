@@ -1,6 +1,7 @@
 import type { Run, Session } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostgresStore, type Store } from "../db/store.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 
 export type CredentialGrant = {
@@ -103,6 +104,27 @@ export async function githubPrincipal(store: Store, run: Run) {
   const [bot, start] = await Promise.all([store.getBot(session.botId), store.turnStart(session.id, run.id)])
   return bot?.enabled && bot.ownerId === run.initiatorUserId && bot.githubIdentity !== "app" && start?.ownerSchedule === true
     ? run.initiatorUserId : null
+}
+
+/**
+ * The bot whose own secrets a run holds: the admitted task turn of an
+ * automation that still runs that bot, or a turn its owner is behind in their
+ * own chat with it. The automation, bot and owner are read again here, so a run
+ * that waited while one of them stopped being valid starts without the secrets.
+ */
+export async function secretsBot(store: Store, run: Run) {
+  const session = await store.getSession(run.sessionId)
+  const policy = session && await BotPolicy.load(store, session)
+  if (!policy) return null
+  const { bot } = policy
+  if (run.initiatorSource === "automation") {
+    const automation = await automationCreator(store, run, session) && await store.getAutomation(session.automationId!)
+    return automation && automation.botId === bot.id && policy.canHoldSecrets(run.initiatorUserId, true) ? bot.id : null
+  }
+  if (!policy.canHoldSecrets(humanRunPrincipal(run)) || await inheritedTaskScope(store, run)) return null
+  // A saved timer can outlast its owner's account. Without sign-in the directory is empty.
+  const owner = await findDirectoryUser(store, bot.ownerId)
+  return (owner ? owner.disabled : (await store.listUsers()).length) ? null : bot.id
 }
 
 /**
