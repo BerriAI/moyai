@@ -63,7 +63,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
-import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
+import { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -254,6 +254,24 @@ function classifyTerminalFailure(text: string): TerminalFailureReason {
   if (text.startsWith("The sandbox restarted")) return "sandbox_restarted"
   if (acpSetupTimeoutAdapter(text)) return "acp_setup_timeout"
   return "unknown"
+}
+
+const turnTimedOut = "The turn activity timed out. Review the workspace and any external actions before retrying."
+const restartedWithCheckpoint = "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
+const restartedWithoutCheckpoint = "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+const platformFailures = new Set([
+  unavailable, sandboxReclaimed, admissionUnavailable, turnTimedOut, restartedWithCheckpoint, restartedWithoutCheckpoint,
+])
+// The memory limit is the only variable part of a message Moyai words, and it is a Kubernetes quantity.
+const outOfMemory = /^Sandbox ran out of memory(?: \((?:[\w.]+ limit|configured limit: [\w.]+)\))?; the process was killed\.$/
+
+/**
+ * A run's failure text when Moyai worded all of it. Harness and provider errors can quote private
+ * request detail and can start like a platform message, so only a complete match is safe to
+ * repeat outside the session.
+ */
+export function platformFailure(text: string | null | undefined): string | undefined {
+  return text && (platformFailures.has(text) || outOfMemory.test(text)) ? text : undefined
 }
 
 function isDeletedSandbox(error: unknown): boolean {
@@ -563,6 +581,8 @@ export class SessionOrchestrator {
       const resources = config.blueprintResources?.[blueprint.id]
       const memoryLimit = resources?.memory ?? blueprint.memoryLimit
       const memoryRequest = resources?.memoryRequest ?? blueprint.memoryRequest
+      const ephemeralStorageLimit = resources?.ephemeralStorageLimit ?? blueprint.ephemeralStorageLimit
+      const ephemeralStorageRequest = resources?.ephemeralStorageRequest ?? blueprint.ephemeralStorageRequest
       this.blueprints.set(blueprint.id, {
         ...blueprint,
         cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
@@ -572,6 +592,11 @@ export class SessionOrchestrator {
         memoryRequest: memoryRequest !== undefined && memoryRequestExceedsLimit(memoryRequest, memoryLimit)
           ? memoryLimit
           : memoryRequest,
+        ephemeralStorageLimit,
+        ephemeralStorageRequest: ephemeralStorageRequest !== undefined && ephemeralStorageLimit !== undefined
+          && ephemeralStorageRequestExceedsLimit(ephemeralStorageRequest, ephemeralStorageLimit)
+          ? ephemeralStorageLimit
+          : ephemeralStorageRequest,
       })
     }
     this.bus.setMaxListeners(500)
@@ -1636,8 +1661,8 @@ export class SessionOrchestrator {
         await tx.updateSession(session.id, lostWorkspace(currentSession, timedOut ? undefined : sandboxReleasedMessage(currentSession)))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
-      const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`,
+      await finish(current, timedOut ? "failed" : "interrupted",
+        timedOut ? turnTimedOut : "The turn activity was cancelled. Review the workspace and any external actions before retrying.",
         { submitted, ...(timedOut && { failureReason: "turn_timeout" as const }) })
     })
   }
@@ -1849,8 +1874,9 @@ export class SessionOrchestrator {
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown; checkoutMismatch?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
-    if (path === "/git/push" && response.status === 413 && body?.reason === "request_body_limit") {
-      throw new GitHubAccessError(message, 413, body.reason)
+    if (path === "/git/push" && ((response.status === 413 && body?.reason === "request_body_limit")
+      || (response.status === 422 && body?.reason === "missing_objects"))) {
+      throw new GitHubAccessError(message, response.status, body.reason)
     }
     if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
@@ -4884,9 +4910,7 @@ function hasRunnerRestarted(previousBootId: Session["sandboxBootId"], activity: 
 }
 
 function sandboxRestartMessage(session: Session): string {
-  return session.latestCheckpointKey
-    ? "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
-    : "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+  return session.latestCheckpointKey ? restartedWithCheckpoint : restartedWithoutCheckpoint
 }
 
 const failedTurnPrefix = "The previous turn stopped before it finished:"

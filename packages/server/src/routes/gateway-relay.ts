@@ -190,7 +190,8 @@ function invalidArgumentsDetail(signal: string) {
   const line = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
   if (mcpCredentialMarker.test(line)) return
   const names = line
-    .replace(/\[((?:"[A-Za-z_]\w{0,63}"(?:,\s*)?){1,5})\]/g, (_list, names: string) => names.replace(/"/g, ""))
+    .replace(/\[("[A-Za-z_]\w{0,63}"(?:(?:,\s*|\s+)"[A-Za-z_]\w{0,63}"){0,4})(?:,\s*)?\]/g,
+      (_list, quoted: string) => Array.from(quoted.matchAll(/"(\w+)"/g), ([, name]) => name).join(", "))
   const links = names.split(/:\s+/, 5).map(link => safeMcpErrorDetail(link))
   if (links.length < 2 || links.some(link => !link)) return
   return safeMcpErrorDetail(links.join(". "))

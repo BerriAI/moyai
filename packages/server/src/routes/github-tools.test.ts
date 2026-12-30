@@ -60,7 +60,7 @@ async function createLiveFixture(
       return json([{
         id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
         permissions: {
-          contents: "write", pull_requests: "write", issues: "write", checks: "read",
+          contents: "write", pull_requests: "write", issues: "write", discussions: "write", checks: "read",
           actions: "write", statuses: "read", deployments: "read", administration: "read", metadata: "read",
         },
       }])
@@ -71,7 +71,7 @@ async function createLiveFixture(
       return json({
         id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
         permissions: {
-          contents: "write", pull_requests: "write", issues: "write", checks: "read",
+          contents: "write", pull_requests: "write", issues: "write", discussions: "write", checks: "read",
           actions: "write", statuses: "read", deployments: "read", administration: "read", metadata: "read",
         },
       })
@@ -88,7 +88,8 @@ async function createLiveFixture(
       const body = (parsedBody ?? {}) as GraphqlBody
       const write = url.pathname === "/graphql" ? body.query?.trim().startsWith("mutation") : method !== "GET"
       if (write) {
-        const permission = url.pathname.includes("/actions/") ? "actions"
+        const permission = body.query?.includes("addDiscussionComment") ? "discussions"
+          : url.pathname.includes("/actions/") ? "actions"
           : url.pathname.includes("/issues") || url.pathname.includes("/labels") ? "issues"
           : url.pathname.includes("/releases") || url.pathname.endsWith("/merge") ? "contents"
           : "pull_requests"
@@ -356,6 +357,119 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     } finally {
       await app.close()
     }
+  })
+
+  // Serves a discussion the way GitHub does: comments and their replies page separately.
+  const discussionThread = (repliesTo: Record<number, number[]>) => (path: string, { query = "", variables = {} }: GraphqlBody) => {
+    if (path !== "/graphql") return
+    const entry = (id: number) => ({
+      id: `DC_${id}`, databaseId: id, body: `comment ${id}`, createdAt: "2026-01-01T00:00:00Z", author: { login: "bob" },
+      url: `https://github.com/Example/repo-1/discussions/7#discussioncomment-${id}`,
+    })
+    const page = <T>(items: T[], size: string | undefined, after: unknown) => {
+      const start = Number(after ?? 0)
+      const end = start + Number(size)
+      return { nodes: items.slice(start, end), pageInfo: { hasNextPage: end < items.length, endCursor: String(end) } }
+    }
+    const replySize = /replies\(first:(\d+)/.exec(query)?.[1]
+    const replies = (id: number, after?: unknown) => page((repliesTo[id] ?? []).map(entry), replySize, after)
+    if (query.includes("addDiscussionComment")) {
+      return json({ data: { addDiscussionComment: { comment: { databaseId: 900, url: "https://github.com/Example/repo-1/discussions/7#discussioncomment-900" } } } })
+    }
+    if (query.includes("node(id:")) return json({ data: { node: { replies: replies(Number(String(variables.id).slice(3)), variables.after) } } })
+    if (variables.number !== 7) return json({ data: { repository: { discussion: null } } })
+    const comments = Object.keys(repliesTo).map(id => ({ ...entry(Number(id)), isAnswer: false, replies: replies(Number(id)) }))
+    return json({ data: { repository: { discussion: {
+      id: "D_7", number: 7, title: "Artifacts", body: "Feedback", url: "https://github.com/Example/repo-1/discussions/7",
+      closed: false, locked: false, author: { login: "alice" }, category: { name: "General" },
+      comments: page(comments, /comments\(first:(\d+)/.exec(query)?.[1], variables.after),
+    } } } })
+  }
+  const longThread = () => discussionThread({
+    ...Object.fromEntries(Array.from({ length: 60 }, (_, index) => [index + 1, []])),
+    55: Array.from({ length: 250 }, (_, index) => 1000 + index),
+  })
+
+  it("searches only the granted repository's discussions", async t => {
+    const found = (nameWithOwner: string, number: number) => ({
+      number, title: "Artifacts", url: `https://github.com/${nameWithOwner}/discussions/${number}`, closed: false, isAnswered: null,
+      updatedAt: "2026-01-01T00:00:00Z", author: { login: "alice" }, category: { name: "General" },
+      comments: { totalCount: 4 }, repository: { nameWithOwner },
+    })
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => path === "/graphql"
+      ? json({ data: { search: { nodes: [found("Example/repo-1", 7), found("Example/other", 8)], pageInfo: { hasNextPage: false, endCursor: null } } } })
+      : undefined)
+    t.after(() => app.close())
+    const search = (args: Record<string, unknown>, error?: RegExp) => callMcpTool(app, run.id, mcpToken, "github_list_discussions",
+      { repository: "Example/repo-1", ...args }, error)
+    const result = await search({ query: "artifact links" })
+    assert.deepEqual(result.discussions.map((d: { number: number; commentCount: number }) => [d.number, d.commentCount]), [[7, 4]])
+    const sent = requests.filter(request => request.path === "/graphql")
+    assert.match(String((sent[0]?.body as GraphqlBody).variables?.search), /^repo:Example\/repo-1 .*artifact links$/)
+
+    for (const query of ["artifact repo:Example/other", "ORG:Example", "-user:alice"]) await search({ query }, /Search one repository at a time/)
+    await search({ repository: "Example/other" }, /repo_outside_grant/)
+    assert.equal(requests.filter(request => request.path === "/graphql").length, 1)
+  })
+
+  it("reads every comment and reply of a long discussion", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(longThread())
+    t.after(() => app.close())
+    const seen: number[] = []
+    let commentsAfter: string | undefined
+    do {
+      const page = await callMcpTool(app, run.id, mcpToken, "github_view_discussion",
+        { repository: "Example/repo-1", discussionNumber: 7, ...(commentsAfter && { commentsAfter }) })
+      for (const comment of page.comments as Array<{ id: number; replies: Array<{ id: number }> }>) {
+        seen.push(comment.id, ...comment.replies.map(reply => reply.id))
+      }
+      commentsAfter = page.commentsPageInfo.hasNextPage ? page.commentsPageInfo.endCursor : undefined
+    } while (commentsAfter)
+    assert.equal(seen.length, 310)
+    assert.equal(new Set(seen).size, 310)
+  })
+
+  it("posts discussion comments and replies only to targets found under the granted repository", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture(longThread())
+    t.after(() => app.close())
+    const posted = () => requests.flatMap(request => {
+      const body = request.body as GraphqlBody | undefined
+      return body?.query?.includes("addDiscussionComment") ? [body.variables] : []
+    })
+    const comment = (args: Record<string, unknown>, error?: RegExp) => callMcpTool(app, run.id, mcpToken, "github_comment_on_discussion",
+      { repository: "Example/repo-1", discussionNumber: 7, body: "Fixed", ...args }, error)
+
+    const replyPagesRead = () => requests.filter(request => (request.body as GraphqlBody | undefined)?.query?.includes("node(id:")).length
+    assert.equal((await comment({})).id, 900)
+    await comment({ replyTo: 60 })
+    assert.equal(replyPagesRead(), 0)
+    await comment({ replyTo: 1249 })
+    assert.deepEqual(posted(), [
+      { discussionId: "D_7", body: "Fixed" },
+      { discussionId: "D_7", replyToId: "DC_60", body: "Fixed" },
+      { discussionId: "D_7", replyToId: "DC_55", body: "Fixed" },
+    ])
+
+    await comment({ replyTo: 999 }, /no comment with that ID/)
+    await comment({ discussionNumber: 8 }, /could not find this discussion/)
+    assert.equal(posted().length, 3)
+  })
+
+  it("names the missing Discussions permission when GitHub refuses a search, read or comment", async t => {
+    const refused = json({ data: null, errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] })
+    let readable = true
+    const { app, run, mcpToken } = await createLiveFixture((path, body) => {
+      if (path !== "/graphql") return
+      return readable && !/addDiscussionComment|search\(/.test(body.query ?? "") ? discussionThread({ 1: [] })(path, body) : refused.clone()
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    const comment = { repository, discussionNumber: 7, body: "Fixed" }
+    await callMcpTool(app, run.id, mcpToken, "github_list_discussions", { repository }, /GitHub requires Discussions: read/)
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_discussion", comment, /GitHub requires Discussions: write/)
+    readable = false
+    await callMcpTool(app, run.id, mcpToken, "github_view_discussion", { repository, discussionNumber: 7 }, /GitHub requires Discussions: read/)
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_discussion", comment, /GitHub requires Discussions: read/)
   })
 
   it("lists the moyai tools for Claude Code to load with their schemas up front", async t => {
@@ -1521,8 +1635,18 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.ok(!requests.slice(before).some(r => r.path.endsWith("/comments") || (r.body as GraphqlBody)?.query?.startsWith("mutation")))
   })
 
-  it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async () => {
+  it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async t => {
     const { app, broker, store, session, run, installToken, requests } = await createLiveFixture()
+    // Only reads outside the grant reach GitHub directly, and never with a credential.
+    const anonymous = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(new Headers(init.headers).get("authorization"), null)
+      assert.ok(init.method === "GET" && init.body === undefined && init.redirect === "manual")
+      const redirect = (location: string) => new Response(null, { status: 301, headers: { location } })
+      if (url === "https://api.github.com/repos/public/renamed") return redirect("/repositories/7")
+      if (url === "https://api.github.com/repos/public/elsewhere") return redirect("https://example.com/repositories/7")
+      if (url === "https://api.github.com/repositories/7") return json({ full_name: "public/repo" })
+      return url === "https://api.github.com/repos/public/repo/pulls?state=open" ? json([{ number: 1 }]) : json({ message: "Not Found" }, 404)
+    })
     try {
       const relay = (await broker.github.apiRelay(session, run, ["Example/repo-1"]))!
       assert.ok(!relay.token.includes(installToken))
@@ -1555,22 +1679,27 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       assert.equal((await relayRequest("/api/graphql", { query, variables: { repo: "repo-1" } })).statusCode, 200)
       assert.equal((await relayRequest("/repos/Example/repo-1/issues/10/comments", { body: "Done" })).statusCode, 201)
       const beforeDenied = requests.length
-      for (const path of ["/search/issues", "/orgs/Example/repos", "/user", "/installation/repositories",
-        "/repos/Example/other", "/repos/Example/repo-1/../other", "/repos/Example/repo-1/%2e%2e/other",
-        "/repos/Example/repo-1/%252e%252e/other"]) {
+      for (const path of ["/repos/Example/repo-1/../other", "/repos/Example/repo-1/%2e%2e/other",
+        "/repos/Example/repo-1/%252e%252e/other", "/repos/public/repo/../../user", "//example.com/repos/public/repo"]) {
         assert.equal((await relayRequest(path)).statusCode, 403, path)
       }
       assert.equal((await relayRequest("/api/graphql", { query, variables: { repo: "other" } })).statusCode, 403)
       assert.equal((await relayRequest("/repos/Example/repo-1/git/refs", {})).statusCode, 403)
-      assert.equal(requests.length, beforeDenied)
+      assert.equal((await relayRequest("/repos/public/repo/issues", { title: "Example" })).statusCode, 403)
+      assert.equal(anonymous.mock.callCount(), 0)
 
-      // Unauthorized repo is rejected with 403
-      const denied = await app.inject({
-        method: "GET",
-        url: "/api/internal/github/api/repos/Example/secret-repo",
-        headers: { authorization: `Bearer ${relay.token}` },
-      })
-      assert.equal(denied.statusCode, 403)
+      // Outside the grant, reads see only what GitHub serves to anyone: private repositories look missing.
+      const outside = await relayRequest("/api/v3/repos/public/repo/pulls?state=open")
+      assert.equal(outside.statusCode, 200)
+      assert.deepEqual(outside.json(), [{ number: 1 }])
+      for (const path of ["/repos/Example/secret-repo", "/user", "/orgs/Example/repos"]) {
+        assert.equal((await relayRequest(path)).statusCode, 404, path)
+      }
+      // A renamed repository is followed to its new API path, but never off the API host.
+      assert.equal((await relayRequest("/repos/public/renamed")).json().full_name, "public/repo")
+      assert.equal((await relayRequest("/repos/public/elsewhere")).statusCode, 301)
+      assert.equal(anonymous.mock.callCount(), 7)
+      assert.equal(requests.length, beforeDenied)
 
       // Finished run revokes the relay token
       await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
@@ -1580,6 +1709,9 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         headers: { authorization: `Bearer ${relay.token}` },
       })
       assert.equal(expired.statusCode, 403)
+      // An ended turn loses anonymous reads too, so the relay is never an open proxy.
+      assert.equal((await relayRequest("/repos/public/repo/pulls?state=open")).statusCode, 403)
+      assert.equal(anonymous.mock.callCount(), 7)
     } finally {
       await app.close()
     }
@@ -1698,7 +1830,7 @@ describe("GitHub tool failure classification", () => {
     // and session-git paths. Their messages are withheld, so the hint map must cover them.
     const reasons = [
       ...RunnerGitPushConflictReason.options,
-      "request_body_limit", "runner_unreachable", "runner_unauthorized", "invalid_rebase_response",
+      "request_body_limit", "missing_objects", "runner_unreachable", "runner_unauthorized", "invalid_rebase_response",
       "workspace_inactive", "workspace_changed", "workspace_changed_before_push",
       "turn_inactive", "automation_initiator", "original_requester_unverified", "handoff_invalid",
       "app_permission_missing", "repo_outside_org", "repo_archived", "default_branch_head",

@@ -66,6 +66,7 @@ const githubAppPermissionNames = new Map([
   ["pull_requests", "Pull requests"],
   ["contents", "Contents"],
   ["issues", "Issues"],
+  ["discussions", "Discussions"],
   ["deployments", "Deployments"],
   ["administration", "Administration"],
   ["metadata", "Metadata"],
@@ -228,7 +229,7 @@ function installationScope(installation: Installation): InstallationScope {
   return { permissions }
 }
 
-type GraphqlWrite = "pull_requests" | "auto-merge"
+type GraphqlWrite = "pull_requests" | "auto-merge" | "discussions"
 type RepositoryAccess = GraphqlWrite | "git-read" | "pr-read" | "api-read" | "open-pr" | "comment" |
   "contents" | "issues" | "actions"
 type RepositoryCredential = { token: string; scope?: AppPermissionScope; installationId?: number; permissions?: Record<string, string> }
@@ -237,7 +238,7 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
   const granted = installation.permissions
   const requested: Record<string, string> = {}
   if (access === "api-read") {
-    for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
+    for (const key of ["contents", "pull_requests", "issues", "discussions", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
       if (permission(granted[key]) !== "none") requested[key] = "read"
     }
     if (!Object.keys(requested).length) throw githubAppPermissionError()
@@ -342,6 +343,18 @@ export function withMoyaiPrAttribution(body: string): string {
   const kept = body.split("\n").filter(line => !harnessFooter.test(line) || moyaiFooter.test(line)).join("\n").trimEnd()
   if (kept.split("\n").some(line => moyaiFooter.test(line))) return kept
   return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
+}
+
+/**
+ * Whether fetch would send this API path as written. Validates segments before fetch can
+ * normalize them and keeps query values opaque. Encoded separators and dot segments are
+ * inspected without changing valid literal percent signs in label names and branch refs.
+ */
+export function safeGitHubApiPath(path: string) {
+  const pathname = path.split("?")[0]!
+  const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
+  return pathname.startsWith("/") && !/[\s#\\]/.test(path) && !decodedPath.includes("//") && !/%(?:25)*5c/i.test(pathname) &&
+    !decodedPath.split("/").some(segment => segment === "." || segment === "..")
 }
 
 export class GitHubAccess {
@@ -702,14 +715,7 @@ export class GitHubAccess {
   ): Promise<Response> {
     const { repository, method = "GET" } = options
     const pathname = path.split("?")[0]!
-    // Validate segments before fetch can normalize the path. Keep query values opaque.
-    // Inspect encoded separators and dot segments without changing valid literal
-    // percent signs in label names and branch refs on the outbound request.
-    const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
-    if (/[\s#\\]/.test(path) || decodedPath.includes("//") || /%(?:25)*5c/i.test(pathname) ||
-        decodedPath.split("/").some(segment => segment === "." || segment === "..")) {
-      throw new GitHubAccessError("Invalid GitHub API path.", 403)
-    }
+    if (!safeGitHubApiPath(path)) throw new GitHubAccessError("Invalid GitHub API path.", 403)
     const prefix = `/repos/${repository}`
     const graphql = path === "/graphql" && method === "POST"
     if (!graphql && pathname !== prefix && !pathname.startsWith(prefix + "/")) {
