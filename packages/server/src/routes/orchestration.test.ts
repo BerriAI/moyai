@@ -447,6 +447,10 @@ describe("control plane orchestration MCP", () => {
     const transcript = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
     assert.equal(transcript.messages.length, 3)
     assert.equal(transcript.messages[2].text, "Finished task A")
+    await store.appendEvent(childId, null, "user_message", { text: "Do task A", automatic: true })
+    const woken = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
+    assert.equal(woken.messages[1].automatic, undefined)
+    assert.equal(woken.messages[3].automatic, true)
 
     // Self-targeting rejected
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })

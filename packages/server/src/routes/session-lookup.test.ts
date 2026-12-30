@@ -172,6 +172,12 @@ describe("session lookup MCP", () => {
     const paged = await call("run-mine", undefined, "read_session", { sessionId: other.id, beforeSeq: transcript.messages[1].seq })
     assert.deepEqual(JSON.parse(paged.result!.content[0].text).messages.map((m: { role: string }) => m.role), ["user"])
 
+    // A wake is stored as a user message that replays the owner's earlier text. It is marked so a
+    // reader does not take it for a new request; typed messages carry no mark.
+    await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky", automatic: true, background: true })
+    const woken = JSON.parse((await call("run-mine", undefined, "read_session", { sessionId: other.id })).result!.content[0].text)
+    assert.deepEqual(woken.messages.map((m: { automatic?: boolean }) => m.automatic), [undefined, undefined, true])
+
     // Another user's session reads as missing, exactly like a nonexistent one.
     for (const sessionId of [foreign.id, secret.id, "sess-missing"]) {
       const denied = await call("run-mine", undefined, "read_session", { sessionId })
@@ -275,6 +281,11 @@ for (const mode of ["memory", "postgres"] as const) {
     assert.equal(last.text, "aaaaaaaaaa")
     const older = await store.conversationPage("sess-search-b", last.seq, 2, 100)
     assert.deepEqual(older.map(message => message.text), ["Please fix the HELM values file"])
+    // Only a queued user message carries the mark; typed messages and replies do not.
+    await store.appendEvent("sess-search-b", null, "user_message", { text: "Scheduled check", automatic: true })
+    await store.appendEvent("sess-search-b", null, "assistant_message", { text: "Checked", automatic: true })
+    const marks = (await store.conversationPage("sess-search-b", undefined, 4, 100)).map(message => [message.text.slice(0, 15), message.automatic])
+    assert.deepEqual(marks, [["Checked", undefined], ["Scheduled check", true], ["a".repeat(15), undefined], ["Please fix the ", undefined]])
 
     const results = await store.searchSessions("alex", "helm", 10)
     assert.deepEqual(results.map(r => r.session.id).sort(), ["sess-search-a", "sess-search-b"])

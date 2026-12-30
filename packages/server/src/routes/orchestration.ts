@@ -1026,7 +1026,7 @@ export function registerOrchestration(
 
     registerTool("read_session", {
       title: "Read session transcript",
-      description: "Read conversation messages from a session in your scope, newest page by default. " + terminalSessionLookupInstruction,
+      description: "Read conversation messages from a session in your scope, newest page by default. A user message with automatic: true is a scheduled wake or delegated result the platform queued, not something the person typed then; in Slack sessions its text repeats their earlier request. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         limit: z.number().int().min(1).max(MAX_MESSAGE_LIMIT).optional().describe("Messages to return (default 20)."),
@@ -1043,7 +1043,7 @@ export function registerOrchestration(
       )
       const slice = events.slice(-limit)
       let remaining = MAX_TOTAL_CHARS
-      const messages: Array<{ seq: number; role: string; text: string; createdAt: string }> = []
+      const messages: Array<{ seq: number; role: string; text: string; createdAt: string; automatic?: true }> = []
       for (const event of slice.reverse()) {
         const text = messageText(event)
         if (!text) continue
@@ -1054,6 +1054,7 @@ export function registerOrchestration(
           role: event.kind === "user_message" ? "user" : event.kind === "task_result" ? "task_result" : "assistant",
           text,
           createdAt: event.createdAt,
+          ...(event.kind === "user_message" && event.payload.automatic === true && { automatic: true as const }),
         })
       }
       messages.reverse()
