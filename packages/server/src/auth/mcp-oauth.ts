@@ -65,7 +65,7 @@ const processSecret = randomBytes(32).toString("base64url")
  * secret a proxy deployment uses its proxy secret, and anything else a secret that lasts until restart.
  */
 function sealingSecret(config: AppConfig): string {
-  if (config.sessionSecret !== DEFAULT_SESSION_SECRET) return config.sessionSecret
+  if (config.sessionSecret !== DEFAULT_SESSION_SECRET && config.sessionSecret.length >= 32) return config.sessionSecret
   return config.authMode === "proxy" && config.authProxySecret ? config.authProxySecret : processSecret
 }
 
