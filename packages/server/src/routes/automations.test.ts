@@ -896,6 +896,27 @@ describe("shared automations", () => {
     }
   })
 
+  it("does not give control back to a sharer who left when it is shared again", async t => {
+    for (const stopped of [true, false]) {
+      const { store, call, edit, create, listed, inGroups, ana, ben, cam } = await shared(t)
+      for (const id of ["ana", "ben"]) await inGroups(id, [["old", null], ["new", null]])
+      await inGroups("cam", [["new", null]])
+      const { id } = await create()
+      await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["old"] })
+      await edit(ben, id, { prompt: "Ben's work" })
+      if (stopped) await call(ana, "PATCH", `/${id}`, { visibility: "private" })
+      await inGroups("ana", [["new", null]])
+      assert.deepEqual(await listed(ana), [])
+      assert.equal((await call(ben, "PATCH", `/${id}`, { visibility: "team", teamIds: ["new"] })).status, 200)
+      assert.equal((await store.getAutomation(id))?.sharedBy, "ben")
+      // She is a member like any other, and Ben keeps his say after someone else takes it over.
+      assert.deepEqual(await listed(ana), [id])
+      assert.deepEqual([(await call(ana, "DELETE", `/${id}`)).status, (await call(ana, "PATCH", `/${id}`, { visibility: "private" })).status], [403, 403])
+      await edit(cam, id, { prompt: "Cam's work" })
+      assert.equal((await call(ben, "PATCH", `/${id}`, { visibility: "private" })).status, 200)
+    }
+  })
+
   it("keeps the owner's run errors from the people it is shared with", async t => {
     const { store, call, edit, create, ana, ben } = await shared(t)
     const { id } = await create()
@@ -1054,6 +1075,8 @@ describe("shared automations", () => {
     await call(ana, "PATCH", `/${later.id}`, { visibility: "team", teamIds: ["alpha"] })
     await bot("ana-bot", "ana", { incognito: true })
     assert.equal((await call(ben, "PATCH", `/${later.id}`, { enabled: false })).status, 404)
+    await store.upsertAutomation({ ...(await store.getAutomation(later.id))!, sharedBy: "ben" })
+    assert.equal((await call(ben, "PATCH", `/${later.id}`, { enabled: false })).status, 404, "nor may the person who shared it")
   })
 
   it("leaves sharing and removal to the people behind it, and refuses a stale edit", async t => {

@@ -505,3 +505,12 @@ test("the person it runs as can end the say of someone who shared and then unsha
   assert.deepEqual(view.requests[0].body, { visibility: "private" })
   await view.settled()
 })
+
+test("someone who shared, unshared and runs it is not warned about themselves", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ sharedBy: "moe" })], route: { automationId: "inbox" } })
+  await openMenu("More actions")
+  await chooseItem("Share")
+  assert.doesNotMatch(view.page(), /The person who shared it/)
+  assert.equal(saveButton().disabled, true)
+  await view.settled()
+})

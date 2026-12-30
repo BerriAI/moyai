@@ -321,7 +321,9 @@ export class AutomationService {
       if (visibility !== "private" || current.ownerId === userId) {
         merged.teamIds = visibility === "team" ? [...new Set(teamIds ?? [])] : []
         merged.organizationId = visibility === "organization" ? organizationId ?? null : null
-        merged.sharedBy = visibility === "private" ? null : current.sharedBy ?? userId
+        // Sharing it again must not hand control back to someone whose say has ended.
+        const sharer = current.sharedBy && sharedWithGroups(current, await groupIdsOf(this.store, current.sharedBy, null)) ? current.sharedBy : userId
+        merged.sharedBy = visibility === "private" ? null : sharer
       }
       if (visibility !== "private") await this.assertShareable(merged, current, userId, teamId)
     }

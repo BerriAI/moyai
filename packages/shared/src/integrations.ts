@@ -254,7 +254,8 @@ export const AutomationSchema = z.object({
   // still has a say.
   teamIds: SharedTeamIds.default([]),
   organizationId: SharedOrganizationId.default(null),
-  // Who first shared it. They keep control of sharing and removal after ownerId moves.
+  // Who shared it. They keep control of sharing and removal after ownerId moves, while
+  // they are in one of those groups.
   sharedBy: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),

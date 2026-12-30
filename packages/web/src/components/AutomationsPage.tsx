@@ -296,7 +296,7 @@ function ShareDialog({ item, mine, onClose, onSaved }: {
       : audience.kind === "organization" ? { visibility: "organization", organizationId: audience.id } : { visibility: "private" }),
     onSuccess: ({ automation }) => onSaved({ ...automation, webhookToken: null }),
   })
-  // The person who shared it keeps control when they stop sharing, until the person it runs as ends that here.
+  // The person who shared it keeps control when they stop sharing, until they leave its groups or the person it runs as ends that here.
   const sharerStays = mine && item.visibility === "private" && !!item.sharedBy && item.sharedBy !== item.ownerId && audience.kind === "me"
   const unready = !sharerStays && sameAudience(audience, audienceOf(item)) || (audience.kind === "teams" && !audience.teamIds.length)
   return <ManagementDialog open title={`Share ${item.name}`} onOpenChange={open => { if (!open && !save.isPending) onClose() }}
