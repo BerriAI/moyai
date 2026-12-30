@@ -1635,8 +1635,14 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.ok(!requests.slice(before).some(r => r.path.endsWith("/comments") || (r.body as GraphqlBody)?.query?.startsWith("mutation")))
   })
 
-  it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async () => {
+  it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async t => {
     const { app, broker, store, session, run, installToken, requests } = await createLiveFixture()
+    // Only reads outside the grant reach GitHub directly, and never with a credential.
+    const anonymous = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(new Headers(init.headers).get("authorization"), null)
+      assert.ok(init.method === "GET" && init.body === undefined && init.redirect === "error")
+      return url === "https://api.github.com/repos/public/repo/pulls?state=open" ? json([{ number: 1 }]) : json({ message: "Not Found" }, 404)
+    })
     try {
       const relay = (await broker.github.apiRelay(session, run, ["Example/repo-1"]))!
       assert.ok(!relay.token.includes(installToken))
@@ -1669,22 +1675,24 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       assert.equal((await relayRequest("/api/graphql", { query, variables: { repo: "repo-1" } })).statusCode, 200)
       assert.equal((await relayRequest("/repos/Example/repo-1/issues/10/comments", { body: "Done" })).statusCode, 201)
       const beforeDenied = requests.length
-      for (const path of ["/search/issues", "/orgs/Example/repos", "/user", "/installation/repositories",
-        "/repos/Example/other", "/repos/Example/repo-1/../other", "/repos/Example/repo-1/%2e%2e/other",
-        "/repos/Example/repo-1/%252e%252e/other"]) {
+      for (const path of ["/repos/Example/repo-1/../other", "/repos/Example/repo-1/%2e%2e/other",
+        "/repos/Example/repo-1/%252e%252e/other", "/repos/public/repo/../../user", "//example.com/repos/public/repo"]) {
         assert.equal((await relayRequest(path)).statusCode, 403, path)
       }
       assert.equal((await relayRequest("/api/graphql", { query, variables: { repo: "other" } })).statusCode, 403)
       assert.equal((await relayRequest("/repos/Example/repo-1/git/refs", {})).statusCode, 403)
-      assert.equal(requests.length, beforeDenied)
+      assert.equal((await relayRequest("/repos/public/repo/issues", { title: "Example" })).statusCode, 403)
+      assert.equal(anonymous.mock.callCount(), 0)
 
-      // Unauthorized repo is rejected with 403
-      const denied = await app.inject({
-        method: "GET",
-        url: "/api/internal/github/api/repos/Example/secret-repo",
-        headers: { authorization: `Bearer ${relay.token}` },
-      })
-      assert.equal(denied.statusCode, 403)
+      // Outside the grant, reads see only what GitHub serves to anyone: private repositories look missing.
+      const outside = await relayRequest("/api/v3/repos/public/repo/pulls?state=open")
+      assert.equal(outside.statusCode, 200)
+      assert.deepEqual(outside.json(), [{ number: 1 }])
+      for (const path of ["/repos/Example/secret-repo", "/user", "/orgs/Example/repos"]) {
+        assert.equal((await relayRequest(path)).statusCode, 404, path)
+      }
+      assert.equal(anonymous.mock.callCount(), 4)
+      assert.equal(requests.length, beforeDenied)
 
       // Finished run revokes the relay token
       await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
@@ -1694,6 +1702,9 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         headers: { authorization: `Bearer ${relay.token}` },
       })
       assert.equal(expired.statusCode, 403)
+      // An ended turn loses anonymous reads too, so the relay is never an open proxy.
+      assert.equal((await relayRequest("/repos/public/repo/pulls?state=open")).statusCode, 403)
+      assert.equal(anonymous.mock.callCount(), 4)
     } finally {
       await app.close()
     }
