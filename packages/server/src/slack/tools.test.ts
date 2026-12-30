@@ -61,6 +61,7 @@ async function fixture(
     // The app each write went out through, and the channels a managed bot is missing from.
     writers: [] as Array<{ method: string; token?: string }>,
     botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
+    workspaceAbsent: new Set<string>(), readers: [] as Array<string | undefined>,
     managedApproval: false,
     platformError: undefined as { method: string; code: string } | undefined,
     beforeExport: undefined as (() => Promise<void>) | undefined,
@@ -169,6 +170,13 @@ async function fixture(
     if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
       return { ok: true, channel: { id: args.channel, is_member: false } }
     }
+    if (!managed && method === "conversations.info" && controls.workspaceAbsent.has(String(args.channel))) {
+      return { ok: true, channel: {
+        id: args.channel, is_member: false, is_channel: true, context_team_id: "T1",
+        is_archived: false, is_private: false, is_shared: false, is_ext_shared: false,
+        ...controls.channels.get(String(args.channel)),
+      } }
+    }
     switch (method) {
       case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: {
         id: "U2", access_token: "example-manager", scope: "app_configurations:write,managed_apps:install,app_configurations:read",
@@ -229,6 +237,7 @@ async function fixture(
           : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
       case "conversations.history":
         controls.reads.push(String(args.channel))
+        controls.readers.push(this.token)
         controls.historyArgs.push(args)
         controls.afterHistory?.()
         if (controls.history.length) return {
@@ -4639,6 +4648,54 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   for (let i = 0; i < 200 && turns.length < 2; i++) await delay(5)
   assert.equal(turns[1].sessionId, turn.sessionId)
   assert.equal(turns[1].slackToken, undefined)
+})
+
+test("inviting a bot's own Slack app to a channel grants reads there without the workspace app", async t => {
+  const { store, sessions, turns, workspace, notices, controls, call } = await fixture(t)
+  const teamId = "team-default"
+  await store.createUser({
+    id: actor.userId, email: "owner@example.test", name: "Owner", role: "member", teamId, passwordHash: null, disabled: false,
+    sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  const { installation } = (await workspace.current())!
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
+  }))
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  // Someone invited the bot's app to #alerts. The workspace app is not a member.
+  controls.channels.set("C7", { id: "C7", name: "alerts" })
+  controls.workspaceAbsent.add("C7")
+  await workspace.handleEvent({
+    type: "event_callback", team_id: "T1",
+    event: { type: "message", channel_type: "im", channel: "D1", user: "U2", ts: "1700.9001", text: "link" },
+  })
+  await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId }, false, false)
+  const automation = AutomationSchema.parse({
+    id: "auto-bot-slack", name: "Nightly", ownerId: actor.userId, botId: bot.id, triggerType: "cron",
+    cronExpression: "0 9 * * *", prompt: "Summarize alerts", createdAt: now, updatedAt: now,
+  })
+  await store.upsertAutomation(automation)
+  assert.ok(await sessions.startTask({ automation, bot, userId: actor.userId, prompt: automation.prompt }))
+  for (let i = 0; i < 200 && !turns.length; i++) await delay(5)
+  assert.ok(turns[0].slackToken)
+  // The bot-only channel is listed alongside the shared one.
+  const listed = await call(1, "list_channels", {})
+  assert.equal(listed.isError, undefined)
+  assert.deepEqual(JSON.parse(listed.content[0].text).channels, [{ id: "C1", name: "dev" }, { id: "C7", name: "alerts" }])
+  // Reads in that channel go through the bot's own app.
+  const found = await call(2, "search_messages", { query: "evidence", channel: "C7" })
+  assert.equal(found.isError, undefined)
+  assert.equal(JSON.parse(found.content[0].text).matches.length, 1)
+  assert.deepEqual(controls.readers, ["example-managed"])
+  // Removing the bot's app from the channel ends the access.
+  controls.botAbsent.add("C7")
+  const gone = await call(3, "search_messages", { query: "evidence", channel: "C7" })
+  assert.equal(gone.isError, true)
 })
 
 test("a bot automation turn without an authorized Slack app gets no Slack tools", async t => {

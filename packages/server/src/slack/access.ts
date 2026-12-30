@@ -29,7 +29,7 @@ export interface SlackBinding {
 }
 
 type Target = { channel: string; threadTs?: string }
-/** The app a post goes out through. Reads and permission checks stay on the workspace app. */
+/** The app a post goes out through. Reads and permission checks use the workspace app, falling back to a bot's own app in channels only it is in. */
 interface Publisher {
   client: WebClient
   author?: SlackAuthorship
@@ -75,6 +75,12 @@ const roomDenied = (room: SlackRoomDenial) =>
   new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", room)
 
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
+
+// The workspace app is not a member (public channel) or cannot see the room at
+// all (private channel), so a bot's own app may still reach it by membership.
+const missingMembership = (error: unknown) =>
+  (error instanceof SlackAccessDenied && error.room === "not_in_channel")
+  || (error instanceof WebAPIPlatformError && error.data.error === "channel_not_found")
 
 // A Slack Connect channel can have a local context_team_id. Require affirmative
 // evidence that both rooms are local before crossing a conversation boundary.
@@ -372,6 +378,22 @@ export class SlackToolAccess {
     return memberRoom(bot, channel, this.requesterIds, publicOnly ? this.binding.workspaceId : undefined)
   }
 
+  // Inviting a bot's own Slack app to a channel is what grants that bot's
+  // sessions access there: when the workspace app is not a member, membership
+  // checks and reads run through the bot's app instead, with the same room and
+  // requester checks. Posts already go out through the bot's app (publisher).
+  private async memberRoomFor(bot: WebClient, channel: string, publicOnly = false): Promise<{ room: Room; reader: WebClient }> {
+    try {
+      return { room: await this.memberRoom(bot, channel, publicOnly), reader: bot }
+    } catch (error) {
+      if (!this.grant.botId || !missingMembership(error)) throw error
+      const app = await this.botApp().catch(() => undefined)
+      if (!app) throw error
+      const room = await memberRoom(app.client, channel, this.requesterIds, publicOnly ? this.binding.workspaceId : undefined)
+      return { room, reader: app.client }
+    }
+  }
+
   // A bot-app grant reaches the channels the bot's own app is in, reread per
   // use: inviting or tagging the bot adds it, and removing it in Slack ends it.
   // Channels its owner picked by hand count too, since older installs cannot
@@ -412,7 +434,7 @@ export class SlackToolAccess {
     if (!this.fromSlack) return
     if (!this.origin) throw denied()
     const { channel } = this.origin
-    if (channel !== target && !channel.startsWith("D")) return this.memberRoom(bot, channel)
+    if (channel !== target && !channel.startsWith("D")) return (await this.memberRoomFor(bot, channel)).room
   }
 
   async listChannels(cursor?: string, query?: string) {
@@ -438,6 +460,24 @@ export class SlackToolAccess {
       }
       channels.push({ id, name })
     }
+    // Channels only the bot's own app is in never appear in the workspace
+    // app's pages, so the first page adds them after the same member checks.
+    if (this.grant.botId && !cursor) {
+      const app = await this.botApp().catch(() => undefined)
+      const listed = new Set(channels.map(room => room.id))
+      if (app) for (const id of await this.botAppChannels()) {
+        if (listed.has(id) || !/^[CG][A-Z0-9]+$/.test(id)) continue
+        const seen = await bot.conversations.info({ channel: id }).then(({ channel: room }) => room?.is_member === true, () => false)
+        if (seen) continue
+        try {
+          const room = await memberRoom(app.client, id, this.requesterIds, source ? this.binding.workspaceId : undefined)
+          if (room.name && matches(room.name)) channels.push({ id, name: room.name })
+        } catch (error) {
+          if (error instanceof WorkspaceError && error.statusCode === 403) continue
+          throw error
+        }
+      }
+    }
     if (source && channels.some(room => room.id !== source.id)) {
       const current = await this.sourceRoom(bot)
       if (!current || !localRoom(current, this.binding.workspaceId)) throw denied()
@@ -450,10 +490,10 @@ export class SlackToolAccess {
     const { bot } = await this.clients()
     const source = await this.sourceRoom(bot, channel)
     if (source && !localRoom(source, this.binding.workspaceId)) throw roomDenied("shared_origin")
-    await this.memberRoom(bot, channel, Boolean(source))
+    const { reader } = await this.memberRoomFor(bot, channel, Boolean(source))
     await this.botAppRoom(channel)
     await this.validate()
-    return bot
+    return reader
   }
 
   /** Resolve names to user IDs so agents can @mention people. Local, active accounts only. */
@@ -564,7 +604,7 @@ export class SlackToolAccess {
     if (/^[UW]/.test(channel)) {
       if (channel === this.binding.botUserId || !await localTeammate(bot, this.binding.workspaceId, channel)) throw denied()
     } else {
-      room = await this.memberRoom(bot, channel)
+      room = (await this.memberRoomFor(bot, channel)).room
       if (!localRoom(room, this.binding.workspaceId)) throw denied()
     }
     await this.validate()
