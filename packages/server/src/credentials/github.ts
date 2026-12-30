@@ -115,7 +115,8 @@ export class GitHubCredentials {
         for (const [key, value] of Object.entries(init.headers ?? {})) {
           if (["accept", "if-none-match", "if-modified-since", "x-github-api-version"].includes(key.toLowerCase())) headers[key.toLowerCase()] = value
         }
-        const response = await fetch(`https://api.github.com${normalized}`, { method: init.method, headers, redirect: "error", signal: init.signal })
+        // The checked path starts with one slash; keeping it in the literal pins the host.
+        const response = await fetch(`https://api.github.com/${normalized.slice(1)}`, { method: init.method, headers, redirect: "error", signal: init.signal })
         if (await activeCredentialGrant(this.store, grant)) return response
         await response.body?.cancel()
         return
