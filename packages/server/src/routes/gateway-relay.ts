@@ -603,7 +603,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
         if (session.unpersonalized && inlineMcp) return reply.code(403).send({ error: "Connectors are off in this unpersonalized chat." })
-        if (inlineMcp && (namesManagementServer(request.body) || (session.botId && declaresEveryServer(request.body)))) {
+        if (inlineMcp && (namesManagementServer(request.body) || declaresEveryServer(request.body))) {
           return reply.code(403).send({ error: "Use this session's own Moyai tools instead." })
         }
         // Every creator credential an automation holds is rechecked against the

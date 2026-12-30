@@ -343,6 +343,24 @@ describe("management MCP sign-in", () => {
     await assert.rejects(refresh(last.refresh_token), { code: "invalid_grant" })
   })
 
+  it("never revives an approval whose browser sign-in was rejected and then renewed", async () => {
+    let status: { active: boolean; reason?: string; signedInAt?: number } | undefined = { active: true, signedInAt: 1000 }
+    const oauth = createMcpOAuth(loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: publicUrl }), new MemoryStore(),
+      async () => [gatewayCallback], { senderLogin: { grantStatus: async () => status } })
+    const user = { id: "oidc-rae", email: "", name: "", role: "member" as const, teamId: null }
+    const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
+    const verifier = "v".repeat(43)
+    const code = new URL(await oauth.decide(user, { response_type: "code", client_id, redirect_uri: gatewayCallback,
+      code_challenge: s256(verifier), code_challenge_method: "S256" }, true)).searchParams.get("code")!
+    const tokens = await oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
+    assert.equal((await oauth.authenticate(tokens.access_token))?.id, "oidc-rae")
+    // Rejected, then the person signs in again before anything calls the server: the old approval stays gone.
+    status = { active: false, reason: "rejected", signedInAt: 1000 }
+    status = { active: true, signedInAt: 2000 }
+    assert.equal(await oauth.authenticate(tokens.access_token), null)
+    assert.equal(await oauth.authenticate(tokens.access_token), null)
+  })
+
   it("hands the deployment's stored sign-in to the approvals it creates", async () => {
     let status: { active: boolean; reason?: string } | undefined = { active: true }
     const looked: string[] = []

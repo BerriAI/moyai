@@ -27,8 +27,8 @@ interface Grant {
   account?: string
   clientId: string
   clientName: string
-  /** Approved from a single sign-on session. Ends when that sign-in is rejected or removed. */
-  signIn?: true
+  /** The browser sign-in this was approved from (its start time). Ends when that sign-in is rejected, or replaced by another. */
+  signIn?: number
   /** Present until the client exchanges its authorization code. */
   code?: { redirectUri: string; challenge: string }
   /** Counts refresh-token rotations. A token from an earlier generation was already used. */
@@ -108,7 +108,7 @@ export class McpOAuth {
     private readonly callbacks: () => Promise<string[]>,
     private readonly now = Date.now,
     /** The stored single sign-on session behind an identity, when the deployment keeps one. */
-    private readonly signIn?: (userId: string) => Promise<{ active: boolean; reason?: string } | undefined>,
+    private readonly signIn?: (userId: string) => Promise<{ active: boolean; reason?: string; signedInAt?: number } | undefined>,
   ) {
     this.origin = applicationOrigin(config)
     this.resource = this.origin + MCP_PATH
@@ -154,7 +154,7 @@ export class McpOAuth {
     const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
     await this.save(ref, {
       user: { id, email, name, role, teamId, subject, emailVerified }, account: account && accountKey(account),
-      ...(await this.signIn?.(id) && { signIn: true as const }),
+      ...(await this.signIn?.(id).catch(() => undefined)?.then(status => status ? { signIn: status.signedInAt ?? 0 } : {})),
       clientId: client.id, clientName: client.name,
       code: { redirectUri: request.redirect_uri, challenge: request.code_challenge },
       generation: 0, rotatedAt: now, createdAt: now, expiresAt: ref.expiresAt,
@@ -338,11 +338,14 @@ export class McpOAuth {
   }
 
   private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null | typeof UNAVAILABLE> {
-    if (grant.signIn) {
+    if (grant.signIn !== undefined) {
       // Rejected by the identity provider: the browser stopped working too, so the approval ends. A sign-in that
       // is gone, or that cannot be read, refuses the approval for now. That can be a settings change in
       // progress, so it is not ended. One that only lapsed or was interrupted renews itself.
       const status = await this.signIn?.(grant.user.id).catch(() => undefined)
+      // A different browser sign-in since approval, rejected or not, may be a sign-in that was rejected and
+      // renewed. The client asks for approval again.
+      if (status?.signedInAt !== undefined && status.signedInAt !== grant.signIn) return null
       if (status && !status.active && status.reason === "rejected") return null
       if (!status || !status.active && status.reason !== "expired" && status.reason !== "interrupted") return UNAVAILABLE
     }
