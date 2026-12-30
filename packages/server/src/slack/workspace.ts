@@ -89,6 +89,8 @@ interface SlackProfileLink {
   workspaceId: string
   slackUserId: string
   interactive?: boolean
+  /** Set when a managed bot offered the link, so the confirmation comes from that bot's own app. */
+  botId?: string
   nonce: string
   expiresAt: number
 }
@@ -1134,7 +1136,10 @@ export class SlackWorkspace extends AgentChatSurface {
     const event = slackRequestEvent(request)
     if (resume) slackDecision(event, "stored", "waiting_for_link")
     // Separately installed bots have no interactivity endpoint. Older links also used plain text.
-    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId, interactive: !managed }
+    const data: SlackProfileLink = {
+      ...pending, installation, workspaceId, slackUserId: userId, interactive: !managed,
+      ...(request.managedBotId && { botId: request.managedBotId }),
+    }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
@@ -1174,7 +1179,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (confirmation) {
       const { resuming, responseUrl } = confirmation
       if (responseUrl) this.replaceSignInPrompt(responseUrl, resuming)
-      else if (!data.interactive) this.announceLink(data.installation, data.slackUserId)
+      else if (!data.interactive) this.announceLink(data.installation, data.slackUserId, undefined, data.botId)
       return { ...base, resuming }
     }
     const botToken = await this.activeBotToken(data.installation).catch(() => null)
@@ -1187,9 +1192,13 @@ export class SlackWorkspace extends AgentChatSurface {
       .catch(() => console.warn("Slack sign-in confirmation failed"))
   }
 
-  announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.") {
-    void this.activeBotToken(installation)
-      .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
+  announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.", managedBotId?: string) {
+    // A link a managed bot offered is confirmed by that bot's own app, never the
+    // workspace app: the person may only ever have talked to the bot.
+    void (managedBotId
+      ? this.managed.delivery(installation, managedBotId)
+      : this.activeBotToken(installation).then(token => token ? { token, author: undefined } : undefined))
+      .then(identity => identity && this.deliver(identity.token, { channel: slackUserId, senderId: slackUserId }, text, undefined, undefined, identity.author))
       .catch(() => console.warn("Slack link confirmation failed"))
   }
 
@@ -1243,15 +1252,20 @@ export class SlackWorkspace extends AgentChatSurface {
   }
 
   async notifyCredentialHandoff(session: Session, original: Run, message: string) {
-    const thread = await this.threadFor(session)
+    // A managed bot session's thread belongs to the bot's own app, which can be
+    // in channels the workspace app is not: check membership and deliver
+    // through it, so the notice never needs or impersonates the workspace app.
+    const managed = session.botId ? await this.managedThreadFor(session) : null
+    const thread = managed ?? await this.threadFor(session)
     if (!thread || !original.initiatorUserId) return
+    const managedBotId = managed ? session.botId ?? undefined : undefined
     const source = (await this.store.turnStart(session.id, original.id))?.source as Record<string, string> | undefined
     const userId = source?.kind === "slack" ? source.senderId : thread.senderId
     const profile = await this.messages.linkedSender(thread.installation, { userId: original.initiatorUserId, teamId: session.teamId }, userId)
     if (!profile || !userId) return
-    const bot = await this.botClient(thread.installation)
+    const bot = slackClient((await this.replyIdentity(thread.installation, managedBotId)).token)
     if (!thread.channel.startsWith("D")) await checkMembership(bot, thread.channel, userId)
-    await this.notifyRequester(thread.installation, { channel: thread.channel, threadTs: thread.threadTs, senderId: userId }, message)
+    await this.notifyRequester(thread.installation, { channel: thread.channel, threadTs: thread.threadTs, senderId: userId }, message, undefined, managedBotId)
   }
 
   private async notifyRequester(

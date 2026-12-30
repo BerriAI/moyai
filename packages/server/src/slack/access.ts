@@ -646,6 +646,11 @@ export class SlackToolAccess {
   }
 
   async checkThread({ channel, threadTs }: Target) {
+    // A sleep mutes the workspace app's session in a thread. Posts that belong
+    // to a bot (botId) go out as the bot's own identity, which sleep never
+    // covers: replyInPlace and notifyRequester already skip it for managed
+    // deliveries, so the workspace app's thread state must not gate these.
+    if (this.grant.botId) return
     if (threadTs && await this.workspace.steering.asleep(this.binding.installation, channel, threadTs)) {
       throw new SlackAccessDenied("thread_paused", "Replies are paused in this Slack thread.")
     }
