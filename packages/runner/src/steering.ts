@@ -15,7 +15,7 @@ export class TurnSteering {
   private readonly closing = new AbortController()
   private readonly transfers = new Set<ReturnType<PrepareInputs>>()
 
-  constructor(readonly turn: Turn, private prepare?: PrepareInputs) {}
+  constructor(readonly turn: Turn, private prepare?: PrepareInputs, private onInjected?: () => void) {}
 
   connect(inject: Inject) {
     this.inject = inject
@@ -66,9 +66,10 @@ export class TurnSteering {
       if (!this.inject || this.ended) return { outcome: "promptRequired" }
       return this.inject(text, images)
     }
-    const result = deliver().then<SteeringOutcome>(({ outcome }) =>
-      outcome === "injected" || outcome === "promptRequired" ? outcome : "uncertain",
-    ).catch(() => "uncertain" as const)
+    const result = deliver().then<SteeringOutcome>(({ outcome }) => {
+      if (outcome === "injected") this.onInjected?.()
+      return outcome === "injected" || outcome === "promptRequired" ? outcome : "uncertain"
+    }).catch(() => "uncertain" as const)
     this.receipts.set(id, { digest, result })
     return result
   }
