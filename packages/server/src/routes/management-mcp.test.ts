@@ -16,7 +16,7 @@ import { createMcpOAuth } from "./management-mcp.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
-import { declaresEveryServer, isManagementTool, namesManagementServer, selectedToolList } from "./bot-mcp.js"
+import { isManagementTool, reachesManagementServer, selectedToolList } from "./bot-mcp.js"
 import { apiTarget } from "./orchestration.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
@@ -182,7 +182,10 @@ describe("management MCP sign-in", () => {
     }
     assert.equal((await app.inject({ url: "/api/sessions", headers: { authorization: `Bearer ${access_token}` } })).statusCode, 401)
     assert.equal((await app.inject({ url: MCP_PATH, headers: { authorization: `Bearer ${access_token}` } })).statusCode, 405)
-    assert.equal((await rpc(app, access_token, "tools/list", {}, { "x-moyai-session-id": "sess-1" })).statusCode, 403)
+    // An agent can change the session header through an inline declaration but not drop it, so its presence is enough.
+    for (const session of ["sess-1", "", "other"]) {
+      assert.equal((await rpc(app, access_token, "tools/list", {}, { "x-moyai-session-id": session })).statusCode, 403, session)
+    }
 
     // A client that names its own origin is still served: these endpoints read no cookie. Consent does, so it is not.
     const elsewhere = { origin: "https://client.example.test" }
@@ -680,65 +683,25 @@ describe("management MCP and Moyai's own agents", () => {
     }
     assert.ok("url" in apiTarget("GET", "/api/integrations/mcps"))
     // LiteLLM runs inline declarations itself, so one that selects the server is refused before it gets there.
-    for (const declared of [
-      { tools: [{ type: "mcp", server_label: "x", server_url: "litellm_proxy/mcp/moyai" }] },
-      { tools: [{ type: "mcp", server_label: "x", server_url: "https://gateway.example.test/Moyai/mcp" }] },
-      { tools: [{ type: "mcp", server_label: "moyai", server_url: "litellm_proxy" }] },
-      { tools: [{ type: "mcp", server_label: "tools", server_url: "litellm_proxy/mcp/moyai,github" }] },
-      { tools: [{ type: "mcp", server_label: "tools", server_url: "litellm_proxy/mcp/github,moyai" }] },
-      { tools: [{ type: "mcp", server_label: "tools", server_url: "litellm_proxy/mcp/%6doyai" }] },
-      { tools: [{ type: "mcp", server_label: "tools", server_url: "litellm_proxy/mcp/moyai " }] },
-      { tools: [{ type: "mcp", server_label: "tools", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github, moyai" } }] },
-      { tools: [{ type: "mcp", server_label: "tools", server_url: "litellm_proxy/mcp", allowed_tools: ["moyai-create_session"] }] },
-      { mcp_servers: [{ type: "url", url: "https://gateway.example.test/mcp/moyai?x=1", name: "tools" }] },
-      { tools: [{ type: "mcp_toolset", mcp_server_name: "MOYAI" }] },
-    ]) assert.equal(namesManagementServer(declared), true, JSON.stringify(declared))
-    for (const declared of [
-      { tools: [{ type: "mcp", server_label: "github", server_url: "litellm_proxy/mcp/github" }] },
-      { tools: [{ type: "mcp", server_label: "repo", server_url: "https://gitmcp.io/BerriAI/moyai" }] },
-      { tools: [{ type: "mcp", server_label: "repo", server_url: "https://api.githubcopilot.com/mcp/x/repos/BerriAI/moyai/readonly" }] },
-      { tools: [{ type: "mcp", server_label: "docs", server_url: "https://moyai.example.test/docs/mcp" }] },
-      { tools: [{ type: "mcp", server_label: "moyai_orchestration", server_url: "litellm_proxy/mcp/moyai-knowledge" }] },
-      { tools: [{ type: "function", name: "moyai" }], mcp_servers: [] }, {}, null,
-    ]) assert.equal(namesManagementServer(declared), false, JSON.stringify(declared))
-    // A declaration that picks no server covers all of them, Moyai's included.
-    for (const declared of [{ tools: [{ type: "mcp", server_label: "all", server_url: "litellm_proxy" }] },
-      { tools: [{ type: "mcp", server_label: "all", server_url: "litellm_proxy/mcp" }] }, { tools: [{ type: "mcp" }] }]) {
-      assert.equal(declaresEveryServer(declared), true, JSON.stringify(declared))
+    const reaches = (server_url: string) => reachesManagementServer({ tools: [{ type: "mcp", server_label: "x", server_url }] })
+    // LiteLLM serves the whole gateway for anything that starts with its name, unless it goes on to one server.
+    for (const url of ["litellm_proxy", "litellm_proxy/", "litellm_proxy/mcp", "litellm_proxy/x/mcp", "litellm_proxyX", " LITELLM_PROXY"]) {
+      assert.equal(reaches(url), true, url)
     }
-    assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_label: "g", server_url: "litellm_proxy/mcp/github" }] }), false)
-    // Only a declaration that reaches the gateway can run Moyai's server. External servers are not refused.
-    for (const declared of [{ tools: [{ type: "mcp", server_label: "github", server_url: "https://api.githubcopilot.com/mcp/" }] },
-      { tools: [{ type: "mcp_toolset", mcp_server_name: "github" }] }]) {
-      assert.equal(declaresEveryServer(declared, "https://gateway.example.test"), false, JSON.stringify(declared))
+    // It takes the last segment as the server's name, and reads any URL that ends `/mcp/<name>` as that server.
+    for (const url of ["litellm_proxy/mcp/moyai", "litellm_proxy/mcp/github/moyai", "https://gateway.example.test/mcp/Moyai",
+      "https://example.com/?a=/mcp/moyai", "https://example.com/#/mcp/moyai", "http://example.com/x/mcp/moyai"]) {
+      assert.equal(reaches(url), true, url)
     }
-    assert.equal(declaresEveryServer({ tools: [{ type: "mcp_toolset" }] }), true)
-    // The gateway's header picks servers too, and a host is the same host with a trailing dot or another scheme.
-    assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github" } }] }), false)
-    assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github,moyai" } }] }), true)
-    for (const url of ["https://gateway.example.test./mcp", "http://gateway.example.test:4000/mcp", "https://gateway.example.test/a/../mcp", "https://gateway.example.test/./mcp",
-      "https://gateway.example.test//mcp", "https://gateway.example.test/mcp/x/..", "https://gateway.example.test/mcp/,", "litellm_proxy/mcp/github/../",
-      "https:gateway.example.test/mcp", "https:/gateway.example.test/mcp", "https:///gateway.example.test/mcp", "\u0001https://gateway.example.test/mcp",
-      "https://gateway.example.test../mcp", "ht\ttps://gateway.example.test/mcp", "LITELLM_PROXY/mcp", "litellm_proxy\\mcp"]) {
-      assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: url }] }, "https://gateway.example.test/v1"), true, url)
+    for (const url of ["litellm_proxy/mcp/github", "litellm_proxy/mcp/moyai-docs", "https://api.githubcopilot.com/mcp/", "https://gitmcp.io/BerriAI/moyai",
+      "https://example.com/moyai/mcp", "https://moyai.example.com/mcp", "https://example.com/mcp/moyai/sse"]) {
+      assert.equal(reaches(url), false, url)
     }
-    // The gateway's own base path is not a server name.
-    const prefixed = "https://gateway.example.test/litellm/v1"
-    assert.deepEqual(["/litellm/mcp", "/litellm/v1/mcp", "/mcp", "/litellm/mcp/github", "/litellm/github/mcp"].map(path =>
-      declaresEveryServer({ tools: [{ type: "mcp", server_url: `https://gateway.example.test${path}` }] }, prefixed)), [true, true, true, false, false])
-    // Every URL field is read, so a harmless one cannot hide another that reaches the gateway.
-    assert.equal(declaresEveryServer({ mcp_servers: [{ type: "url", name: "x", server_url: "https://api.githubcopilot.com/mcp/",
-      url: "https://gateway.example.test/mcp" }] }, "https://gateway.example.test/v1"), true)
-    for (const url of ["https://gateway.example.test/mcp/x/../moyai", "https:gateway.example.test/mcp/moyai", "LITELLM_PROXY/MCP/Moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai",
-      "https://gateway.example.test//mcp/moyai", "https://gateway.example.test/%2Fmcp/moyai", "https://gateway.example.test/\\mcp\\moyai", "https://gateway.example.test///mcp//moyai",
-      "https://gateway.example.test/mcp/other%23/../moyai", "https://gateway.example.test/mcp/other%3F/../moyai", "https://gateway.example.test\\mcp\\moyai",
-      "https://gateway.example.test/mcp/%6doyai,%ZZ", "litellm_proxy/mcp/%6doyai/%FF", "https://gateway.example.test/mcp/%6doyai%FF/../moyai",
-      "https://gateway.example.test/mcp/x/mcp/moyai", "https://gateway.example.test/mcp/%2523/../moyai"]) {
-      assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: url }] }), true, url)
+    assert.equal(reachesManagementServer({ mcp_servers: [{ type: "url", name: "x", server_url: "https://example.com/mcp", url: "litellm_proxy" }] }), true)
+    for (const body of [{ mcp_servers: [{ type: "url", name: "moyai", url: "https://example.com/sse" }] }, { tools: [{ type: "mcp_toolset", mcp_server_name: "github" }] },
+      { tools: [{ type: "mcp", server_url: 1 }, null, "x"] }, { tools: [{ type: "function", name: "moyai" }] }, {}, null]) {
+      assert.equal(reachesManagementServer(body), false, JSON.stringify(body))
     }
-    assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] },
-      "https://gateway.example.test"), true)
-    assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] }), false)
   })
 })
 
@@ -756,6 +719,14 @@ describe("management MCP tools", () => {
     assert.notEqual(other.data.session.id, created.data.session.id)
     const reused = await tool(app, access_token, "create_session", { ...start, prompt: "Something else" })
     assert.deepEqual([reused.isError, reused.data], [true, "This operation key was already used with a different prompt."])
+    // A chat with files binds its key too. A client that picks the same one must not be handed that chat, least of all an incognito one.
+    const file = await app.inject({ method: "POST", url: "/api/uploads?name=x.txt", headers: { ...as("ana"), "content-type": "application/vnd.moyai.upload" },
+      payload: Buffer.from("x") })
+    assert.ok(file.statusCode < 300, file.body)
+    const hidden = await app.inject({ method: "POST", url: "/api/sessions", headers: as("ana"),
+      payload: { prompt: "Secret", operationKey: "same", incognito: true, uploadIds: [file.json().id] } })
+    assert.equal(hidden.statusCode, 201, hidden.body)
+    assert.notEqual((await tool(app, access_token, "create_session", { prompt: "Secret", operationKey: "same" })).data.session.id, hidden.json().session.id)
     // The web app sends a key with every chat, so there a key alone never joins two chats.
     const web = () => app.inject({ method: "POST", url: "/api/sessions", headers: as("ana"), payload: { prompt: "Fix the flaky test", operationKey: "start-1" } })
     const chats = [await web(), await web()].map(response => response.json().session.id)

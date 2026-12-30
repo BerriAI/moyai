@@ -8,6 +8,7 @@ import { MCP_PATH, McpOAuth, McpOAuthError } from "../auth/mcp-oauth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { requestSessions } from "../runtime/incognito.js"
+import { mcpCreatePrefix } from "../runtime/tasks.js"
 import { createAutomationInput, updateAutomationInput } from "./automation-inputs.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 import { registerSessionLookupTools } from "./session-lookup.js"
@@ -90,8 +91,9 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
         harnessId, modelId,
         operationKey: z.string().trim().min(1).max(200).optional().describe("Reuse the same key when retrying the same prompt so only one session is started. Use a new key for new work."),
       },
-    }, input => attempt(async () => {
-      const { session, run } = await call<{ session: Session; run: Run | null }>(user, "POST", "/api/sessions", input)
+    }, ({ operationKey, ...input }) => attempt(async () => {
+      const { session, run } = await call<{ session: Session; run: Run | null }>(user, "POST", "/api/sessions",
+        { ...input, ...(operationKey && { operationKey: mcpCreatePrefix + operationKey }) })
       return { session: summary((await store.getSession(session.id)) ?? session), turn: run && turn(run) }
     }))
 

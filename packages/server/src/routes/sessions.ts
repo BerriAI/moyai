@@ -28,7 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { mcpCreatePrefix, runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -431,8 +431,8 @@ export function registerSessionRoutes(
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
-      // An agent or MCP client retries with the same key too. The web app sends one with every chat, and never retries without files.
-      conversation: uploads || (actingUser(request) && input.operationKey && !backlog && input.prompt?.trim()) ? { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` } : undefined,
+      conversation: uploads || (actingUser(request) && input.operationKey?.startsWith(mcpCreatePrefix))
+        ? { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` } : undefined,
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
