@@ -303,7 +303,7 @@ function ShareDialog({ item, mine, onClose, onSaved }: {
     footer={<><Button variant="ghost" disabled={save.isPending} onClick={onClose}>Cancel</Button>
       <Button disabled={save.isPending || unready} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</Button></>}>
     <ShareAudience value={audience} disabled={save.isPending} onChange={setAudience} meLabel={mine && !sharerStays ? undefined : "Not shared"}
-      help={sharerStays ? { ...audienceHelp, me: "The person who shared it can still see and change it. Save to make it only yours" } : mine ? audienceHelp : { ...audienceHelp, me: "Only you and the person it runs as can see or change it" }} />
+      help={sharerStays ? { ...audienceHelp, me: "The person who shared it can still see and change it while they’re in a team or organization it was shared with. Save to make it only yours" } : mine ? audienceHelp : { ...audienceHelp, me: "Only you and the person it runs as can see or change it" }} />
     {audience.kind !== "me" && <p className="management-muted share-explainer">{item.botId
       ? "Runs keep using the bot and its owner’s access, so other people can’t change the prompt or trigger unless they switch it to Moyai or their own bot."
       : `Runs use ${mine ? "your" : "the same person’s"} access until someone else changes the prompt or setup. After that, they use that person’s access.`}</p>}

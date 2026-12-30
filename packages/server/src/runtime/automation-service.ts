@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { z } from "zod"
 import { Cron } from "croner"
-import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, managesAutomation, SharedOrganizationId, SharedTeamIds, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
+import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, SharedOrganizationId, SharedTeamIds, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -154,10 +154,10 @@ export class AutomationService {
   /** What this person may do with an automation: manage it, edit and run it, or nothing. */
   private async access(auto: Automation, userId: string, groups: () => Promise<GroupIds>): Promise<"manage" | "edit" | null> {
     if (auto.ownerId === userId) return "manage"
-    const audience = auto.visibility !== "private" && sharedWithGroups(auto, await groups())
+    const manages = auto.sharedBy === userId
+    if (auto.visibility === "private" && !manages) return null
     // Someone who left those teams or that organization leaves the automation behind with them.
-    const manages = managesAutomation(auto, userId) && (audience || auto.visibility === "private")
-    if (!manages && !audience) return null
+    if (!sharedWithGroups(auto, await groups())) return null
     // Nobody but its owner may learn of an incognito bot, whatever was shared before.
     if (auto.botId && (await this.store.getBot(auto.botId))?.incognito) return null
     return manages ? "manage" : "edit"
@@ -269,7 +269,7 @@ export class AutomationService {
   }
 
   private async assertShareable(auto: Automation, previous: Automation, userId: string, teamId: string | null) {
-    const refused = await shareRefusal(this.store, { id: userId, teamId }, auto, previous)
+    const refused = await shareRefusal(this.store, { id: userId, teamId }, auto, previous.visibility === "private" ? undefined : previous)
     if (refused) throw serviceError(400, refused)
     if (auto.botId && (await this.store.getBot(auto.botId))?.incognito) {
       throw serviceError(400, "Only you can use an incognito bot, so its automations can’t be shared.")
@@ -316,11 +316,13 @@ export class AutomationService {
     if (patch.name !== undefined) merged.name = titleLine(patch.name)
     if (visibility !== undefined) {
       merged.visibility = visibility
-      merged.teamIds = visibility === "team" ? [...new Set(teamIds ?? [])] : []
-      merged.organizationId = visibility === "organization" ? organizationId ?? null : null
-      // Private by the person it runs as means theirs alone. The person who shared it
-      // keeps their say when they are the one who stops sharing.
-      merged.sharedBy = visibility !== "private" ? current.sharedBy ?? userId : current.ownerId === userId ? null : current.sharedBy
+      // Private by the person it runs as means theirs alone. The person who shared it keeps
+      // their say when they are the one who stops sharing, while they are in the groups it had.
+      if (visibility !== "private" || current.ownerId === userId) {
+        merged.teamIds = visibility === "team" ? [...new Set(teamIds ?? [])] : []
+        merged.organizationId = visibility === "organization" ? organizationId ?? null : null
+        merged.sharedBy = visibility === "private" ? null : current.sharedBy ?? userId
+      }
       if (visibility !== "private") await this.assertShareable(merged, current, userId, teamId)
     }
     // Runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run

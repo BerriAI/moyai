@@ -498,7 +498,7 @@ test("the person it runs as can end the say of someone who shared and then unsha
   const view = await mount(t, { automations: [make({ sharedBy: "ana" })], route: { automationId: "inbox" } })
   await openMenu("More actions")
   await chooseItem("Share")
-  assert.match(view.page(), /The person who shared it can still see and change it/)
+  assert.match(view.page(), /The person who shared it can still see and change it while they’re in a team or organization it was shared with/)
   assert.equal(saveButton().disabled, false)
   await act(async () => saveButton().click())
   await view.until(() => view.requests.length === 1)

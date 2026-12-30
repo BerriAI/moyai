@@ -273,7 +273,7 @@ describe("control plane orchestration MCP", () => {
     const auto = AutomationSchema.parse({ id: "auto-shared", name: "Shared", ownerId: "ana", visibility: "team", teamIds: ["alpha"], triggerType: "cron", cronExpression: "0 9 * * *",
       prompt: "work", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })
     await store.upsertAutomation(auto)
-    await store.upsertAutomation({ ...auto, id: "auto-unshared", visibility: "private", teamIds: [], sharedBy: "alex" })
+    await store.upsertAutomation({ ...auto, id: "auto-unshared", visibility: "private", sharedBy: "alex" })
     await store.upsertAutomation({ ...auto, id: "auto-own", ownerId: "alex", visibility: "private", teamIds: [] })
     await store.updateSession(scheduled.id, { teamId: "alpha" })
     await store.updateUser("alex", { teamId: "alpha", disabled: false })

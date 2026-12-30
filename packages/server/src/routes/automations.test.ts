@@ -863,6 +863,39 @@ describe("shared automations", () => {
     }
   })
 
+  it("ends the say of someone who stopped sharing once they leave the groups it was shared with", async t => {
+    for (const audience of [{ visibility: "team", teamIds: ["support", "design"] }, { visibility: "organization", organizationId: "acme" }]) {
+      const { store, started, call, edit, create, listed, inGroups, ana, ben, cam } = await shared(t)
+      await inGroups("ana", [["support", "acme"], ["design", "acme"]])
+      for (const id of ["ben", "cam"]) await inGroups(id, [["support", "acme"]])
+      const { id } = await create()
+      await call(ana, "PATCH", `/${id}`, audience)
+      await edit(ben, id, { prompt: "Ben's work" })
+      assert.equal((await call(ana, "PATCH", `/${id}`, { visibility: "private" })).status, 200)
+      await inGroups("ana", [["design", "acme"]])
+      assert.deepEqual([await listed(ana), await listed(ben), await listed(cam)], [[id], [id], []], "one group it was shared with is enough")
+
+      await inGroups("ana", [["elsewhere", null]])
+      await edit(ben, id, { prompt: "Ben's later work" })
+      assert.deepEqual([await listed(ana), await listed(ben), await listed(cam)], [[], [id], []])
+      for (const [method, suffix, body] of [["PATCH", "", { name: "Ana's" }], ["PATCH", "", { visibility: "team", teamIds: ["elsewhere"] }], ["POST", "/run", {}], ["GET", "/runs", undefined], ["DELETE", "", undefined]] as const) {
+        assert.equal((await call(ana, method, `/${id}${suffix}`, body)).status, 404)
+      }
+      assert.equal((await edit(ana, id, { takeOver: true })).status, 404)
+      assert.equal(started.length, 0)
+      assert.equal((await store.getAutomation(id))?.ownerId, "ben")
+
+      // Ben can share again only with his own groups, and private from him is his alone for good.
+      await inGroups("ben", [["elsewhere", null]])
+      assert.equal((await call(ben, "PATCH", `/${id}`, { visibility: "team", teamIds: ["design"] })).status, 400)
+      assert.equal((await call(ben, "PATCH", `/${id}`, { visibility: "private" })).status, 200)
+      await inGroups("ana", [["support", "acme"]])
+      assert.deepEqual(await listed(ana), [])
+      const saved = await store.getAutomation(id)
+      assert.deepEqual([saved?.sharedBy, saved?.teamIds, saved?.organizationId], [null, [], null])
+    }
+  })
+
   it("keeps the owner's run errors from the people it is shared with", async t => {
     const { store, call, edit, create, ana, ben } = await shared(t)
     const { id } = await create()

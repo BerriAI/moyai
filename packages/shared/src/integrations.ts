@@ -250,7 +250,8 @@ export const AutomationSchema = z.object({
   // Who else can see, edit, pause and run it.
   visibility: AutomationVisibility.default("private"),
   // The gateway teams, or the one organization, it is shared with. Kept here so it
-  // stays with them when people move.
+  // stays with them when people move. Once private, they only decide whether sharedBy
+  // still has a say.
   teamIds: SharedTeamIds.default([]),
   organizationId: SharedOrganizationId.default(null),
   // Who first shared it. They keep control of sharing and removal after ownerId moves.
