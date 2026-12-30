@@ -4,7 +4,9 @@ import type { SlackMessageView } from "./slackTimeline"
 type Item = SessionTimeline["items"][number]
 /** A finished turn's steps, or the running turn's clock. */
 export interface WorkRow { kind: "work"; id: string; items: Item[]; startedAt?: string; endedAt?: string; byline: boolean }
-export type TranscriptRow = Item | WorkRow | { kind: "byline"; id: string }
+/** Heads a message in a bot chat. A prompt only gets one for the day it starts. */
+export interface HeadingRow { kind: "heading"; id: string; at: string; newDay: boolean; prompt: boolean; scheduled: boolean }
+export type TranscriptRow = Item | WorkRow | HeadingRow | { kind: "byline"; id: string }
 
 const isPrompt = (item: Item) => item.kind === "message" && item.event.kind === "user_message"
 const isAnswer = (item: Item) => item.kind === "message" && item.event.kind === "assistant_message"
@@ -45,16 +47,31 @@ export function stoppedReplies({ items, runQueueStates }: Pick<SessionTimeline, 
 /**
  * Fold what a turn did on the way to its answer into one row. A turn that ended without an
  * answer stays open, and everything it shared, such as an image, stays in view.
+ * With `headings`, each message says when it was sent, so two scheduled replies in a row stay apart.
  */
-export function transcriptRows({ items, runTimes }: Pick<SessionTimeline, "items" | "runTimes">,
-  { shared, activeRunId }: { shared: boolean; activeRunId?: string }): TranscriptRow[] {
+export function transcriptRows({ items, runTimes, scheduledRuns }: Pick<SessionTimeline, "items" | "runTimes" | "scheduledRuns">,
+  { shared, activeRunId, headings = false }: { shared: boolean; activeRunId?: string; headings?: boolean }): TranscriptRow[] {
   const answered = new Set(items.filter(isAnswer).map(itemTurn))
   const lastOf = new Map(items.map((item, index) => [itemTurn(item), index]))
   const rows: TranscriptRow[] = []
   let speaking = false
+  let previousTurn: string | null | undefined
+  let promptAt = ""
+  let day = ""
+  const heading = (id: string, at: string, prompt: boolean, scheduled = false) => {
+    const date = new Date(at).toDateString()
+    const newDay = date !== day
+    day = date
+    if (newDay || !prompt) rows.push({ kind: "heading", id, at, newDay, prompt, scheduled })
+  }
   for (let start = 0; start < items.length;) {
     if (isPrompt(items[start])) {
-      rows.push(items[start++])
+      const prompt = items[start++]
+      if (headings && prompt.kind === "message") {
+        promptAt = prompt.event.createdAt
+        heading(prompt.event.id, promptAt, true)
+      }
+      rows.push(prompt)
       speaking = false
       continue
     }
@@ -74,9 +91,16 @@ export function transcriptRows({ items, runTimes }: Pick<SessionTimeline, "items
     // A steer splits one turn in two. Only its last part knows how long it all took.
     const last = Boolean(turn) && lastOf.get(turn)! < end
     const running = last && !done && turn === activeRunId && !times?.endedAt
-    const byline = shared && !speaking
+    const byline = shared && !speaking && !headings
     const [first] = part
     const id = first.kind === "message" ? first.event.id : first.id
+    if (headings && (!speaking || turn !== previousTurn)) {
+      const sent = part.find(item => item.kind === "message")
+      const at = times?.startedAt ?? (sent?.kind === "message" ? sent.event.createdAt : undefined)
+      // The rest of a steered turn started after the steer, not when the turn did.
+      if (at) heading(id, !speaking && at < promptAt ? promptAt : at, false, Boolean(turn && scheduledRuns.has(turn)))
+    }
+    previousTurn = turn
     if (steps.length || (running && times)) {
       rows.push({ kind: "work", id, items: steps, byline, ...(last && times) })
     } else if (byline) rows.push({ kind: "byline", id })

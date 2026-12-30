@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
-import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
+import type { Approval, Bot, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { ImagePreview } from "./ImagePreview"
@@ -12,7 +12,8 @@ import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
-import { hasOtherSpeakers, stoppedReplies, transcriptRows, type TranscriptRow, type WorkRow } from "./transcriptRows"
+import { hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
+import { BotAvatar } from "./BotAvatar"
 import { ErrorNotice } from "./ManagementUI"
 import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
@@ -78,6 +79,19 @@ function MoyaiByline() {
   </span>
 }
 
+/** Who sent a bot chat message and when, under the day when it changes. */
+function MessageHeading({ row, name, bot }: { row: HeadingRow; name: string; bot?: Bot }) {
+  const date = new Date(row.at)
+  const now = new Date()
+  const isDay = (daysAgo: number) => date.toDateString() === new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo).toDateString()
+  return <>
+    {row.newDay && <div className="message-day">{isDay(0) ? "Today" : isDay(1) ? "Yesterday" : date.toLocaleDateString([], {
+      weekday: "long", month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" })}</div>}
+    {!row.prompt && <div className="message-heading">{bot && <BotAvatar bot={bot} />}<strong>{name}</strong>
+      <span><time dateTime={row.at}>{date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time>{row.scheduled && " · Scheduled"}</span></div>}
+  </>
+}
+
 function WorkingFor({ startedAt }: { startedAt: string }) {
   const [now, setNow] = React.useState(() => new Date().toISOString())
   React.useEffect(() => {
@@ -133,13 +147,16 @@ interface TranscriptProps {
   onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => void
   openArtifact?: string
   onOpenArtifact: (id: string) => void
+  bot?: Bot
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, yoloAllowed = true }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
-  const rows = React.useMemo(() => transcriptRows(timeline, { shared, activeRunId: running && !queued ? activeRunId : undefined }),
-    [timeline, shared, running, queued, activeRunId])
+  // Other people in the chat already get names of their own.
+  const headings = session.isBotChat === true && !shared
+  const rows = React.useMemo(() => transcriptRows(timeline, { shared, headings, activeRunId: running && !queued ? activeRunId : undefined }),
+    [timeline, shared, headings, running, queued, activeRunId])
   const stopped = React.useMemo(() => stoppedReplies(timeline), [timeline])
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
@@ -183,6 +200,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   }
 
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
+    if (item.kind === "heading") return <MessageHeading key={`heading-${item.id}`} row={item} name={bot?.name ?? session.title} bot={bot} />
     if (item.kind === "byline") return <MoyaiByline key={`byline-${item.id}`} />
     if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item}>{item.items.map(renderRow)}</TurnWork>
     if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
@@ -271,7 +289,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
         setShowJump(!follow.current)
       }}>
-      <div className={shared ? "transcript-body shared-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
+      <div className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
         {rows.map(renderRow)}

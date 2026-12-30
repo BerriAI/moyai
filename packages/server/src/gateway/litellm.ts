@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
+import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS, NATIVE_DEFAULT_MODEL } from "@moyai/shared"
 import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -19,6 +19,8 @@ import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
   id: string
+  harnessIds?: string[]
+  name?: string
   provider: string
   ownedBy?: string
   /** True for LiteLLM auto routers, which pick the underlying model per request. */
@@ -201,11 +203,14 @@ export class LiteLLMGateway {
     return this.config.litellmApiBase
   }
 
+  get enabled() { return !this.config.localWorkspace || this.config.localGatewayEnabled }
+
   private identityHeaders(harnessId?: string, sessionId?: string): Record<string, string> {
     return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId, sessionId)
   }
 
   async endpoints() {
+    if (!this.enabled) return {}
     if (this.settings) {
       const connection = await this.settings.current()
       return connection
@@ -222,6 +227,10 @@ export class LiteLLMGateway {
     if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
     if (this.login) return this.login.gatewayUiRoot
     return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+  }
+
+  async adminMcpEnabled() {
+    return (await this.options?.current({ fresh: true }))?.adminMcpEnabled === true
   }
 
   async runnerAccess(
@@ -259,11 +268,14 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
+    // Never delegate an installation's shared credential to Admin MCP.
+    const adminMcp = interactive && !mcp && (perUser || (!!user.subject && !this.settings)) &&
+      await this.adminMcpEnabled()
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
     } else if (interactive) {
-      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser })
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, adminMcp })
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
@@ -271,12 +283,13 @@ export class LiteLLMGateway {
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
+      gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
-      gatewayMcpToken,
+      gatewayMcpToken, adminMcp,
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
@@ -316,6 +329,7 @@ export class LiteLLMGateway {
   }
 
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
+    if (!this.enabled) return new Map<string, ModelCapabilities>()
     const service = userId === null
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
@@ -373,11 +387,13 @@ export class LiteLLMGateway {
     modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null,
     { waitForMetadata = true } = {},
   ): Promise<ModelPolicy | undefined> {
+    if (modelId === NATIVE_DEFAULT_MODEL) return
     return policyFor((await this.modelMetadata(userId, revision, waitForMetadata))?.get(modelId), effort)
   }
 
   /** An empty list means a known model has no levels. Undefined means no metadata. */
   async supportedEfforts(modelId: string, userId?: string | null, revision?: string): Promise<ReasoningEffort[] | undefined> {
+    if (modelId === NATIVE_DEFAULT_MODEL) return []
     const account = this.login && userId ? await this.login.account(userId, revision) : undefined
     const model = (await this.modelMetadata(userId, account?.revision ?? revision))?.get(modelId)
     if (!model) return undefined
@@ -385,6 +401,7 @@ export class LiteLLMGateway {
   }
 
   async directModelMetadata(modelId: string, effort?: ReasoningEffort | null) {
+    if (modelId === NATIVE_DEFAULT_MODEL) return
     if (this.login) return
     const models = await this.modelMetadata()
     if (!models) return
@@ -447,6 +464,7 @@ export class LiteLLMGateway {
       fallback?: boolean
     } = {},
   ): Promise<ModelEntry[]> {
+    if (!this.enabled) return []
     const connection = await this.settings?.current()
     if (this.settings && !connection) return []
     return withSpan(
@@ -622,6 +640,7 @@ export class LiteLLMGateway {
    * gateway-managed MCP tools without per-provider integration boilerplate.
    */
   async listMcpServers(userId?: string, revision?: string): Promise<GatewayMcpServer[]> {
+    if (!this.enabled) return []
     if (this.settings && !(await this.settings.current())) return []
     return withSpan(
       "moyai.gateway.list_mcp_servers",
@@ -689,6 +708,7 @@ export class LiteLLMGateway {
    * Connectors page can fall back to the installed-only view.
    */
   async listMcpCatalog(userId?: string, revision?: string): Promise<CatalogEntry[] | undefined> {
+    if (!this.enabled) return []
     if (this.settings && !(await this.settings.current())) return undefined
     try {
       const res = await this.connectorCatalog(userId, "/v1/mcp/discover?deployment_mode=remote", revision)
@@ -864,7 +884,7 @@ export class LiteLLMGateway {
         for (const item of raw) {
           if (!item || typeof item !== "object" || Array.isArray(item)) continue
           const rec = item as Record<string, unknown>
-          if (typeof rec.expires_at === "string" && Date.parse(rec.expires_at) <= Date.now()) continue
+          // An expired access token still counts: the gateway renews it on use.
           if (typeof rec.server_id === "string" && rec.has_credential !== false) ids.add(rec.server_id)
         }
         return ids

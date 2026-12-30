@@ -373,6 +373,61 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.deepEqual(tools.filter(tool => !isDeepStrictEqual(tool._meta, ALWAYS_LOAD_TOOL_META)).map(tool => tool.name), [])
   })
 
+  for (const { name, actions, offered } of [
+    { name: "holds Actions: write", actions: "write", offered: true },
+    { name: "holds only Actions: read", actions: "read", offered: false },
+    { name: "holds no Actions permission", actions: undefined, offered: false },
+    { name: "cannot be read", actions: null, offered: true },
+  ]) {
+    it(`offers workflow rerun and dispatch only where the GitHub App may write Actions (the installation ${name})`, async t => {
+      const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+        if (path.endsWith("/installation")) {
+          if (actions === null && path.startsWith("/orgs/")) return json({ message: "Server Error" }, 500)
+          return json({
+            id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+            permissions: { contents: "write", pull_requests: "write", metadata: "read", ...(actions && { actions }) },
+          })
+        }
+        if (path.endsWith("/actions/runs")) return json({ workflow_runs: [{ id: 301, name: "CI" }] })
+        if (path.endsWith("/actions/runs/301/rerun")) return new Response(null, { status: 201 })
+      })
+      t.after(() => app.close())
+      const list = () => app.inject({
+        method: "POST", url: `/api/internal/delegation/${run.id}`,
+        headers: { authorization: `Bearer ${mcpToken}`, accept: "application/json, text/event-stream" },
+        payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+      })
+      // Listing tools never waits on GitHub. A server with no installation record yet starts reading one
+      // and answers at once; the listings after it use the record.
+      await list()
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const listed = await list()
+      type Tool = { name: string; description: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }
+      const tool = listed.json<{ result: { tools: Tool[] } }>().result.tools.find(item => item.name === "github_workflow_runs")!
+      assert.deepEqual(tool.inputSchema.properties.action!.enum, offered ? ["list", "rerun", "rerun_failed", "dispatch"] : ["list"])
+      assert.equal("runId" in tool.inputSchema.properties, offered)
+      assert.equal("workflowId" in tool.inputSchema.properties, offered)
+      assert.equal(/not available in this workspace/.test(tool.description), !offered)
+      assert.doesNotMatch(tool.description, /grant|organization owner/i)
+      // The permission is read once per server and reused by later requests.
+      const lookups = () => requests.filter(request => request.path === "/orgs/Example/installation").length
+      const before = lookups()
+
+      const repository = "Example/repo-1"
+      // Listing needs only Actions: read on GitHub's side and is offered either way.
+      if (actions !== undefined) assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository }))[0].id, 301)
+      const writes = () => requests.filter(request => request.method === "POST" && request.path.includes("/actions/")).length
+      for (const args of [{ action: "rerun", runId: 301 }, { action: "rerun_failed", runId: 301 }, { action: "dispatch", workflowId: "ci.yml", ref: "main" }]) {
+        if (offered) continue
+        // A call sent anyway is refused as an unknown action and never reaches GitHub.
+        await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository, ...args }, /Invalid arguments for tool github_workflow_runs/)
+      }
+      if (offered && actions) assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository, action: "rerun", runId: 301 })).ok, true)
+      assert.equal(writes(), offered && actions ? 1 : 0)
+      if (actions !== null) assert.equal(lookups(), before)
+    })
+  }
+
   it("forwards percent signs in labels and slash-separated branch names without rewriting the path", async t => {
     const { app, run, mcpToken, requests } = await createLiveFixture(path => {
       if (path.endsWith("/labels/100%25%20coverage")) return new Response(null, { status: 204 })
@@ -473,6 +528,152 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     await expectHint("Check the arguments against the GitHub API requirements")
   })
 
+  it("tells the agent why GitHub refused a direct merge without a lookup when the refusal is explicit", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    let refusal: unknown
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => path.endsWith("/pulls/10/merge")
+      ? json(refusal, 405) : undefined)
+    t.after(() => app.close())
+    for (const [upstream, blocker, hint] of [
+      ["Pull Request is a draft", "draft", "Mark the pull request ready for review"],
+      ["Pull Request has merge conflicts", "conflicts", "Resolve the merge conflicts"],
+      ['Required status check "Private upstream detail" is expected', "required_checks", "Wait for required checks"],
+      ['Required status check "draft" is expected', "required_checks", "Wait for required checks"],
+      ["At least 1 approving review is required", "required_reviews", "Get the required approvals"],
+      ["Changes must be made through the merge queue", "merge_queue", "Add the pull request to the merge queue"],
+      ["Base branch policy prohibits the merge", "branch_policy", "Check the base branch rules"],
+      ["Head branch is not up to date with the base branch", "behind_base", "Update the pull request branch"],
+    ] as const) {
+      refusal = blocker === "required_checks"
+        ? { message: "Pull Request is not mergeable: Private upstream detail", errors: [{ message: upstream }] }
+        : { message: `${upstream}: Private upstream detail` }
+      span = tracer.getTracer("test").startSpan("tool")
+      const start = requests.length
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10 },
+        new RegExp("^(?![\\s\\S]*Private upstream detail)Moyai tool error: github\\.merge_pr_http_405_not_mergeable\n"
+          + `GitHub HTTP 405: not_mergeable\\. Merge blocker: ${blocker}\\. ${hint}`))
+      assert.deepEqual(requests.slice(start).filter(r => r.path.includes("/pulls/10") || r.path === "/graphql")
+        .map(r => [r.method, r.path]), [["PUT", "/repos/Example/repo-1/pulls/10/merge"]])
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans().at(-1)?.attributes, { "moyai.github.merge_blocker": blocker })
+    }
+  })
+
+  it("does not look up merge state for an unrecognized specific refusal", async t => {
+    const reason = "Squash merges are not allowed on this repository."
+    let refusal: unknown
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+      if (path.endsWith("/pulls/10/merge")) return json(refusal, 405)
+      if (path === "/graphql") return json({ data: { repository: { pullRequest: { state: "OPEN", isDraft: true } } } })
+    })
+    t.after(() => app.close())
+    for (const body of [
+      { message: reason },
+      { message: "Pull Request is not mergeable", errors: [{ message: reason }] },
+    ]) {
+      refusal = body
+      const start = requests.length
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10 },
+        /^Moyai tool error: github\.merge_pr_http_405_not_mergeable\nGitHub HTTP 405: not_mergeable\. The pull request cannot be merged\. Resolve conflicts or failing merge requirements first\.$/)
+      assert.deepEqual(requests.slice(start).filter(r => r.path.includes("/pulls/10") || r.path === "/graphql")
+        .map(r => [r.method, r.path]), [["PUT", "/repos/Example/repo-1/pulls/10/merge"]])
+    }
+  })
+
+  it("looks up a direct merge blocker once after a generic refusal and keeps the 405 if inconclusive", async t => {
+    const exporter = new InMemorySpanExporter()
+    const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    t.after(() => tracer.shutdown())
+    let span = tracer.getTracer("test").startSpan("tool")
+    t.mock.method(trace, "getActiveSpan", () => span)
+    let lookup: Record<string, unknown> | null = null
+    let lookupErrors: Array<{ message: string }> | undefined
+    let refusalMessage = ""
+    const { app, run, mcpToken, requests } = await createLiveFixture((path, body, init) => {
+      if (path.endsWith("/pulls/10/merge")) {
+        return json({ message: refusalMessage }, 405)
+      }
+      if (path !== "/graphql") return
+      assert.deepEqual(body.variables, { owner: "Example", name: "repo-1", number: 10 })
+      assert.ok(init?.signal)
+      assert.match(body.query ?? "", /isRequired\(pullRequestNumber:\s*\$number\)/)
+      assert.match(body.query ?? "", /pageInfo\s*\{\s*hasPreviousPage\s*\}/)
+      if (!lookup) return json({ errors: [{ message: "Private lookup detail" }] }, 502)
+      return json({ data: { repository: { pullRequest: { state: "OPEN", mergeStateStatus: "BLOCKED", ...lookup } } },
+        errors: lookupErrors })
+    })
+    t.after(() => app.close())
+    const checks = (...nodes: unknown[]) => ({ statusCheckRollup: { contexts: { nodes } } })
+    for (const [snapshot, blocker, hint, errors, message] of [
+      [{ isDraft: true }, "draft", "Mark the pull request ready for review"],
+      [{ isDraft: true }, "draft", "Mark the pull request ready for review", undefined, ""],
+      [{ mergeable: "CONFLICTING" }, "conflicts", "Resolve the merge conflicts"],
+      [{ mergeStateStatus: "DIRTY" }, "conflicts", "Resolve the merge conflicts"],
+      [{ mergeStateStatus: "BEHIND" }, "behind_base", "Update the pull request branch"],
+      [{ reviewDecision: "REVIEW_REQUIRED" }, "required_reviews", "Get the required approvals"],
+      [{ reviewDecision: "CHANGES_REQUESTED" }, "required_reviews", "Address the requested changes"],
+      [checks({ isRequired: true, status: "COMPLETED", conclusion: "FAILURE", name: "Private lookup detail" }),
+        "required_checks", "Wait for required checks"],
+      [checks({ isRequired: true, state: "PENDING" }), "required_checks", "Wait for required checks"],
+      [{ isMergeQueueEnabled: true }, "merge_queue", "Add the pull request to the merge queue"],
+      [{ isMergeQueueEnabled: true, statusCheckRollup: { contexts: { nodes: [], pageInfo: { hasPreviousPage: true } } } },
+        undefined, undefined],
+      [{ isInMergeQueue: true, isMergeQueueEnabled: true }, "merge_queue", "Wait for the merge queue"],
+      [checks({ isRequired: false, status: "COMPLETED", conclusion: "FAILURE" },
+        { isRequired: true, status: "COMPLETED", conclusion: "SKIPPED" }), undefined, undefined],
+      [{}, undefined, undefined],
+      [{ isDraft: true }, undefined, undefined, [{ message: "Private lookup detail" }]],
+      [null, undefined, undefined],
+    ] as const) {
+      lookup = snapshot
+      lookupErrors = errors ? [...errors] : undefined
+      refusalMessage = message ?? "Pull Request is not mergeable."
+      span = tracer.getTracer("test").startSpan("tool")
+      const start = requests.length
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10 },
+        new RegExp("^(?![\\s\\S]*Private (?:upstream|lookup) detail)Moyai tool error: github\\.merge_pr_http_405_not_mergeable\n"
+          + "GitHub HTTP 405: not_mergeable\\. " + (blocker
+            ? `Merge blocker: ${blocker}\\. ${hint}`
+            : "The pull request cannot be merged\\. Resolve conflicts or failing merge requirements first\\.$")))
+      assert.deepEqual(requests.slice(start).filter(r => r.path.includes("/pulls/10") || r.path === "/graphql")
+        .map(r => [r.method, r.path]), [["PUT", "/repos/Example/repo-1/pulls/10/merge"], ["POST", "/graphql"]])
+      span.end()
+      assert.deepEqual(exporter.getFinishedSpans().at(-1)?.attributes, blocker ? { "moyai.github.merge_blocker": blocker } : {})
+    }
+  })
+
+  it("tells the agent why GitHub refused a review", async t => {
+    let errors: unknown[] = []
+    const { app, run, mcpToken } = await createLiveFixture(path => path.endsWith("/pulls/10/reviews")
+      ? json({ message: "Unprocessable Entity", errors }, 422) : undefined)
+    t.after(() => app.close())
+    // The class stays the same, the hint names the cause, and GitHub's own text never reaches the agent.
+    const expectHint = (hint: string) => callMcpTool(app, run.id, mcpToken, "github_submit_pr_review",
+      { repository: "Example/repo-1", prNumber: 10, event: "APPROVE" },
+      new RegExp("^(?![\\s\\S]*(?:Can not|Pull request review thread|Private upstream))"
+        + "Moyai tool error: github\\.submit_pr_review_http_422_validation_failed\n[\\s\\S]*" + hint))
+    for (const [upstream, hint] of [
+      ["Can not approve your own pull request", "does not let an account approve its own pull request[\\s\\S]*Use event COMMENT with a body"],
+      ["Can not request changes on your own pull request", "does not let an account request changes on its own pull request[\\s\\S]*Use event COMMENT with a body"],
+      ["Pull request review thread line must be part of the diff", "not in this pull request's diff"],
+      ["Path could not be resolved", "not in this pull request's diff"],
+    ] as const) {
+      errors = [upstream]
+      await expectHint(hint)
+    }
+    errors = [{ resource: "PullRequestReview", code: "custom", message: "Can not approve your own pull request" }]
+    await expectHint("does not let an account approve its own pull request")
+    errors = ["Private upstream detail"]
+    await expectHint("Check the arguments against the GitHub API requirements")
+  })
+
   it("reports safe status and reason for issue comments and reviews", async t => {
     const privateDetail = randomBytes(24).toString("base64url")
     const { app, run, mcpToken } = await createLiveFixture(path => {
@@ -552,7 +753,10 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       const result = await callMcpTool(app, run.id, mcpToken, `github_${action}`, { repository: "Example/repo-1", ...args })
       assert.equal(result.outcome, "permission_required")
       assert.equal(result.permission, permission)
-      assert.match(result.message, /Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
+      // Nobody is asked to grant Actions: write. The other permissions keep the request to an organization owner.
+      assert.match(result.message, permission === "Actions: write"
+        ? /^Rerunning and dispatching workflows is not available for this repository[^\n]*Do not retry\./
+        : /Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
     })
   }
 
@@ -596,9 +800,14 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     const write = { repository: "Example/repo-1", action: "rerun", runId: 301 }
     const result = await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", write)
     assert.equal(result.outcome, "permission_required")
-    assert.match(result.message, /Actions: write[^\n]*Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
+    assert.equal(result.permission, "Actions: write")
+    assert.match(result.message, /^Rerunning and dispatching workflows is not available for this repository[^\n]*Do not retry\./)
+    assert.doesNotMatch(result.message, /grant|organization owner/i)
+    // The denial showed the App's real permissions, so the write actions are no longer offered:
+    // a repeat is refused as an unknown action without another GitHub request.
     const requestCount = requests.length
-    assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { ...write, action: "rerun_failed" })).cached, true)
+    await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { ...write, action: "rerun_failed" },
+      /Invalid arguments for tool github_workflow_runs/)
     assert.equal(requests.length, requestCount)
     assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: write.repository })).length, 1)
     assert.ok(!requests.some(request => request.path.endsWith("/actions/runs/301/rerun")))
@@ -1470,6 +1679,18 @@ describe("GitHub tool failure classification", () => {
     assert.equal(runnerDerived.errorClass, "github.open_pull_request_non_fast_forward")
     assert.equal(runnerDerived.message,
       "GitHub operation failed: non_fast_forward. Update your branch before opening a pull request.")
+  })
+
+  it("tells the agent a push refused while the desktop is in use cannot be retried past", () => {
+    // A person in control and a handoff that waits on the user both refuse the push, and the agent has no tool
+    // that waits for either, so the hint has to hold for both.
+    const { errorClass, message } = failureText("open_pull_request",
+      new GitHubAccessError(privateDetail, 409, "desktop_in_use"))
+    assert.equal(errorClass, "github.open_pull_request_desktop_in_use")
+    assert.match(message, /while a person controls the desktop or a handoff is waiting on them\./)
+    assert.match(message, /until no one has control and no handoff is waiting, so repeating the call before then will not help\./)
+    assert.match(message, /open it once the desktop is free\.$/)
+    assert.doesNotMatch(message, /try again/i)
   })
 
   it("keeps a recovery hint for every reason whose plain GitHubAccessError message is withheld", () => {

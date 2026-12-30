@@ -1,7 +1,15 @@
 import assert from "node:assert/strict"
+import { randomBytes, randomUUID } from "node:crypto"
 import { test } from "node:test"
+import pg from "pg"
 import { AutomationSchema, BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
-import { MemoryStore } from "../db/store.js"
+import { WorkloadIdentity } from "../auth/workload-identity.js"
+import { loadConfig } from "../config.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
+import type { GitHubAccess } from "../github.js"
+import { internalMcpAccess, internalMcpGrant } from "../runtime/delegation-access.js"
+import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
+import { CredentialBroker } from "./broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, inheritedTaskScope, revokedDelegatedAutomation, runPrincipal } from "./grants.js"
 
 const grantFor = (run: { id: string; sessionId: string }) => ({
@@ -125,4 +133,71 @@ test("a bot's own schedule may use its owner's GitHub, and nothing else of their
   await store.upsertBot(bot)
   await store.upsertAutomation({ ...automation, botId: bot.id, ownerId: "mallory" })
   assert.equal(await githubPrincipal(store, scheduled), null, "rechecked on every use")
+})
+
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+test("a turn keeps its credentials for weeks while the server keeps picking it up", { skip: !databaseUrl }, async t => {
+  const admin = new pg.Pool({ connectionString: databaseUrl })
+  const database = `moyai_grants_${randomUUID().replaceAll("-", "")}`
+  await admin.query(`CREATE DATABASE "${database}"`)
+  const url = new URL(databaseUrl!)
+  url.pathname = `/${database}`
+  const store = new PostgresStore(url.toString())
+  t.after(async () => {
+    await store.close()
+    await admin.query(`DROP DATABASE "${database}"`)
+    await admin.end()
+  })
+  await store.init()
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_WORKLOAD_IDENTITY: "true",
+    MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+  })
+  const broker = new CredentialBroker(config, store, { gitReadAccess: async () => "read-token" } as unknown as GitHubAccess, {} as never)
+  const identity = new WorkloadIdentity(config, store)
+  t.mock.method(globalThis, "fetch", async () => new Response("refs"))
+
+  const at = new Date(now).toISOString()
+  const session = await store.createSession(SessionSchema.parse({
+    id: "long", userId: "alice", title: "Long task", harnessId: "codex", modelId: "model", blueprintId: "portable",
+    sandboxId: "sandbox", writerEpoch: 1, status: "running", createdAt: at, updatedAt: at, lastActiveAt: at,
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    id: "long-run", sessionId: session.id, operationKey: "long-run", status: "running", prompt: "work", harnessId: "codex",
+    modelId: "model", sandboxId: "sandbox", writerEpoch: 1, initiatorUserId: "alice", initiatorSource: "web",
+    traceId: null, error: null, startedAt: at, finishedAt: null,
+  }))
+  await store.enqueue({ id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }, "alice", null)
+  const pickUp = () => store.claimTurn(run.id, randomUUID(), now + RUN_CREDENTIAL_TTL_MS)
+  await pickUp()
+
+  const binding = { runId: run.id, sessionId: session.id, userId: "alice", sandboxId: "sandbox", writerEpoch: 1 }
+  const git = (await broker.github.gitRelay(session, run, ["org/repo"]))!.token
+  const brief = (await broker.github.gitReadRelay(session, "org/repo", run)).capability
+  const cloud = identity.turnGrant(binding).capability
+  const tools = `Bearer ${internalMcpAccess(config, "orchestration", binding).token}`
+  const read = async (token: string) => (await broker.github.gitRead(token, "org/repo", "info/refs", {}))?.ok === true
+  const usable = async () => ({
+    git: await read(git),
+    cloud: await identity.issueTurnToken(cloud, "aud").then(() => true, () => false),
+    tools: !!await activeCredentialGrant(store, internalMcpGrant(config, "orchestration", run.id, tools)!),
+  })
+
+  assert.equal(await read(brief), true)
+  for (let day = 1; day <= 21; day++) {
+    now += 24 * 60 * 60_000
+    await pickUp()
+    assert.deepEqual(await usable(), { git: true, cloud: true, tools: true }, `day ${day}`)
+    assert.equal(await read(brief), false, "a two-minute grant never renews")
+  }
+
+  // A turn the server stopped picking up loses its credentials, even if its run was never finished.
+  now += RUN_CREDENTIAL_TTL_MS
+  assert.deepEqual(await usable(), { git: false, cloud: false, tools: false })
+  await pickUp()
+  assert.deepEqual(await usable(), { git: true, cloud: true, tools: true })
+  await store.updateRun(run.id, { status: "completed", finishedAt: new Date(now).toISOString() })
+  assert.deepEqual(await usable(), { git: false, cloud: false, tools: false })
 })

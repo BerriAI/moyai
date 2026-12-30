@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
-import { RunSchema, SessionSchema } from "@moyai/shared"
+import { AutomationSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { MemoryStore, PostgresStore, groupPullRequestSummaries } from "./store.js"
 import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
@@ -32,6 +32,23 @@ for (const backend of ["memory", "postgres"]) {
     }))
     assert.deepEqual(await store.automationRunStatuses(automationId), { [id]: "failed" })
     assert.deepEqual(await store.automationRunStatuses(randomUUID()), {})
+  })
+
+  it(`keeps an automation's harness and model, and an unset model as null (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const id = randomUUID()
+    t.after(async () => { try { await store.deleteAutomation(id) } finally { await store.close() } })
+    await store.init()
+    const now = new Date().toISOString()
+    const automation = AutomationSchema.parse({
+      id, name: "Sweep", ownerId: randomUUID(), triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Go", createdAt: now, updatedAt: now,
+    })
+    await store.upsertAutomation(automation)
+    assert.equal((await store.getAutomation(id))?.modelId, null)
+    await store.upsertAutomation({ ...automation, harnessId: "codex", modelId: "openai/gpt-test" })
+    const saved = await store.getAutomation(id)
+    assert.deepEqual([saved?.harnessId, saved?.modelId], ["codex", "openai/gpt-test"])
   })
 
   it(`shares Moyai API denials across store readers and clears them when the run ends (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {

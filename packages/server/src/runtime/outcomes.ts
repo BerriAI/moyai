@@ -20,8 +20,8 @@ import {
 import type { Store } from "../db/store.js"
 import { isValidTimezone, type AutomationService } from "./automation-service.js"
 
-function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
-  return Object.assign(new Error(message), { statusCode })
+function serviceError(statusCode: number, message: string, field?: string): Error & { statusCode: number; field?: string } {
+  return Object.assign(new Error(message), { statusCode, field })
 }
 
 export const OutcomeCreateSchema = z.object({
@@ -47,7 +47,7 @@ export const SetOutcomeInput = z.object({
 })
 export const CountMetricInput = z.object({
   key: z.string().trim().min(1).max(300),
-  id: z.string().optional(),
+  id: z.string().min(1).optional(),
   amount: z.number().int().min(1).max(1000).optional(),
 })
 export const RecordMetricInput = z.object({ id: z.string(), points: z.array(OutcomePointSchema).min(1).max(OUTCOME_LIMITS.pointsPerMetric) })
@@ -211,8 +211,8 @@ export class OutcomeService {
     let result = { counted: false, day, today: 0 }
     const target = (data: OutcomeData) => {
       const metric = id ? data.metrics.find(m => m.id === id) : primaryMetric(data)
-      if (!metric) throw serviceError(400, id ? `Define metric "${id}" first with define_metric.` : "This outcome has no number yet.")
-      if (metric.kind !== "count") throw serviceError(400, `"${metric.id}" is a reading, not a count. Save its current value with record_metric.`)
+      if (!metric) throw serviceError(400, id ? `Define metric "${id}" first with define_metric.` : "This outcome has no number yet.", "id")
+      if (metric.kind !== "count") throw serviceError(400, `"${metric.id}" is a reading, not a count. Save its current value with record_metric.`, "id")
       return metric
     }
     const data = await this.store.updateOutcomeData(outcome.id, (data, fresh) => {
@@ -239,7 +239,7 @@ export class OutcomeService {
     const now = new Date().toISOString()
     return this.store.updateOutcomeData(outcome.id, data => {
       const current = data.metrics.find(m => m.id === input.id)
-      if (!current && data.metrics.length >= OUTCOME_LIMITS.metrics) throw serviceError(400, `An outcome can have at most ${OUTCOME_LIMITS.metrics} metrics.`)
+      if (!current && data.metrics.length >= OUTCOME_LIMITS.metrics) throw serviceError(400, `An outcome can have at most ${OUTCOME_LIMITS.metrics} metrics.`, "id")
       const metric = OutcomeMetricSchema.parse({ ...current, ...input, points: current?.points ?? [], updatedAt: now })
       const metrics = data.metrics.filter(m => m.id !== input.id)
         // Exactly one primary metric keeps the headline number unambiguous.
@@ -253,7 +253,7 @@ export class OutcomeService {
     let count = 0
     const data = await this.store.updateOutcomeData(outcome.id, data => {
       const metric = data.metrics.find(m => m.id === input.id)
-      if (!metric) throw serviceError(400, `Define metric "${input.id}" first with define_metric.`)
+      if (!metric) throw serviceError(400, `Define metric "${input.id}" first with define_metric.`, "id")
       const points = mergePoints(metric.points, input.points)
       count = points.length
       return withData(data, { metrics: data.metrics.map(m => m.id === metric.id ? { ...m, points, updatedAt: now } : m) })

@@ -9,7 +9,7 @@ import sharp from "sharp"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { AutomationSchema, BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { AutomationSchema, BotSchema, ApprovalSchema, TEST_PASSWORD_TOOL, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -19,6 +19,7 @@ import { SessionOrchestrator, toolFirstProgress } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
+import { SlackNotices } from "./notices.js"
 import { SecretBox, WorkspaceError, type SenderLogin, type WorkspaceReply } from "../workspace/messages.js"
 import { slackBlocks } from "./cards.js"
 import { SlackTools } from "./access.js"
@@ -26,7 +27,7 @@ import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { slackThreadContext, threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
-import { deliverSlackReply, SlackWorkspace } from "./workspace.js"
+import { deliverSlackReply, formatSlackReply, SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -59,8 +60,9 @@ async function fixture(
     joined: [] as unknown[],
     // The app each write went out through, and the channels a managed bot is missing from.
     writers: [] as Array<{ method: string; token?: string }>,
-    botAbsent: new Set<string>(), botMissingScope: false,
+    botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
     managedApproval: false,
+    platformError: undefined as { method: string; code: string } | undefined,
     beforeExport: undefined as (() => Promise<void>) | undefined,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
     channels: new Map<string, Record<string, unknown>>(),
@@ -159,9 +161,11 @@ async function fixture(
   const apiCall = WebClient.prototype.apiCall
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
+    if (method === controls.platformError?.method) throw new WebAPIPlatformError({ ok: false, error: controls.platformError.code })
     const managed = this.token === "example-managed"
     if (method.startsWith("files.") || method === "chat.postMessage") controls.writers.push({ method, token: this.token })
     if (managed && controls.botMissingScope && method.startsWith("files.")) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+    if (managed && method === "conversations.info" && controls.botRateLimited) throw new WebAPIRateLimitedError(15)
     if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
       return { ok: true, channel: { id: args.channel, is_member: false } }
     }
@@ -329,6 +333,54 @@ test("Slack tools classify platform access denials without exposing provider cod
     assert.equal(carrier, "Moyai tool error: slack." + expected, error)
     assert.ok(!guidance.includes(error))
   }
+})
+
+test("Slack tools name why a conversation is unreachable and what to do next", async t => {
+  const { start, call, controls } = await fixture(t)
+  await start(false)
+  let id = 0
+  const check = async (name: string, args: object, expected: string, guidance: RegExp) => {
+    const response = await call(++id, name, args)
+    assert.equal(response.isError, true)
+    const [carrier, message] = response.content[0].text.split("\n")
+    assert.equal(carrier, "Moyai tool error: slack." + expected)
+    assert.match(message, guidance)
+    if (controls.platformError) assert.ok(!message.includes(controls.platformError.code))
+  }
+  const search = (channel: string) => ({ channel, query: "evidence" })
+  const thread = (channel: string) => ({ channel, threadTs: "1700.202" })
+
+  await check("search_messages", search("C3"), "not_in_channel", /\/invite/)
+  await check("read_thread", thread("C3"), "not_in_channel", /\/invite/)
+  await check("search_messages", search("C2"), "requester_not_in_channel", /join/)
+  controls.platformError = { method: "conversations.history", code: "not_in_channel" }
+  await check("search_messages", search("C5"), "not_in_channel", /\/invite/)
+  controls.platformError = { method: "conversations.info", code: "channel_not_found" }
+  await check("search_messages", search("C5"), "channel_not_found", /channel ID/)
+  controls.platformError = { method: "conversations.replies", code: "thread_not_found" }
+  await check("read_thread", thread("C5"), "thread_not_found", /root/)
+  for (const code of ["invalid_auth", "token_revoked"]) {
+    controls.platformError = { method: "conversations.info", code }
+    await check("search_messages", search("C5"), "access_denied", /reconnect Slack/)
+  }
+  controls.platformError = { method: "conversations.info", code: "restricted_action" }
+  await check("search_messages", search("C5"), "access_denied", /Slack admin/)
+  controls.platformError = undefined
+  controls.channels.set("C5", { is_archived: true })
+  await check("search_messages", search("C5"), "access_denied", /archived/)
+})
+
+test("Slack tools tell a channel policy denial apart from a missing invite", async t => {
+  const { start, call, controls } = await fixture(t)
+  await start()
+  controls.channels.set("C3", { is_private: true })
+  const private_ = await call(1, "search_messages", { channel: "C3", query: "evidence" })
+  assert.equal(private_.content[0].text.split("\n")[0], "Moyai tool error: slack.access_denied")
+  assert.match(private_.content[0].text, /only public channels/)
+  assert.doesNotMatch(private_.content[0].text, /\/invite/)
+  controls.channels.set("C1", { is_ext_shared: true })
+  const shared = await call(2, "search_messages", { channel: "C5", query: "evidence" })
+  assert.match(shared.content[0].text, /shared outside the workspace, so other channels/)
 })
 
 test("Slack tools classify installation loss after access validation as access denied", async t => {
@@ -2168,6 +2220,26 @@ test("signed file-only mentions and thread history expose references and support
   assert.equal(sends.length, 0)
 })
 
+test("send_message posts a Markdown table as a native table and leaves other text alone", async t => {
+  const { start, call, sends, controls } = await fixture(t)
+  controls.question = "Post the summary in <#C5|release>."
+  await start()
+  const text = "**Summary**\n\n| Issue | Link |\n|---|---|\n| Login | [PR](https://example.com/pull/1) |\n\nDone."
+  assert.equal((await call(1, "send_message", { channel: "C5", text })).isError, undefined)
+  assert.equal((await call(2, "send_message", { channel: "C5", text: "No table, `a | b`." })).isError, undefined)
+  assert.equal(sends.length, 2)
+  const blocks = sends[0].blocks as Array<{ type: string; text?: { text: string }; column_settings?: unknown; rows?: unknown[][] }>
+  assert.deepEqual(blocks.map(block => block.type), ["section", "table", "section"])
+  assert.deepEqual([blocks[0].text?.text, blocks[2].text?.text], ["\u200b*Summary*\u200b", "Done."])
+  assert.deepEqual(blocks[1].column_settings, [{ is_wrapped: true }, { is_wrapped: true }])
+  assert.deepEqual(blocks[1].rows?.[1][1], { type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+    { type: "link", url: "https://example.com/pull/1", text: "PR" },
+  ] }] })
+  assert.equal(sends[0].text, formatSlackReply(text))
+  assert.equal(sends[1].text, "No table, `a | b`.")
+  assert.equal("blocks" in sends[1], false)
+})
+
 test("explicit sends replay once and never suppress a later assistant message", async t => {
   const { store, start, complete, workspace, call, rpc, sends, notices, controls } = await fixture(t)
   controls.question = "Start a new thread in <#C5|release>."
@@ -2230,6 +2302,70 @@ for (const origin of ["channel", "dm"] as const) {
     assert.deepEqual(notices, ["Done."])
   })
 }
+
+for (const origin of ["channel", "dm"] as const) {
+  test(`send_update posts progress in the originating Slack ${origin} without replacing the answer`, async t => {
+    const { start, call, controls, sends, complete, workspace, notices } = await fixture(t, undefined, origin)
+    controls.stream = [{ type: "complete", text: "Done." }]
+    const turn = await start()
+    assert.match(turn.prompt, /use send_update at key points/)
+    const text = "Tests pass. Recording the demo now."
+    assert.equal((await call(1, "send_update", { text })).isError, undefined)
+    await call(1, "send_update", { text })
+    assert.equal(sends.length, 1, "a replay must not post twice")
+    assert.equal(sends[0].channel, origin === "dm" ? "D1" : "C1")
+    if (origin === "channel") assert.equal(sends[0].thread_ts, "1700.123")
+    assert.equal(sends[0].text, text)
+    assert.ok((await call(2, "send_update", { text, channel: "C5" })).isError)
+    assert.ok((await call(3, "send_update", { text: "x".repeat(301) })).isError)
+    assert.equal(sends.length, 1)
+    await complete()
+    await workspace.recover()
+    assert.deepEqual(notices, ["Done."])
+  })
+}
+
+test("send_update stops when the requester leaves the channel", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  await start()
+  controls.member = false
+  assert.ok((await call(1, "send_update", { text: "Still going." })).isError)
+  assert.deepEqual(sends, [])
+})
+
+test("send_update cannot ping the channel", async t => {
+  const { start, call, sends } = await fixture(t)
+  await start()
+  await call(1, "send_update", { text: "<!channel> <!here> <!subteam^S1> Tests pass." })
+  assert.equal(sends[0].text, "&lt;!channel&gt; &lt;!here&gt; &lt;!subteam^S1&gt; Tests pass.")
+})
+
+for (const delivered of [true, false]) test(`${delivered ? "a delivered update replaces" : "a rejected update keeps"} the generic wait notice`, async t => {
+  const { store, controls, start, call, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { sessionId } = await start()
+  emit({ type: "tool_call", callId: "update", name: "mcp__slack__send_update", input: {} })
+  const update = await call(1, "send_update", { text: delivered ? "Tests are running." : "x".repeat(301) })
+  assert.equal(Boolean(update.isError), !delivered)
+  emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
+  emit({ type: "status", code: "long_wait", message: "I’m waiting for the background task to finish." })
+  for (let i = 0; i < 100; i++) {
+    if ((await store.listEvents(sessionId)).some(event => event.payload.code === "long_wait")) break
+    await delay(5)
+  }
+  await workspace.recover()
+  const wait = delivered ? [] : ["I’m waiting for the background task to finish."]
+  assert.deepEqual(notices, wait)
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [...wait, "Done."])
+  assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
+})
 
 test("the runner can resolve 'above' without a keyword, including after a live follow-up", async t => {
   const { start, store, call, controls } = await fixture(t)
@@ -2787,6 +2923,7 @@ test("web turns require explicit, shared channels even with a Slack-like session
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /private Moyai chat/)
   assert.match(turn.prompt, /Post only if the task calls for sending to an authorized Slack destination/)
+  assert.match(turn.prompt, /search_messages has no default channel here, so pass it a channel ID from that list/)
   const listed = await app.inject({
     method: "POST", url: "/api/internal/slack",
     headers: { authorization: "Bearer " + turn.slackToken, accept: "application/json, text/event-stream" },
@@ -3108,6 +3245,31 @@ test("concurrent approval cards identify the same requests as the session withou
   }
 })
 
+test("a test password is approved in Moyai, never blindly from Slack", async t => {
+  const { store, start, workspace, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const decide = t.mock.method(sessions, "decideApproval", async () => { assert.fail("Slack must not decide a test password") })
+  const { worker, privateNotices } = recovery(t, store, sessions)
+  const approval = await store.createApproval(ApprovalSchema.parse({
+    id: "12345678-abcd-4000-8000-000000000003", runId, sessionId, toolName: TEST_PASSWORD_TOOL,
+    summary: 'Type "made-up" into the password field on http://localhost:4000.', createdAt: new Date().toISOString(),
+  }))
+  await worker.recover()
+  assert.equal(privateNotices.length, 1)
+  assert.match(privateNotices[0].text, /test password.*in Moyai/)
+  assert.doesNotMatch(JSON.stringify(privateNotices), /made-up|localhost|approve_once/)
+
+  // An older card or a forged click cannot answer it either.
+  const notices = new SlackNotices(store, new SecretBox(config.sessionSecret), worker, async () => {}, sessions)
+  const answer = await notices.decide((await worker.current())!.installation, {
+    kind: "approval", approvalId: approval.id, approved: true, teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.123",
+  } as Parameters<SlackNotices["decide"]>[1])
+  assert.match(answer, /in Moyai/)
+  assert.equal(decide.mock.callCount(), 0)
+  assert.equal((await store.getApproval(approval.id))?.status, "pending")
+})
+
 test("channel approval posts log the Slack API result under the approval ID", async t => {
   const { store, start, workspace, sessions } = await fixture(t)
   const { runId, sessionId } = await start()
@@ -3320,7 +3482,7 @@ test("incoming files use the active run grant in every authenticated deployment"
 })
 
 test("Slack connector consent resumes with fresh, scoped tools without another message", async t => {
-  const { store, gateway, sessions, turns, complete, start, workspace, controls } = await fixture(t, undefined, "channel", {
+  const { store, gateway, sessions, turns, complete, start, workspace, controls, rpc, sends } = await fixture(t, undefined, "channel", {
     hasActiveGrant: async id => id === actor.userId,
     account: async id => ({
       user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
@@ -3343,7 +3505,13 @@ test("Slack connector consent resumes with fresh, scoped tools without another m
     replies.push(text)
     return "1800.100"
   })
-  controls.stream = [{ type: "complete", text: "Updated the issue." }]
+  let finish!: () => void
+  controls.body = new ReadableStream({ start(controller) {
+    finish = () => {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Updated the issue." }) + "\n"))
+      controller.close()
+    }
+  } })
   const consent = {
     id: "consent", sessionId, originRunId, ...actor, connectorId: "linear",
     slack: { linkId: source.linkId, senderId: source.senderId },
@@ -3360,6 +3528,11 @@ test("Slack connector consent resumes with fresh, scoped tools without another m
   assert.equal(wake.orchestration, undefined)
   assert.equal(wake.sessionLookup, undefined)
   assert.deepEqual(wake.personalSecrets, {})
+  assert.match(wake.prompt, /use send_update at key points/)
+  const update = (await rpc(1, "send_update", { text: "Issue read. Writing the fix now." }, wake.slackToken)).json().result
+  assert.equal(update.isError, undefined)
+  assert.deepEqual(sends.map(({ channel, thread_ts }) => ({ channel, thread_ts })), [{ channel: "C1", thread_ts: "1700.123" }])
+  finish()
   await complete(wake)
   await workspace.recover()
   assert.ok(replies.includes("Updated the issue."))
@@ -3368,6 +3541,70 @@ test("Slack connector consent resumes with fresh, scoped tools without another m
   await sessions.wakes.tick()
   assert.deepEqual(await store.sessionWakes({ sessionId }), [])
   assert.equal(turns.length, 2)
+})
+
+test("a turn resumed by connector consent posts proof files in its own Slack thread only", async t => {
+  const { app, store, sessions, turns, complete, start, controls, files } = await fixture(t, undefined, "channel", {
+    hasActiveGrant: async id => id === actor.userId,
+    account: async id => ({
+      user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
+    }),
+  }, true)
+  const { sessionId, runId: originRunId } = await start()
+  const source = (await store.turnStart(sessionId, originRunId))!.source as Record<string, string>
+  await complete()
+  let finish!: () => void
+  controls.body = new ReadableStream({ start(controller) {
+    finish = () => {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+      controller.close()
+    }
+  } })
+  await store.saveWake({
+    id: "consent", sessionId, originRunId, ...actor, connectorId: "linear",
+    slack: { linkId: source.linkId, senderId: source.senderId },
+    prompt: "Continue the waiting task.", dueAt: new Date().toISOString(),
+  })
+  await sessions.wakes.tick()
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  const wake = turns[1]
+  assert.equal(wake.slackScope, "wake")
+  const runnerFetch = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (url: string | URL, init: RequestInit) => {
+    if (new URL(url).hostname !== "files.slack.com") return runnerFetch(url, init)
+    await new Request(url, init).text()
+    return new Response("ok")
+  })
+  const post = (path: string, payload: Buffer | object, headers: Record<string, string>) => app.inject({
+    method: "POST", url: "/api/internal/slack/" + path, payload, headers: { authorization: "Bearer " + wake.slackToken, ...headers },
+  })
+  const upload = (requestId: number, target: object = {}) => {
+    const metadata = Buffer.from(JSON.stringify({ requestId, filename: "demo.mp4", text: "<!channel> Proof", ...target }))
+    const payload = Buffer.concat([metadata, Buffer.from("clip")])
+    return post("upload", payload, {
+      "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    })
+  }
+  const sent = await upload(1)
+  assert.equal(sent.statusCode, 200, sent.body)
+  assert.match(wake.prompt, /upload it to this thread with send_file/)
+  assert.deepEqual(sent.json(), { channel: "C1", fileId: "F2" })
+  assert.equal(files.posts.length, 1)
+  assert.equal(files.posts[0].channel_id, "C1")
+  assert.equal(files.posts[0].thread_ts, "1700.123")
+  assert.match(String(files.posts[0].initial_comment), /^&lt;!channel&gt; Proof/, "an automatic turn never broadcasts")
+  for (const [i, target] of [{ topLevel: true }, { channel: "C5" }, { threadTs: "1600.1" }].entries()) {
+    const refused = await upload(i + 2, target)
+    assert.equal(refused.statusCode, 403)
+    assert.deepEqual(refused.json(), { reason: "destination_mismatch" })
+  }
+  assert.equal(files.posts.length, 1)
+  assert.equal((await post("download", { fileId: "F1" }, {})).statusCode, 403)
+  assert.equal((await post("avatar", { user: "U3" }, {})).statusCode, 403)
+  finish()
+  await complete(wake)
+  assert.equal((await upload(9)).statusCode, 403, "the grant ends with the turn")
 })
 
 for (const origin of ["channel", "dm"] as const) {
@@ -3844,6 +4081,10 @@ test("managed bot installation and signed mentions keep public threads separate 
   for (let i = 0; i < 100 && controls.ephemeralAuthors.length === answered + 1; i++) await delay(5)
   assert.equal(controls.ephemeralAuthors.length, answered + 2)
   assert.equal((await store.getSession(turn.sessionId))!.pinned, true)
+  assert.equal(turns.length, started)
+  assert.equal(await send("app_mention", undefined, undefined, "1700.128", "<@U42> !stop"), 200)
+  for (let i = 0; i < 100 && controls.ephemeralAuthors.length === answered + 2; i++) await delay(5)
+  assert.equal(controls.ephemeralAuthors.length, answered + 3)
   assert.equal(turns.length, started)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
@@ -4378,8 +4619,13 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   assert.equal(await refused(4, "D1"), true)
   // The bot's app must be in the channel; the workspace app cannot stand in.
   controls.botAbsent.add("C1")
-  assert.equal(await refused(5, "C1"), true)
+  const failure = async (id: number) => (await rpc(id, "send_message", { channel: "C1", text: "summary" }, turn.slackToken))
+    .json().result.content[0].text as string
+  assert.match(await failure(5), /^Moyai tool error: slack\.not_in_channel\nThis bot’s Slack app/)
   controls.botAbsent.delete("C1")
+  controls.botRateLimited = true
+  assert.match(await failure(6), /^Moyai tool error: slack\.rate_limited\n/)
+  controls.botRateLimited = false
   // Every call rechecks the automation behind the grant.
   await store.deleteAutomation(automation.id)
   assert.equal(await refused(8, "C1"), true)

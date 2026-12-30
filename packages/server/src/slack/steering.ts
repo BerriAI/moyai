@@ -4,7 +4,7 @@ import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { ownerSignIn, WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceContext, type WorkspaceMessages } from "../workspace/messages.js"
-import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
+import { nothingRunning, opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
 import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThread, type SlackThreadEvents } from "./thread.js"
 
@@ -284,6 +284,7 @@ export class SlackSteering {
     if (typeof thread === "string") return thread
     if (!thread || !threadTs) {
       if (command?.action === "help") return slackCommandHelp
+      if (command?.action === "stop") return nothingRunning
       if (command) {
         return opensSession(command)
           ? "Start a session in this thread first, or mention me with the command (like `@Moyai !model`) to start one."
@@ -291,7 +292,9 @@ export class SlackSteering {
       }
       return
     }
-    if (!isMention && ignoresReply(thread, ts)) return onDecision?.("thread_muted", "ignored")
+    // A muted thread can still have a task running, so Slack's stop button keeps working there.
+    const stopButton = command?.action === "stop" && command.button
+    if (!isMention && !stopButton && ignoresReply(thread, ts)) return onDecision?.("thread_muted", "ignored")
     if (!isMention && command?.action === "help") return slackCommandHelp
     if (isOwner(thread.owner, sender)) {
       const recorded = await this.recordMention(request, current)
@@ -300,6 +303,7 @@ export class SlackSteering {
         return
       }
       if (command?.action === "help") return slackCommandHelp
+      if (command?.action === "stop") return this.sessionCommands.stop(request, sender, `${channel}:${threadTs}`)
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...prepared }
     }
@@ -342,6 +346,12 @@ export class SlackSteering {
         installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
       )
       return session ? this.sessionCommands.pin(session, sender, command.pinned) : "Start a session in this thread first."
+    }
+    if (command?.action === "stop") {
+      if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
+      const source = { channel, threadTs, ts, ownerId: owner.senderId, linkId: owner.linkId, senderId: sender.senderId, participantLinkId: sender.linkId }
+      if (!permissionId || !await this.authorized(installation, workspaceId, owner.account, { ...source, permissionId })) return denied
+      return this.sessionCommands.stop(request, owner, `${channel}:${threadTs}`)
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."

@@ -68,7 +68,8 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
         const user = getRequestUser(request, config)!
         const current = await surface.currentInstallation()
         if (!current) return { available: false, linked: false }
-        return { available: true, linked: await surface.messages.isLinked(current, user.id) }
+        const [linked, openUrl] = await Promise.all([surface.messages.isLinked(current, user.id), surface.openUrl?.()])
+        return { available: true, linked, openUrl }
       })
       routes.get(`/api/integrations/${id}/sessions/:session`, async request => {
         const user = getRequestUser(request, config)!

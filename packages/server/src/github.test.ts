@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto"
 import Fastify from "fastify"
-import { GitHubAccess } from "./github.js"
+import { GitHubAccess, githubRejectedFields, githubUpstreamErrors } from "./github.js"
 import { loadConfig } from "./config.js"
 import { registerGitHubRoutes } from "./routes/github.js"
 import { MemoryStore, PostgresStore } from "./db/store.js"
@@ -830,6 +830,10 @@ describe("organization GitHub App access", () => {
   it("gives authorized repository turns the pull request delivery workflow and its limits", async () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
     assert.match(promptPrefix, /Questions and reviews are read-only/)
+    assert.match(promptPrefix, /git clone --filter=blob:none.*catalog HTTPS URL/)
+    assert.match(promptPrefix, /After installing dependencies or building, you may declare .*\.moyai\/disposable-outputs\.json: \{"uv":\[.*\],"cargo":\[.*\]\}/)
+    assert.match(promptPrefix, /Checkpoints omit the declared default \.venv or target.*lockfile and manifest/)
+    assert.match(promptPrefix, /After restore, use the notice.*uv sync --frozen or cargo build --locked/)
     assert.match(promptPrefix, /current requester asks.*open or update a PR by default using their linked GitHub account/)
     assert.match(promptPrefix, /use open_pull_request on the moyai MCP server/)
     assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)
@@ -1535,5 +1539,83 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /Keep PR descriptions brief and high-signal/)
     assert.match(promptPrefix, /share captured screenshots or recordings in the conversation alongside the PR link/)
     assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
+  })
+})
+
+describe("GitHub App permission levels", () => {
+  for (const [name, clientId, level] of [
+    ["issued by the App", "fixture-client", "read"],
+    ["issued by another OAuth client", "another-client", undefined],
+  ] as const) {
+    it(`bounds a linked account's token by the App's permissions only when it is ${name}`, async () => {
+      const lookups: string[] = []
+      const github = new GitHubAccess({ ...config, githubUserAppClientId: "fixture-client",
+        githubUserAppClientSecret: randomBytes(32).toString("base64url") }, async input => {
+        const url = new URL(String(input))
+        lookups.push(url.pathname)
+        if (url.pathname === "/login/oauth/access_token") return json({ access_token: randomBytes(32).toString("base64url"), expires_in: 3600 })
+        if (url.pathname === "/user") return json({ id: 7, login: "member" })
+        if (url.pathname === "/app") return json({ client_id: clientId })
+        if (url.pathname === "/orgs/Example/installation") return json({ ...installation, permissions: { contents: "write", actions: "read" } })
+        throw new Error("Unexpected GitHub fixture request")
+      }, () => Date.now(), new MemoryStore())
+      const user = { id: "member", name: "Member", email: "member@example.com", role: "member" as const, teamId: null }
+      const repository = "Example/repo-1"
+      // Without a linked account the App's own token makes the call, so its level always applies.
+      assert.equal(await github.appPermission(repository, "actions", { userId: user.id }), "read")
+      const origin = "https://moyai.example.com"
+      const link = new URL(await github.connections.authorizeUrl(user, origin))
+      await github.completeOAuth("fixture-code", link.searchParams.get("state")!, user, origin)
+      // A tool listing answers from what this server already knows and never waits on GitHub.
+      assert.equal(await github.appPermission(repository, "actions", { userId: user.id, cached: true }), undefined)
+      assert.equal(await github.appPermission(repository, "actions", { userId: user.id }), level)
+      assert.equal(await github.appPermission(repository, "actions", { userId: user.id, cached: true }), level)
+      assert.equal(await github.appPermission(repository, "contents", { userId: user.id }), level && "write")
+      assert.equal(lookups.filter(path => path === "/app").length, 1)
+      assert.equal(lookups.filter(path => path === "/orgs/Example/installation").length, 1)
+    })
+  }
+  it("keeps an installation record saved while an older lookup was in flight", async () => {
+    let answer!: (response: Response) => void
+    const github = new GitHubAccess(config, async input => {
+      if (new URL(String(input)).pathname === "/orgs/Example/installation") return new Promise<Response>(resolve => { answer = resolve })
+      throw new Error("Unexpected GitHub fixture request")
+    }, () => Date.now(), new MemoryStore())
+    const level = github.appPermission("Example/repo-1", "actions")
+    while (!answer) await new Promise(resolve => setImmediate(resolve))
+    // A turn start reads the installation after the lookup left and sees the permission granted.
+    github["rememberInstallation"](github.connections.legacyApp!, {
+      ...installation, account: { login: "Example", type: "Organization" }, repository_selection: "selected", permissions: { actions: "write" },
+    }, Date.now() + 1)
+    answer(json({ ...installation, permissions: { actions: "read" } }))
+    assert.equal(await level, "write")
+    assert.equal(await github.appPermission("Example/repo-1", "actions", { cached: true }), "write")
+  })
+})
+
+describe("GitHub validation error reporting", () => {
+  it("keeps only identifier-like rejected fields from a validation body", () => {
+    assert.equal(githubRejectedFields({
+      message: "Validation Failed",
+      errors: [
+        { resource: "PullRequest", field: "base", code: "invalid" },
+        { resource: "Issue", code: "missing_field", field: "title" },
+        { resource: "bad resource!", field: "se cret", code: "al so" },
+        { message: "free text that could carry user data" },
+      ],
+    }), "PullRequest.base: invalid; Issue.title: missing_field")
+    assert.equal(githubRejectedFields({ message: "Not Found" }), undefined)
+    assert.equal(githubRejectedFields({ errors: "nope" }), undefined)
+    assert.equal(githubRejectedFields(undefined), undefined)
+  })
+
+  it("collects the free-text validation errors for refusal matching", () => {
+    assert.deepEqual(githubUpstreamErrors({
+      message: "Unprocessable Entity",
+      errors: ["Can not approve your own pull request", { message: "second" }, { code: "invalid" }, 7],
+    }), ["Can not approve your own pull request", "second"])
+    assert.equal(githubUpstreamErrors({ message: "Not Found" }), undefined)
+    assert.equal(githubUpstreamErrors({ errors: [{ code: "invalid" }] }), undefined)
+    assert.equal(githubUpstreamErrors(undefined), undefined)
   })
 })

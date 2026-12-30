@@ -8,6 +8,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Sessions group by day (Today, Yesterday, then dates), newest first within a group.
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
+- Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 
@@ -42,3 +43,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The sidebar opens as a modal dialog on small screens.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
+
+## Navigation
+
+- The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.
+- Refreshing any page, reloading after a chunk error, or using browser back/forward restores the exact tab, session, or settings section.
+- Switching from a session to another tab (such as Skills or Settings) keeps the active session mounted via `React.Activity` so drafts and undo history survive until the user opens a different session.
+- SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
+- OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
+- All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.

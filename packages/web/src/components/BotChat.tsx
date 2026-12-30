@@ -26,6 +26,7 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   const [botError, setBotError] = React.useState("")
   const [view, setView] = React.useState<BotView | null>(null)
   const request = React.useRef(0)
+  const loaded = React.useRef<string>(undefined)
   const loadBot = React.useCallback(async () => {
     if (!botId) return
     const id = ++request.current
@@ -35,6 +36,7 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
       const found = result.bots.find(item => item.id === botId)
       if (!found) throw new Error("Bot not found.")
       setBot(found)
+      loaded.current = botId
       setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
     } catch (cause) {
@@ -44,11 +46,18 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   const owner = !!bot && bot.ownerId === session?.userId
   const { outcomes, reload } = useOutcomes(botId && owner ? session?.userId : undefined)
   React.useEffect(() => {
-    if (running) return
+    // Opened mid-turn, the chat still needs the bot’s name and portrait.
+    if (running && loaded.current === botId) return
     void loadBot()
     void reload()
     return () => { request.current++ }
-  }, [loadBot, reload, running])
+  }, [botId, loadBot, reload, running])
+  React.useEffect(() => {
+    // Its menu in the left bar can rename it while this chat is open.
+    const update = () => void loadBot()
+    window.addEventListener("moyai:bots-updated", update)
+    return () => window.removeEventListener("moyai:bots-updated", update)
+  }, [loadBot])
   React.useEffect(() => { if (botId) rememberBot(botId) }, [botId])
   const mine = outcomes?.filter(item => item.botId === botId) ?? []
   const outcome = currentOutcome(mine) ?? mine[0]

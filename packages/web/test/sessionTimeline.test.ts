@@ -13,6 +13,19 @@ function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], run
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
 }
 
+test("in-place switches preserve the author of each earlier reply", () => {
+  const timeline = sessionTimeline([
+    event("assistant_message", { text: "Inherited", harnessId: "pi" }, null),
+    event("assistant_message", { text: "First" }, "first"),
+    event("status", { botChatPreviousHarness: "claude-code", message: "Switched" }, null),
+    event("assistant_message", { text: "Second" }, "second"),
+    event("status", { botChatPreviousHarness: "codex", message: "Switched back" }, null),
+    event("assistant_message", { text: "Third" }, "third"),
+  ])
+  assert.deepEqual(timeline.flatMap(item => item.kind === "message" && item.event.kind === "assistant_message"
+    ? [item.event.payload.harnessId] : []), ["pi", "claude-code", "codex", undefined])
+})
+
 test("publications yield clickable tab data without raw tool results", () => {
   const artifact = { id: crypto.randomUUID(), name: "notes.md", path: "reports/notes.md", size: 12 }
   const preview = { id: `${"a".repeat(32)}-${"b".repeat(16)}`, name: "App", port: 3000 }

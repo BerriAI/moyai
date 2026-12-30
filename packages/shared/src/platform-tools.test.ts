@@ -3,12 +3,17 @@ import assert from "node:assert/strict"
 import {
   moyaiApiErrorClassPattern,
   moyaiApiErrorStatus,
+  orchestrationToolErrorClasses,
   PLATFORM_TOOLS_CATALOG,
   PlatformToolCatalogSchema,
   resolveAllowedPlatformTools,
 } from "./platform-tools.js"
 
 describe("platform tools JSON catalog", () => {
+  it("declares the orchestration input validation class", () => {
+    assert.ok(orchestrationToolErrorClasses.some(errorClass => String(errorClass) === "orchestration.invalid_input"))
+  })
+
   it("parses the declarative JSON catalog with all platform feature groups", () => {
     const parsed = PlatformToolCatalogSchema.parse(PLATFORM_TOOLS_CATALOG)
     assert.equal(parsed.version, "1.0")

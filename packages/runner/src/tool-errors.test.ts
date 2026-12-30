@@ -34,6 +34,7 @@ it("reads upstream error classes only for the matching MCP tool", () => {
     ["mcp__orchestration__moyai_api", "orchestration.moyai_api.get.unknown.route_not_found.404"],
     ["orchestration: moyai_api", `orchestration.moyai_api.delete.${"a".repeat(64)}.parent_session_not_found.404`],
     ["orchestration: read_feed", "orchestration.not_found_or_inaccessible"],
+    ["mcp__orchestration__count_metric", "orchestration.invalid_input"],
     ["mcp__slack_files__send_file", "slack.file_invalid_metadata"],
     ["slack_files: send_file", "slack.file_invalid_destination"],
     ["mcp__slack_files__send_file", "slack.file_invalid_framing"],
@@ -77,6 +78,19 @@ it("reads skills error classes for load_skill and search_skills in every tool na
   }
 })
 
+it("reads knowledge error classes for every knowledge tool in every tool name form", () => {
+  for (const tool of ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge"]) {
+    for (const errorClass of ["knowledge.unavailable", "knowledge.access_denied", "knowledge.invalid_arguments"]) {
+      const { text } = toolErrorContent(errorClass, "safe guidance")
+      assert.equal(readToolErrorClass(`mcp__knowledge__${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`knowledge: ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`knowledge · ${tool}`, text), errorClass)
+      assert.equal(readToolErrorClass(`other: ${tool}`, text), undefined)
+    }
+    assert.equal(readToolErrorClass(`mcp__knowledge__${tool}`, toolErrorContent("skills.not_found", "").text), undefined)
+  }
+})
+
 it("rejects unknown reasons, incorrect tools, and malformed statuses or routes", () => {
   const cases = [
     ["mcp__moyai__github_pr_checks", "github.pr_checks_http_403_arbitrary"],
@@ -104,6 +118,9 @@ it("names the rejected fields of an MCP input-schema failure without repeating a
     "points: expected array, received string; id: required")
   // Issue text that can quote the caller's input is reduced to the field path.
   assert.equal(invalidArgumentFields(prefix + "Invalid enum value. Expected 'update' | 'win', received 'private-value' at kind"), "kind: invalid")
+  // A numeric bound is a schema constant, so the limit the caller exceeded is safe to keep.
+  assert.equal(invalidArgumentFields(prefix + "Number must be less than or equal to 600 at timeout_seconds"), "timeout_seconds: expected <=600")
+  assert.equal(invalidArgumentFields(prefix + "Number must be greater than 0 at count"), "count: expected >0")
   assert.equal(invalidArgumentFields(prefix + "Unrecognized key(s) in object: 'private-key'"), undefined)
   assert.equal(invalidArgumentFields(prefix + "a\nb\nc\nRequired at id"), undefined)
   assert.equal(invalidArgumentFields(prefix + ["a", "b", "c", "d"].map(name => "Required at " + name).join("\n")),

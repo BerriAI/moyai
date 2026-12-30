@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { cookieExpiry, SIGN_IN_COOKIES, startSignIn } from "../../desktop/src/browser-sign-in"
 import { StateFile } from "../../desktop/src/state"
 import { hasOrigin, serverOrigin } from "../../desktop/src/urls"
+import { modelAvailableForHarness } from "../../shared/src/session-preference"
 import type { Approval, Run, Session, SessionEvent } from "../../shared/src/sessions"
 
 export type { Approval, Run, Session, SessionEvent }
@@ -123,11 +124,17 @@ export class Client {
   me() { return this.get<Me>("/api/me") }
   async sessions() { return (await this.get<{ sessions: Session[] }>("/api/sessions")).sessions }
   session(id: string) { return this.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`) }
-  async models() { return (await this.get<{ models: { id: string }[] }>("/api/models")).models.map(model => model.id) }
+  async models(harnessId?: string) {
+    const { models } = await this.get<{ models: { id: string; harnessIds?: string[] }[] }>("/api/models")
+    if (!harnessId && models.some(model => model.harnessIds)) {
+      harnessId = (await this.get<{ defaults?: { harnessId: string } }>("/api/harnesses")).defaults?.harnessId
+    }
+    return models.filter(model => !harnessId || modelAvailableForHarness(model, harnessId)).map(model => model.id)
+  }
   async harnesses() { return (await this.get<{ harnesses: { id: string; name: string }[] }>("/api/harnesses")).harnesses }
   /** Moves a session to another harness. The server may answer with a new session linked to the old one. */
   async switchHarness(id: string, input: { harnessId: string; modelId?: string }) {
-    return (await this.post<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}/switch-harness`, input)).session
+    return (await this.post<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}/switch-harness`, { ...input, inPlace: true })).session
   }
   create(input: { prompt: string; modelId?: string; harnessId?: string }) {
     return this.post<{ session: Session; run: Run | null }>("/api/sessions", input)
@@ -139,6 +146,11 @@ export class Client {
     await this.request(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) })
   }
   interrupt(id: string) { return this.post<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/interrupt`) }
+  /** The full request, for its owner. The session log leaves out details that others in the session must not read. */
+  async approval(sessionId: string, id: string) {
+    const { approvals } = await this.get<{ approvals: Approval[] }>(`/api/approvals?sessionId=${encodeURIComponent(sessionId)}`)
+    return approvals.find(approval => approval.id === id)
+  }
   decide(approvalId: string, approved: boolean, always = false) {
     return this.post<unknown>(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, { approved, always })
   }

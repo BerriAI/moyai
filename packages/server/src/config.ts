@@ -183,6 +183,7 @@ const ConfigSchema = z.object({
   teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
+  a2aRegistration: z.enum(["auto", "manual"]).default("auto"),
   a2aSecret: z.string().min(1).optional(),
   a2aAdvertisedBaseUrl: z.string().refine(value => {
     if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return false
@@ -203,6 +204,11 @@ const ConfigSchema = z.object({
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
   // Accounts mode keeps users, roles and single sign-on settings in Moyai's database.
   authMode: z.enum(["accounts", "litellm", "proxy", "local", "dev"]).default("dev"),
+  // Set only by the loopback launcher: its signed-in owner does not need workspace setup.
+  localWorkspace: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+  localHarnessAuthIds: z.string().default("").transform(value => value.split(",").map(id => id.trim()).filter(Boolean))
+    .refine(ids => ids.every(id => ["claude-code", "codex", "antigravity", "copilot"].includes(id)), "Unknown local harness"),
+  localGatewayEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   authProxySecret: z.string().min(32).optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
   // Accounts mode: single sign-on saved on startup when none is saved yet.
@@ -324,6 +330,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : undefined,
     teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
+    a2aRegistration: env.MOYAI_A2A_REGISTRATION,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
@@ -332,6 +339,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
+    localWorkspace: env.MOYAI_LOCAL_WORKSPACE,
+    localHarnessAuthIds: env.MOYAI_LOCAL_HARNESS_AUTH_IDS,
+    localGatewayEnabled: env.MOYAI_LOCAL_GATEWAY_ENABLED,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,

@@ -7,8 +7,11 @@ import { Readable } from "node:stream"
 import { describe, it } from "node:test"
 import { isDeepStrictEqual } from "node:util"
 import Fastify from "fastify"
-import { ALWAYS_LOAD_TOOL_META, type RunnerTurnRequest } from "@moyai/shared"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { ALWAYS_LOAD_TOOL_META, AutomationSchema, BotSchema, type Bot, type Run, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
+import { githubPrincipal } from "../credentials/grants.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -33,7 +36,7 @@ function fixture(mode = "dev", endpoints: string[] = [], store?: Store) {
   })
 }
 
-async function activeRun(store: Store, sessionId: string, id: string) {
+async function activeRun(store: Store, sessionId: string, id: string, initiatorSource: Run["initiatorSource"] = "web") {
   const original = (await store.getSession(sessionId))!
   const session = original.sandboxId ? original : (await store.updateSession(sessionId, { sandboxId: `sbx-${sessionId}`, writerEpoch: 1 }))!
   await store.createRun({
@@ -47,7 +50,7 @@ async function activeRun(store: Store, sessionId: string, id: string) {
     sandboxId: session.sandboxId,
     writerEpoch: session.writerEpoch,
     initiatorUserId: session.userId,
-    initiatorSource: "web",
+    initiatorSource,
     traceId: null,
     error: null,
     startedAt: new Date().toISOString(),
@@ -80,6 +83,7 @@ function toolCaller(
     })
     return {
       statusCode: response.statusCode,
+      body: response.body,
       result: response.statusCode === 200 ? (JSON.parse(response.body).result as ToolResult) : undefined,
     }
   }
@@ -1084,6 +1088,41 @@ describe("control plane orchestration MCP", () => {
     assert.equal(start?.taskOrigin, undefined)
   })
 
+  it("starts the owner's other sessions and bot chats with the owner's access when their own turn messages them", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const userId = "user-dev"
+    const bot = async () => (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Mobile" } })).json().bot
+    const chat = async () => (await app.inject({ method: "POST", url: `/api/bots/${(await bot()).id}/chat` })).json().session.id as string
+    const session = async () => (await orchestrator.createSession({ userId, title: "Other" })).id
+    const caller = await orchestrator.createSession({ userId, title: "Caller" })
+    await activeRun(store, caller.id, "run-owner")
+    const send = async (sessionId: string) => {
+      const sent = parseJson((await call("run-owner", undefined, "send_message", { sessionId, prompt: "Audit the repo" })).result)
+      assert.equal(sent.delivery, "started")
+      return (await store.getRun(sent.run.id))!
+    }
+    for (const target of [await chat(), await session()]) {
+      const run = await send(target)
+      assert.equal(run.initiatorSource, "web")
+      assert.equal(await githubPrincipal(store, run), userId)
+      // The agent wrote the message, so that turn cannot pass the owner's access on.
+      assert.equal(((await store.turnStart(target, run.id))?.taskOrigin as { agentStarted?: boolean })?.agentStarted, true)
+    }
+
+    // An automation's session keeps the automation's own access.
+    const automated = await session()
+    await store.updateSession(automated, { automationId: "auto-other", taskKey: "task-other" })
+    assert.equal(await githubPrincipal(store, await send(automated)), null)
+
+    // Someone else steered this turn, so it cannot reach the owner's other sessions at all.
+    const other = await session()
+    await store.updateGatewayGrant("slack:turn:run-owner:participant:1", async () => "test-marker")
+    assert.equal((await call("run-owner", undefined, "send_message", { sessionId: other, prompt: "Audit the repo" })).result?.isError, true)
+    assert.equal((await store.listRuns(other)).length, 0)
+  })
+
   it("passes the owner's grant from an interactive wake and an automation task turn to spawned children", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
@@ -1146,6 +1185,61 @@ describe("control plane orchestration MCP", () => {
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
     // The automation mark chains with the grant.
     assert.equal((grandchildStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
+  })
+
+  it("classifies rejected sends on the server span without exposing target existence", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const parent = await orchestrator.createSession({ userId: "alex" })
+    const caller = await orchestrator.createSession({ userId: "alex", parentSessionId: parent.id })
+    const foreign = await orchestrator.createSession({ userId: "sam" })
+    await activeRun(store, caller.id, "run-send")
+    const call = toolCaller(app, config, store)
+    const start = t.mock.method(orchestrator, "startWebTurn")
+    const steer = t.mock.method(orchestrator, "steerWebTurn")
+    const log = t.mock.method(console, "info", () => {})
+
+    const send = async (sessionId: string) => {
+      exporter.reset()
+      const response = await call("run-send", undefined, "send_message", { sessionId, prompt: "Do not deliver" })
+      assert.equal(response.statusCode, 200)
+      const span = exporter.getFinishedSpans().find(s => s.name === "POST /api/internal/orchestration/:runId")
+      assert.ok(span)
+      return { ...response, failure: span.attributes["moyai.tool.error.type"] }
+    }
+    const missing = await send("missing-session")
+    const foreignOwner = await send(foreign.id)
+    const outOfScope = await send(parent.id)
+    t.mock.method(store, "sessionExists", async () => { throw new Error("Private lookup diagnostic") })
+    const lookupFailed = await send("missing-session")
+
+    assert.equal(start.mock.callCount(), 0)
+    assert.equal(steer.mock.callCount(), 0)
+    const responses = [missing, foreignOwner, outOfScope, lookupFailed]
+    assert.ok(responses.every(response => response.body === missing.body))
+    const classes = [
+      "orchestration.target_not_found", "orchestration.target_access_denied", "orchestration.target_access_denied",
+      "orchestration.target_lookup_failed",
+    ]
+    assert.deepEqual(responses.map(response => response.failure), classes)
+    assert.deepEqual(log.mock.calls.map(call => JSON.parse(String(call.arguments[0]))), classes.map(failure => ({
+      message: "Orchestration send rejected", runId: "run-send", failure,
+    })))
+    const { result } = missing
+    assert.equal(result?.isError, true)
+    assert.match(result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+    const payload = parseJson(result)
+    assert.equal(payload.error, "Session not found.")
+    assert.match(payload.message, /Call list_sessions/)
+    assert.match(payload.message, /Do not retry this session ID/)
   })
 
   it("returns a terminal read_session result for missing and inaccessible targets", async t => {
@@ -1798,6 +1892,17 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(created.automation.timezone, "America/Los_Angeles")
     assert.ok(created.nextRun)
 
+    const rejected = (await call("run-alice", undefined, "create_automation", {
+      name: "Bad harness", prompt: "Summarize open PRs", cronExpression: "0 9 * * 1-5", harnessId: "no-such-harness",
+    })).result
+    assert.equal(rejected?.isError, true)
+    assert.equal(rejected!.content[0]!.text, "Moyai tool error: orchestration.invalid_input\nChoose an available harness.")
+    assert.equal(parseJson(rejected).retryable, false)
+    assert.match(parseJson(rejected).message, /do not retry the unchanged call/i)
+    const missing = (await call("run-bob", undefined, "update_automation", { id: created.automation.id, enabled: false })).result
+    assert.equal(missing?.isError, true)
+    assert.equal(missing!.content[0]!.text, "Moyai tool error: orchestration.not_found_or_inaccessible\nAutomation not found")
+
     const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
     assert.equal(listedAlice.automations.length, 1)
     assert.equal(listedAlice.automations[0].id, created.automation.id)
@@ -1813,6 +1918,11 @@ describe("platform tools catalog and conversational automations", () => {
     })).result)
     assert.equal(updated.automation.enabled, false)
     assert.equal(updated.automation.timezone, "UTC")
+
+    const picked = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id, harnessId: "codex", modelId: "openai/gpt-test",
+    })).result)
+    assert.deepEqual([picked.automation.harnessId, picked.automation.modelId], ["codex", "openai/gpt-test"])
 
     // Background caller can list, but mutation tools are not registered.
     const listedBg = parseJson((await call("run-bg", undefined, "list_automations")).result)
@@ -1876,6 +1986,28 @@ describe("platform tools catalog and conversational automations", () => {
     const deleted = parseJson((await call("run-alice", undefined, "delete_automation", { id: created.automation.id })).result)
     assert.equal(deleted.deleted, true)
     assert.equal(parseJson((await call("run-alice", undefined, "list_automations")).result).automations.length, 0)
+  })
+
+  it("starts an automation's run on its own harness and model, the workspace default model, or its bot's pair", async (t) => {
+    const { config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const now = new Date().toISOString()
+    const start = async (id: string, patch: object, bot?: Bot) => {
+      const automation = AutomationSchema.parse({
+        id, name: id, ownerId: "alice", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Go", createdAt: now, updatedAt: now, ...patch,
+      })
+      await store.upsertAutomation(automation)
+      const task = await orchestrator.startTask({ automation, bot, userId: "alice", prompt: "Go" })
+      assert.ok(task)
+      return [task.session.harnessId, task.session.modelId, task.run.harnessId, task.run.modelId]
+    }
+    const pick = { harnessId: "codex", modelId: "openai/gpt-test" }
+    assert.deepEqual(await start("own", pick), ["codex", "openai/gpt-test", "codex", "openai/gpt-test"])
+    assert.deepEqual(await start("default", { harnessId: "claude-code" }), ["claude-code", config.defaultModel, "claude-code", config.defaultModel])
+    const bot = await store.upsertBot(BotSchema.parse({
+      id: "bot-pair", name: "Pair", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
+    }))
+    assert.deepEqual(await start("with-bot", { ...pick, botId: bot.id }, bot), ["claude-code", "bot-model", "claude-code", "bot-model"])
   })
 
   it("classifies moyai_api calls that throw before any HTTP response with a failed terminal", async (t) => {
@@ -2031,6 +2163,175 @@ describe("platform tools catalog and conversational automations", () => {
     assert.match(admin.result?.content[0].text ?? "", /\.role_permission_missing\.403\n/)
     assert.match(admin.result?.content[0].text ?? "", /Your role does not include configuring workload identity\./)
     assert.equal(parseJson(admin.result).actingRole, "member")
+  })
+
+  it("names the rejected schedule field and tells the caller not to retry unchanged", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const session = await orchestrator.createSession({ userId: "alice" })
+    await activeRun(store, session.id, "run-schedule-invalid")
+    const call = toolCaller(app, config, store)
+    for (const [schedule, field] of [
+      [{ cron: "0 9 * * *", timezone: "Not/A_Zone" }, "timezone"],
+      [{ cron: "bad cron", timezone: "UTC" }, "cron"],
+      [{ cron: "99 9 * * *", timezone: "UTC" }, "cron"],
+      [{ delaySeconds: 60, timezone: "UTC" }, "timezone"],
+      [{ at: "2099-01-01T00:00:00Z", timezone: "UTC" }, "timezone"],
+      [{ at: "2020-01-01T00:00:00Z" }, "at"],
+      [{ delaySeconds: Number.MAX_SAFE_INTEGER }, "delaySeconds"],
+      [{}, "schedule"],
+      [{ cron: "0 9 * * *", delaySeconds: 60 }, "schedule"],
+    ] as const) {
+      await t.test(`${field}: ${JSON.stringify(schedule)}`, async () => {
+        const { result } = await call("run-schedule-invalid", undefined, "schedule_task", { prompt: "Check in", ...schedule })
+        assert.equal(result?.isError, true)
+        const payload = parseJson(result)
+        assert.match(result.content[0].text, /^Moyai tool error: orchestration\.invalid_schedule\n/)
+        assert.ok(result.content[0].text.includes(payload.error))
+        assert.equal(payload.field, field)
+        assert.equal(payload.retryable, false)
+        assert.match(payload.message, /do not retry the unchanged call/i)
+      })
+    }
+  })
+
+  it("distinguishes invalid metric input from storage failures", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Metric bot" } })).json().bot
+    const session = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
+    await activeRun(store, session.id, "run-metric")
+    const call = toolCaller(app, config, store)
+    const invoke = async (tool: string, input: Record<string, unknown>) => {
+      const { result } = await call("run-metric", undefined, tool, input)
+      assert.ok(result)
+      return result
+    }
+    const setup = { statement: "Track progress", metric: { id: "level", name: "remaining work", kind: "level", howComputed: "Open items" } }
+    const outcome = parseJson(await invoke("set_outcome", setup))
+    assert.equal(outcome.ok, true)
+    for (const [input, field] of [
+      [{ key: "" }, "key"],
+      [{ key: "example", amount: 0 }, "amount"],
+      [{ key: "example", id: "unknown" }, "id"],
+      [{ key: "example", id: "" }, "id"],
+      [{ key: "example", id: "level" }, "id"],
+      [{ key: "example" }, "id"],
+    ] as const) {
+      await t.test(`invalid count: ${JSON.stringify(input)}`, async () => {
+        const result = await invoke("count_metric", input)
+        assert.equal(result.isError, true)
+        assert.match(result.content[0].text, /^Moyai tool error: orchestration\.invalid_input\n/)
+        const payload = parseJson(result)
+        assert.equal(payload.field, field)
+        assert.equal(payload.retryable, false)
+        assert.match(payload.message, /do not retry the unchanged call/i)
+      })
+    }
+    await t.test("invalid set_outcome names the rejected field", async () => {
+      const result = await invoke("set_outcome", { ...setup, timezone: "Not/A_Zone" })
+      assert.equal(result.isError, true)
+      assert.match(result.content[0].text, /^Moyai tool error: orchestration\.invalid_input\n/)
+      const payload = parseJson(result)
+      assert.equal(payload.field, "timezone")
+      assert.equal(payload.retryable, false)
+      assert.match(payload.message, /do not retry the unchanged call/i)
+    })
+    assert.equal(parseJson(await invoke("set_outcome", { ...setup, metric: {
+      ...setup.metric, id: "done", kind: "count",
+    } })).ok, true)
+    assert.equal(parseJson(await invoke("count_metric", { key: "worked", id: "done" })).counted, true)
+    t.mock.method(store, "updateOutcomeData", async () => { throw new Error("Storage unavailable") })
+    const failed = await invoke("count_metric", { key: "example", id: "done" })
+    assert.equal(failed.isError, true)
+    assert.match(failed.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
+  })
+
+  it("classifies rejected outcome reads on the server span without exposing target existence", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const session = await orchestrator.createSession({ userId: "alice", automationId: "standalone-automation" })
+    assert.equal(session.botId, null)
+    await store.updateSession(session.id, { taskKey: "op-run-outcome-state" })
+    await activeRun(store, session.id, "run-outcome-state", "automation")
+    await store.appendEvent(session.id, "run-outcome-state", "user_message", { text: "Check in", background: true })
+    const call = toolCaller(app, config, store)
+    const log = t.mock.method(console, "info", () => {})
+    const now = new Date().toISOString()
+    const own = {
+      id: "own-outcome", ownerId: "alice", botId: "example-bot", statement: "Follow up",
+      state: "active" as const, automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now,
+    }
+    const hiddenBot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Hidden bot", incognito: true } })).json().bot
+    await store.upsertOutcome(own)
+    await store.upsertOutcome({ ...own, id: "foreign-outcome", ownerId: "bob" })
+    await store.upsertOutcome({ ...own, id: "hidden-outcome", botId: hiddenBot.id })
+
+    for (const tool of ["outcome_state", "read_feed"]) {
+      await t.test(tool, async () => {
+        const read = async (outcomeId?: string) => {
+          exporter.reset()
+          log.mock.resetCalls()
+          const response = await call("run-outcome-state", undefined, tool, outcomeId ? { outcomeId } : {})
+          assert.equal(response.statusCode, 200)
+          const span = exporter.getFinishedSpans().find(s => s.name === "POST /api/internal/orchestration/:runId")
+          assert.ok(span)
+          return { ...response, attributes: span.attributes, logs: log.mock.calls.map(call => JSON.parse(String(call.arguments[0]))) }
+        }
+        const assertCause = (response: Awaited<ReturnType<typeof read>>, failure: string) => {
+          assert.equal(response.attributes["moyai.tool.name"], tool)
+          assert.equal(response.attributes["moyai.tool.error.type"], failure)
+          assert.deepEqual(response.logs, [{ message: "Orchestration outcome rejected", runId: "run-outcome-state", tool, failure }])
+        }
+        const success = await read(own.id)
+        if (tool === "outcome_state") assert.equal(parseJson(success.result).outcome.id, own.id)
+        else assert.deepEqual(parseJson(success.result), { posts: [] })
+        const noSession = await read()
+        assert.equal(noSession.result?.isError, true)
+        assert.match(noSession.result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+        const absent = parseJson(noSession.result)
+        assert.match(absent.error, /This session isn't working on an outcome/)
+        assert.match(absent.message, /do not retry without outcomeId.*Pass outcomeId.*list_outcomes/i)
+        assert.equal(absent.retryable, false)
+        assertCause(noSession, "orchestration.no_session_outcome")
+
+        const missing = await read("missing-outcome")
+        const foreign = await read("foreign-outcome")
+        const hidden = await read("hidden-outcome")
+        assert.equal(foreign.body, missing.body)
+        assert.equal(hidden.body, missing.body)
+        assert.equal(missing.result?.isError, true)
+        assert.match(missing.result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
+        assert.deepEqual(parseJson(missing.result), {
+          error: "Outcome not found.",
+          message: "Do not retry this outcomeId. Call list_outcomes to find an outcome in your scope.",
+          retryable: false,
+        })
+        assertCause(missing, "orchestration.target_not_found")
+        assertCause(foreign, "orchestration.target_access_denied")
+        assertCause(hidden, "orchestration.target_access_denied")
+
+        const lookup = t.mock.method(store, "getOutcome", async () => { throw new Error("Private lookup diagnostic") })
+        try {
+          const failed = await read("missing-outcome")
+          assert.equal(failed.result?.isError, true)
+          assert.match(failed.result.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
+          const failure = parseJson(failed.result)
+          assert.equal(failure.retryable, true)
+          assert.equal(failure.message, "Could not check which outcome to read due to a temporary lookup error. Retry shortly.")
+          assert.doesNotMatch(failed.body, /Private lookup diagnostic/)
+          assertCause(failed, "orchestration.target_lookup_failed")
+        } finally { lookup.mock.restore() }
+      })
+    }
   })
 
   it("classifies missing, inaccessible and failed outcome feed reads", async (t) => {
@@ -2196,6 +2497,7 @@ describe("platform tools catalog and conversational automations", () => {
     const unavailable = (await call(wakeRunId, undefined, "moyai_api_routes")).result
     assert.equal(unavailable?.isError, true)
     assert.match(unavailable.content[0].text, /^Moyai tool error: mcp\.tool_unavailable\nmoyai_api_routes is unavailable in this turn\./)
+    assert.match(unavailable.content[0].text, /not registered.*Available tools on this server:.*list_automations/s)
     // It can read the automations it may edit, but not the owner's other sessions' saved wakes.
     const wakeList = parseJson((await call(wakeRunId, undefined, "list_automations")).result)
     assert.equal(wakeList.automations[0].prompt, "Summarize open PRs and failing checks")
@@ -2276,5 +2578,325 @@ describe("platform tools catalog and conversational automations", () => {
     const body = JSON.parse(invalid.body)
     assert.match(JSON.stringify(body), /Invalid arguments for tool update_automation/)
     assert.doesNotMatch(JSON.stringify(body), /tool_unavailable/)
+  })
+
+  function mockCallerGateway(t: import("node:test").TestContext, { credentials }: Awaited<ReturnType<typeof fixture>>["orchestrator"]) {
+    const original = credentials.gateway.forTurn.bind(credentials.gateway)
+    t.mock.method(credentials.gateway, "forTurn", async (...args: Parameters<typeof original>) => ({
+      ...await original(...args), gatewayMcpToken: "test-grant", gatewayRevision: "caller-revision",
+    }))
+    t.mock.method(credentials.gateway, "delegationRequest", (userId: string, revision: string) => {
+      assert.equal(userId, "user-dev")
+      assert.equal(revision, "caller-revision")
+      return (path: string, init: RequestInit) => fetch(`https://litellm.example.test${path}`, {
+        ...init, headers: { ...init.headers, authorization: "Bearer sk-caller" },
+      })
+    })
+  }
+
+  it("lists and calls an external agent with the live turn grant, without creating a local child", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const session = (await app.inject({ method: "POST", url: "/api/sessions", payload: { title: "Agent test" } })).json().session
+    await activeRun(store, session.id, "run-agent")
+    const run = (await store.getRun("run-agent"))!
+    const { token } = internalMcpAccess(config, "orchestration", { sessionId: session.id, runId: run.id,
+      userId: session.userId, sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, revision: "caller-revision" })
+    const call = toolCaller(app, config, store)
+    const messages: string[] = []
+    let discoveryFailed = false
+    t.mock.method(orchestrator.credentials.gateway, "delegationRequest", (userId: string, revision: string) => {
+      assert.equal(userId, session.userId)
+      assert.equal(revision, "caller-revision")
+      return async (path: string, init: RequestInit) => {
+        if (discoveryFailed) throw new Error("discovery unavailable")
+        if (path === "/v1/agents") return Response.json([{ agent_id: "external", agent_name: "Reviewer" }])
+        assert.equal(path, "/a2a/external")
+        messages.push(JSON.parse(String(init.body)).params.message.messageId)
+        if (messages.length === 1) throw new Error("Lost reply")
+        return Response.json({ result: { parts: [{ text: "Done" }] } })
+      }
+    })
+    const listed = parseJson((await call(run.id, token, "list_bots")).result)
+    assert.equal(listed.bots[0].id, "gateway:external")
+    const args = { botId: "gateway:external", prompt: "Review this" }
+    discoveryFailed = true
+    const unsent = parseJson((await call(run.id, token, "delegate_to_bot", args)).result)
+    assert.match(unsent.error, /No task was sent/)
+    assert.equal(unsent.operationKey, undefined)
+    discoveryFailed = false
+    const failure = parseJson((await call(run.id, token, "delegate_to_bot", args)).result)
+    assert.match(failure.error, /may already have started/)
+    assert.ok(failure.operationKey)
+    const retry = { ...args, operationKey: failure.operationKey }
+    assert.equal(parseJson((await call(run.id, token, "delegate_to_bot", retry)).result).text, "Done")
+    assert.equal((await call(run.id, undefined, "delegate_to_bot", args)).result?.isError, true)
+    assert.deepEqual(messages, Array(2).fill(`${run.id}:${failure.operationKey}`))
+    assert.equal((await store.listSessions(session.userId)).length, 1)
+  })
+
+  it("routes bot-to-bot delegation through a configured A2A gateway and reports the result back", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    mockCallerGateway(t, orchestrator)
+    let callerToken: string | undefined
+    const userId = "user-dev"
+    const saved = await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: {
+      enabled: true,
+    } })
+    assert.equal(saved.statusCode, 200)
+    assert.equal(saved.json().enabled, true)
+
+    const lead = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "Lead", systemPrompt: "Coordinate the team.", harnessId: "codex", maxChildSessions: 2,
+    } })).json().bot
+    const worker = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "Worker", systemPrompt: "Do the assigned task.", harnessId: "codex", maxChildSessions: 2,
+    } })).json().bot
+    const parent = (await app.inject({ method: "POST", url: `/api/bots/${lead.id}/chat` })).json().session
+
+    const turns: RunnerTurnRequest[] = []
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    const gatewayCalls: Array<{ url: string; authorization?: string; body: Record<string, unknown> }> = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const target = String(url)
+      if (target.startsWith("https://litellm.example.test/a2a/")) {
+        // Stand-in for LiteLLM: authenticate with the gateway key, then forward
+        // the JSON-RPC request unchanged to Moyai's inbound A2A route.
+        const headers = init.headers as Record<string, string>
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        gatewayCalls.push({ url: target, authorization: headers.authorization, body })
+        const botId = target.slice(target.lastIndexOf("/moyai-") + "/moyai-".length)
+        const forwarded = await app.inject({ method: "POST", url: `/a2a/bots/${botId}`, payload: body })
+        return new Response(forwarded.body, { status: forwarded.statusCode, headers: { "content-type": "application/json" } })
+      }
+      if (target.endsWith("/steer")) return Response.json({ outcome: "injected" })
+      if (!target.endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      callerToken ??= turn.orchestration?.token
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Task finished." }) + "\n")
+    })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 250; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.fail("Expected turn did not arrive")
+    }
+
+    const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true,
+      prompt: "Assign the rollout check", initiator: { source: "web", userId } })
+    await wait(() => pending.has(run.id))
+    const invoke = (name: string, args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, callerToken, name, args)
+
+    const delegatedCall = await invoke("delegate_to_bot", { botId: worker.id, prompt: "Check the rollout", operationKey: "assign-1" })
+    assert.ok(!delegatedCall.result?.isError)
+    const delegatedResult = parseJson(delegatedCall.result)
+    assert.equal(delegatedResult.via, "a2a-gateway")
+    assert.ok(delegatedResult.sessionId)
+    assert.equal(gatewayCalls.length, 1)
+    assert.equal(gatewayCalls[0].url, `https://litellm.example.test/a2a/moyai-${worker.id}`)
+    assert.equal(gatewayCalls[0].authorization, "Bearer sk-caller")
+    const sentMessage = (gatewayCalls[0].body.params as { message: Record<string, unknown> }).message
+    assert.ok((sentMessage.metadata as Record<string, unknown>).moyaiDelegation)
+
+    // The loopback created a real child task linked to the delegating turn.
+    const child = await store.getSession(delegatedResult.sessionId as string)
+    assert.equal(child?.botId, worker.id)
+    assert.equal(child?.parentSessionId, parent.id)
+    assert.equal(child?.userId, userId)
+
+    // Retrying with the same operationKey deduplicates to the same task.
+    const retried = parseJson((await invoke("delegate_to_bot", { botId: worker.id, prompt: "Check the rollout", operationKey: "assign-1" })).result)
+    assert.equal(retried.sessionId, delegatedResult.sessionId)
+    assert.equal(gatewayCalls.length, 2)
+
+    // The gateway-routed task runs unprivileged: no owner-checked delegation initiator.
+    await wait(() => turns.length === 2)
+    const childRun = await store.getRun(turns[1].runId)
+    assert.equal(turns[1].sessionId, child?.id)
+    assert.equal(childRun?.initiatorSource, "system")
+    assert.ok(turns[1].prompt.includes("Do the assigned task."))
+
+    // Finishing the child reports its result back to the delegating session.
+    pending.get(run.id)!()
+    await wait(async () => !!(await store.getRun(run.id))?.finishedAt)
+    pending.get(turns[1].runId)!()
+    await wait(async () => (await store.listEvents(parent.id)).some(event => event.kind === "task_result"))
+    await wait(() => turns.length === 3)
+    assert.equal(turns[2].sessionId, parent.id)
+    assert.ok(turns[2].prompt.includes("Task finished."))
+    pending.get(turns[2].runId)!()
+    await wait(async () => !!(await store.getRun(turns[2].runId))?.finishedAt)
+  })
+
+  it("refuses bot-to-bot delegation instead of bypassing the gateway when its settings cannot be read", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    const userId = "user-dev"
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
+    const lead = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "Lead", systemPrompt: "Coordinate the team.", harnessId: "codex", maxChildSessions: 2,
+    } })).json().bot
+    const worker = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "Worker", systemPrompt: "Do the assigned task.", harnessId: "codex", maxChildSessions: 2,
+    } })).json().bot
+    const parent = (await app.inject({ method: "POST", url: `/api/bots/${lead.id}/chat` })).json().session
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    let gatewayHits = 0
+    let turnCount = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const target = String(url)
+      if (target.startsWith("https://litellm.example.test/")) { gatewayHits++; return Response.json({}) }
+      if (target.endsWith("/steer")) return Response.json({ outcome: "injected" })
+      if (!target.endsWith("/turns")) return Response.json({ ok: true })
+      turnCount++
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true,
+      prompt: "Assign", initiator: { source: "web", userId } })
+    for (let i = 0; i < 250 && !pending.has(run.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+
+    const getSetting = store.getSetting.bind(store)
+    t.mock.method(store, "getSetting", async (key: string) => {
+      if (key === "a2a_gateway_options") throw new Error("database unavailable")
+      return getSetting(key)
+    })
+    const call = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
+      { botId: worker.id, prompt: "Check it", operationKey: "closed-1" })
+    assert.match(JSON.stringify(call.result), /A2A gateway settings could not be read\. Try again/)
+    assert.equal(parseJson(call.result).sessionId, undefined)
+    assert.equal(gatewayHits, 0)
+    assert.equal(turnCount, 1)
+    assert.equal((await store.listSessions(userId)).filter(session => session.botId === worker.id).length, 0)
+
+    // A turn with no personal grant cannot borrow the deployment credential.
+    t.mock.method(store, "getSetting", getSetting)
+    const missingGrant = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
+      { botId: worker.id, prompt: "Check it", operationKey: "closed-2" })
+    assert.match(JSON.stringify(missingGrant.result), /no personal gateway access/)
+    assert.equal(gatewayHits, 0)
+    assert.equal(turnCount, 1)
+  })
+
+  it("keeps the owner's non-bot delegation in-process when an A2A gateway is configured", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    const userId = "user-dev"
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
+    const worker = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "Worker", systemPrompt: "Do the assigned task.", harnessId: "codex", maxChildSessions: 2,
+    } })).json().bot
+    const session = (await app.inject({ method: "POST", url: "/api/sessions", payload: { title: "Plain" } })).json().session
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    let gatewayHits = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const target = String(url)
+      if (target.startsWith("https://litellm.example.test/")) { gatewayHits++; return Response.json({}) }
+      if (target.endsWith("/steer")) return Response.json({ outcome: "injected" })
+      if (!target.endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, interactive: true,
+      prompt: "Delegate", initiator: { source: "web", userId } })
+    for (let i = 0; i < 250 && !pending.has(run.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    const delegated = parseJson((await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
+      { botId: worker.id, prompt: "Check it", operationKey: "inproc-1" })).result)
+    assert.equal(delegated.via, undefined)
+    assert.ok(delegated.runId)
+    assert.equal(gatewayHits, 0)
+    assert.equal((await store.getSession(delegated.sessionId))?.parentSessionId, session.id)
+  })
+
+  it("keeps an incognito bot's self-delegation in-process when an A2A gateway is configured", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    const userId = "user-dev"
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
+    const hidden = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "Hidden", systemPrompt: "Keep notes.", harnessId: "codex", maxChildSessions: 2, incognito: true,
+    } })).json().bot
+    const parent = (await app.inject({ method: "POST", url: `/api/bots/${hidden.id}/chat` })).json().session
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    let gatewayHits = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const target = String(url)
+      if (target.startsWith("https://litellm.example.test/")) { gatewayHits++; return Response.json({}) }
+      if (target.endsWith("/steer")) return Response.json({ outcome: "injected" })
+      if (!target.endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true,
+      prompt: "Delegate", initiator: { source: "web", userId } })
+    for (let i = 0; i < 250 && !pending.has(run.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    const call = await toolCaller(app, config, store)(run.id, undefined, "delegate_to_bot",
+      { botId: hidden.id, prompt: "Summarise the notes", operationKey: "self-1" })
+    assert.ok(!call.result?.isError)
+    const delegated = parseJson(call.result)
+    assert.equal(delegated.via, undefined)
+    assert.ok(delegated.runId)
+    assert.equal(gatewayHits, 0)
+    assert.equal((await store.getSession(delegated.sessionId))?.parentSessionId, parent.id)
+  })
+
+  it("hands back a reusable operationKey when the gateway fails after forwarding the delegation", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    mockCallerGateway(t, orchestrator)
+    let callerToken: string | undefined
+    const userId = "user-dev"
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
+    const make = async (name: string) => (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name, systemPrompt: "Do the assigned task.", harnessId: "codex", maxChildSessions: 2,
+    } })).json().bot
+    const lead = await make("Lead")
+    const worker = await make("Worker")
+    const parent = (await app.inject({ method: "POST", url: `/api/bots/${lead.id}/chat` })).json().session
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    let lose = true
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const target = String(url)
+      if (target.startsWith("https://litellm.example.test/a2a/")) {
+        const botId = target.slice(target.lastIndexOf("/moyai-") + "/moyai-".length)
+        const forwarded = await app.inject({ method: "POST", url: `/a2a/bots/${botId}`, payload: JSON.parse(String(init.body)) })
+        // The first response is lost after Moyai accepted the task.
+        if (lose) { lose = false; throw new Error("socket hang up") }
+        return new Response(forwarded.body, { status: forwarded.statusCode, headers: { "content-type": "application/json" } })
+      }
+      if (target.endsWith("/steer")) return Response.json({ outcome: "injected" })
+      if (!target.endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      callerToken ??= turn.orchestration?.token
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true,
+      prompt: "Delegate", initiator: { source: "web", userId } })
+    for (let i = 0; i < 250 && !pending.has(run.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    const invoke = (args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, callerToken, "delegate_to_bot", args)
+
+    const failed = await invoke({ botId: worker.id, prompt: "Check it" })
+    assert.equal(failed.result?.isError, true)
+    const failure = parseJson(failed.result)
+    assert.match(failure.error, /could not be reached.*may still have started/)
+    assert.ok(failure.operationKey)
+
+    const retried = parseJson((await invoke({ botId: worker.id, prompt: "Check it", operationKey: failure.operationKey })).result)
+    assert.equal(retried.via, "a2a-gateway")
+    const children = (await store.listSessions(userId)).filter(session => session.parentSessionId === parent.id)
+    assert.deepEqual(children.map(session => session.id), [retried.sessionId])
   })
 })

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomeMetricSchema, OutcomePointSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, type Outcome, OutcomeMetricSchema, OutcomePointSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -13,6 +13,8 @@ import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { AgentDiscoveryFailed, AgentNotAccessible, listGatewayAgents, sendAgentMessage } from "../gateway/agents.js"
+import { A2AGatewayError, sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { canUseBot } from "../runtime/bot-access.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
@@ -25,6 +27,7 @@ import { isChatSurfaceId } from "../agentchat/types.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
+import { getActiveRecordingSpan } from "../telemetry.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const MAX_LIST_LIMIT = 50
@@ -252,6 +255,7 @@ export function registerOrchestration(
   outcomes?: OutcomeService,
   /** Whether the person behind a bot's Slack thread may still use it. */
   slackAccess?: (session: Session, source: Record<string, string>) => Promise<boolean>,
+  a2aGateway?: A2AGatewayOptions,
 ) {
   const apiRoute = new AsyncLocalStorage<{ pattern?: string }>()
   app.addHook("onSend", async (request, _reply, payload) => {
@@ -310,7 +314,7 @@ export function registerOrchestration(
     // The result of a child that the owner's own full-access turn started wakes
     // this session with that turn's access. Restricted, shared and delegated
     // turns leave their children's results unauthorized.
-    const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
+    const reportToParent: { parentRunId: string; ownerTurn?: true } = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
     // A turn that cannot mint that mark must not inject into a running child
     // turn that carries it, or its input would return here with the owner's access.
     const mayInject = async (target: Session, activeRunId?: string) => {
@@ -366,11 +370,28 @@ export function registerOrchestration(
 
     const wakes = orchestrator.wakes
     const wakePrompt = z.string().trim().min(1).describe("Instructions for this session when it wakes. Include the goal and when to report back.")
-    async function scheduled(action: () => Promise<unknown>) {
+    // rejectsInput: the call carries settings the service validates, so its 400
+    // is about this call. A 400 from running a saved automation is not.
+    async function scheduled(action: () => Promise<unknown>, rejectsInput = false) {
       try { return textResult(await action()) }
       catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." },
-          error instanceof SessionWakeError ? error.errorClass : "orchestration.operation_failed")
+        const detail = error instanceof Error ? error.message : "Scheduling failed."
+        if (!(error instanceof SessionWakeError)) {
+          // The automation service says whose fault a refusal is with a status
+          // code. Only what it cannot explain is a failed operation.
+          const status = error instanceof Error && "statusCode" in error ? error.statusCode : undefined
+          if (status === 400 && rejectsInput) {
+            const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
+            return textResult({ error: detail, retryable: false, message }, "orchestration.invalid_input", detail)
+          }
+          if (status === 404) return textResult({ error: detail, retryable: false }, "orchestration.not_found_or_inaccessible", detail)
+          if (status === 409) return textResult({ error: detail }, "orchestration.operation_conflict", detail)
+          return textResult({ error: detail }, "orchestration.operation_failed")
+        }
+        const message = error.errorClass === "orchestration.invalid_schedule"
+          ? "Fix the rejected field before calling this tool again. Do not retry the unchanged call."
+          : undefined
+        return textResult({ error: detail, ...error.details, message }, error.errorClass, detail)
       }
     }
 
@@ -442,6 +463,8 @@ export function registerOrchestration(
             repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional().describe("GitHub owner/name repository. Required for GitHub triggers."),
           }).nullable().optional().describe("Optional filter to scope Slack, webhook or GitHub events instead of matching all events."),
           botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
+          harnessId: z.string().trim().min(1).optional().describe("Harness for each run, e.g. 'claude-code' or 'codex' (default: this session's harness). Ignored with botId, since a bot brings its own."),
+          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run (default: the workspace default model). Ignored with botId, since a bot brings its own."),
           maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
         },
@@ -457,11 +480,11 @@ export function registerOrchestration(
           nextRun: automations.nextRun(automation),
           webhookUrl: automations.webhookUrl(automation),
         }
-      }))
+      }, true))
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, or pause/resume it.",
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
@@ -478,6 +501,8 @@ export function registerOrchestration(
             repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
           }).nullable().optional(),
           botId: z.string().trim().min(1).nullable().optional(),
+          harnessId: z.string().trim().min(1).optional().describe("Harness for each run. Ignored while a bot is set."),
+          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
           maxConcurrency: z.number().int().min(1).optional(),
           enabled: z.boolean().optional(),
         },
@@ -486,7 +511,7 @@ export function registerOrchestration(
         await assertBotReach(patch.botId)
         const automation = await automations.update(caller.userId, id, patch)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
-      }))
+      }, true))
 
       registerTool("delete_automation", {
         title: "Delete automation",
@@ -531,11 +556,18 @@ export function registerOrchestration(
         },
       }, async ({ method, path, body }) => {
         const target = apiTarget(method, path)
-        if ("error" in target) return textResult({ error: target.error }, "orchestration.scope_denied")
+        if ("error" in target) {
+          return textResult({ error: target.error, cause: "invalid_route", allowed: "Call moyai_api_routes to list the routes this tool can reach." }, "orchestration.scope_denied")
+        }
         const matched: { pattern?: string } = {}
         try {
           const user = await actingAs(store, config, caller)
-          if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
+          if (!user) {
+            return textResult({
+              error: "The session owner's account is unavailable.", cause: "owner_account_unavailable",
+              allowed: "Ask the owner to sign in to Moyai again; this tool acts with their account.",
+            }, "orchestration.scope_denied")
+          }
           const denialKey = apiDenialKey(runId, method, target.url, body)
           const denied = await store.getMoyaiApiDenial(runId, denialKey)
           if (denied) return apiDenialResult(method, denied, user.role, true)
@@ -697,7 +729,16 @@ export function registerOrchestration(
         if (caller.botId) {
           const bot = await store.getBot(caller.botId)
           if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
-            return textResult({ error: "This turn cannot start background tasks." }, "orchestration.scope_denied")
+            // Name the capability that is missing so the caller can pick the
+            // allowed path instead of retrying the same denied call.
+            // A follow-up turn stays denied whatever the child session limit is.
+            const cause = !bot?.enabled || bot.ownerId !== caller.userId ? "bot_unavailable"
+              : run.operationKey.startsWith(taskFollowupPrefix) ? "followup_turn" : "bot_child_sessions_disabled"
+            const allowed = cause === "bot_child_sessions_disabled"
+              ? "Ask the owner to raise the bot's child session limit, or do the work inline in this turn."
+              : cause === "followup_turn" ? "An automatic follow-up turn cannot start new background tasks. Do the work inline in this turn."
+              : "The bot behind this session is disabled or owned by another account. Do the work inline in this turn."
+            return textResult({ error: "This turn cannot start background tasks.", cause, allowed }, "orchestration.scope_denied")
           }
           if (!prompt) {
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
@@ -901,11 +942,29 @@ export function registerOrchestration(
       const owned = await reachableSessions(store, caller)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        const failure = await store.sessionExists(sessionId)
+          .then(exists => exists ? "orchestration.target_access_denied" : "orchestration.target_not_found")
+          .catch(() => "orchestration.target_lookup_failed")
+        getActiveRecordingSpan()?.setAttributes({
+          "moyai.tool.name": "send_message",
+          "moyai.tool.error.type": failure,
+        })
+        console.info(JSON.stringify({ message: "Orchestration send rejected", runId, failure }))
+        return textResult({
+          error: "Session not found.",
+          message: "Do not retry this session ID. Call list_sessions to find a session in your scope.",
+        }, "orchestration.not_found_or_inaccessible")
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
+        const inSubtree = collectDescendantIds(caller.id, owned).has(target.id)
+        // The owner's own turn may ask another of their sessions, or their bot's
+        // chat, to work with the access they would have by writing there. The
+        // agent wrote the message, so taskOrigin keeps that turn from steering
+        // further sessions or setting timers that carry the owner's access.
+        const ownerMessage = !inSubtree && reportToParent.ownerTurn === true && await orchestrator.keepsOwnerAccess(store, target)
+        const interactive = ownerMessage
+          || (!background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true)))
         // Steering is bound to the run that was checked, so a marked turn that
         // starts in between cannot receive this message.
         const activeRunId = steerIfRunning && interactive ? (await store.openTurn(target.id))?.run.id : undefined
@@ -938,8 +997,12 @@ export function registerOrchestration(
           interactive, background,
           // A turn started in a plain direct child reports its result back here.
           ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent }),
-          // Only sessions in the caller's own subtree inherit its grant.
-          ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
+          // Sessions in the caller's own subtree inherit its grant.
+          ...(inSubtree ? childGrant(!!target.botId) : {}),
+          ...(ownerMessage && {
+            taskOrigin: { parentRunId: run.id, agentStarted: true },
+            initiator: { source: "web" as const, userId: principal },
+          }),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.
           ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })
@@ -1107,9 +1170,18 @@ export function registerOrchestration(
       }
     })
 
+    const callerGateway = async () => {
+      if (!grant.revision || shared || caller.incognito || caller.unpersonalized || !await activeCredentialGrant(store, grant)) return
+      if (caller.botId) {
+        const policy = await BotPolicy.load(store, caller)
+        if (!policy?.canDelegateAcrossBots || !policy.isOwnedBy(principal) || policy.bot.incognito) return
+      } else if (restricted) return
+      return orchestrator.credentials.gateway.delegationRequest(principal, grant.revision)
+    }
+
     registerTool("list_bots", {
       title: "List available bots",
-      description: "List enabled bots that can accept delegated background tasks.",
+      description: "List enabled Moyai bots and accessible AI Gateway agents.",
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
@@ -1122,21 +1194,104 @@ export function registerOrchestration(
           modelId: bot.modelId,
           maxChildSessions: bot.maxChildSessions,
         }))
+      const request = await callerGateway()
+      if (request) {
+        try {
+          const agents = await listGatewayAgents(request, await a2aGateway?.localAgents())
+          return textResult({ bots: [...bots, ...agents.filter(agent => !agent.botId).map(agent => ({
+            ...agent, id: `gateway:${agent.id}`, source: "gateway",
+          }))] })
+        } catch {
+          return textResult({ bots, warning: "Gateway agents could not be loaded." })
+        }
+      }
       return textResult({ bots })
     })
 
     registerTool("delegate_to_bot", {
       title: "Delegate task to bot",
-      description: "Start a background child task on an enabled bot. Its result is reported back to this session.",
+      description: "Start a Moyai child task, or send the explicit prompt to a gateway: agent and return its response or task ID.",
       inputSchema: {
         botId: z.string().trim().min(1).describe("Target enabled bot id (from list_bots)."),
         prompt: z.string().trim().min(1).describe("Self-contained task brief for the bot."),
         operationKey: z.string().trim().min(1).max(200).optional().describe("Optional deduplication key."),
       },
     }, async ({ botId, prompt, operationKey }) => {
+      if (botId.startsWith("gateway:")) {
+        const request = await callerGateway()
+        if (!request) return textResult({ error: "No personal gateway access." }, "orchestration.not_found_or_inaccessible")
+        const key = operationKey ?? randomUUID()
+        try {
+          const id = botId.slice("gateway:".length)
+          const local = await a2aGateway?.localAgents().catch(() => { throw new AgentDiscoveryFailed() })
+          const result = await sendAgentMessage(request, id, prompt, `${run.id}:${key}`, local)
+          return textResult({ botId, via: "gateway", ...result })
+        } catch (error) {
+          if (error instanceof AgentDiscoveryFailed) {
+            return textResult({ error: "Could not check gateway agents. No task was sent. Try again." }, "orchestration.operation_failed")
+          }
+          if (error instanceof AgentNotAccessible) {
+            return textResult({ error: "Agent unavailable. Use an ID from list_bots." }, "orchestration.not_found_or_inaccessible")
+          }
+          return textResult({
+            error: "The gateway task may already have started. Check access and status before retrying. Reuse this operationKey in this turn if the agent supports deduplication.",
+            operationKey: key,
+          }, "orchestration.operation_failed")
+        }
+      }
       const bot = await store.getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
         return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
+      }
+      // When an admin configured an A2A gateway, bot-to-bot delegation goes
+      // through it as an A2A message/send so gateway policy applies. The
+      // signed assertion carries the owner and parent turn, and the inbound
+      // A2A route runs the same admission checks startTask would here.
+      // An incognito bot only takes work from its own sessions and is never
+      // exposed over A2A, so its self-delegation stays in-process.
+      if (caller.botId && a2aGateway && !bot.incognito) {
+        // Fail closed: if the setting cannot be read, an in-process start
+        // would skip the gateway policy the admin asked for.
+        let gateway: Awaited<ReturnType<A2AGatewayOptions["current"]>>
+        let agentId: string | undefined
+        try {
+          gateway = await a2aGateway.current()
+          if (gateway) agentId = await a2aGateway.target(bot.id)
+        } catch (error) {
+          const reason = error instanceof A2AGatewayError
+            ? error.message
+            : "The A2A gateway settings could not be read. Try again."
+          return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
+        }
+        if (gateway) {
+          const request = await callerGateway()
+          if (!request) {
+            return textResult({ error: "The delegation was not started. This turn has no personal gateway access." }, "orchestration.operation_failed")
+          }
+          // Fixed before the call so a retry after an ambiguous failure can
+          // reuse it and land on the same child task.
+          const gatewayKey = operationKey ?? randomUUID()
+          const signed = signDelegation(config.sessionSecret, {
+            ownerId: caller.userId,
+            teamId: caller.teamId ?? null,
+            botId: bot.id,
+            parentSessionId: caller.id,
+            parentRunId: run.id,
+            messageId: `${run.id}:${gatewayKey}`,
+          })
+          try {
+            const result = await sendGatewayDelegation({ ...gateway, agentId }, signed, prompt, request)
+            return textResult({ botId: bot.id, sessionId: result.taskId, status: result.state, via: "a2a-gateway" })
+          } catch (error) {
+            // The gateway may have forwarded the message before failing or
+            // timing out, so the task may be running. Hand back the key: a
+            // retry with it is deduplicated instead of starting a second task.
+            return textResult({
+              error: `${error instanceof Error ? error.message : String(error)} The task may still have started. To retry in this turn, pass this operationKey so it is not started twice.`,
+              operationKey: gatewayKey,
+            }, "orchestration.operation_failed")
+          }
+        }
       }
       try {
         const started = await orchestrator.startTask({
@@ -1171,13 +1326,7 @@ export function registerOrchestration(
 
     if (outcomes) {
       const service = outcomes
-      // Bots only write to the outcome their session works on. Reads may also
-      // name any outcome the session's owner has.
-      const readable = async (outcomeId?: string) => {
-        if (!outcomeId) return service.forSession(caller)
-        const outcome = await store.getOutcome(outcomeId)
-        return outcome?.ownerId === caller.userId && !(await hiddenBots(store, caller)).has(outcome.botId) ? outcome : null
-      }
+      // Bots only write to the outcome their session works on.
       const writable = async () => {
         const outcome = await service.forSession(caller)
         return outcome && outcome.botId === caller.botId && outcome.state !== "done" ? outcome : null
@@ -1185,14 +1334,51 @@ export function registerOrchestration(
       const noSessionOutcome = "This session isn't working on an outcome. Pass outcomeId, or call list_outcomes."
       const noOutcome = (message = noSessionOutcome) =>
         textResult({ error: message }, "orchestration.not_found_or_inaccessible", message)
-      async function outcomeTool(action: () => Promise<unknown>, options?: { missing?: string; failed: string }) {
+      const invalidOutcomeInput = (error: string, field?: string) => {
+        const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
+        return textResult({ error, field, retryable: false, message }, "orchestration.invalid_input", error)
+      }
+      async function outcomeTool(action: () => Promise<unknown>, options?: { missing?: string; failed?: string }) {
         try {
           const result = await action()
           return result === null ? noOutcome(options?.missing ?? "Outcome not found or inaccessible.") : textResult(result)
         } catch (error) {
+          if (!options?.failed && error instanceof Error && "statusCode" in error && error.statusCode === 400) {
+            return invalidOutcomeInput(error.message, "field" in error && typeof error.field === "string" ? error.field : undefined)
+          }
           return textResult({ error: options?.failed ?? (error instanceof Error ? error.message : String(error)) },
             "orchestration.operation_failed", options?.failed)
         }
+      }
+      async function readOutcome(
+        tool: "outcome_state" | "read_feed", id: string | undefined, action: (outcome: Outcome) => Promise<unknown>,
+      ) {
+        const failed = tool === "read_feed" ? "Couldn't read the outcome feed." : "Couldn't read the outcome state."
+        const reject = (failure: "orchestration.no_session_outcome" | "orchestration.target_not_found"
+          | "orchestration.target_access_denied" | "orchestration.target_lookup_failed") => {
+          getActiveRecordingSpan()?.setAttributes({ "moyai.tool.name": tool, "moyai.tool.error.type": failure })
+          console.info(JSON.stringify({ message: "Orchestration outcome rejected", runId, tool, failure }))
+          if (failure === "orchestration.target_lookup_failed") {
+            const message = "Could not check which outcome to read due to a temporary lookup error. Retry shortly."
+            return textResult({ error: failed, message, retryable: true }, "orchestration.operation_failed", failed)
+          }
+          const error = id ? "Outcome not found." : "This session isn't working on an outcome."
+          const message = id ? "Do not retry this outcomeId. Call list_outcomes to find an outcome in your scope."
+            : "Do not retry without outcomeId. Pass outcomeId or call list_outcomes."
+          return textResult({ error, message, retryable: false }, "orchestration.not_found_or_inaccessible", error)
+        }
+        let outcome: Outcome
+        try {
+          const target = id ? await store.getOutcome(id) : await service.forSession(caller)
+          if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
+          if (id && (target.ownerId !== caller.userId || (await hiddenBots(store, caller)).has(target.botId))) {
+            return reject("orchestration.target_access_denied")
+          }
+          outcome = target
+        } catch {
+          return reject("orchestration.target_lookup_failed")
+        }
+        return outcomeTool(() => action(outcome), { failed })
       }
       const outcomeId = z.string().trim().min(1).optional().describe("Outcome id. Defaults to the outcome this session works on.")
 
@@ -1209,10 +1395,7 @@ export function registerOrchestration(
         title: "Read outcome state",
         description: "Read an outcome: its statement and its metrics with recent points. Call this first on every check-in.",
         inputSchema: { outcomeId, recentPoints: z.number().int().min(1).max(200).optional().describe("Points per metric to return (default 12).") },
-      }, async ({ outcomeId: id, recentPoints }) => {
-        const outcome = await readable(id)
-        return outcome ? outcomeTool(() => service.state(outcome, recentPoints)) : noOutcome()
-      })
+      }, async ({ outcomeId: id, recentPoints }) => readOutcome("outcome_state", id, outcome => service.state(outcome, recentPoints)))
 
       registerTool("read_feed", {
         title: "Read outcome feed",
@@ -1222,10 +1405,9 @@ export function registerOrchestration(
           limit: z.number().int().min(1).max(100).optional(),
           before: z.string().optional().describe("Only posts created before this ISO timestamp, for paging."),
         },
-      }, async ({ outcomeId: id, limit, before }) => outcomeTool(async () => {
-        const outcome = await readable(id)
-        return outcome ? { posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before) } : null
-      }, { missing: id ? undefined : noSessionOutcome, failed: "Couldn't read the outcome feed." }))
+      }, async ({ outcomeId: id, limit, before }) => readOutcome("read_feed", id, async outcome => ({
+        posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before),
+      })))
 
       const metricKind = OutcomeMetricSchema.shape.kind.removeDefault()
         .describe("count adds up finished work per day, such as questions answered. level is a reading, such as failing tests or downloads.")
@@ -1246,12 +1428,17 @@ export function registerOrchestration(
               target: z.number().nullable().optional().describe("Only when the owner gave one."),
             }),
           },
-        }, async (input) => outcomeTool(async () => {
+        }, async (input) => {
           const parsed = SetOutcomeInput.safeParse(input)
-          if (!parsed.success) throw new Error(`${parsed.error.issues[0]?.message} at ${parsed.error.issues[0]?.path.join(".")}`)
-          const outcome = await service.set(caller.userId, caller.botId!, parsed.data)
-          return { ok: true, outcomeId: outcome.id }
-        }))
+          if (!parsed.success) {
+            const issue = parsed.error.issues[0]
+            return invalidOutcomeInput(issue?.message ?? "Check the outcome.", issue?.path.join("."))
+          }
+          return outcomeTool(async () => {
+            const outcome = await service.set(caller.userId, caller.botId!, parsed.data)
+            return { ok: true, outcomeId: outcome.id }
+          })
+        })
       }
 
       // Anyone allowed to use the bot can give it work, so any of its sessions
@@ -1267,13 +1454,18 @@ export function registerOrchestration(
           },
         }, async (input) => {
           const parsed = CountMetricInput.safeParse(input)
-          if (!parsed.success) return textResult({ error: parsed.error.issues[0]?.message ?? "Check the count." }, "orchestration.operation_failed")
-          const bot = await store.getBot(caller.botId!)
-          // Access can end while a turn runs, so check it now, in Slack by the same rules that let the message in.
-          const allowed = !!bot?.enabled && (source?.kind === "slack" ? await slackAccess?.(caller, source) === true
-            : await canUseBot(store, bot, caller.userId, caller.teamId))
-          const outcome = !allowed ? null : bot.ownerId === caller.userId ? await writable() : await service.forBot(bot.ownerId, bot.id)
-          return outcome ? outcomeTool(() => service.count(outcome, parsed.data)) : noOutcome("This bot has no outcome to count toward.")
+          if (!parsed.success) {
+            const issue = parsed.error.issues[0]
+            return invalidOutcomeInput(issue?.message ?? "Check the count.", issue?.path.join("."))
+          }
+          return outcomeTool(async () => {
+            const bot = await store.getBot(caller.botId!)
+            // Access can end while a turn runs, so check it now, in Slack by the same rules that let the message in.
+            const allowed = !!bot?.enabled && (source?.kind === "slack" ? await slackAccess?.(caller, source) === true
+              : await canUseBot(store, bot, caller.userId, caller.teamId))
+            const outcome = !allowed ? null : bot.ownerId === caller.userId ? await writable() : await service.forBot(bot.ownerId, bot.id)
+            return outcome ? service.count(outcome, parsed.data) : null
+          }, { missing: "This bot has no outcome to count toward." })
         })
       }
 

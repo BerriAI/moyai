@@ -1,0 +1,104 @@
+import assert from "node:assert/strict"
+import { createRequire } from "node:module"
+import test, { type TestContext } from "node:test"
+import React, { act } from "react"
+import { MemoryRouter } from "react-router"
+import { createServer } from "vite"
+
+const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+  JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
+}
+
+async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false } = {}) {
+  const { window } = new JSDOM('<div id="root"></div>', { url: `http://localhost/${search}` })
+  const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
+  t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  const navigations: string[] = []
+  const calls: string[] = []
+  const location = Object.assign(new URL(window.location.href), {
+    replace: (url: string) => navigations.push(url), assign: (url: string) => navigations.push(url),
+  })
+  const state = { failStart }
+  const globals = {
+    window, document: window.document, location, Event: window.Event, Element: window.Element,
+    HTMLElement: window.HTMLElement, Node: window.Node, MutationObserver: window.MutationObserver,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async (input: string) => {
+      calls.push(input)
+      if (input === "/api/auth/config") return Response.json({ mode: "litellm", localWorkspace, setupRequired: false, passwordSignIn: false, ssoSignIn: true })
+      if (input === "/api/me") return authenticated
+        ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user" } })
+        : Response.json({}, { status: 401 })
+      if (input === "/api/auth/litellm/start") return state.failStart
+        ? Response.json({ error: "Gateway unavailable. Try again." }, { status: 503 })
+        : Response.json({ url: "https://gateway.example.test/authorize?state=local" })
+      throw new Error(`Unexpected request: ${input}`)
+    },
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { GatewaySignIn } = await server.ssrLoadModule("/components/GatewaySignIn.tsx") as typeof import("../src/components/GatewaySignIn")
+  const { createRoot } = await import("react-dom/client")
+  const container = document.querySelector("#root")!
+  const root = createRoot(container)
+  cleanup.push(() => act(async () => root.unmount()))
+  await act(async () => {
+    root.render(React.createElement(MemoryRouter, { initialEntries: [`/${search}`] }, React.createElement(GatewaySignIn, { children: () => "Signed in" })))
+  })
+  const starts = () => calls.filter(path => path === "/api/auth/litellm/start").length
+  const button = () => container.querySelector("button") as HTMLButtonElement
+  return { container, navigations, calls, state, starts, button, window }
+}
+
+test("local web sign-in opens gateway SSO immediately", async t => {
+  const page = await signIn(t)
+  assert.equal(page.starts(), 1)
+  assert.deepEqual(page.navigations, ["https://gateway.example.test/authorize?state=local"])
+  assert.equal(page.container.querySelector("button"), null)
+  assert.ok(page.container.querySelector("[aria-busy=true]"))
+})
+
+test("opening the local UI with a valid browser session never starts gateway consent", async t => {
+  const page = await signIn(t, { authenticated: true })
+  assert.equal(page.container.textContent, "Signed in")
+  assert.equal(page.starts(), 0)
+  assert.deepEqual(page.navigations, [])
+  await act(async () => { page.window.dispatchEvent(new page.window.PageTransitionEvent("pageshow", { persisted: true })) })
+  assert.equal(page.container.textContent, "Signed in")
+  assert.equal(page.starts(), 0)
+  assert.deepEqual(page.navigations, [])
+})
+
+test("a failed local SSO start offers a retry without automatically looping", async t => {
+  const page = await signIn(t, { failStart: true })
+  assert.equal(page.starts(), 1)
+  assert.match(page.container.querySelector("[role=alert]")!.textContent!, /Gateway unavailable/)
+  assert.equal(page.button().textContent, "Continue with SSO")
+  await act(async () => { page.window.dispatchEvent(new page.window.PageTransitionEvent("pageshow", { persisted: true })) })
+  assert.equal(page.starts(), 1)
+  page.state.failStart = false
+  await act(async () => page.button().click())
+  assert.equal(page.starts(), 2)
+  assert.deepEqual(page.navigations, ["https://gateway.example.test/authorize?state=local"])
+})
+
+test("a local sign-in notice stops automatic SSO and keeps manual retry available", async t => {
+  const page = await signIn(t, { search: "?signin=cancelled" })
+  assert.equal(page.starts(), 0)
+  assert.match(page.container.textContent!, /Sign-in cancelled/)
+  assert.equal(page.button().textContent, "Continue with SSO")
+  await act(async () => page.button().click())
+  assert.equal(page.starts(), 1)
+})
+
+test("hosted gateway sign-in keeps its existing button", async t => {
+  const page = await signIn(t, { localWorkspace: false })
+  assert.equal(page.starts(), 0)
+  assert.equal(page.button().textContent, "Continue with LiteLLM")
+  assert.deepEqual(page.navigations, [])
+})

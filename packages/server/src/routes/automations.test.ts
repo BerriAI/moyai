@@ -28,7 +28,7 @@ function setup(onStart?: () => Promise<void>) {
   const scheduler = new AutomationScheduler(store, orchestrator)
   const app = Fastify()
   registerAutomationRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store, scheduler)
-  return { app, store, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
+  return { app, store, orchestrator, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
 }
 
 describe("automation management", () => {
@@ -248,6 +248,67 @@ describe("automation management", () => {
     await fire()
     assert.equal(context.calls.length, 1)
     assert.equal(context.calls[0].operationKey, "tick")
+  })
+
+  it("holds back scheduled runs while the bot's schedule is paused, but not Run now or events", async t => {
+    const context = setup()
+    t.after(context.close)
+    const bot = BotSchema.parse({ id: "paused", name: "Paused", ownerId: automation().ownerId, schedulePaused: true, createdAt: timestamp, updatedAt: timestamp })
+    await context.store.upsertBot(bot)
+    const auto = automation({ cronExpression: "* * * * *", botId: bot.id })
+    await context.store.upsertAutomation(auto)
+    const fire = () => context.scheduler.fire(auto.id, timestamp, "tick", new Date(timestamp))
+    await fire()
+    assert.equal(context.calls.length, 0)
+    await context.scheduler.trigger(auto)
+    await context.scheduler.trigger(auto, "{}", undefined, false, true)
+    assert.equal(context.calls.length, 2)
+    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    await fire()
+    assert.equal(context.calls.length, 3)
+    // Paused after the scheduler read the bot: admission skips the occurrence and still refuses other changes.
+    const paused = await context.store.upsertBot({ ...bot, updatedAt: "2026-01-02T00:00:00.000Z" })
+    const task = { userId: bot.ownerId, bot: { ...bot, schedulePaused: false }, automation: auto, prompt: auto.prompt }
+    assert.equal(await admitTask(context.store, { ...task, scheduled: true }), "rejected")
+    await assert.rejects(() => admitTask(context.store, task), /Bot settings changed/)
+    // A real failure is recorded even if the bot was paused meanwhile.
+    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    t.mock.method(context.orchestrator, "startTask", async () => {
+      await context.store.upsertBot(paused)
+      throw new Error("Sandbox allocation timed out.")
+    })
+    await assert.rejects(fire, /Sandbox allocation timed out/)
+    assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "failed")
+  })
+
+  it("stores a harness and model, keeps them on other edits, and clears the model to the workspace default", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const create = (payload: object) => app.inject({ method: "POST", url: "/api/automations", payload: {
+      name: "Sweep", prompt: "Review CI", cronExpression: "0 9 * * *", ...payload,
+    } })
+    const plain = await create({})
+    assert.equal(plain.json().automation.modelId, null)
+    const created = await create({ harnessId: "codex", modelId: "openai/gpt-test" })
+    assert.equal(created.statusCode, 201)
+    const { id } = created.json().automation
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload })
+    const renamed = (await patch({ name: "Renamed" })).json().automation
+    assert.deepEqual([renamed.harnessId, renamed.modelId], ["codex", "openai/gpt-test"])
+    assert.equal((await patch({ harnessId: "claude-code", modelId: null })).statusCode, 200)
+    const saved = await store.getAutomation(id)
+    assert.deepEqual([saved?.harnessId, saved?.modelId], ["claude-code", null])
+    assert.equal((await create({ harnessId: "no-such-harness" })).statusCode, 400)
+    assert.equal((await patch({ harnessId: "no-such-harness" })).statusCode, 400)
+    assert.equal((await patch({ modelId: " " })).statusCode, 400)
+  })
+
+  it("still edits an automation whose saved harness no longer exists", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    await store.upsertAutomation(automation({ harnessId: "retired" }))
+    const response = await app.inject({ method: "PATCH", url: "/api/automations/auto-test", payload: { name: "Renamed", harnessId: "retired" } })
+    assert.equal(response.statusCode, 200)
   })
 
   it("stores, edits and clears a condition script, normalizing blanks to null", async () => {

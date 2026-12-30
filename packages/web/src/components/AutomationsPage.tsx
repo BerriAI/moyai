@@ -1,5 +1,5 @@
 import React from "react"
-import type { Automation, LiveSessionWake, Session } from "@moyai/shared"
+import type { Automation, HarnessEntry, LiveSessionWake, Session } from "@moyai/shared"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2,
@@ -7,11 +7,12 @@ import {
 import { DropdownMenu } from "radix-ui"
 import { Button } from "@/components/ui/button"
 import type { AutomationRoute } from "../appRoute"
-import { api } from "../v2-api"
+import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { AutomationEditor, WebhookCredentials, type WebhookCredential } from "./AutomationEditor"
 import { automationAgent, automationScheduleLabel, lastRun, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
 import { BotAvatar } from "./BotAvatar"
 import { EmptyState, ErrorNotice, errorMessage, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
+import { MuteAction, MutedBell } from "./Notifications"
 import "./bots.css"
 import "./automations.css"
 
@@ -45,10 +46,13 @@ const firstLine = (text: string) => {
 }
 
 /** Every automation the signed-in person owns, whether Moyai or one of their bots runs it. */
-export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSession, onRunStarted }: {
+export function AutomationsPage({ route, navigate, sessions, harnesses, models, defaults, ownerName, onOpenSession, onRunStarted }: {
   route: AutomationRoute
   navigate: (route: AutomationRoute, options?: { replace?: boolean }) => void
   sessions: Session[]
+  harnesses: HarnessEntry[]
+  models: ModelItem[]
+  defaults?: SessionDefaults
   ownerName?: string
   onOpenSession: (id: string) => void
   onRunStarted: () => void
@@ -76,7 +80,10 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
   const selected = route.automationId ? items.find(item => item.id === route.automationId) : undefined
   const selectedTimer = route.automationId ? timers.find(wake => wake.id === route.automationId) : undefined
   const openList = (options?: { replace?: boolean }) => navigate({ ...route, automationId: null }, options)
-  const nextLabel = (item: Automation) => !item.enabled ? "Paused" : nextRuns[item.id] ? relativeTime(nextRuns[item.id]!) : ""
+  // Pausing a bot’s schedule holds back its recurring runs. Events still start the rest.
+  const botPaused = (item: Automation) => item.triggerType === "cron" && bots?.find(bot => bot.id === item.botId)?.schedulePaused === true
+  const timerNext = (wake: LiveSessionWake & { dueAt: string }) => timerBot(wake)?.schedulePaused ? "Paused" : relativeTime(wake.dueAt)
+  const nextLabel = (item: Automation) => !item.enabled ? "Paused" : botPaused(item) ? "Bot’s schedule is paused" : nextRuns[item.id] ? relativeTime(nextRuns[item.id]!) : ""
 
   const nextOf = (item: Automation) => nextLabel(item) || (item.triggerType === "webhook" ? "When triggered" : automations.isFetching ? "Updating…" : automations.isError ? "Unavailable" : "Not scheduled")
 
@@ -142,6 +149,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
       <Button className="automation-back" variant="ghost" size="sm" onClick={() => openList()}><ArrowLeft />Automations</Button>
       {loadError}
       {selected ? <Detail key={selected.id} item={selected} agent={automationAgent(selected, bots).name} avatar={<BotAvatar bot={automationAgent(selected, bots)} />}
+        harness={harnesses.find(harness => harness.id === selected.harnessId)?.name ?? selected.harnessId}
         ownerName={ownerName} next={nextOf(selected)} sessions={sessions} onOpenSession={onOpenSession}
         error={action.error ? errorMessage(action.error) : ""}
         actions={<div className="management-actions">
@@ -153,6 +161,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             <DropdownMenu.Trigger asChild><Button size="icon-sm" variant="ghost" aria-label="More actions"><MoreHorizontal /></Button></DropdownMenu.Trigger>
             <DropdownMenu.Portal><DropdownMenu.Content className="menu" align="end" sideOffset={4}>
               <DropdownMenu.Item onSelect={() => setEditor({ item: selected })}><Pencil size={16} />Edit</DropdownMenu.Item>
+              <MuteAction kind="automation" id={selected.id} size={16} />
               <DropdownMenu.Item data-danger onSelect={() => { removal.reset(); setRemoving(selected) }}><Trash2 size={16} />Remove</DropdownMenu.Item>
             </DropdownMenu.Content></DropdownMenu.Portal>
           </DropdownMenu.Root>
@@ -163,7 +172,7 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             <Button size="sm" variant="ghost" onClick={() => { timerRemoval.reset(); setRemovingTimer(selectedTimer) }}><Trash2 />Remove</Button></div></PanelHeader>
           <dl className="automation-facts">
             <div><dt>Schedule</dt><dd>{timerSchedule(selectedTimer)}</dd></div>
-            <div><dt>Next run</dt><dd>{relativeTime(selectedTimer.dueAt)}</dd></div>
+            <div><dt>Next run</dt><dd>{timerNext(selectedTimer)}</dd></div>
             <div><dt>Runs in</dt><dd><BotAvatar bot={timerBot(selectedTimer) ?? automationAgent({ botId: null } as Automation, bots)} />{timerName(selectedTimer)}’s chat</dd></div>
           </dl>
           <section className="automation-block"><h2>Prompt</h2><div className="automation-prompt">{selectedTimer.prompt}</div></section>
@@ -186,18 +195,18 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
             const agent = automationAgent(item, bots)
             const next = nextLabel(item)
             return <li key={item.id}><button className="automation-columns" data-paused={!item.enabled || undefined} onClick={() => navigate({ ...route, automationId: item.id })}>
-              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}</b><small>{agent.name}</small></span></span>
-              <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
+              <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}<MutedBell kind="automation" id={item.id} /></b><small>{agent.name}</small></span></span>
+              <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled && !botPaused(item) ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
               <span className="automation-last"><LastRun auto={item} sessions={sessions} /></span>
             </button></li>
           })}{timerRows.map(wake => <li key={wake.id}><button className="automation-columns" onClick={() => navigate({ ...route, automationId: wake.id })}>
               <span className="automation-title"><BotAvatar bot={timerBot(wake) ?? automationAgent({ botId: null } as Automation, bots)} /><span><b>{firstLine(wake.prompt)}</b><small>{timerName(wake)}</small></span></span>
-              <span className="automation-when">{timerSchedule(wake)}<small>Next {relativeTime(wake.dueAt).replace(/^To/, "to")}</small></span>
+              <span className="automation-when">{timerSchedule(wake)}<small>{timerBot(wake)?.schedulePaused ? "Paused" : `Next ${timerNext(wake).replace(/^To/, "to")}`}</small></span>
               <span className="automation-last">Runs in chat</span>
             </button></li>)}</ul>
         </div>}
     </div>}
-    {editor && <AutomationEditor bots={bots} editing={editor.item} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
+    {editor && <AutomationEditor bots={bots} harnesses={harnesses} models={models} defaults={defaults} editing={editor.item} onClose={() => setEditor(undefined)} onSaved={(saved, credential) => {
       if (credential) setCredentials(credential)
       applyWrite(saved.id, list => list.some(item => item.id === saved.id) ? list.map(item => item.id === saved.id ? saved : item) : [saved, ...list])
       setNotice(`${saved.name} ${editor.item ? "updated" : "created"}.`)
@@ -221,8 +230,8 @@ export function AutomationsPage({ route, navigate, sessions, ownerName, onOpenSe
   </div>
 }
 
-function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error, onOpenSession }: {
-  item: Automation; agent: string; avatar: React.ReactNode; ownerName?: string; next: string; sessions: Session[]
+function Detail({ item, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
+  item: Automation; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
   actions: React.ReactNode; error: string; onOpenSession: (id: string) => void
 }) {
   const [all, setAll] = React.useState(false)
@@ -243,13 +252,15 @@ function Detail({ item, agent, avatar, ownerName, next, sessions, actions, error
   }, [version, refetch])
   const problem = error || item.lastStartError || (item.lastRunStatus === "failed" || item.lastRunStatus === "auth_required" ? item.lastRunError : "")
   return <>
-    <PanelHeader title={item.name}>{actions}</PanelHeader>
+    <PanelHeader title={<>{item.name}<MutedBell kind="automation" id={item.id} size={18} /></>}>{actions}</PanelHeader>
     {problem && <ErrorNotice>{problem}</ErrorNotice>}
     <dl className="automation-facts">
       <div><dt>Schedule</dt><dd>{fullSchedule(item)}</dd></div>
       <div><dt>Next run</dt><dd>{next}</dd></div>
       {ownerName && <div><dt>Created by</dt><dd>{ownerName}</dd></div>}
       <div><dt>Runs with</dt><dd>{avatar}{agent}</dd></div>
+      {!item.botId && <div><dt>Harness</dt><dd>{harness}</dd></div>}
+      {!item.botId && <div><dt>Model</dt><dd>{item.modelId ?? "Workspace default"}</dd></div>}
     </dl>
     <section className="automation-block"><h2>Prompt</h2><div className="automation-prompt">{item.prompt}</div></section>
     {item.conditionScript && <section className="automation-block"><h2>Only runs when this passes</h2><pre className="automation-prompt">{item.conditionScript}</pre></section>}
